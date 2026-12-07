@@ -21,12 +21,24 @@
 //! `{"request": method}` (an unknown server
 //! request; the answer is logged), `{"crash": code}`, `{"fail": message}`, `{"usage": [u, s]}`.
 //! Everything received is appended to `FAKE_CODEX_LOG` (if set), one line each.
+//!
+//! The local Vault address (the steps of `fake_claude`, shared in
+//! `shared/vault_http.rs`): `{"http": {...}}`, `{"http_raw": "..."}`,
+//! `{"http_close_after_ms": n, "http": {...}}` make a real request to the address in this
+//! process's OWN `FERRUM_VAULT_URL` (`127.0.0.1` only); the log gets `{"http": <result>}`
+//! (never the address) and the turn the text `http:<status> <body>` (`http:<error>`; none
+//! with `"quiet": true`). When `FAKE_CODEX_ENV_NEEDLES` (a `;`-separated list) is set, the
+//! log's first line is the environment's variable NAMES (`env_names`) and, per needle,
+//! whether any value holds it (`env_needles`). Values are never written.
 
 use std::collections::VecDeque;
 use std::io::{BufRead, Write};
 use std::sync::mpsc::{Receiver, channel};
 
 use serde_json::{Value, json};
+
+#[path = "shared/vault_http.rs"]
+mod vault_http;
 
 struct Fake {
     rx: Receiver<Value>,
@@ -211,7 +223,17 @@ pub fn main() {
     }
     // the log: `FAKE_CODEX_LOG`, else `<argv0>.log` when the script says `"log": true`
     let log_path = std::env::var("FAKE_CODEX_LOG").ok().or_else(|| script.get("log").and_then(Value::as_bool).filter(|b| *b).map(|_| format!("{argv0}.log")));
-    let mut log = log_path.and_then(|p| std::fs::OpenOptions::new().create(true).append(true).open(p).ok());
+    let mut log = log_path.as_ref().and_then(|p| std::fs::OpenOptions::new().create(true).append(true).open(p).ok());
+    // the environment, when the test asks: names only, and for each needle whether any value
+    // holds it (never a value)
+    if let (Some(f), Ok(n)) = (&mut log, std::env::var("FAKE_CODEX_ENV_NEEDLES")) {
+        let mut names: Vec<String> = std::env::vars_os().map(|(k, _)| k.to_string_lossy().into_owned()).collect();
+        names.sort();
+        let needles: Vec<bool> = n.split(';').filter(|x| !x.is_empty()).map(|x| std::env::vars_os().any(|(k, v)| k != "FAKE_CODEX_ENV_NEEDLES" && v.to_string_lossy().contains(x))).collect();
+        let _ = writeln!(f, "{}", json!({ "env_names": names, "env_needles": needles }));
+    }
+    // a second handle for the `http` steps' results (the reader thread owns the first)
+    let mut http_log = log_path.and_then(|p| std::fs::OpenOptions::new().create(true).append(true).open(p).ok());
     let (tx, rx) = channel();
     std::thread::spawn(move || {
         for line in std::io::stdin().lock().lines() {
@@ -555,6 +577,19 @@ pub fn main() {
                         };
                         let item = f.next_item("msg");
                         f.notify("item/completed", f.with_ids(json!({ "item": { "type": "agentMessage", "id": item, "text": format!("{text} ") } })));
+                    } else if s.get("http").is_some() || s.get("http_raw").is_some() || s.get("http_close_after_ms").is_some() {
+                        let r = vault_http::step(s);
+                        if let Some(l) = &mut http_log {
+                            let _ = writeln!(l, "{}", json!({ "http": r }));
+                        }
+                        if s.get("quiet").and_then(Value::as_bool) != Some(true) {
+                            let text = match r.get("status") {
+                                Some(st) => format!("http:{st} {}", r.get("body").and_then(Value::as_str).unwrap_or("")),
+                                None => format!("http:{}", r.get("error").and_then(Value::as_str).or(r.get("closed_after_ms").map(|_| "closed_early")).unwrap_or("?")),
+                            };
+                            let item = f.next_item("msg");
+                            f.notify("item/completed", f.with_ids(json!({ "item": { "type": "agentMessage", "id": item, "text": text } })));
+                        }
                     } else if s.get("hang").is_some() {
                         loop {
                             std::thread::sleep(std::time::Duration::from_secs(3600));

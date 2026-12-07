@@ -37,6 +37,11 @@ fn start_cfg(script: Value, tweak: impl FnOnce(&mut RuntimeConfig)) -> Harness {
 }
 
 fn start_full(script: Value, conn_cfg: ConnectionConfig, files: Vec<(&str, &str)>, tweak: impl FnOnce(&mut RuntimeConfig)) -> Harness {
+    start_env(script, conn_cfg, files, vec![], tweak) // (the body moved to `start_env`, which also takes variables for the spawn)
+}
+
+/// [`start_full`] with `env` added to the connection's spawn (as the app's `EnvSpec.set`).
+fn start_env(script: Value, conn_cfg: ConnectionConfig, files: Vec<(&str, &str)>, env: Vec<(&str, String)>, tweak: impl FnOnce(&mut RuntimeConfig)) -> Harness {
     let dir = tempfile::tempdir().unwrap();
     let root = std::fs::canonicalize(dir.path()).unwrap().join("ws");
     std::fs::create_dir_all(&root).unwrap();
@@ -46,12 +51,14 @@ fn start_full(script: Value, conn_cfg: ConnectionConfig, files: Vec<(&str, &str)
     let script_path = root.parent().unwrap().join("script.json");
     std::fs::write(&script_path, script.to_string().replace("$ROOT", &root.to_string_lossy())).unwrap();
     let log = root.parent().unwrap().join("native.log");
+    let mut set: Vec<(std::ffi::OsString, std::ffi::OsString)> = vec![("FAKE_CODEX_SCRIPT".into(), script_path.clone().into()), ("FAKE_CODEX_LOG".into(), log.into())]; // (a binding, so `env` can be added)
+    set.extend(env.into_iter().map(|(k, v)| (k.into(), v.into())));
     let spec = SpawnSpec {
         program: fake_codex(),
         args: vec![], // the bridge's launch args (app-server) come after the spec's own
         env: EnvSpec {
             inherit: true,
-            set: vec![("FAKE_CODEX_SCRIPT".into(), script_path.clone().into()), ("FAKE_CODEX_LOG".into(), log.into())],
+            set, // (the list built above, the same two entries plus `env`)
             remove: vec![],
         },
         cwd: root.clone(),
@@ -670,4 +677,208 @@ fn slash_model_codex_models_are_a_config_option_applied_from_the_next_turn() {
     h.rt.set_config_option(&sid, "model", "internal");
     let n = h.until("refused", Duration::from_secs(10), |e| matches!(e, RuntimeEvent::Notice(_)));
     assert!(matches!(n, RuntimeEvent::Notice(_)));
+}
+
+// ---------------------------------------------------------------- the Vault address
+
+use std::net::{TcpListener, TcpStream};
+use std::sync::Mutex;
+use std::sync::atomic::AtomicBool;
+
+use ferrum_agent::runtime::{SessionExtras, VAULT_NOTE_SLICE_1};
+
+/// The test's token: of the exact shape (`launchguard::vault_url_port`), holding a needle word.
+const QTOKEN: &str = "zq7leakzq7leakzq7leakzq7leakzq7leakzq7leakA";
+/// A token of the exact shape for an address the test process itself holds (an inherited one).
+const STALE_TOKEN: &str = "zq7staleZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZ";
+
+/// A small HTTP server on `127.0.0.1` the test starts itself: each connection's request head
+/// is recorded and answered `200` with `answer`. Stopped and joined when dropped.
+struct Served {
+    port: u16,
+    got: Arc<Mutex<Vec<String>>>,
+    stop: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Served {
+    fn start(answer: &'static str) -> Served {
+        use std::io::{Read, Write};
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let got = Arc::new(Mutex::new(Vec::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (g, st) = (got.clone(), stop.clone());
+        let thread = std::thread::spawn(move || {
+            for c in l.incoming() {
+                if st.load(Ordering::SeqCst) {
+                    break;
+                }
+                let Ok(mut c) = c else { continue };
+                let _ = c.set_read_timeout(Some(Duration::from_secs(5)));
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 4096];
+                while !raw.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match c.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => raw.extend_from_slice(&buf[..n]),
+                    }
+                }
+                g.lock().unwrap().push(String::from_utf8_lossy(&raw).into_owned());
+                let _ = c.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\n\r\n{answer}", answer.len()).as_bytes());
+                let _ = c.shutdown(std::net::Shutdown::Both);
+            }
+        });
+        Served { port, got, stop, thread: Some(thread) }
+    }
+
+    fn url(&self) -> String {
+        format!("http://127.0.0.1:{}/k/{QTOKEN}", self.port)
+    }
+
+    fn got(&self) -> Vec<String> {
+        self.got.lock().unwrap().clone()
+    }
+}
+
+impl Drop for Served {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        let _ = TcpStream::connect(("127.0.0.1", self.port));
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+fn http_script() -> Value {
+    json!({"turns": [[{"http": {"method": "GET", "path": "/stage-azure/items?x=1", "headers": [["Accept", "application/json"]]}}], [{"text": "two"}]]})
+}
+
+/// The fake's environment line (`env_names`, `env_needles`) and its `http` entries.
+fn fake_env(h: &Harness) -> Value {
+    native_log(h).into_iter().find(|v| v.get("env_names").is_some()).expect("the fake logs its environment")
+}
+
+fn fake_http(h: &Harness) -> Vec<Value> {
+    native_log(h).into_iter().filter_map(|v| v.get("http").cloned()).collect()
+}
+
+/// A chat session asked for with `extras`; its event names their id.
+fn session_with_extras(h: &mut Harness, extras: Option<SessionExtras>) -> String {
+    if h.rt.init().is_none() {
+        h.ready();
+    }
+    let root = h.root.clone();
+    let id = extras.as_ref().map(|e| e.id);
+    h.rt.new_session_with(&root, Purpose::Chat, extras).unwrap();
+    match h.until("session", Duration::from_secs(60), |e| matches!(e, RuntimeEvent::SessionReady { .. } | RuntimeEvent::SessionFailed { .. })) {
+        RuntimeEvent::SessionReady { extras, session } => {
+            assert_eq!(extras, id);
+            session
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Codex's `thread/start` has a member for extra instructions (`developerInstructions` in the
+/// 0.145 schema; `baseInstructions` would REPLACE Codex's own and is never sent): the chat's
+/// note reaches it, through the runtime's `systemPrompt` append the bridge now advertises. The
+/// note is never a user message, the chat's variables never reach Codex's wire, and nothing is
+/// a config override.
+#[test]
+fn the_note_reaches_thread_start_when_the_schema_has_a_member() {
+    let schema: Value = serde_json::from_str(&std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/codex-0.145/ThreadStartParams.json")).unwrap()).unwrap();
+    assert_eq!(schema["properties"]["developerInstructions"]["type"], json!(["string", "null"]), "the member the note goes to");
+    let mut h = start_cfg(json!({"turns": [[{"text": "one"}], [{"text": "two"}]]}), |c| {
+        c.uses_client_fs = false; // as the registry's Codex entry
+        c.session_env = true;
+    });
+    let url = format!("http://127.0.0.1:4242/k/{QTOKEN}");
+    let sid = session_with_extras(&mut h, Some(SessionExtras { id: 12, env: vec![("FERRUM_VAULT_URL".into(), url)], note: Some(VAULT_NOTE_SLICE_1.into()) }));
+    assert!(h.rt.init().unwrap().system_prompt, "the bridge advertises sessionCapabilities.systemPrompt");
+    h.rt.prompt(&sid, "hi").unwrap();
+    h.turn_end();
+    let log = native_log(&h);
+    let starts: Vec<&Value> = log.iter().filter(|v| v["method"] == "thread/start").collect();
+    assert_eq!(starts.len(), 1);
+    assert_eq!(starts[0]["params"]["developerInstructions"], VAULT_NOTE_SLICE_1);
+    assert!(starts[0]["params"].get("baseInstructions").is_none(), "Codex's own instructions are never replaced");
+    assert!(starts[0]["params"].get("config").is_none(), "nothing is passed as a config override");
+    // only thread/start carries it: never a turn's input, never twice
+    let with_note = log.iter().filter(|v| v.to_string().contains("FERRUM_VAULT_URL")).count();
+    assert_eq!(with_note, 1, "the note is in thread/start only");
+    let turn = log.iter().find(|v| v["method"] == "turn/start").unwrap();
+    assert_eq!((turn["params"]["input"].as_array().map(Vec::len), &turn["params"]["input"][0]["text"]), (Some(1), &json!("hi")), "{turn}");
+    // the variables of `session/new` never reach Codex (its process gets the address from the
+    // connection's spawn): no token, no address on its wire
+    let wire = log.iter().map(Value::to_string).collect::<String>();
+    assert!(!wire.contains("zq7leak") && !wire.contains("127.0.0.1"), "the chat's address is not on Codex's wire");
+    // a chat given no extras (a connection of its own: the fake has one thread id): no note
+    let mut h = start_cfg(json!({"turns": [[{"text": "one"}]]}), |c| {
+        c.uses_client_fs = false;
+        c.session_env = true;
+    });
+    let other = session_with_extras(&mut h, None);
+    h.rt.prompt(&other, "again").unwrap();
+    h.turn_end();
+    let starts: Vec<Value> = native_log(&h).into_iter().filter(|v| v["method"] == "thread/start").collect();
+    assert_eq!(starts.len(), 1);
+    assert!(starts[0]["params"].get("developerInstructions").is_none(), "{}", starts[0]);
+}
+
+/// A Ferrum started from an agent's shell inherits a `FERRUM_VAULT_URL`: Codex never gets it
+/// (the connection's spawn sets none). The test re-runs itself in a child process whose
+/// environment holds such an address from its start (no `set_var` in a threaded test binary).
+#[test]
+fn an_inherited_variable_never_reaches_codex() {
+    let stale = format!("http://127.0.0.1:1111/k/{STALE_TOKEN}");
+    if std::env::var_os("FERRUM_T12_INHERITED").is_none() {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "an_inherited_variable_never_reaches_codex", "--test-threads=1", "--nocapture"])
+            .env("FERRUM_T12_INHERITED", "1")
+            .env("FERRUM_VAULT_URL", &stale)
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success() && text.contains("1 passed"), "the run with an inherited address failed:\n{text}\n{}", String::from_utf8_lossy(&out.stderr));
+        return;
+    }
+    assert_eq!(std::env::var("FERRUM_VAULT_URL").as_deref(), Ok(stale.as_str()), "this process holds the address");
+    let mut h = start_env(http_script(), ConnectionConfig::default(), vec![], vec![("FAKE_CODEX_ENV_NEEDLES", "zq7stale".into())], |_| {});
+    let sid = h.session();
+    h.rt.prompt(&sid, "read it").unwrap();
+    h.turn_end();
+    let env = fake_env(&h);
+    assert!(!env["env_names"].as_array().unwrap().iter().any(|n| n.as_str().is_some_and(|n| n.eq_ignore_ascii_case("FERRUM_VAULT_URL"))), "{env}");
+    assert_eq!(env["env_needles"], json!([false]));
+    assert_eq!(fake_http(&h), [json!({"error": "no variable"})]);
+    assert!(h.agent_text(&sid).contains("http:no variable"), "{}", h.agent_text(&sid));
+}
+
+/// The connection's spawn sets the address (as the app will): the fake Codex makes a
+/// real request to the address in its own environment; the request carries the token, the
+/// fake's log and the chat do not.
+#[test]
+fn the_fake_codex_calls_the_address_in_its_environment() {
+    let served = Served::start("hello");
+    let mut h = start_env(http_script(), ConnectionConfig::default(), vec![], vec![("FERRUM_VAULT_URL", served.url()), ("FAKE_CODEX_ENV_NEEDLES", QTOKEN.into())], |_| {});
+    let sid = h.session();
+    h.rt.prompt(&sid, "read it").unwrap();
+    match h.turn_end() {
+        RuntimeEvent::TurnEnded { stop, .. } => assert_eq!(stop, Some(StopReason::EndTurn)),
+        _ => unreachable!(),
+    }
+    let got = served.got();
+    assert_eq!(got, [format!("GET /k/{QTOKEN}/stage-azure/items?x=1 HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAccept: application/json\r\n\r\n", served.port)]);
+    assert_eq!(fake_http(&h), [json!({"status": 200, "headers": [["Content-Type", "text/plain"], ["Content-Length", "5"]], "body": "hello"})]);
+    assert!(h.agent_text(&sid).contains("http:200 hello"), "{}", h.agent_text(&sid));
+    let env = fake_env(&h);
+    assert!(env["env_names"].as_array().unwrap().iter().any(|n| n == "FERRUM_VAULT_URL"), "{env}");
+    assert_eq!(env["env_needles"], json!([true]));
+    // the token is in nothing the fake logged or the chat holds as text
+    let log = std::fs::read_to_string(h.root.parent().unwrap().join("native.log")).unwrap();
+    assert!(!log.contains("zq7leak"), "the fake's log never holds the address");
+    let transcript = format!("{:?}", h.rt.session(&sid).unwrap().transcript);
+    assert!(!transcript.contains("zq7leak") && !transcript.contains("127.0.0.1"), "{transcript}");
 }
