@@ -431,3 +431,25 @@ fn screenshots() {
     );
     render(&e, &s, "1440x900");
 }
+
+/// Agent Mode: `@` typed in the composer opens the file and folder list at once, and the plus icon opens the system's file dialog instead of the list.
+#[test]
+fn at_and_the_plus_icon_in_agent_mode() {
+    let e = setup(json!([]));
+    std::fs::write(e.ws.join("src/zebra.md"), "z\n").unwrap();
+    let s = format!(
+        "settle\n{OPEN}type @\nwait-for 15000 /quickInput/items contains \"zebra.md\"\n{}key escape\nsettle\nclick-at /chat/composer/chips/0/rect\nwait-for 5000 /dialog/open == true\n{}dialog pick {}\nsettle\n{}",
+        dump(&e, "at.json"),
+        dump(&e, "plus.json"),
+        e.ws.join("src/zebra.md").display(),
+        dump(&e, "done.json")
+    );
+    agent(&e, &s);
+    let a = state(&e, "at.json");
+    assert_eq!(a["agent"]["view"]["input"], "@", "{}", a["agent"]["view"]);
+    assert_eq!(a["agent"]["attach"]["source"], "walk");
+    let p = state(&e, "plus.json");
+    assert!(p["quickInput"].is_null() || p["quickInput"]["items"].is_null(), "no in-app list: {}", p["quickInput"]);
+    assert_eq!(p["dialog"]["request"]["kind"], "files");
+    assert_eq!(state(&e, "done.json")["agent"]["view"]["attachments"], json!(["zebra.md"]));
+}

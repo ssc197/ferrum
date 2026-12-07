@@ -2350,7 +2350,12 @@ impl ChatView {
             }
             Act::CancelChoice => wb.agent.choice = None,
             Act::AddAgent => super::added::show_add(wb),
-            Act::Attach => attach_file(wb, cx),
+            // the plus icon: the system's file dialog; the in-app list where there is none
+            Act::Attach => {
+                if !crate::dialogs::attach_chat(wb, cx) {
+                    attach_file(wb, cx)
+                }
+            }
             Act::RemoveAttachment(i) => {
                 if i < self.attachments.len() {
                     self.attachments.remove(i);
@@ -4827,12 +4832,12 @@ fn open_dropdown(wb: &mut Workbench, act: &Act, anchor: Rect) {
 /// `@` / Attach: pick a workspace file (open documents, recent files, the Explorer's
 /// listed files) with the quick-open matcher.
 pub fn attach_file(wb: &mut Workbench, _cx: &mut Cx) {
+    wb.agent.at.typed = false;
     // Agent Mode has no finder: one `@` flow, by host. A remote project: the server lists
     // the folder (`AgentPaths`); a local one: the files of the Review snapshot
     if crate::agent_mode::attach::remote_pick(wb) || at_files::open(wb) {
         return;
     }
-    wb.agent.at.typed = false;
     let root = super::hostfs::root_display(wb);
     let remote = super::hostfs::folder_is_remote(wb);
     let mut paths: Vec<PathBuf> = wb.docs.iter().filter_map(super::hostfs::doc_path).collect();
@@ -4846,50 +4851,50 @@ pub fn attach_file(wb: &mut Workbench, _cx: &mut Cx) {
     }
     let mut seen = HashSet::new();
     paths.retain(|p| root.as_ref().is_none_or(|r| super::hostfs::within(wb, p, r)) && seen.insert(p.clone()));
-    let items: Vec<QuickItem> = paths
-        .iter()
-        .map(|p| QuickItem {
-            label: p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
-            description: rel(wb, &super::hostfs::parent(wb, p).unwrap_or_else(|| p.clone())),
     // the folders of those files too (a folder is attached as a reference)
     let dirs: Vec<PathBuf> = match root.as_ref() {
         Some(r) => crate::agent_mode::attach::parent_dirs(r, &paths),
         None => Vec::new(),
     };
+    let items: Vec<QuickItem> = paths
+        .iter()
+        .map(|p| QuickItem {
+            label: p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+            description: rel(wb, &super::hostfs::parent(wb, p).unwrap_or_else(|| p.clone())),
             id: p.display().to_string(),
             ..Default::default()
         })
-        .collect();
-    crate::quick_input::open_pick(wb, "Attach a file or folder to the chat", items, |wb, cx, it| {
-        let p = PathBuf::from(&it.id);
-        let label = it.label.clone();
-        crate::workbench::views::with_aux_of::<ChatView, _>(wb, VIEW_ID, |v, _| {
         .chain(dirs.iter().map(|d| QuickItem {
             label: format!("{}/", d.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()),
             description: rel(wb, &super::hostfs::parent(wb, d).unwrap_or_else(|| d.clone())),
             id: d.display().to_string(),
             ..Default::default()
         }))
+        .collect();
+    crate::quick_input::open_pick(wb, "Attach a file or folder to the chat", items, |wb, cx, it| {
+        let p = PathBuf::from(&it.id);
+        let label = it.label.clone();
+        let typed = std::mem::take(&mut wb.agent.at.typed);
+        crate::workbench::views::with_aux_of::<ChatView, _>(wb, VIEW_ID, |v, _| {
+            if typed {
+                v.take_typed_at();
+            }
             if !v.attachments.iter().any(|a| a.path == p && a.lines.is_none()) {
                 v.attachments.push(Attachment { dir: label.ends_with('/'), label, path: p, ..Default::default() });
             }
         });
-        let typed = std::mem::take(&mut wb.agent.at.typed);
         super::open_chat(wb, cx);
-            if typed {
-                v.take_typed_at();
-            }
     });
-}
-
-/// dump-state `/agent/attach`: Agent Mode's `@` search.
-pub fn attach_dump(wb: &Workbench) -> Value {
-    at_files::dump(wb)
     // an empty list says why, never an empty box
     let indexing = wb.workspace.as_ref().is_some_and(|w| w.finder.is_indexing());
     if let Some(q) = wb.quick.as_mut().filter(|q| q.items.is_empty()) {
         q.message = if indexing { at_files::LISTING } else { at_files::NO_FILES }.into();
     }
+}
+
+/// dump-state `/agent/attach`: Agent Mode's `@` search.
+pub fn attach_dump(wb: &Workbench) -> Value {
+    at_files::dump(wb)
 }
 
 /// Attach the active editor's selection (`#selection`).

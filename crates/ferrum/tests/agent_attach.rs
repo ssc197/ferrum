@@ -353,3 +353,59 @@ fn the_at_list_of_an_empty_folder_says_so() {
     ok(&e, &s);
     assert_eq!(state(&e, "d.json")["quickInput"]["items"], json!([]));
 }
+
+/// The plus icon opens the system's file dialog (not the in-app list): several files, starting
+/// in the project folder; each chosen file is attached by the drop rules (a secret is refused
+/// with its reason). In a WSL window the dialog starts at the distribution's UNC path and the
+/// chosen Windows paths are mapped back to Linux paths; a file outside that distribution is
+/// refused with a sentence. Cancelling attaches nothing.
+#[test]
+fn the_plus_icon_opens_the_system_file_dialog_and_attaches_the_chosen_files() {
+    let e = claude_env();
+    let unc = |p: &Path| format!("\\\\wsl.localhost\\Ubuntu{}", p.display().to_string().replace('/', "\\"));
+    let (a, b, env) = (e.ws.join("a.txt"), e.ws.join("b.txt"), e.ws.join(".env"));
+    let (a, b, env) = if remote() { (unc(&a), unc(&b), unc(&env)) } else { (a.display().to_string(), b.display().to_string(), env.display().to_string()) };
+    let other = "\\\\server\\share\\x.txt";
+    let s = format!(
+        "{OPEN_CLAUDE}click-at /chat/composer/chips/0/rect\nwait-for 5000 /dialog/open == true\n{}dialog cancel\nsettle\n{}click-at /chat/composer/chips/0/rect\nwait-for 5000 /dialog/open == true\ndialog pick {a} {b} {env} {other}\nsettle\n{}",
+        dump(&e, "open.json"),
+        dump(&e, "cancelled.json"),
+        dump(&e, "done.json")
+    );
+    ok(&e, &s);
+    let o = state(&e, "open.json");
+    assert!(o["quickInput"].is_null() || o["quickInput"]["items"].is_null(), "no in-app list: {}", o["quickInput"]);
+    assert_eq!(o["dialog"]["request"]["kind"], "files", "{}", o["dialog"]);
+    let start = o["dialog"]["request"]["startDir"].as_str().unwrap();
+    if remote() {
+        assert_eq!(start, unc(&e.ws), "the distribution's UNC path of the folder");
+    } else {
+        assert_eq!(start, e.ws.display().to_string(), "the project folder");
+    }
+    assert_eq!(view(&state(&e, "cancelled.json"))["attachments"], json!([]));
+    let d = state(&e, "done.json");
+    assert_eq!(view(&d)["attachments"], json!(["a.txt", "b.txt"]), "{}", view(&d));
+    let extras = d["agent"]["extras"].to_string();
+    assert!(extras.contains(".env was not attached: it looks like it holds secrets"), "{extras}");
+    if remote() {
+        assert!(extras.contains("x.txt was not attached: it is not a file of"), "{extras}");
+    }
+}
+
+/// Where the dialog is unavailable the plus icon shows the in-app list instead.
+#[test]
+fn the_plus_icon_falls_back_to_the_list_when_the_system_dialog_is_unavailable() {
+    let e = claude_env();
+    let s = format!("{OPEN_CLAUDE}click-at /chat/composer/chips/0/rect\nwait-for 5000 /dialog/open == true\ndialog unavailable\nwait-for 15000 /quickInput/items contains \"a.txt\"\n{}", dump(&e, "d.json"));
+    ok(&e, &s);
+    assert!(state(&e, "d.json")["quickInput"]["items"].to_string().contains("a.txt"));
+}
+
+/// The command of the old list still opens the list.
+#[test]
+fn the_attach_file_command_still_opens_the_list() {
+    let e = claude_env();
+    let s = format!("{OPEN_CLAUDE}cmd workbench.action.chat.attachFile\nwait-for 15000 /quickInput/items contains \"a.txt\"\n{}", dump(&e, "d.json"));
+    ok(&e, &s);
+    assert_eq!(state(&e, "d.json")["dialog"]["open"], false);
+}
