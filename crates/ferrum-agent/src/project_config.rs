@@ -981,14 +981,18 @@ pub fn walk_slow(root: &Path, max_walk: usize, max_time: Duration, bound: Option
     walk_listing(root, max_walk, max_time, bound, per_entry, &|_| {})
 }
 
-/// [`walk_slow`] with each folder's listing passed through `reorder` before the walk sorts
+/// For tests only (an integration test cannot see `cfg(test)` items): [`walk_slow`] with
+/// each folder's listing passed through `reorder` before the walk sorts
 /// it (tests: the order a file system lists entries in never matters).
+#[doc(hidden)]
 pub fn walk_listing(root: &Path, max_walk: usize, max_time: Duration, bound: Option<&Bound>, per_entry: Duration, reorder: &dyn Fn(&mut Vec<std::fs::DirEntry>)) -> Inventory {
     walk_impl(root, max_walk, max_time, bound, per_entry, reorder, None)
 }
 
-/// Tests: a share that gets through `entries` entries in the walk's time: [`walk_to`] whose
+/// For tests only (see [`walk_listing`]): a share that gets through `entries` entries in
+/// the walk's time: [`walk_to`] whose
 /// time runs out once that many entries were read (a real time stop: `timed_out`, `reached`).
+#[doc(hidden)]
 pub fn walk_by_entries(root: &Path, max_walk: usize, bound: Option<&Bound>, entries: usize) -> Inventory {
     walk_impl(root, max_walk, Duration::from_secs(3600), bound, Duration::ZERO, &|_| {}, Some(entries))
 }
@@ -1106,9 +1110,11 @@ fn walk_impl(root: &Path, max_walk: usize, max_time: Duration, bound: Option<&Bo
                     // host, a dead target would hang the walk). An instruction file's name: read
                     // by the scan with its link rules; a link that may lead to a folder: not
                     // followed, stated, in the key with its target's text
-                    if is_instruction_name(&n) && (depth > 0 || !INSTRUCTION_FILES.contains(&n.as_ref())) {
-                        inv.found.push(Found::Instructions(krel));
-                    } else if link_may_be_folder(&ft) && inv.found.iter().filter(|f| matches!(f, Found::Linked(_))).count() < 1000 {
+                    // (an instruction file's name that is a link: not resolved or opened before the
+                    // user's consent either; stated with its link text. The exact names at the
+                    // top are read by every scan with its link rules.)
+                    let instructions = is_instruction_name(&n) && (depth > 0 || !INSTRUCTION_FILES.contains(&n.as_ref()));
+                    if (instructions || link_may_be_folder(&ft)) && inv.found.iter().filter(|f| matches!(f, Found::Linked(_))).count() < 1000 {
                         inv.found.push(Found::Linked(krel));
                     }
                     continue;
@@ -1598,6 +1604,10 @@ struct Slot {
     bound: Option<Bound>,
     /// A walk of this folder was stored (the next one is not the first).
     searched: bool,
+    /// `searched` came from a decision made for a complete search in an earlier run
+    /// ([`WalkCache::seed_complete`]), and the cap time-outs of its walks since then.
+    seeded_complete: bool,
+    cap_timeouts: u32,
 }
 
 impl std::fmt::Debug for WalkCache {
@@ -1734,9 +1744,26 @@ impl WalkCache {
             self.done.notify_all();
             if inv.timed_out {
                 // fails closed now; the next check walks again (never "no answer = allowed",
-                // never a narrower search adopted)
-                return inv;
+                // never a narrower search adopted). A walk with the cap says so: the message
+                // is not sent, sending again retries (never a consent dialog)
+                let mut inv = (*inv).clone();
+                if !first || bound.is_some() {
+                    inv.walk_stopped = Some(cap_note(self.cap()));
+                }
+                if bound.is_none() && slot.seeded_complete {
+                    slot.cap_timeouts += 1;
+                    if slot.cap_timeouts >= 2 {
+                        // always over the cap: the folder falls back to the first-walk rules
+                        // (it may adopt a bound, stated, asked once) instead of being refused
+                        // for ever
+                        slot.searched = false;
+                        slot.seeded_complete = false;
+                        slot.cap_timeouts = 0;
+                    }
+                }
+                return std::sync::Arc::new(inv);
             }
+            slot.cap_timeouts = 0;
             if slot.epoch == epoch {
                 slot.inv = Some((inv.clone(), Instant::now()));
                 slot.searched = true;
@@ -1899,6 +1926,7 @@ impl WalkCache {
         let slot = slots.entry(root.to_path_buf()).or_default();
         if slot.bound.is_none() && slot.inv.is_none() && !slot.searched && !slot.fg && !slot.running {
             slot.searched = true;
+            slot.seeded_complete = true;
         }
     }
 

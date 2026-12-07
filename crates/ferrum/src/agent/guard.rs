@@ -698,7 +698,7 @@ fn show_dialog(wb: &mut Workbench, root: PathBuf, id: String, cfg: Arc<ProjectCo
     );
     let key = cfg.key;
     let bound = cfg.searched.clone();
-    let complete = cfg.walk_stopped.is_none();
+    let complete = untimed(&cfg);
     let r2 = root.clone();
     let (mut message, mut summary) = gate_summary(&name, family, &cfg, verified);
     if scratch {
@@ -1107,18 +1107,6 @@ fn local_snapshot(tracker: &std::sync::Mutex<manifest::Tracker>, walks: &project
     Ok((super::remote::Snap { truncated: m.truncated, local: Some(m), slot: None, missed, approx: false }, d))
 }
 
-/// What Agent Mode's `@` lists files from: this machine's folder
-/// tracker (made on first use, as the first keystroke does) and its last complete snapshot.
-/// `None` for a remote folder.
-pub(crate) fn attach_source(wb: &mut Workbench) -> Option<(Arc<std::sync::Mutex<manifest::Tracker>>, Recent)> {
-    if super::hostfs::folder_is_remote(wb) {
-        return None;
-    }
-    let root = super::root(wb)?;
-    let t = tracker(wb, &root);
-    Some((t, wb.agent.scans.recent.clone()))
-}
-
 /// The user types in the chat: when the next message's snapshot would walk the whole
 /// folder (none taken yet, or the file system's change reports were lost), the walk starts
 /// now, off the UI thread, so the message does not wait for it. Started by typing only
@@ -1292,6 +1280,14 @@ pub fn turn_ended(wb: &mut Workbench, conn: &str, turn: TurnId) {
     if wb.agent.scans.before.contains_key(&(conn.to_string(), turn)) {
         wb.agent.scans.due.push((conn.to_string(), turn, due));
     }
+}
+
+/// Whether a decision about `cfg` is kept as made for a search that does not depend on time
+/// (`bounds[name] = "complete"`): a complete search, or one stopped by the entry count (the
+/// same place every time) — the next run's first walk then has the cap and never adopts a
+/// bound (B).
+pub fn untimed(cfg: &ProjectConfig) -> bool {
+    cfg.walk_stopped.is_none() || cfg.count_stopped
 }
 
 /// A scan whose check of the folder did not finish within its cap (no key, the cap's
@@ -1647,6 +1643,11 @@ mod tests {
         assert!(check_timed_out(&timed));
         let other = ProjectConfig { failures: vec!["x is too big to check".into()], ..Default::default() };
         assert!(!check_timed_out(&other), "another unchecked item is still the dialog");
+        // A search stopped by the entry count is kept as complete (untimed)
+        assert!(untimed(&ProjectConfig::default()));
+        assert!(untimed(&ProjectConfig { walk_stopped: Some("Ferrum stopped after looking at 200000 entries".into()), count_stopped: true, ..Default::default() }));
+        let bounded = Bound { level: 2, last: None };
+        assert!(!untimed(&ProjectConfig { walk_stopped: Some(project_config::bound_note(&bounded)), searched: Some(bounded), ..Default::default() }));
     }
 }
 

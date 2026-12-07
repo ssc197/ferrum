@@ -325,7 +325,9 @@ fn the_windows_script_builds_the_grammar_dlls_the_safe_way() {
     let ps = std::fs::read_to_string(repo().join("build-windows.ps1")).unwrap().replace("\r\n", "\n");
     let at = |needle: &str| ps.find(needle).unwrap_or_else(|| panic!("build-windows.ps1 lacks {needle}"));
     // the Linux script writes neither grammar lines nor a zip
-    assert!(ps.contains("release-components.sh --out dist/components --target windows-x86_64 --no-grammars --no-zip"));
+    // the WSL steps go through Invoke-WslScript, a non-login `bash -c`, with the arguments as a PowerShell array;
+    // the property is unchanged: release-components.sh runs in WSL for windows-x86_64 with --no-grammars --no-zip)
+    assert!(ps.contains("Invoke-WslScript \"scripts/release-components.sh\" @(\"--out\", \"dist/components\", \"--target\", \"windows-x86_64\", \"--no-grammars\", \"--no-zip\")"));
     // +crt-static only around the four grammar builds, restored in finally, with their own target dir
     assert_eq!(ps.matches("$env:RUSTFLAGS = \"").count(), 1, "RUSTFLAGS is set once");
     let set = at("$env:RUSTFLAGS = \"-C target-feature=+crt-static\"");
@@ -447,10 +449,13 @@ fn the_windows_script_has_the_grammar_switch_the_licence_gate_and_stages_the_lay
     assert!(at("Add the project's LICENSE file before packaging a release.") < at("building the components and their manifest in WSL"));
     assert!(ps.contains("-AllowNoLicense: the repository has no LICENSE file") && ps.contains("LOCAL TESTING ONLY"));
     // the notices: the grammar notice written in WSL beside the DLLs and into the zip, both checked current by the licence script
-    assert!(ps.contains("scripts/third-party-notices.sh --grammars --out dist/components/ferrum-grammars-NOTICES.txt"));
+    // (an Invoke-WslScript call with an argument array)
+    assert!(ps.contains("Invoke-WslScript \"scripts/third-party-notices.sh\" @(\"--grammars\", \"--out\", \"dist/components/ferrum-grammars-NOTICES.txt\")"));
     assert!(ps.contains("Copy-Item -LiteralPath $grammarNotices -Destination $zipStage"));
     assert!(ps.contains("@(\"ferrum-grammars-NOTICES.txt\")") && ps.contains("the components zip lacks"));
-    assert!(ps.contains("wsl.exe --cd \"$PSScriptRoot\" -e bash -l scripts/check-licenses.sh\n"), "the default licence check (THIRD-PARTY-NOTICES.txt is current) runs in WSL");
+    // (through Invoke-WslScript with no arguments, not `wsl.exe ... bash -l`; the default check, in WSL)
+    assert!(ps.contains("Invoke-WslScript \"scripts/check-licenses.sh\" @()\n"), "the default licence check (THIRD-PARTY-NOTICES.txt is current) runs in WSL");
+    assert!(ps.contains("wsl.exe --cd \"$PSScriptRoot\" -e bash -c $prologue $script @scriptArgs"), "Invoke-WslScript runs the script in WSL from the checkout");
     // staged for the MSI and the zip: the four DLLs by the manifest line (size and hash proven), the notices, the LICENSE
     assert!(ps.contains("Join-Path $bin \"components\\grammars-$g\"") && ps.contains("Join-Path $stage \"components\\grammars-$g\""));
     assert!(ps.contains("ferrum.wxs installs ferrum-grammars-$g-$Version-windows-x86_64.dll but components.tsv names"));

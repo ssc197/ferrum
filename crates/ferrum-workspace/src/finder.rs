@@ -171,6 +171,40 @@ fn walker(dir: &Path, max_depth: Option<usize>) -> WalkBuilder {
     b
 }
 
+/// Files and folders of a tree as a bounded list (the chat's `@` list): the finder's own
+/// ignore-aware walker (`.gitignore` files are read by the walker itself, Git is never run, so
+/// a folder Git refuses lists as any other), one thread, at most `max` entries and until
+/// `deadline`; `truncated` says the walk stopped early. Never follows links; `.git` is skipped.
+pub struct Tree {
+    pub files: Vec<PathBuf>,
+    pub dirs: Vec<PathBuf>,
+    pub truncated: bool,
+}
+
+pub fn list_tree(dir: &Path, max: usize, deadline: std::time::Instant, cancelled: &dyn Fn() -> bool) -> Tree {
+    let mut t = Tree { files: Vec::new(), dirs: Vec::new(), truncated: false };
+    for e in walker(dir, None).build() {
+        if cancelled() {
+            t.truncated = true;
+            break;
+        }
+        let Ok(e) = e else { continue };
+        if e.depth() == 0 {
+            continue;
+        }
+        if t.files.len() + t.dirs.len() >= max || std::time::Instant::now() >= deadline {
+            t.truncated = true;
+            break;
+        }
+        match e.file_type() {
+            Some(ft) if ft.is_dir() => t.dirs.push(e.into_path()),
+            Some(ft) if ft.is_file() => t.files.push(e.into_path()),
+            _ => {}
+        }
+    }
+    t
+}
+
 struct BatchSender {
     root: PathBuf,
     batch: Vec<Vec<u8>>,

@@ -37,6 +37,9 @@ pub const STATUS_ID: &str = "status.fileDialog";
 pub enum Purpose {
     OpenFolder,
     OpenFile,
+    /// The chat's plus icon: files to attach to the message (several; the answer goes to
+    /// the chat, which attaches each as a file chosen from its own list).
+    AttachChat,
     SaveAs(DocId),
     /// Install Components from File: one component file.
     InstallComponent,
@@ -55,6 +58,7 @@ impl Purpose {
         match self {
             Purpose::OpenFolder => "openFolder",
             Purpose::OpenFile => "openFile",
+            Purpose::AttachChat => "attachChat",
             Purpose::SaveAs(_) => "saveAs",
             Purpose::InstallComponent => "installComponent",
             Purpose::InstallComponentFolder => "installComponentFolder",
@@ -70,7 +74,7 @@ impl Purpose {
 
     /// Picks an existing file.
     pub fn is_file(&self) -> bool {
-        matches!(self, Purpose::OpenFile | Purpose::InstallComponent | Purpose::ImportKeys | Purpose::OpenApiDocument)
+        matches!(self, Purpose::OpenFile | Purpose::AttachChat | Purpose::InstallComponent | Purpose::ImportKeys | Purpose::OpenApiDocument)
     }
 
     /// Always the local dialog, whatever host the window is connected to: components are installed
@@ -344,6 +348,7 @@ fn start(wb: &mut Workbench, cx: &mut Cx, purpose: Purpose) {
     let (kind, title) = match purpose {
         Purpose::OpenFolder => (DialogKind::OpenFolder, "Open Folder"),
         Purpose::OpenFile => (DialogKind::OpenFile { multiple: true }, "Open File"),
+        Purpose::AttachChat => (DialogKind::OpenFile { multiple: true }, "Attach files to the chat"),
         Purpose::SaveAs(d) => (DialogKind::SaveFile { suggested_name: suggested_name(wb, d) }, "Save As"),
         Purpose::InstallComponent => (DialogKind::OpenFile { multiple: false }, "Install Components from File"),
         Purpose::InstallComponentFolder => (DialogKind::OpenFolder, "Install Components from Folder"),
@@ -448,12 +453,17 @@ fn route(wb: &mut Workbench, cx: &mut Cx, purpose: Purpose, a: BackendAnswer) {
             if doc.is_some_and(|d| wb.docs.get(d).is_none()) {
                 return;
             }
+            if purpose == Purpose::AttachChat {
+                // the in-app list of the chat
+                crate::agent::chat::attach_file(wb, cx);
+                return;
+            }
             let start = default_start(wb, doc);
             simple::open(wb, cx, purpose, start.as_deref());
         }
         DialogResult::Picked(paths) => {
             // the folder of a key file is not remembered
-            if let Some(first) = paths.first().filter(|_| !matches!(purpose, Purpose::ImportKeys | Purpose::OpenApiDocument)) {
+            if let Some(first) = paths.first().filter(|_| !matches!(purpose, Purpose::ImportKeys | Purpose::OpenApiDocument | Purpose::AttachChat)) {
                 let dir = if purpose.is_folder() { Some(first.as_path()) } else { first.parent() };
                 if let Some(d) = dir.filter(|d| d.is_dir()) {
                     wb.store.state.last_dialog_dir = Some(d.to_path_buf());
@@ -484,6 +494,7 @@ pub fn accept_paths(wb: &mut Workbench, cx: &mut Cx, purpose: Purpose, paths: Ve
                 }
             }
         }
+        Purpose::AttachChat => attach_chosen(wb, paths),
         Purpose::InstallComponent | Purpose::InstallComponentFolder => {
             // Nothing is looked at here: the install thread checks what was picked.
             let Some(p) = paths.into_iter().next() else { return };
@@ -520,6 +531,93 @@ pub fn accept_paths(wb: &mut Workbench, cx: &mut Cx, purpose: Purpose, paths: Ve
         }
     }
     cx.request_redraw();
+}
+
+// ------------------------------------------------------------------ the chat's plus icon
+
+/// The system's file dialog for the chat's plus icon: several files, starting in the project
+/// folder. False: not available here (the caller opens the chat's own list): an SSH or
+/// container window (no path of this computer exists), the built-in dialog chosen in
+/// the settings, a folder this computer cannot name, or no dialog thread.
+/// A WSL window opens at the distribution's `\\wsl.localhost\<distro>\...` path.
+pub fn attach_chat(wb: &mut Workbench, cx: &mut Cx) -> bool {
+    if wb.settings.get_bool("files.simpleDialog.enable") {
+        return false;
+    }
+    let start = if wb.host.is_remote() {
+        let Some(start) = wsl_start(wb) else { return false };
+        Some(start)
+    } else {
+        wb.workspace.as_ref().and_then(|w| w.local_root()).filter(|r| r.is_dir()).or_else(|| default_start(wb, None))
+    };
+    if wb.dialogs.is_open() {
+        // one system dialog per window: the open one is brought forward
+        let _ = wb.dialogs.service.request(DialogRequest::default());
+        return true;
+    }
+    let req = DialogRequest {
+        kind: DialogKind::OpenFile { multiple: true },
+        title: "Attach files to the chat".into(),
+        start_dir: start,
+        filters: Vec::new(),
+        parent: parent_of(cx),
+        forbidden_roots: Vec::new(),
+        wsl_windows_picker: wb.settings.get_bool("ferrum.dialogs.wslWindowsPicker"),
+    };
+    match wb.dialogs.service.request(req) {
+        Ok(id) => {
+            wb.dialogs.pending = Some((id, Purpose::AttachChat));
+            wb.status.set(
+                StatusItem::new(STATUS_ID, "Waiting for the file dialog")
+                    .left(40)
+                    .icon(crate::icons::Icon::Files)
+                    .command("workbench.action.files.cancelDialog")
+                    .tooltip("A system file dialog is open. Click to close it."),
+            );
+            cx.request_redraw();
+            true
+        }
+        Err(RequestError::Busy) => true,
+        Err(RequestError::Spawn(e)) => {
+            log::warn!("cannot start the file dialog thread: {e}");
+            wb.dialogs.fallbacks += 1;
+            false
+        }
+    }
+}
+
+/// A WSL window's project folder as the Windows path the system dialog starts in.
+fn wsl_start(wb: &Workbench) -> Option<PathBuf> {
+    let r = wb.host.remote()?;
+    if !matches!(r.authority, crate::host::Authority::Wsl(_) | crate::host::Authority::Test(_)) || r.distro.is_empty() {
+        return None;
+    }
+    let root = crate::agent::hostfs::root(wb).and_then(|p| crate::agent::remote::to_remote(&p))?;
+    let auto = r.env.as_ref().map(|e| e.automount_root.clone()).filter(|a| !a.is_empty()).unwrap_or_else(|| "/mnt/".into());
+    ferrum_remote_proto::path::wsl_to_windows(&root, &r.distro, &auto).map(PathBuf::from)
+}
+
+/// What the chat's dialog chose, in the chat: each file is attached as one chosen from the
+/// list is (the drop rules). In a WSL window a Windows path becomes the distribution's Linux
+/// path (`ferrum_remote_proto::path`); one that is not in that distribution is refused.
+fn attach_chosen(wb: &mut Workbench, paths: Vec<PathBuf>) {
+    let sel = wb.agent.selected.clone();
+    let remote = wb.host.remote().map(|r| (r.distro.clone(), r.env.as_ref().map(|e| e.automount_root.clone()).filter(|a| !a.is_empty()).unwrap_or_else(|| "/mnt/".into()), r.label()));
+    let mut mapped = Vec::new();
+    for p in paths.into_iter().take(64) {
+        let Some((distro, auto, label)) = remote.as_ref() else {
+            mapped.push(p);
+            continue;
+        };
+        match ferrum_remote_proto::path::windows_to_wsl(&p.to_string_lossy(), distro, auto) {
+            Some(l) => mapped.push(crate::agent::remote::from_remote(&l)),
+            None => {
+                let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| p.to_string_lossy().into_owned());
+                crate::agent::push_extra(wb, &sel, crate::agent::Extra::Notice(format!("{name} was not attached: it is not a file of {label}.")));
+            }
+        }
+    }
+    crate::workbench::views::with_aux_of::<crate::agent::chat::ChatView, _>(wb, crate::agent::VIEW_ID, |v, wb| v.attach_paths(wb, &mapped));
 }
 
 /// Register the dialog commands.
