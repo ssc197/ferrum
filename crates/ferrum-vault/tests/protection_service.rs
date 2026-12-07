@@ -1357,6 +1357,9 @@ fn the_passphrase_vault_put_back_opens_with_the_passphrase() {
     assert!(f.snap().form_changed);
     std::thread::sleep(Duration::from_millis(20));
     std::fs::write(f.root().join(VAULT_FILE), &original).unwrap();
+    let s = f.snap();
+    assert_eq!(state(&s), (VaultState::Locked, Some(KeyKind::Passphrase)), "it asks for the passphrase");
+    assert!(!s.form_changed, "no changed-form dialog for the passphrase vault itself");
     f.run(Command::Unlock { passphrase: sv(PASS) }).unwrap();
     let s = f.snap();
     assert_eq!(state(&s), (VaultState::Open, Some(KeyKind::Passphrase)));
