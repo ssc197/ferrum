@@ -601,10 +601,14 @@ fn the_review_dialog_names_the_proposer() {
     let (code, out) = run(&e, &s);
     assert_eq!(code, 0, "{out}");
     let texts: Vec<String> = state(&e, "a.json")["modal"]["summary"]["details"].as_array().expect("the list").iter().map(|d| d["text"].as_str().unwrap_or_default().to_string()).collect();
-    // a proposed key stays one block (its mark does not turn it into row-by-row lines)
-    assert!(texts.iter().any(|t| t == "New connection evil-api"), "{texts:#?}");
-    assert!(texts.iter().any(|t| t.starts_with(ADDRESS) && t.contains("bearer token") && t.contains("reads ask first") && t.ends_with(", proposed by Claude Code")), "{texts:#?}");
-    assert!(texts.iter().any(|t| t.starts_with(ADDRESS) && t.ends_with(", proposed by an agent")), "{texts:#?}");
+    // proposal is sealed at Save and is never a NEW connection in Review, so a marked new one was
+    // written outside: it is listed row by row with its "proposal mark" row, no group, no suffix)
+    assert!(!texts.iter().any(|t| t == "New connection evil-api" || t == "New connection odd-api"), "{texts:#?}");
+    assert!(!texts.iter().any(|t| t.contains("proposed by")), "{texts:#?}");
+    for name in ["evil-api", "odd-api"] {
+        assert!(texts.iter().any(|t| t == &format!("{name}: proposal mark")), "{name}: {texts:#?}");
+        assert!(texts.iter().any(|t| t == &format!("{name}: base URL")), "{name}: {texts:#?}");
+    }
 }
 
 #[test]
@@ -624,6 +628,22 @@ fn a_mark_with_an_unknown_agent_or_a_bad_date_shows_none_of_its_text() {
     assert!(!painted_text(&e, "p.json").contains(NEEDLE));
     assert!(!std::fs::read_to_string(e.root.join("a.json")).unwrap_or_default().contains(NEEDLE), "the dump");
     no_canary(&e, &out);
+}
+
+/// A mark that only `connections.json` holds (written outside, not in the sealed
+/// copy) is shown in the key's details as no mark at all.
+#[test]
+fn a_mark_only_the_file_holds_is_not_shown_in_the_details() {
+    let e = empty_vault();
+    let mut t = quick_template("evil-api", ADDRESS, Auth::Bearer { token: "token".into() }, false).expect("a quick template");
+    t.proposed = Some(ferrum_vault::model::Proposed { agent: ferrum_vault::model::Proposer::ClaudeCode, on: "2026-12-07".into(), used: false });
+    written_outside(&e, &[(t, instance_of("evil-api"))]);
+    let s = format!("{SHOWN}{}{PAINTED}settle\n{}settle\n{}", unlock(), cmd("vault.test.toggle", json!({"key": "t:evil-api"})), dump(&e, "a.json"));
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    let d = details_of(&e, "a.json", "evil-api");
+    assert!(d.contains(&format!("Address: {ADDRESS}")), "the key is listed: {d:?}");
+    assert!(!d.iter().any(|l| l.contains("Set up from") || l.contains("proposal")), "{d:?}");
 }
 
 #[test]

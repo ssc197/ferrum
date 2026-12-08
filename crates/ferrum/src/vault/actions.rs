@@ -600,8 +600,10 @@ fn quick_groups(order: &[&Drift], conns: &Connections) -> Vec<QuickGroup> {
         }
         let env = &t.environments[0];
         let Ok(made) = quick_template(&t.name, &t.base_url, t.auth.clone(), env.reads == Reads::Allow) else { continue };
-        let made = ferrum_vault::model::Template { proposed: t.proposed.clone(), ..made };
-        if made != *t {
+        // (a key saved from a proposal is sealed at Save, so a NEW connection that
+        // carries a mark was written outside; it is never grouped, so its "proposal mark" row is
+        // listed with the others and no tidy line vouches for where it came from)
+        if t.proposed.is_some() || made != *t {
             continue;
         }
         let (t_pre, i_pre) = (format!("{}: ", t.name), format!("{}/", t.name));
@@ -631,10 +633,6 @@ fn quick_groups(order: &[&Drift], conns: &Connections) -> Vec<QuickGroup> {
             Auth::None => "no key".to_string(),
         };
         let summary = format!("{} \u{b7} {} \u{b7} {}", shown_text(&t.base_url), sent, if env.reads == Reads::Allow { "reads without asking" } else { "reads ask first" });
-        let summary = match &t.proposed {
-            Some(p) => summary + &super::quick::suffix_of(p),
-            None => summary,
-        };
         let mut members = mine;
         if let Some(s) = switch {
             members.push(s);

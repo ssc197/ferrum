@@ -288,7 +288,7 @@ impl Tree {
                 row.expanded = Some(kexp);
                 out.push(row);
                 if kexp {
-                    for (k, l) in key_lines(t, inst, input.folder.is_some(), on_for, inst.is_some_and(|i| input.snap.previous.contains(&i.reference().to_string()))).into_iter().enumerate() {
+                    for (k, l) in key_lines(t, inst, input.folder.is_some(), on_for, inst.is_some_and(|i| input.snap.previous.contains(&i.reference().to_string())), mark_confirmed(input.snap, &t.name)).into_iter().enumerate() {
                         let mut d = CRow::new(CKind::Detail, format!("{tkey}#k{k}"), 1, String::new());
                         d.text = l;
                         out.push(d);
@@ -383,10 +383,19 @@ impl Tree {
     }
 }
 
+/// Whether the files' mark of template `name` is the sealed copy's: the vault is open (the copy can
+/// be compared) and the drift has no row of the mark and none hidden past its bounds.
+fn mark_confirmed(snap: &Snapshot, name: &str) -> bool {
+    let row = format!("{name}: proposal mark");
+    matches!(snap.vault, ferrum_vault::service::VaultState::Open) && !snap.drift.iter().any(|d| d.what.starts_with(&row) || d.what.ends_with(" more differences not shown"))
+}
+
 /// The details of an expanded single connection: where requests go, how the key is sent, whether
 /// agents read without asking, whether agents in this folder may use it. Never a key; the Basic
 /// user name is a plain value the vault keeps as such.
-pub fn key_lines(t: &ferrum_vault::model::Template, inst: Option<&Instance>, folder: bool, on: bool, previous: bool) -> Vec<String> {
+/// `sealed_mark`: the template's mark is the sealed copy's too (the files alone may have
+/// been written by another program, and then no mark is shown).
+pub fn key_lines(t: &ferrum_vault::model::Template, inst: Option<&Instance>, folder: bool, on: bool, previous: bool, sealed_mark: bool) -> Vec<String> {
     use ferrum_vault::model::{Auth, Reads};
     let env = t.environments.first();
     let address = match inst {
@@ -417,7 +426,7 @@ pub fn key_lines(t: &ferrum_vault::model::Template, inst: Option<&Instance>, fol
     if previous {
         out.push("Previous keys are kept".to_string());
     }
-    if let Some(p) = &t.proposed {
+    if let Some(p) = t.proposed.as_ref().filter(|_| sealed_mark) {
         out.push(super::quick::mark_line(p));
     }
     if let Some(l) = inst.and_then(|i| i.last_test.as_ref()) {
