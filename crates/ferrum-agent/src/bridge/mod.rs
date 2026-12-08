@@ -233,11 +233,13 @@ impl Bridge for Unavailable {
     }
 }
 
-// ---------------------------------------------------------------- ACP message helpers
+// ---------------------------------------------------------------- effort levels
 
-/// `{"jsonrpc":"2.0","id":..,"result":..}`
-/// An effort level the agent listed, usable as a config option value and in a launch flag:
-/// letters, digits, `-` and `_` (the word `default` is the picker's own entry).
+/// At most this many effort levels are read per model.
+pub(crate) const MAX_EFFORT_LEVELS: usize = 12;
+
+/// An effort level the agent listed, usable as a config option value and in a settings
+/// object: letters, digits, `-` and `_` (the word `default` is the picker's own entry).
 pub(crate) fn valid_effort(l: &str) -> bool {
     !l.is_empty() && l.len() <= 32 && l != "default" && l.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
@@ -251,6 +253,9 @@ pub(crate) fn effort_name(level: &str) -> String {
     c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default()
 }
 
+// ---------------------------------------------------------------- ACP message helpers
+
+/// `{"jsonrpc":"2.0","id":..,"result":..}`
 pub fn response(id: &Value, result: Value) -> Value {
     json!({ "jsonrpc": "2.0", "id": id, "result": result })
 }

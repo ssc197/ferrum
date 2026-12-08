@@ -2631,6 +2631,7 @@ fn register_commands(wb: &mut Workbench) {
     );
     c.register(Command::new(history_tab::ACTION, "History Tab Action", history_tab::action).hidden());
     c.register(Command::new("workbench.action.chat.selectMode", "Select Mode...", |wb, cx, _| chat::pick_mode(wb, cx)).category("Chat"));
+    c.register(Command::new("workbench.action.chat.selectEffort", "Select Effort...", |wb, cx, _| chat::pick_option(wb, cx, "effort")).category("Chat"));
     c.register(Command::new("workbench.action.chat.selectModel", "Select Model...", |wb, cx, _| chat::pick_model(wb, cx)).category("Chat"));
     c.register(
         Command::new("workbench.action.chat.submit", "Send", |wb, cx, a| {

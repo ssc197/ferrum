@@ -470,6 +470,23 @@ fn the_palette_routes_still_open_the_quick_pick() {
     }
 }
 
+/// The palette entry for the effort option opens its Quick Pick (nothing without the option).
+#[test]
+fn the_palette_entry_for_effort_opens_its_quick_pick_only_with_the_option() {
+    let e = env_fake();
+    effort(&e);
+    let s = format!("{}cmd workbench.action.chat.selectEffort\nwait-for 5000 /quickInput != null\n{}", started(), dump(&e, "eff.json"));
+    plain_run(&e, &s);
+    let d = state(&e, "eff.json");
+    assert!(d["quickInput"] != Value::Null);
+    assert_eq!(d["dropdown"], Value::Null);
+    assert_eq!(d["quickInput"]["items"], json!(["Low", "Medium", "High"]), "the effort values");
+    let e2 = env_fake();
+    let s = format!("{}cmd workbench.action.chat.selectEffort\nsettle\n{}", started(), dump(&e2, "none.json"));
+    plain_run(&e2, &s);
+    assert_eq!(state(&e2, "none.json")["quickInput"], Value::Null, "no effort option: nothing opens");
+}
+
 #[test]
 fn an_effort_option_the_agent_offers_gets_the_same_dropdown() {
     let e = env_fake();

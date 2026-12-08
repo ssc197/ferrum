@@ -8,8 +8,8 @@ const EFFORT_MODELS: &str = r#"[
  {"value":"sonnet46","displayName":"Sonnet 4.6","supportsEffort":true,"supportedEffortLevels":["low","medium","high"]},
  {"value":"haiku","displayName":"Haiku"}]"#;
 
-fn cfg_effort(flag: bool, model: Option<&str>) -> ClaudeConfig {
-    let f = CliFeatures { ask_mode_value: "manual".into(), detected: true, effort: flag, ..Default::default() };
+fn cfg_effort(model: Option<&str>) -> ClaudeConfig {
+    let f = CliFeatures { ask_mode_value: "manual".into(), detected: true, ..Default::default() };
     let mut c = ClaudeConfig::new("/opt/bin/claude".into(), f, 42);
     c.model = model.map(str::to_string);
     c
@@ -49,7 +49,7 @@ fn set_effort(t: &mut T, v: &str) -> (i64, Vec<ClaudeOut>) {
 
 #[test]
 fn offered_from_the_current_models_levels() {
-    let (_t, out) = ready_models(EFFORT_MODELS, cfg_effort(false, None));
+    let (_t, out) = ready_models(EFFORT_MODELS, cfg_effort(None));
     let o = effort_of(&response(&out, 2)["result"]["configOptions"]).expect("an effort option");
     assert_eq!(o["name"], "Effort");
     assert_eq!(o["type"], "select");
@@ -62,26 +62,26 @@ fn offered_from_the_current_models_levels() {
 
 #[test]
 fn absent_for_a_model_without_levels() {
-    let (_t, out) = ready_models(EFFORT_MODELS, cfg_effort(false, Some("haiku")));
+    let (_t, out) = ready_models(EFFORT_MODELS, cfg_effort(Some("haiku")));
     assert_eq!(effort_of(&response(&out, 2)["result"]["configOptions"]), None);
     assert_eq!(response(&out, 2)["result"]["configOptions"].as_array().unwrap().len(), 1);
 }
 
 #[test]
 fn absent_when_the_fields_are_missing_or_say_no() {
-    let (_t, out) = ready_models(MODELS, cfg_effort(false, None));
+    let (_t, out) = ready_models(MODELS, cfg_effort(None));
     assert_eq!(response(&out, 2)["result"]["configOptions"].as_array().unwrap().len(), 1, "an older CLI: nothing is painted");
     let off = r#"[{"value":"default","displayName":"Default","supportsEffort":false,"supportedEffortLevels":["low"]}]"#;
-    let (_t, out) = ready_models(off, cfg_effort(false, None));
+    let (_t, out) = ready_models(off, cfg_effort(None));
     assert_eq!(effort_of(&response(&out, 2)["result"]["configOptions"]), None);
     let empty = r#"[{"value":"default","displayName":"Default","supportsEffort":true,"supportedEffortLevels":[]}]"#;
-    let (_t, out) = ready_models(empty, cfg_effort(false, None));
+    let (_t, out) = ready_models(empty, cfg_effort(None));
     assert_eq!(effort_of(&response(&out, 2)["result"]["configOptions"]), None);
 }
 
 #[test]
 fn a_pick_sends_apply_flag_settings_and_answers_with_the_new_options() {
-    let (mut t, _) = ready_models(EFFORT_MODELS, cfg_effort(false, None));
+    let (mut t, _) = ready_models(EFFORT_MODELS, cfg_effort(None));
     let (id, out) = set_effort(&mut t, "high");
     let l = lines(&out);
     assert_eq!(l.len(), 1);
@@ -95,7 +95,7 @@ fn a_pick_sends_apply_flag_settings_and_answers_with_the_new_options() {
 
 #[test]
 fn default_sends_null_not_a_string() {
-    let (mut t, _) = ready_models(EFFORT_MODELS, cfg_effort(false, None));
+    let (mut t, _) = ready_models(EFFORT_MODELS, cfg_effort(None));
     let (_, out) = set_effort(&mut t, "high");
     t.cli(ok(&lines(&out)[0].1["request_id"]));
     let (id, out) = set_effort(&mut t, "default");
@@ -107,7 +107,7 @@ fn default_sends_null_not_a_string() {
 
 #[test]
 fn a_level_the_model_does_not_list_is_refused_without_sending() {
-    let (mut t, _) = ready_models(EFFORT_MODELS, cfg_effort(false, Some("sonnet46")));
+    let (mut t, _) = ready_models(EFFORT_MODELS, cfg_effort(Some("sonnet46")));
     let (id, out) = set_effort(&mut t, "max");
     assert_eq!(response(&out, id)["error"]["code"], code::INVALID_PARAMS);
     assert!(lines(&out).is_empty());
@@ -117,7 +117,7 @@ fn a_level_the_model_does_not_list_is_refused_without_sending() {
 
 #[test]
 fn an_error_answer_keeps_the_old_value() {
-    let (mut t, _) = ready_models(EFFORT_MODELS, cfg_effort(false, None));
+    let (mut t, _) = ready_models(EFFORT_MODELS, cfg_effort(None));
     let (_, out) = set_effort(&mut t, "low");
     t.cli(ok(&lines(&out)[0].1["request_id"]));
     let (id, out) = set_effort(&mut t, "high");
@@ -133,7 +133,7 @@ fn an_error_answer_keeps_the_old_value() {
 
 #[test]
 fn a_model_change_falls_back_to_default_when_the_level_is_unsupported() {
-    let (mut t, _) = ready_models(EFFORT_MODELS, cfg_effort(false, None));
+    let (mut t, _) = ready_models(EFFORT_MODELS, cfg_effort(None));
     let (_, out) = set_effort(&mut t, "max");
     t.cli(ok(&lines(&out)[0].1["request_id"]));
     let sid = t.sid.clone();
@@ -158,7 +158,7 @@ fn a_model_change_falls_back_to_default_when_the_level_is_unsupported() {
 
 #[test]
 fn a_model_without_levels_drops_the_option_and_resets() {
-    let (mut t, _) = ready_models(EFFORT_MODELS, cfg_effort(false, None));
+    let (mut t, _) = ready_models(EFFORT_MODELS, cfg_effort(None));
     let (_, out) = set_effort(&mut t, "high");
     t.cli(ok(&lines(&out)[0].1["request_id"]));
     let sid = t.sid.clone();
@@ -169,27 +169,12 @@ fn a_model_without_levels_drops_the_option_and_resets() {
 }
 
 #[test]
-fn a_pick_while_down_goes_to_the_next_launch_as_a_flag_when_the_cli_lists_it() {
-    let (mut t, _) = ready_models(EFFORT_MODELS, cfg_effort(true, None));
+fn a_pick_while_down_is_applied_by_control_request_and_no_effort_argument_is_ever_passed() {
+    let (mut t, _) = ready_models(EFFORT_MODELS, cfg_effort(None));
     t.b.on_child_exit(t.child, Some(0));
     let (id, out) = set_effort(&mut t, "xhigh");
     assert!(lines(&out).is_empty());
     assert_eq!(effort_of(&response(&out, id)["result"]["configOptions"]).unwrap()["currentValue"], "xhigh");
-    let (_, out) = t.prompt("again");
-    let (child, spec) = spawns(&out).pop().unwrap();
-    assert!(args(&spec).contains(&"--effort=xhigh".to_string()), "{:?}", args(&spec));
-    let init = lines(&out).pop().unwrap().1;
-    t.child = child;
-    let models: Value = serde_json::from_str(EFFORT_MODELS).unwrap();
-    let out = t.cli(json!({"type":"control_response","response":{"subtype":"success","request_id":init["request_id"],"response":{"models":models}}}));
-    assert!(lines(&out).iter().all(|(_, l)| l["type"] == "user"), "no control request: the flag did it: {out:?}");
-}
-
-#[test]
-fn a_pick_while_down_is_applied_by_control_request_without_the_flag() {
-    let (mut t, _) = ready_models(EFFORT_MODELS, cfg_effort(false, None));
-    t.b.on_child_exit(t.child, Some(0));
-    set_effort(&mut t, "xhigh");
     let (child, spec, out) = exit_and_prompt_after(&mut t);
     assert!(!args(&spec).iter().any(|a| a.starts_with("--effort")), "{:?}", args(&spec));
     let init = lines(&out).pop().unwrap().1;
@@ -210,7 +195,7 @@ fn exit_and_prompt_after(t: &mut T) -> (ChildId, LaunchSpec, Vec<ClaudeOut>) {
 
 #[test]
 fn a_remembered_level_the_restarted_model_lacks_is_dropped() {
-    let (mut t, _) = ready_models(EFFORT_MODELS, cfg_effort(false, None));
+    let (mut t, _) = ready_models(EFFORT_MODELS, cfg_effort(None));
     t.b.on_child_exit(t.child, Some(0));
     set_effort(&mut t, "max");
     let (child, _, out) = exit_and_prompt_after(&mut t);
@@ -220,4 +205,77 @@ fn a_remembered_level_the_restarted_model_lacks_is_dropped() {
     let models = json!([{"value":"default","displayName":"Default","supportsEffort":true,"supportedEffortLevels":["low","high"]}]);
     let out = t.cli(json!({"type":"control_response","response":{"subtype":"success","request_id":init["request_id"],"response":{"models":models}}}));
     assert!(lines(&out).iter().all(|(_, l)| l["type"] == "user"), "nothing unsupported is sent: {out:?}");
+}
+
+/// A pick made while the process is still starting is applied right after `initialize`.
+#[test]
+fn a_pick_during_starting_is_applied_after_initialize() {
+    let (mut t, _) = ready_models(EFFORT_MODELS, cfg_effort(None));
+    t.b.on_child_exit(t.child, Some(0));
+    let (_, out) = t.prompt("again");
+    let (child, _) = spawns(&out).pop().unwrap();
+    let init = lines(&out).pop().unwrap().1;
+    t.child = child;
+    let (id, out) = set_effort(&mut t, "medium");
+    assert!(lines(&out).is_empty(), "the process is not ready: nothing is sent yet");
+    assert_eq!(effort_of(&response(&out, id)["result"]["configOptions"]).unwrap()["currentValue"], "medium");
+    let models: Value = serde_json::from_str(EFFORT_MODELS).unwrap();
+    let out = t.cli(json!({"type":"control_response","response":{"subtype":"success","request_id":init["request_id"],"response":{"models":models}}}));
+    let l = lines(&out);
+    assert_eq!(l[0].1["request"], json!({"subtype":"apply_flag_settings","settings":{"effortLevel":"medium"}}));
+    assert_eq!(l[1].1["type"], "user");
+}
+
+/// The process exits with a pick pending: the client gets an answer.
+#[test]
+fn an_exit_with_a_pending_pick_answers_the_client() {
+    let (mut t, _) = ready_models(EFFORT_MODELS, cfg_effort(None));
+    let (id, _) = set_effort(&mut t, "high");
+    let out = t.b.on_child_exit(t.child, Some(1));
+    assert_eq!(response(&out, id)["error"]["code"], code::AGENT_EXITED);
+}
+
+/// The model answer comes first, then the effort answer for a level the new model lacks:
+/// the bridge sends Default (null) and shows Default.
+#[test]
+fn a_late_effort_answer_after_a_model_change_falls_back() {
+    let (mut t, _) = ready_models(EFFORT_MODELS, cfg_effort(None));
+    let sid = t.sid.clone();
+    let (_, mo) = t.req("session/set_config_option", json!({"sessionId":sid,"configId":"model","value":"sonnet46"}));
+    let model_rid = lines(&mo)[0].1["request_id"].clone();
+    let (id, eo) = set_effort(&mut t, "max");
+    let effort_rid = lines(&eo)[0].1["request_id"].clone();
+    t.cli(ok(&model_rid));
+    let out = t.cli(ok(&effort_rid));
+    let l = lines(&out);
+    assert_eq!(l.len(), 1, "{out:?}");
+    assert_eq!(l[0].1["request"], json!({"subtype":"apply_flag_settings","settings":{"effortLevel":null}}));
+    let o = effort_of(&response(&out, id)["result"]["configOptions"]).unwrap();
+    assert_eq!(o["currentValue"], "default");
+}
+
+/// A pick the client cancelled: a later error answer changes nothing and shows no notice; a
+/// later success answer shows what the CLI now has.
+#[test]
+fn a_cancelled_pick_answered_later_leaves_the_chip_true() {
+    let (mut t, _) = ready_models(EFFORT_MODELS, cfg_effort(None));
+    let (_, out) = set_effort(&mut t, "low");
+    t.cli(ok(&lines(&out)[0].1["request_id"]));
+    // cancelled, then refused: still low, no notice
+    let (id, out) = set_effort(&mut t, "high");
+    let rid = lines(&out)[0].1["request_id"].clone();
+    let out = t.client(json!({"jsonrpc":"2.0","method":"$/cancel_request","params":{"requestId": id}}));
+    assert_eq!(response(&out, id)["error"]["code"], code::REQUEST_CANCELLED);
+    let out = t.cli(json!({"type":"control_response","response":{"subtype":"error","request_id":rid,"error":"no"}}));
+    assert!(updates(&out).is_empty(), "no notice, no reset: {out:?}");
+    let (id, out) = set_effort(&mut t, "low");
+    let out = t.cli(ok(&lines(&out)[0].1["request_id"]));
+    assert_eq!(effort_of(&response(&out, id)["result"]["configOptions"]).unwrap()["currentValue"], "low");
+    // cancelled, then accepted: the CLI has high, the chip says so
+    let (id, out) = set_effort(&mut t, "high");
+    let rid = lines(&out)[0].1["request_id"].clone();
+    t.client(json!({"jsonrpc":"2.0","method":"$/cancel_request","params":{"requestId": id}}));
+    let out = t.cli(ok(&rid));
+    let up = updates(&out);
+    assert_eq!(effort_of(&up[0]["configOptions"]).unwrap()["currentValue"], "high");
 }

@@ -582,3 +582,28 @@ fn a_model_change_falls_back_when_the_effort_is_unsupported() {
     let r = pick(&mut b, 10, "model", "gpt-c");
     assert_eq!(effort_option(&r[0]["result"]["configOptions"]), None);
 }
+
+/// A model with efforts but no usable `defaultReasoningEffort`: after a level was sent,
+/// Default cannot be restored, so the chip stays on the last sent level and one info notice
+/// says why; the turn keeps sending that level.
+#[test]
+fn default_without_a_default_effort_keeps_the_last_sent_level_and_says_so() {
+    let d = tempfile::tempdir().unwrap();
+    let models = json!([{"id": "gpt-d", "model": "gpt-d", "displayName": "D", "hidden": false, "isDefault": true, "supportedReasoningEfforts": [eff("low"), eff("high")]}]);
+    let (mut b, _) = ready_models(d.path(), "gpt-d", models);
+    // nothing sent yet: Default is simply no override
+    let r = pick(&mut b, 4, "effort", "default");
+    assert_eq!(effort_option(&r[0]["result"]["configOptions"]).unwrap()["currentValue"], "default");
+    assert!(r.iter().all(|v| v["params"]["update"]["sessionUpdate"] != "notice"));
+    pick(&mut b, 5, "effort", "high");
+    assert_eq!(prompt(&mut b, 6, "x")["params"]["effort"], "high");
+    b.on_agent_line(&json!({"method": "turn/completed", "params": {"threadId": "thr-1", "turn": {"id": "turn-1", "items": [], "status": "completed"}}}).to_string());
+    let r = pick(&mut b, 7, "effort", "default");
+    let res = r.iter().find(|v| v["id"] == 7).unwrap();
+    assert_eq!(effort_option(&res["result"]["configOptions"]).unwrap()["currentValue"], "high");
+    let notes: Vec<&Value> = r.iter().filter(|v| v["params"]["update"]["sessionUpdate"] == "notice").collect();
+    assert_eq!(notes.len(), 1, "{r:?}");
+    assert_eq!(notes[0]["params"]["update"]["severity"], "info");
+    assert_eq!(notes[0]["params"]["update"]["title"], "This model reports no default effort, so Default cannot be restored; the effort stays at high.");
+    assert_eq!(prompt(&mut b, 8, "y")["params"]["effort"], "high");
+}

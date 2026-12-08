@@ -501,7 +501,17 @@ impl CodexBridge {
                 if params.get("configId").and_then(Value::as_str) == Some("effort") {
                     // one of the current model's levels, or `default` (no override); kept for
                     // the next `turn/start`
-                    if value == "default" {
+                    if value == "default" && s.effort_sent.is_some() && effort_default_of(s).is_none() {
+                        // a level was sent and the model reports no default to send in its
+                        // place: the chip stays on what Codex really has, and says why
+                        let kept = s.effort_sent.clone().unwrap_or_default();
+                        s.effort = s.effort_sent.clone();
+                        let note = format!("This model reports no default effort, so Default cannot be restored; the effort stays at {kept}.");
+                        return vec![
+                            BridgeOut::ToClient(response(&id, json!({ "configOptions": model_options(s) }))),
+                            BridgeOut::ToClient(session_update(sid, json!({ "sessionUpdate": "notice", "severity": "info", "title": note }))),
+                        ];
+                    } else if value == "default" {
                         s.effort = None;
                     } else if effort_levels_of(s).iter().any(|l| l == value) {
                         s.effort = Some(value.to_string());
@@ -2179,7 +2189,7 @@ fn efforts_listed(m: &Value) -> Option<(String, Vec<String>, Option<String>)> {
     let id = m.get("model").or_else(|| m.get("id")).and_then(Value::as_str).filter(|v| !v.is_empty() && v.len() <= 200)?;
     let mut levels: Vec<String> = Vec::new();
     for l in m.get("supportedReasoningEfforts").and_then(Value::as_array)?.iter().filter_map(|e| e.get("reasoningEffort").and_then(Value::as_str)) {
-        if super::valid_effort(l) && !levels.iter().any(|x| x == l) && levels.len() < 12 {
+        if super::valid_effort(l) && !levels.iter().any(|x| x == l) && levels.len() < super::MAX_EFFORT_LEVELS {
             levels.push(l.to_string());
         }
     }

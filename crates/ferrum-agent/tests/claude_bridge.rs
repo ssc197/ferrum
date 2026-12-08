@@ -465,7 +465,7 @@ fn effort_refusal_keeps_the_old_value() {
     let sid = h.session();
     h.rt.set_config_option(&sid, "effort", "high");
     let n = h.until("refused", Duration::from_secs(10), |e| matches!(e, RuntimeEvent::Notice(_)));
-    assert!(matches!(n, RuntimeEvent::Notice(_)));
+    assert_eq!(n, RuntimeEvent::Notice("Claude Code refused setting effort = high: Claude Code did not set the effort: not now (-32603)".into()));
     let cur = h.rt.session(&sid).unwrap().config_options.iter().find(|o| o.id == "effort").and_then(|o| o.current.clone());
     assert_eq!(cur.as_deref(), Some("default"));
 }
