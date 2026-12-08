@@ -1352,7 +1352,8 @@ impl SidebarView for ChatView {
                 ferrum_agent::policy::reveal(&o.values.iter().find(|v| v.0 == cur).map(|v| v.1.clone()).unwrap_or(cur))
             };
             for o in s.config_options.iter().filter(|o| !is_model(o) && !is_mode(o) && !o.values.is_empty()) {
-                drops.push((Act::PickOption(o.id.clone()), label(o)));
+                // "Effort: High": a bare "Default" or "High" would not say which control it is
+                drops.push((Act::PickOption(o.id.clone()), format!("{}: {}", ferrum_agent::policy::reveal(&o.name), label(o))));
             }
             if let Some(o) = s.config_options.iter().find(|o| is_model(o)) {
                 drops.push((Act::PickModel, label(o)));

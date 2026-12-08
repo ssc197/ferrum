@@ -97,6 +97,9 @@ pub struct Conn {
     pub session: Option<String>,
     pub history: Vec<String>,
     pub creating_session: bool,
+    /// Sessions whose remembered effort level waits for the agent's options (Codex lists its
+    /// models after the session exists; a remembered model pick is still being applied).
+    pub effort_wait: Vec<String>,
     /// A prompt sent before the session existed.
     pub queued: Option<(String, Vec<Value>)>,
     /// A prompt NOT sent because the agent refused the switch to the asking mode: it waits
@@ -913,6 +916,7 @@ pub fn start(wb: &mut Workbench, id: &str) -> Result<(), String> {
             session: None,
             history: Vec::new(),
             creating_session: false,
+            effort_wait: Vec::new(),
             queued: None,
             held: None,
             mode_refused: None,
@@ -1072,6 +1076,29 @@ pub fn with_rt<R>(wb: &mut Workbench, id: &str, f: impl FnOnce(&mut AgentRuntime
         c.rt = Some(rt);
     }
     Some(r)
+}
+
+/// Re-apply the remembered effort level (`ferrum.agent.agents.<id>.effort`) to a chat session,
+/// the way the remembered model is: only when the session offers an effort option whose values
+/// include it (so only if the session's current model supports that level). Returns false while
+/// the options are not there yet (no options at all, or a remembered model is still being
+/// applied: the levels may change with it); true when it is settled.
+fn apply_remembered_effort(wb: &mut Workbench, id: &str, session: &str, level: &str) -> bool {
+    let Some(opts) = wb.agent.rt(id).and_then(|rt| rt.session(session)).map(|s| s.config_options.clone()) else { return true };
+    if opts.is_empty() {
+        return false;
+    }
+    if let Some(m) = wb.agent.settings.model_for(id)
+        && opts.iter().any(|o| o.id == "model" && o.current.as_deref() != Some(m.as_str()) && o.values.iter().any(|v| v.0 == m))
+    {
+        return false;
+    }
+    let Some(o) = opts.iter().find(|o| o.id == "effort") else { return true };
+    if o.current.as_deref() != Some(level) && o.values.iter().any(|v| v.0 == level) {
+        let (session, level) = (session.to_string(), level.to_string());
+        with_rt(wb, id, move |rt, _| rt.set_config_option(&session, "effort", &level));
+    }
+    true
 }
 
 /// Keep `doc` open without a tab (an agent announced it will write it).
@@ -2152,6 +2179,14 @@ fn handle_events(wb: &mut Workbench, id: &str, events: Vec<RuntimeEvent>) {
                         }
                     });
                 }
+                if let Some(e) = wb.agent.settings.effort_for(id)
+                    && !apply_remembered_effort(wb, id, &session, &e)
+                    && let Some(c) = wb.agent.conns.get_mut(id)
+                {
+                    c.effort_wait.push(session.clone());
+                    let extra = c.effort_wait.len().saturating_sub(8);
+                    c.effort_wait.drain(..extra);
+                }
                 let refused = wb.agent.conns.get(id).and_then(|c| c.mode_refused.clone());
                 if let Some((text, blocks)) = queued {
                     if let Some(wanted) = refused {
@@ -2309,7 +2344,17 @@ fn handle_events(wb: &mut Workbench, id: &str, events: Vec<RuntimeEvent>) {
                 }
                 wb.agent.chat_dirty = true;
             }
-            RuntimeEvent::SessionChanged { .. } => wb.agent.chat_dirty = true,
+            RuntimeEvent::SessionChanged { session } => {
+                wb.agent.chat_dirty = true;
+                // a remembered effort level that waited for the agent's options
+                if wb.agent.conns.get(id).is_some_and(|c| c.effort_wait.contains(&session))
+                    && let Some(e) = wb.agent.settings.effort_for(id)
+                    && apply_remembered_effort(wb, id, &session, &e)
+                    && let Some(c) = wb.agent.conns.get_mut(id)
+                {
+                    c.effort_wait.retain(|s| *s != session);
+                }
+            }
             RuntimeEvent::PermissionNeeded(p) => {
                 preload_announced(wb, id, &p.session);
                 let sid = p.session.clone();

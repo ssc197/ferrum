@@ -11,6 +11,7 @@
 //! { "init": "ok" | "error" | "silent" | {"exit": 3},
 //!   "set_mode": "ok" | "error",
 //!   "commands": [{name, description, argumentHint, builtin}],  // initialize's commands
+//!   "models": [{value, displayName, supportsEffort, supportedEffortLevels}],  // its models
 //!   "usage": <get_usage answer> | "error", "status": <get_status answer> | "error",
 //!   "turns": [ [step, ...], ... ] }
 //! ```
@@ -416,7 +417,7 @@ impl Fake {
     fn answer_init(&mut self, rid: Value) {
         self.log(json!({ "init_answered": true }));
         self.emit(json!({"type":"control_response","response":{"subtype":"success","request_id":rid,"response":{
-            "models":[{"value":"default","displayName":"Default"},{"value":"haiku","displayName":"Haiku"}],
+            "models":self.script.get("models").cloned().unwrap_or(json!([{"value":"default","displayName":"Default"},{"value":"haiku","displayName":"Haiku"}])),
             "commands":self.script.get("commands").cloned().unwrap_or(json!([{"name":"compact","description":"Clear the conversation history but keep a summary","argumentHint":"<optional instructions>","builtin":true},{"name":"review","description":"Review the diff (project)","argumentHint":""},{"name":"pdf","description":"Fill PDF forms (skill)","argumentHint":""}])),
             "account":{"email":"fake@example.invalid"},
             "current_permission_mode":"default"}}}));

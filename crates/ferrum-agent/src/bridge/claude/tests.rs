@@ -4,6 +4,7 @@
 use super::*;
 
 mod ask_tests;
+mod effort_tests;
 
 const SID_ARG: &str = "--session-id";
 

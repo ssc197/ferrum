@@ -157,6 +157,9 @@ pub struct CliFeatures {
     /// `--mcp-config` (the MCP servers Ferrum passes with the safe launch).
     pub mcp_config: bool,
     pub model: bool,
+    /// `--effort <level>` is listed (the level of the first call to the model at launch);
+    /// never assumed when the help could not be read.
+    pub effort: bool,
     /// `claude auth login` exists.
     pub auth_login: bool,
     /// Read from real help text (false = assumed defaults).
@@ -253,6 +256,7 @@ impl Default for CliFeatures {
             settings: true,
             mcp_config: true,
             model: true,
+            effort: false,
             auth_login: true,
             detected: false,
             version: None,
@@ -306,6 +310,7 @@ impl CliFeatures {
             settings: has("--settings"),
             mcp_config: has("--mcp-config"),
             model: has("--model"),
+            effort: has("--effort"),
             auth_login,
             detected: true,
             version: None,
