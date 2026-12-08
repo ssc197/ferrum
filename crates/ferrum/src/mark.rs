@@ -141,10 +141,11 @@ pub(crate) fn agent_colour(th: &UiTheme, agent: &str) -> Color {
     }
 }
 
-/// The Codex hexagon's fill: Ferrum's Codex colour (the theme's green, `agent_colour`), or
-/// the strong text colour where that does not reach 3:1 on the side bar.
+/// The Codex hexagon's fill: green in every theme, the mark's own colour: the theme's own
+/// green (`terminal.ansiGreen`), not `agent_colour` (participant 3 is blue in some themes),
+/// or the strong text colour where that does not reach 3:1 on the side bar.
 pub(crate) fn codex_fill(th: &UiTheme) -> Color {
-    legible(th, agent_colour(th, CODEX), th.sidebar_bg)
+    legible(th, th.term_green, th.sidebar_bg)
 }
 
 /// The Claude Code spark's fill: the theme's Brass (`agent_colour`), or the strong text
@@ -160,7 +161,7 @@ fn legible(th: &UiTheme, fg: Color, bg: Color) -> Color {
 }
 
 /// Paint `mark` in `r` (a square of `m.px(SIZE)` or larger), on the side bar's background.
-/// The colour is Ferrum's Codex green for its hexagon, Brass for Claude Code's spark, and the
+/// The colour is the theme's green for Codex's hexagon, Brass for Claude Code's spark, and the
 /// custom agents' colour for every other kind, so no other agent takes a built-in agent's
 /// colour either.
 pub fn paint(scene: &mut Scene, cx: &mut Cx, th: &UiTheme, m: &Metrics, r: Rect, mark: &Mark, _agent: &str) {
@@ -951,12 +952,12 @@ mod tests {
             let k = mark_for(CODEX, None, None);
             let p = painted(th, rect(), &k, CODEX);
             let (shapes, text) = colours(&p);
-            // Ferrum's own Codex colour (the green `agent_colour` gives Codex), unless that
-            // fails on the side bar; no letter
+            // the theme's own green (`terminal.ansiGreen`), unless that fails on the side bar;
+            // no letter
             assert!(text.is_empty(), "{text:?}");
             let fill = codex_fill(th);
-            if contrast(agent_colour(th, CODEX), th.sidebar_bg) >= 3.0 {
-                assert_eq!(fill, agent_colour(th, CODEX), "{}", th.name);
+            if contrast(th.term_green, th.sidebar_bg) >= 3.0 {
+                assert_eq!(fill, th.term_green, "{}", th.name);
             }
             assert!(!shapes.is_empty() && shapes.iter().all(|c| *c == fill), "{shapes:?}");
             // the prompt is cut out: nothing is painted in its cells, the row shows through
@@ -967,6 +968,34 @@ mod tests {
                 assert!(contrast(fill, bg) >= 3.0, "{} {fill:?} on {bg:?}: {}", th.name, contrast(fill, bg));
                 assert!(contrast(bg, fill) >= 3.0, "{} prompt {bg:?} in {fill:?}: {}", th.name, contrast(bg, fill));
             }
+        }
+    }
+
+    /// The hue of `c` in degrees and its saturation (HSV).
+    fn hue_sat(c: Color) -> (f32, f32) {
+        let (max, min) = (c.r.max(c.g).max(c.b), c.r.min(c.g).min(c.b));
+        let d = max - min;
+        let h = if d == 0.0 {
+            0.0
+        } else if max == c.r {
+            60.0 * ((c.g - c.b) / d).rem_euclid(6.0)
+        } else if max == c.g {
+            60.0 * ((c.b - c.r) / d + 2.0)
+        } else {
+            60.0 * ((c.r - c.g) / d + 4.0)
+        };
+        (h, if max == 0.0 { 0.0 } else { d / max })
+    }
+
+    #[test]
+    fn the_codex_mark_is_green_in_every_theme() {
+        for th in &all_themes() {
+            let fill = codex_fill(th);
+            let (h, s) = hue_sat(fill);
+            assert!((75.0..=165.0).contains(&h) && s >= 0.25, "{}: {fill:?} hue {h} saturation {s}", th.name);
+            // what is painted is that colour
+            let (shapes, _) = colours(&painted(th, rect(), &mark_for(CODEX, None, None), CODEX));
+            assert!(!shapes.is_empty() && shapes.iter().all(|c| *c == fill), "{}: {shapes:?}", th.name);
         }
     }
 

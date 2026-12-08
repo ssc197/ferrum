@@ -193,6 +193,8 @@ pub struct UiTheme {
     pub state_warning: Color,
     pub state_danger: Color,
     pub state_info: Color,
+    /// `terminal.ansiGreen`: the theme's own green (the Codex mark's colour, `mark::codex_fill`).
+    pub term_green: Color,
     /// `ferrum.tag.*Background`: pill and tag backgrounds.
     pub tag_success_bg: Color,
     pub tag_info_bg: Color,
@@ -302,6 +304,7 @@ impl UiTheme {
             state_warning,
             state_danger,
             state_info,
+            term_green: Color::from_u8(t.ansi(2)),
             tag_success_bg: tint("ferrum.tag.successBackground", state_success),
             tag_info_bg: tint("ferrum.tag.infoBackground", state_info),
             tag_warning_bg: tint("ferrum.tag.warningBackground", state_warning),
@@ -666,8 +669,8 @@ pub const CONTRAST_PAIRS: &[(&str, &str, f32)] = &[
     ("ferrum.state.success", "sideBar.background", 3.0),
     ("ferrum.state.warning", "sideBar.background", 3.0),
     // the agent marks: Claude Code's spark
-    // (participant 4) and Codex's hexagon (participant 3) on the side bar and every row
-    // state, and the row showing through the hexagon's cut-out `>_`; a custom or terminal
+    // (participant 4) and Codex's hexagon (`terminal.ansiGreen`) on the side bar and every
+    // row state, and the row showing through the hexagon's cut-out `>_`; a custom or terminal
     // agent's outline, chevron and glyph, on the side bar and on a selected, inactive or
     // hovered row
     ("ferrum.collab.participant4", "sideBar.background", 3.0),
@@ -684,6 +687,10 @@ pub const CONTRAST_PAIRS: &[(&str, &str, f32)] = &[
     ("ferrum.collab.participant3", "list.inactiveSelectionBackground", 3.0),
     ("ferrum.collab.participant4", "list.hoverBackground", 3.0),
     ("ferrum.collab.participant3", "list.hoverBackground", 3.0),
+    ("terminal.ansiGreen", "sideBar.background", 3.0),
+    ("terminal.ansiGreen", "list.activeSelectionBackground", 3.0),
+    ("terminal.ansiGreen", "list.inactiveSelectionBackground", 3.0),
+    ("terminal.ansiGreen", "list.hoverBackground", 3.0),
 ];
 
 #[cfg(test)]
