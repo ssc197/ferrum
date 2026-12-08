@@ -727,3 +727,89 @@ fn the_at_popup_over_a_row_takes_the_click() {
     assert_eq!(c["agent"]["view"]["at"]["open"], false, "the popup took the click: {}", c["agent"]["view"]["at"]);
     assert!(c["agent"]["view"]["attachments"].to_string().contains("file"), "a file was picked: {}", c["agent"]["view"]);
 }
+
+// ------------------------------------------------------------------ the whole story
+
+/// The whole story in one run. Claude Code proposes a key; the
+/// row; Review opens Add key; the user points the address at the test's own server (a
+/// proposal takes only an ordinary https host, and the fake server is `127.0.0.1`), types the
+/// key, Save; in the next turn the agent uses the key: the first card warns where the key goes,
+/// Allow Once is pressed with the keyboard after the guard, and the key arrives only at the fake
+/// server; the next card has the plain fact. The key is nowhere an agent can read.
+#[test]
+fn the_whole_story_from_the_proposal_to_the_first_sent_request() {
+    use ferrum_vault::fake_http::{FakeServer, Script};
+    let srv = FakeServer::start(Script::default()).expect("the fake server");
+    let origin = srv.origin();
+    let host = origin.trim_start_matches("http://").to_string();
+    let fetch = |id: u64| json!({"mcp_call": {"name": "fetch", "arguments": {"connection": "stage-test", "method": "GET", "path": "/runs"}}, "id": id});
+    let e = claude(json!([[propose(proposal("stage-test"), 41), {"text": "done"}], [fetch(51), fetch(52), {"text": "done"}]]));
+    seed_vault(&e.cfg, &[], &[], &[]);
+    let save = "scroll-at /vault/quick/name/rect -3000\nsettle\nscroll-at /vault/quick/notes/rect 3000\nsettle\nwait-for 5000 /vault/quick/save/enabled == true\nclick-at /vault/quick/save/rect\n";
+    let s = format!(
+        "{WIDE}{}{OPEN_CLAUDE}{SUBMIT}{}settle\n{}{}wait-for 5000 /vault/quick/focus == \"address\"\nsettle\nkey ctrl+a\ntext {origin}/public/v1\nsettle\nclick-at /vault/quick/key/rect\nsettle\ntext {KEY}\nsettle\n{save}wait-for 15000 /vault/counts/templates == 1\nsettle\n{}{}wait-for 20000 /vault/hub/waiting == 1\nwait-for 20000 /agent/cards >= 1\ncmd agent.showPermission {{\"id\": 1}}\nsettle\n{}{}{GUARD}key right\nkey enter\nwait-for 20000 /agent/cards >= 2\ncmd agent.showPermission {{\"id\": 2}}\nsettle\n{}{}cmd agent.denyPermission {{\"id\": 2}}\n{}settle\n{}",
+        unlock_lines(),
+        turn_done(0),
+        dump(&e, "a.json"),
+        click(1, "review"),
+        dump(&e, "saved.json"),
+        submit("use stage-test to list the runs"),
+        painted(&e, "p1.json"),
+        dump(&e, "c1.json"),
+        painted(&e, "p2.json"),
+        dump(&e, "c2.json"),
+        turn_done(1),
+        dump(&e, "end.json")
+    );
+    let out = ok(&e, &s);
+    // the proposal's row, then the form saved with the typed key and the mark
+    assert_eq!(rows(&state(&e, "a.json"))[0]["state"], "waiting");
+    let saved = state(&e, "saved.json");
+    assert_eq!(rows(&saved)[0]["state"], "opened");
+    assert!(saved["notifications"].to_string().contains("Saved. Tell the agent: use stage-test."), "{}", saved["notifications"]);
+    // the first card: the warning with the server's host, before anything was sent
+    let view_card = |a: &Value, id: u64| a["agent"]["view"]["cards"].as_array().into_iter().flatten().find(|c| c["id"] == id).cloned().unwrap_or(Value::Null);
+    let c1 = view_card(&state(&e, "c1.json"), 1);
+    let facts1 = c1["facts"].to_string();
+    assert!(facts1.contains(&format!("Your key goes to {host}. Proposed by Claude Code on ")) && facts1.contains("Ferrum has not recorded a use of this key yet."), "{c1}");
+    let p1 = painted_texts(&e, "p1.json");
+    assert!(p1.iter().any(|t| t == "Your key goes to") && p1.contains(&host), "the warning painted with the host whole: {p1:?}");
+    // Allow Once: the key arrived at the fake server, exactly once, as proposed
+    let got = srv.requests();
+    assert_eq!(got.len(), 1, "exactly the request allowed once: {got:?}");
+    assert_eq!((got[0].method.as_str(), got[0].target.as_str()), ("GET", "/public/v1/runs"));
+    assert_eq!(got[0].header("api-key"), Some(KEY), "the key in the proposed header");
+    // the address left the proposal's host, so the proposed version header went with it
+    // (`quick::PROPOSED_DROPPED`): only what the user's form held is sent
+    let names: Vec<&str> = got[0].headers.iter().map(|(n, _)| n.as_str()).collect();
+    assert_eq!(got[0].header("api-version"), None, "{names:?}");
+    // the mark: used once the request was sent
+    let tpl: Value = serde_json::from_str(&std::fs::read_to_string(e.cfg.join("vault/connections.json")).unwrap_or_default()).unwrap_or(Value::Null);
+    assert_eq!((tpl["templates"][0]["proposed"]["agent"].clone(), tpl["templates"][0]["proposed"]["used"].clone()), (json!("claude-code"), json!(true)), "{}", tpl["templates"][0]["proposed"]);
+    let (answer, err) = tool_answer(&e, &json!(51)).unwrap_or_else(|| panic!("no answer to 51"));
+    assert!(!err && answer["status"] == 200, "{answer}");
+    // the next card: the plain fact, no warning; denied, nothing more sent
+    let c2 = view_card(&state(&e, "c2.json"), 2);
+    let facts2 = c2["facts"].to_string();
+    assert!(facts2.contains("Set up from Claude Code's proposal on ") && !facts2.contains("Your key goes to"), "{c2}");
+    assert!(!painted_texts(&e, "p2.json").iter().any(|t| t.contains("Your key goes to") || t.contains("not recorded a use")), "no warning painted");
+    let (denied, err) = tool_answer(&e, &json!(52)).unwrap_or_else(|| panic!("no answer to 52"));
+    assert!(err, "{denied}");
+    assert_eq!(srv.requests().len(), 1);
+    // the key is nowhere an agent can read: its log (every answer it got), the app's output, the
+    // dumps, the painted texts, and every file Ferrum wrote outside the sealed vault
+    for (what, text) in [
+        ("the agent's log", std::fs::read_to_string(e.root.join("bin/claude.log")).unwrap_or_default()),
+        ("the app's output", out),
+        ("the dumps", ["a.json", "saved.json", "c1.json", "c2.json", "end.json"].iter().map(|n| std::fs::read_to_string(e.root.join(n)).unwrap_or_default()).collect::<String>()),
+        ("the painted texts", ["p1.json", "p2.json"].iter().map(|n| std::fs::read_to_string(e.root.join(n)).unwrap_or_default()).collect::<String>()),
+    ] {
+        assert!(!text.contains("zq7canary"), "{what} holds the key");
+    }
+    for dir in [e.cfg.clone(), e.root.join("state"), e.ws.clone()] {
+        for f in walk(&dir) {
+            let t = std::fs::read(&f).unwrap_or_default();
+            assert!(!t.windows(9).any(|w| w == b"zq7canary"), "{} holds the key", f.display());
+        }
+    }
+}
