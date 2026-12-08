@@ -58,9 +58,10 @@ fn the_status_item_follows_the_vault_state_and_a_click_opens_the_vault() {
     // tooltip then also says what Lock does not protect
     // Where the switch is offered, the status row's sentence
     // comes after the text, before the Lock note
+    // the Lock note's last sentence points at Require a Passphrase
     let note = |t: &str| {
         let t = with_form(t, seeded_form());
-        if cfg!(windows) { format!("{t} Lock stops Ferrum's agents and commands from using the keys. It does not protect them from other programs running as you: Windows Credential Manager gives them the vault's key without asking. A passphrase option is planned.") } else { t }
+        if cfg!(windows) { format!("{t} Lock stops Ferrum's agents and commands from using the keys. It does not protect them from other programs running as you: Windows Credential Manager gives them the vault's key without asking. To change that, choose Require a Passphrase in the Vault view's menu.") } else { t }
     };
     let (t, tip) = status(&e, "locked.json");
     assert_eq!((t.as_str(), tip.as_str()), (Some("Vault locked"), Some(note("The vault is locked. Click to open the Vault.").as_str()))); // note() on Windows

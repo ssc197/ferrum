@@ -1,6 +1,8 @@
 //! The passphrase switch in the app: the status row that always says how the
-//! vault unlocks, Require a Passphrase..., and Try Again for an old key the store kept; dumped
-//! as `/vault/protect`.
+//! vault unlocks, Require a Passphrase..., Stop Requiring a Passphrase..., Try Again for an old
+//! key the store kept, Use This Vault... for a passphrase vault replaced by one that needs none,
+//! Unlock with Passphrase... for a change of protection that did not finish, and the texts of
+//! Start Over's form; dumped as `/vault/protect`.
 //!
 //! * Optional, never forced: nothing here runs unless the user picks the command (the palette, or
 //!   the Vault view's "..." menu). A key-store vault gets no banner, notice or toast about the
@@ -9,9 +11,14 @@
 //!   passphrase typed twice into the secret prompt. No command argument answers either (the
 //!   command reads none), and the passphrase goes from the prompt straight into the command.
 //! * Shown only where a store is offered ([`super::VaultUi::store_offered`]) and the service that
-//!   offered it is running (a switched-off Vault keeps the last value).
+//!   offered it is running (a switched-off Vault keeps the last value). The replaced vault and an
+//!   unfinished change are shown wherever they arise: they are states of the file, not offers.
+//! * Turning it off needs the dialog (Cancel the default, the other button behind a deliberate
+//!   focus move) and the current passphrase typed into its own prompt, also when the vault is
+//!   open. Use This Vault... is its dialog's button only. One switch at a time
+//!   ([`super::VaultUi::switching`]).
 
-use super::unlock::{self, guest, vault};
+use super::unlock::{self, Asking, guest, vault};
 use super::{fail, send, st};
 use crate::menu::MenuEntry;
 use crate::modal::Modal;
@@ -45,6 +52,150 @@ pub const ALREADY: &str = "The vault already needs a passphrase.";
 pub const NOT_OFFERED: &str = "Changing how the vault is protected is not available on this system.";
 /// The banner link of the old key's row: Try Again (`vault.removeLeftoverKey`).
 pub const TRY_AGAIN_LINK: &str = "Try Again";
+
+// --- the texts of Stop Requiring, Use This Vault, recovery, Start Over ---------------
+
+/// The menu and palette title of `vault.stopRequiringPassphrase`.
+pub const STOP_TITLE: &str = "Stop Requiring a Passphrase...";
+/// The off dialog's confirming button (Cancel is the default).
+pub const STOP_BUTTON: &str = "Stop Requiring a Passphrase";
+/// The off dialog's question.
+pub const OFF_TITLE: &str = "Stop requiring a passphrase?";
+/// The off prompt: its own, never Change Passphrase's (the typed secret is tied to what it
+/// authorises).
+pub const OFF_PROMPT: &str = "Vault passphrase, to stop requiring it";
+/// Stop Requiring on a key-store vault.
+pub const NOT_PASSPHRASE: &str = "The vault does not need a passphrase.";
+/// The palette title of `vault.useKeyStoreVault`, and the replaced vault's banner link.
+pub const USE_LINK: &str = "Use This Vault...";
+/// The Use This Vault dialog's confirming button (Cancel is the default).
+pub const USE_BUTTON: &str = "Use This Vault";
+/// The Use This Vault dialog's question.
+pub const USE_TITLE: &str = "Use a vault that does not need your passphrase?";
+/// Use This Vault... while no replaced vault waits.
+pub const NOTHING_REPLACED: &str = "No replaced vault is waiting to be used.";
+/// The palette title of `vault.recoverWithPassphrase`, and the unfinished change's banner link.
+pub const RECOVER_LINK: &str = "Unlock with Passphrase...";
+/// The recovery prompt.
+pub const RECOVER_PROMPT: &str = "Vault passphrase, to finish the change";
+/// Recovery opened the vault.
+pub const RECOVERED: &str = "The unfinished change of the vault's protection is finished; the vault is open.";
+/// Unlock with Passphrase... while nothing waits to be finished.
+pub const NOTHING_TO_RECOVER: &str = "No unfinished change of the vault's protection is waiting to be finished.";
+/// Start Over's first button when the form is unknown.
+pub const START_OVER_WITH: &str = "Start Over with a Passphrase...";
+/// Start Over's sentence for a passphrase vault: the next vault's form.
+pub const NEXT_PASSPHRASE: &str = "The new vault will ask for a new passphrase.";
+/// Start Over's sentence while a file of an unfinished change is beside the vault.
+pub const UNFINISHED_KEPT: &str = "An unfinished change of protection is kept beside it; Unlock with Passphrase may still open it.";
+/// Start Over's sentence for the replaced vault: the file there may be another window's vault.
+pub const REPLACED_MOVED: &str = "The file there now is not the vault this window had: if another Ferrum window made it or turned its passphrase off, its keys are moved aside with it. Use This Vault... keeps it instead.";
+
+/// `s` with its first letter in upper case (a store's name at the start of a sentence).
+fn cap(s: &str) -> String {
+    let mut c = s.chars();
+    c.next().map_or_else(String::new, |f| f.to_uppercase().chain(c).collect())
+}
+
+/// The off dialog's detail: what is given up.
+pub fn off_detail(store: &str) -> String {
+    format!("The vault's key will be kept in {store}, which gives it to any program running as you without asking. Lock will then stop only Ferrum's agents and commands. Your saved keys are kept.")
+}
+
+/// The off is done.
+pub fn off_done(store: &str) -> String {
+    format!("The vault's key is now kept in {store}. The vault no longer asks for a passphrase.")
+}
+
+/// The off landed but the new file could not be read back: the next use opens it from the store.
+pub fn off_reopen(store: &str) -> String {
+    format!("The vault's key is now kept in {store}, but the new vault file could not be read back. Open the vault again to finish.")
+}
+
+/// A store item that is not this vault's refuses the off (`legacy`: the item of before the rename
+/// to Vault).
+pub fn foreign_item(store: &str, legacy: bool) -> String {
+    let name = if legacy { "Ferrum Connections" } else { "Ferrum Vault" };
+    format!(
+        "{} already holds an entry \"{name}\" that is not this vault's. It may be the only key of a vault folder that was moved aside or of a kept vault.bin.damaged file. Remove it in {store} if no such folder or file is wanted, then try again.",
+        cap(store)
+    )
+}
+
+/// The store does not answer (or is not offered here): the vault keeps its passphrase.
+pub fn no_store(store: &str) -> String {
+    format!("{} did not answer; the vault keeps its passphrase.", cap(store))
+}
+
+/// The Use This Vault dialog's detail: what happened, both innocent causes, what is not in it.
+pub fn use_detail(store: &str) -> String {
+    format!(
+        "This window's vault needed your passphrase. The file there now does not: its key is in {store}, where any program running as you can read it. Ferrum did not make this change in this window. If you used Start Over or turned the passphrase off in another Ferrum window, this is that vault. If you did neither, another program replaced the vault: do not enter keys into it. Unless the passphrase was turned off, the keys this window's vault held are not in this file, and using it moves nothing aside; Open Folder shows the vault's files."
+    )
+}
+
+/// The notice when recovery took the kept file of an "off" (the service's own sentence).
+pub fn recovered_from_kept() -> &'static str {
+    ferrum_vault::service::RECOVERED_FROM_KEPT
+}
+
+/// Start Over's sentence for a key-store vault: the next vault's form.
+pub fn next_key_store(store: &str) -> String {
+    format!("The new vault's key is kept in {store}.")
+}
+
+/// Start Over's sentence when the form is unknown: both buttons say what they make.
+pub fn next_unknown(store: &str) -> String {
+    format!("How this vault was protected cannot be read. Start Over with a Passphrase... makes a new vault that asks for a new passphrase; Start Over makes one whose key is kept in {store}.")
+}
+
+/// The form Start Over gives the next vault.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NextForm {
+    /// No store is offered: Start Over as before, nothing said of the form.
+    Unchanged,
+    /// The passphrase's: the header, the replaced vault, or this run's memory says passphrase.
+    Passphrase,
+    /// Unknown (a vault that does not open and whose header did not read): both are offered.
+    Unknown,
+    /// The store's.
+    KeyStore,
+}
+
+/// [`NextForm`] from the snapshot: the passphrase form when the file's form (or this run's
+/// memory, which `kind` carries) is the passphrase's or the vault was replaced
+/// (`form_changed`); unknown for a failed vault of no known form; else the store's. Unchanged
+/// where no store is offered.
+pub fn next_form(state: &VaultState, kind: Option<KeyKind>, form_changed: bool, store_offered: bool) -> NextForm {
+    if !store_offered {
+        NextForm::Unchanged
+    } else if form_changed || kind == Some(KeyKind::Passphrase) {
+        NextForm::Passphrase
+    } else if kind.is_none() && matches!(state, VaultState::Failed(_)) {
+        NextForm::Unknown
+    } else {
+        NextForm::KeyStore
+    }
+}
+
+/// The sentences Start Over's dialog adds to its detail, in order: the replaced vault's, the
+/// unfinished change's, the next vault's form.
+pub fn start_over_notes(form_changed: bool, recoverable: bool, next: NextForm) -> Vec<String> {
+    let mut out = Vec::new();
+    if form_changed {
+        out.push(REPLACED_MOVED.to_string());
+    }
+    if recoverable {
+        out.push(UNFINISHED_KEPT.to_string());
+    }
+    match next {
+        NextForm::Passphrase => out.push(NEXT_PASSPHRASE.to_string()),
+        NextForm::KeyStore => out.push(next_key_store(store())),
+        NextForm::Unknown => out.push(next_unknown(store())),
+        NextForm::Unchanged => {}
+    }
+    out
+}
 
 /// The store's name in the product's text: Windows' Credential Manager; elsewhere only the test
 /// store reaches the switch.
@@ -111,8 +262,9 @@ pub fn form_status(state: &VaultState, kind: Option<KeyKind>, store_offered: boo
 }
 
 /// The "..." menu's entries of the vault's form, by state: Require a
-/// Passphrase... for a key-store vault or no vault where a store is offered; Change Passphrase...
-/// for a passphrase vault; Lock for an open vault.
+/// Passphrase... for a key-store vault or no vault where a store is offered; Stop Requiring a
+/// Passphrase... (where a store is offered) and Change Passphrase... for a passphrase vault; Lock
+/// for an open vault.
 pub fn menu_entries(state: &VaultState, kind: Option<KeyKind>, store_offered: bool) -> Vec<MenuEntry> {
     let mut out = Vec::new();
     // (no store answered at setup: the no-keyring banner offers Set Passphrase... instead)
@@ -120,6 +272,9 @@ pub fn menu_entries(state: &VaultState, kind: Option<KeyKind>, store_offered: bo
     let failed = matches!(state, VaultState::Failed(_));
     if store_offered && !failed && (kind == Some(KeyKind::KeyStore) || (none && kind.is_none())) {
         out.push(MenuEntry::item(REQUIRE_TITLE, "vault.requirePassphrase"));
+    }
+    if store_offered && !failed && kind == Some(KeyKind::Passphrase) {
+        out.push(MenuEntry::item(STOP_TITLE, "vault.stopRequiringPassphrase"));
     }
     if !failed && kind == Some(KeyKind::Passphrase) {
         out.push(MenuEntry::item("Change Passphrase...", "vault.changePassphrase"));
@@ -131,7 +286,7 @@ pub fn menu_entries(state: &VaultState, kind: Option<KeyKind>, store_offered: bo
 }
 
 /// A store is offered by the service that runs now (never the value a stopped one left).
-fn offered(wb: &Workbench) -> bool {
+pub(super) fn offered(wb: &Workbench) -> bool {
     let c = &wb.agent.custom.vault;
     c.svc.is_some() && c.store_offered && wb.features.on(crate::features::Feature::Vault)
 }
@@ -175,14 +330,32 @@ fn remove_listed(wb: &Workbench) -> bool {
     !guest(wb) && leftover(wb).is_some()
 }
 
+/// The palette lists Stop Requiring a Passphrase... exactly where the menu offers it.
+fn stop_listed(wb: &Workbench) -> bool {
+    entries(wb).iter().any(|e| matches!(e, MenuEntry::Item { command, .. } if command == "vault.stopRequiringPassphrase"))
+}
+
+/// The palette lists Use This Vault... only while a replaced vault waits.
+fn use_listed(wb: &Workbench) -> bool {
+    !guest(wb) && unlock::flags(wb).form_changed
+}
+
+/// The palette lists Unlock with Passphrase... only while an unfinished change waits.
+fn recover_listed(wb: &Workbench) -> bool {
+    !guest(wb) && unlock::flags(wb).recoverable
+}
+
 /// A command's body (run only outside a guest window; it reads no argument).
 type Action = fn(&mut Workbench, &mut Cx);
 
 /// The commands of this file: id, title, body, when the palette lists it (never
 /// where it would only say it cannot; still runnable by id).
 #[allow(clippy::type_complexity)]
-const COMMANDS: [(&str, &str, Action, fn(&Workbench) -> bool); 2] = [
+const COMMANDS: [(&str, &str, Action, fn(&Workbench) -> bool); 5] = [
     ("vault.requirePassphrase", REQUIRE_TITLE, |wb, cx| unlock::after_load(wb, cx, require_passphrase), require_listed),
+    ("vault.stopRequiringPassphrase", STOP_TITLE, |wb, cx| unlock::after_load(wb, cx, stop_requiring_passphrase), stop_listed),
+    ("vault.useKeyStoreVault", USE_LINK, |wb, cx| unlock::after_load(wb, cx, use_key_store_vault), use_listed),
+    ("vault.recoverWithPassphrase", RECOVER_LINK, |wb, cx| unlock::after_load(wb, cx, recover), recover_listed),
     ("vault.removeLeftoverKey", REMOVE_TITLE, |wb, _| remove_leftover_key(wb), remove_listed),
 ];
 
@@ -215,7 +388,10 @@ fn require_passphrase(wb: &mut Workbench, _cx: &mut Cx) {
     }
     let Some((state, kind)) = vault(wb) else { return };
     let existing = match (&state, kind) {
-        (VaultState::Failed(why), _) => return wb.notify(Level::Error, &format!("The vault could not be opened: {why}")),
+        (VaultState::Failed(why), _) => {
+            let t = unlock::failed_sentence(wb, why);
+            return wb.notify(Level::Error, &t);
+        }
         (_, Some(KeyKind::Passphrase)) => return wb.notify(Level::Info, ALREADY),
         _ if !offered(wb) => return wb.notify(Level::Info, NOT_OFFERED),
         (_, Some(KeyKind::KeyStore)) => true,
@@ -260,6 +436,134 @@ fn done(wb: &mut Workbench, existing: bool, r: Result<ferrum_vault::service::Out
     }
 }
 
+/// Stop Requiring a Passphrase...: a passphrase vault where a store is offered. The dialog, then
+/// the current passphrase in the off prompt (also for an open vault: the service checks it
+/// again), then `StopRequiringPassphrase`.
+fn stop_requiring_passphrase(wb: &mut Workbench, _cx: &mut Cx) {
+    if st(wb).switching {
+        return wb.notify(Level::Info, SWITCHING);
+    }
+    let Some((state, kind)) = vault(wb) else { return };
+    match (&state, kind) {
+        (VaultState::Failed(why), _) => {
+            let t = unlock::failed_sentence(wb, why);
+            return wb.notify(Level::Error, &t);
+        }
+        (_, Some(KeyKind::Passphrase)) if !offered(wb) => return wb.notify(Level::Info, &no_store(store())),
+        (_, Some(KeyKind::Passphrase)) => {}
+        _ => return wb.notify(Level::Info, NOT_PASSPHRASE),
+    }
+    let m = Modal::new(OFF_TITLE, &off_detail(store()), &[STOP_BUTTON, "Cancel"], 1, |wb, _, i| {
+        if i == 0 {
+            ask_off(wb, OFF_PROMPT);
+        }
+    })
+    .irreversible(0);
+    super::show_modal(wb, m);
+}
+
+/// The off prompt (`message`: [`OFF_PROMPT`], or [`unlock::WRONG`] after a wrong one); Escape
+/// sends nothing and says nothing.
+fn ask_off(wb: &mut Workbench, message: &str) {
+    unlock::prompt(wb, Asking::Off, message, None, None, None, |wb, _, current| {
+        if send(wb, Command::StopRequiringPassphrase { current }, |wb, _, r| off_answer(wb, r)) != 0 {
+            st(wb).switching = true;
+        }
+    });
+}
+
+/// What the off's answer says.
+fn off_answer(wb: &mut Workbench, r: Result<ferrum_vault::service::Outcome, ferrum_vault::service::Failure>) {
+    st(wb).switching = false;
+    match r {
+        Ok(_) => wb.notify(Level::Info, &off_done(store())),
+        Err(f) if f.code == FailureCode::WrongPassphrase => ask_off(wb, unlock::WRONG),
+        Err(f) if f.code == FailureCode::Reopen => wb.notify(Level::Warning, &off_reopen(store())),
+        Err(f) if f.code == FailureCode::ForeignKeyItem => {
+            st(wb).error = Some(f.message.clone());
+            wb.notify(Level::Error, &foreign_item(store(), f.message.ends_with("(legacy)")));
+        }
+        Err(f) if f.code == FailureCode::NoKeyStore => {
+            st(wb).error = Some(f.message.clone());
+            wb.notify(Level::Error, &no_store(store()));
+        }
+        Err(f) => fail(wb, &f),
+    }
+}
+
+/// Use This Vault...: while a passphrase vault this window knew was replaced by one that needs
+/// none, the dialog; only its confirmation sends `AcceptKeyStoreVault`.
+fn use_key_store_vault(wb: &mut Workbench, _cx: &mut Cx) {
+    if st(wb).switching {
+        return wb.notify(Level::Info, SWITCHING);
+    }
+    if !unlock::flags(wb).form_changed {
+        return wb.notify(Level::Info, NOTHING_REPLACED);
+    }
+    let m = Modal::new(USE_TITLE, &use_detail(store()), &[USE_BUTTON, "Cancel"], 1, |wb, _, i| {
+        if i != 0 {
+            return;
+        }
+        let sent = send(wb, Command::AcceptKeyStoreVault, |wb, _, r| {
+            st(wb).switching = false;
+            if let Err(f) = r {
+                fail(wb, &f);
+            }
+        });
+        if sent != 0 {
+            st(wb).switching = true;
+        }
+    })
+    .irreversible(0);
+    super::show_modal(wb, m);
+}
+
+/// Unlock with Passphrase...: while a change of protection did not finish, the recovery prompt,
+/// then `RecoverWithPassphrase`.
+fn recover(wb: &mut Workbench, _cx: &mut Cx) {
+    if st(wb).switching {
+        return wb.notify(Level::Info, SWITCHING);
+    }
+    if !unlock::flags(wb).recoverable {
+        return wb.notify(Level::Info, NOTHING_TO_RECOVER);
+    }
+    ask_recover(wb, RECOVER_PROMPT);
+}
+
+/// The recovery prompt; a wrong passphrase asks again, Escape sends nothing. The service's
+/// refusal of a copy older than this window's vault is shown as it is.
+fn ask_recover(wb: &mut Workbench, message: &str) {
+    unlock::prompt(wb, Asking::Recover, message, None, None, None, |wb, _, passphrase| {
+        let sent = send(wb, Command::RecoverWithPassphrase { passphrase }, |wb, _, r| {
+            st(wb).switching = false;
+            match r {
+                Ok(_) => wb.notify(Level::Info, RECOVERED),
+                Err(f) if f.code == FailureCode::WrongPassphrase => ask_recover(wb, unlock::WRONG),
+                Err(f) => fail(wb, &f),
+            }
+        });
+        if sent != 0 {
+            st(wb).switching = true;
+        }
+    });
+}
+
+/// Start Over for the passphrase form (Start Over's dialog was confirmed): the new passphrase
+/// twice, then `StartOverWithPassphrase`; Escape at a prompt sends nothing and moves nothing.
+pub(super) fn start_over_with_passphrase(wb: &mut Workbench) {
+    unlock::ask_new_twice(wb, None, None, |wb, new| {
+        let sent = send(wb, Command::StartOverWithPassphrase { new }, |wb, _, r| {
+            st(wb).switching = false;
+            if let Err(f) = r {
+                fail(wb, &f);
+            }
+        });
+        if sent != 0 {
+            st(wb).switching = true;
+        }
+    });
+}
+
 /// Try Again: delete the old key's store item once more.
 fn remove_leftover_key(wb: &mut Workbench) {
     let had = wb.agent.custom.vault.snap.as_deref().is_some_and(|s| s.key_leftover.is_some());
@@ -283,7 +587,8 @@ pub fn dump(wb: &Workbench) -> Value {
             MenuEntry::Separator => None,
         })
         .collect();
-    json!({ "status": status(wb), "offered": offered, "leftover": leftover(wb).is_some() })
+    let f = unlock::flags(wb);
+    json!({ "status": status(wb), "offered": offered, "leftover": leftover(wb).is_some(), "formChanged": f.form_changed, "recoverable": f.recoverable })
 }
 
 #[cfg(test)]
@@ -328,7 +633,10 @@ mod tests {
         assert_eq!(labels(&menu_entries(&VaultState::Locked, Some(KeyKind::KeyStore), true)), [REQUIRE_TITLE]);
         assert_eq!(labels(&menu_entries(&VaultState::Open, Some(KeyKind::KeyStore), true)), [REQUIRE_TITLE, "Lock"]);
         assert_eq!(labels(&menu_entries(&VaultState::Open, Some(KeyKind::KeyStore), false)), ["Lock"]);
-        assert_eq!(labels(&menu_entries(&VaultState::Locked, Some(KeyKind::Passphrase), true)), ["Change Passphrase..."]);
+        // Stop Requiring a Passphrase... for a passphrase vault where a store is offered
+        assert_eq!(labels(&menu_entries(&VaultState::Locked, Some(KeyKind::Passphrase), true)), [STOP_TITLE, "Change Passphrase..."]);
+        assert_eq!(labels(&menu_entries(&VaultState::Open, Some(KeyKind::Passphrase), true)), [STOP_TITLE, "Change Passphrase...", "Lock"]);
+        assert!(labels(&menu_entries(&VaultState::Failed(ferrum_vault::service::FORM_CHANGED.into()), Some(KeyKind::KeyStore), true)).is_empty());
         assert_eq!(labels(&menu_entries(&VaultState::Open, Some(KeyKind::Passphrase), false)), ["Change Passphrase...", "Lock"]);
         assert!(labels(&menu_entries(&VaultState::Failed("x".into()), Some(KeyKind::KeyStore), true)).is_empty());
         // no store answered at setup: the no-keyring banner offers Set Passphrase...
@@ -340,7 +648,8 @@ mod tests {
     /// first, so only this test sees the commands' own check).
     #[test]
     fn every_command_refuses_in_a_guest_window() {
-        assert_eq!(COMMANDS.map(|c| c.0), ["vault.requirePassphrase", "vault.removeLeftoverKey"]);
+        // the commands
+        assert_eq!(COMMANDS.map(|c| c.0), ["vault.requirePassphrase", "vault.stopRequiringPassphrase", "vault.useKeyStoreVault", "vault.recoverWithPassphrase", "vault.removeLeftoverKey"]);
         for (id, _, _, _) in COMMANDS {
             assert_eq!(refusal(true, id), Some(unlock::GUEST), "{id}");
             assert_eq!(refusal(false, id), None, "{id}");
