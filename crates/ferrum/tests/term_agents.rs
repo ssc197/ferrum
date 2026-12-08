@@ -363,7 +363,7 @@ fn a_command_that_is_not_found_says_so_and_runs_nothing() {
     let st = run(&e, &resolved(0));
     let t = &st["agent"]["terminal"];
     assert_eq!(t["agents"][0]["state"], "notFound", "{}", t["agents"][0]);
-    assert!(t["agents"][0]["why"].as_str().unwrap().contains("`ferrum-no-such-agent` was not found"), "{}", t["agents"][0]);
+    assert_eq!(t["agents"][0]["why"], "ferrum-no-such-agent was not found on your PATH.", "{}", t["agents"][0]);
     assert_eq!(t["agents"][0]["program"], serde_json::Value::Null);
     assert_eq!(t["rows"][0]["state"], "Not installed");
     assert_eq!(t["chats"], serde_json::json!([]));
@@ -410,6 +410,9 @@ fn a_malformed_entry_is_listed_as_rejected_without_its_values() {
     assert!(rej[0]["reason"].as_str().unwrap().contains("LD_PRELOAD"), "the name is said: {}", rej[0]);
     assert_eq!(rej[1]["id"], "noname");
     assert_eq!(rej[2]["id"], serde_json::Value::Null, "an invalid id is not repeated");
+    // A rejected definition is no added agent
+    assert!(rej.iter().all(|r| r["added"] == false), "{rej:?}");
+    assert_eq!(t["agents"][0]["added"], true, "a listed terminal agent is the user's own");
     assert!(rej.iter().all(|r| r["summary"] == false));
     assert!(!row_ids(&st).iter().any(|r| r == "term:loader" || r == "term:noname"));
     assert_eq!(t["skippedCustom"][0]["id"], "lookalike", "{}", t["skippedCustom"]);
@@ -590,4 +593,84 @@ fn ferrums_own_write_is_not_noticed() {
     assert_eq!(written["ferrum.agent.terminalAgents"][1]["id"], "other", "written to the user settings");
     assert_eq!(t["counts"]["changedOutside"], 0);
     assert!(!st["toasts"].as_array().unwrap().iter().any(|t| t["key"] == "agent.terminal.changedOutside"), "{}", st["toasts"]);
+}
+
+
+/// `ferrum.agent.enabled: false`: off means off for terminal agents too: the key
+/// is not read, nothing is resolved, no row. (The setting is user-only and already turns the
+/// Agents switch off; `termchat::on` checks it again.)
+#[test]
+fn agents_disabled_by_the_setting_lists_none_and_resolves_nothing() {
+    let e = env_with(
+        serde_json::json!([fake_agent(&std::path::PathBuf::from("/nonexistent/script")), {"id": "bad", "command": FAKE_TERM}]),
+        serde_json::json!({"ferrum.agent.enabled": false}),
+    );
+    // (with agents off by the setting, no agent command is registered)
+    let st = run(&e, "settle\nwait 300\nsettle\n");
+    let t = &st["agent"]["terminal"];
+    assert_eq!(t["feature"], "needsAgents");
+    assert_eq!(t["agents"], serde_json::json!([]));
+    assert_eq!(t["rejected"], serde_json::json!([]), "the malformed entry was not read");
+    assert_eq!(t["rows"], serde_json::json!([]));
+    assert_eq!(t["counts"]["resolveJobs"], 0);
+    assert!(!row_ids(&st).iter().any(|r| r.starts_with("term:")), "{:?}", row_ids(&st));
+    // turned off in a running window: the listed agent goes
+    let e = env();
+    let off = serde_json::json!({"ferrum.agent.terminalAgents": [fake_agent(&e.fake_script)], "ferrum.agent.enabled": false});
+    let st = run(&e, &format!("{}write-file {} {off}\nwait-for 20000 /agent/terminal/feature == \"needsAgents\"\nsettle\n", resolved(0), e.user.display()));
+    let t = &st["agent"]["terminal"];
+    assert_eq!(t["agents"], serde_json::json!([]));
+    assert_eq!(t["rows"], serde_json::json!([]));
+    assert!(!row_ids(&st).iter().any(|r| r.starts_with("term:")), "{:?}", row_ids(&st));
+}
+
+/// Restricted Mode: the agent is listed, nothing is looked for, and the row
+/// says why.
+#[test]
+fn restricted_mode_resolves_nothing_and_says_so() {
+    let e = env();
+    ferrum::trust::record_to(&e.cfg.join("workspace-trust.json"), &e.ws, false).unwrap();
+    let st = run(&e, &format!("{}settle\n", resolved(0)));
+    let t = &st["agent"]["terminal"];
+    assert_eq!(t["agents"][0]["state"], "refused", "{}", t["agents"][0]);
+    assert_eq!(t["agents"][0]["why"], "Terminal agents need a trusted folder. Ferrum does not look for them in Restricted Mode.");
+    assert_eq!(t["agents"][0]["program"], serde_json::Value::Null);
+    // (the empty window before the folder opens is trusted: a look made then is not shown)
+}
+
+/// Before a terminal chat exists a terminal row is neither preselected nor
+/// pickable: no Install step naming the raw id, no settings write, a note.
+#[test]
+fn a_terminal_row_is_not_preselected_or_picked_before_it_can_start() {
+    let e = env();
+    let before = std::fs::read_to_string(&e.user).unwrap();
+    let st = run(&e, &format!("{}cmd agent.test.welcome {{\"do\": \"pick\", \"agent\": \"term:fake\"}}\nsettle\n", resolved(0)));
+    let w = &st["agent"]["welcome"];
+    assert_eq!(st["agent"]["terminal"]["agents"][0]["state"], "ready");
+    assert_ne!(w["preselected"], "term:fake", "{w}");
+    assert!(w["preselected"].as_str().is_some_and(|p| !p.starts_with("term:")), "{w}");
+    assert_eq!(w["note"], "Terminal agents cannot be started from this list yet.");
+    assert_eq!(w["screen"], "list", "{w}");
+    assert_eq!(w["agent"], serde_json::Value::Null);
+    assert_eq!(std::fs::read_to_string(&e.user).unwrap(), before, "nothing written");
+    assert_ne!(st["agent"]["selected"], "term:fake");
+}
+
+/// Check Installed Agents looks again: a program installed after the first look
+/// is found without a change of the settings or a restart.
+#[test]
+fn check_again_resolves_a_terminal_agent_anew() {
+    let e = env();
+    let staged = e.dir.path().join("staged-fakelate");
+    std::fs::copy(FAKE_TERM, &staged).unwrap();
+    let def = serde_json::json!([{"id": "late", "name": "Late CLI", "command": "fakelate"}]);
+    std::fs::write(&e.user, serde_json::json!({"ferrum.agent.terminalAgents": def}).to_string()).unwrap();
+    let script = format!(
+        "{}assert-state /agent/terminal/agents/0/state \"notFound\"\nfs-rename {} {}\nsettle\ncmd agent.refreshAgents\nwait-for 20000 /agent/terminal/agents/0/state == \"ready\"\n",
+        resolved(0),
+        staged.display(),
+        e.bin.join("fakelate").display()
+    );
+    let st = run(&e, &script);
+    assert_eq!(st["agent"]["terminal"]["agents"][0]["state"], "ready", "{}", st["agent"]["terminal"]);
 }

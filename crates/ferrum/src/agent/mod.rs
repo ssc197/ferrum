@@ -657,6 +657,9 @@ pub(crate) fn probe_runner(wb: &Workbench) -> std::sync::Arc<dyn registry::Probe
 /// working directory and a PATH without relative entries (`registry::StdRunner`).
 pub fn ensure_detect(wb: &mut Workbench, force: bool) {
     // the terminal agents' programs (nothing is run for them: resolved only; once per list, host and folder)
+    if force {
+        termchat::forget_resolution(wb);
+    }
     termchat::ensure_resolved(wb);
     if wb.agent.detect_rx.is_some() || (!force && !wb.agent.avail.is_empty()) || unavailable_reason(wb).is_some() {
         return;

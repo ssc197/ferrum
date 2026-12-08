@@ -23,6 +23,7 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use ferrum_platform::program::ResolveError;
 use serde_json::Value;
 
 use crate::protocol::AgentInit;
@@ -685,18 +686,68 @@ pub fn local_launch(command: &str, workspace_roots: &[PathBuf]) -> Result<ferrum
 /// Why a terminal agent's command is refused when it is a batch file that is not an npm shim.
 pub const NOT_A_SHIM: &str = "Batch files other than npm shims cannot be terminal agents.";
 
+/// A program resolver of terminal agents: `(command, workspace roots, batch_by_name)` -> an
+/// absolute path, with the policy's own verdict (`NotFound` / `Refused`). `batch_by_name`: a
+/// bare name may resolve to a batch file (Windows: `gemini` to `gemini.cmd`), which
+/// [`launch_terminal`] then accepts only as an npm shim.
+pub type TermResolveFn<'a> = dyn Fn(&str, &[PathBuf], bool) -> Result<PathBuf, ResolveError> + 'a;
+
+/// This machine's program policy as a [`TermResolveFn`] (Unix has no batch files).
+pub fn resolve_terminal(command: &str, workspace_roots: &[PathBuf], batch_by_name: bool) -> Result<PathBuf, ResolveError> {
+    #[cfg(unix)]
+    {
+        let _ = batch_by_name;
+        ferrum_platform::program::resolve_unix_here(command, workspace_roots)
+    }
+    #[cfg(not(unix))]
+    {
+        match batch_by_name {
+            true => ferrum_platform::program::resolve_here_batch_by_name(command, workspace_roots),
+            false => ferrum_platform::program::resolve_here(command, None, workspace_roots),
+        }
+    }
+}
+
+/// What a terminal agent whose `command` is not there says.
+pub fn not_found_text(command: &str) -> String {
+    let shown = crate::policy::reveal(command);
+    match command.contains(['/', '\\']) {
+        true => format!("{shown} does not exist."),
+        false => format!("{shown} was not found on your PATH."),
+    }
+}
+
 /// The real program of a terminal agent: `command`
 /// resolved by `resolve` (the policy: never inside `roots`, never through a relative `PATH`
-/// entry), then run as what it is: a binary as itself; an `env` script as its interpreter and
-/// the script; a Windows npm shim as its interpreter and the shim's script. Every interpreter
-/// is resolved by the same `resolve`. Any other `.bat` / `.cmd` is refused ([`NOT_A_SHIM`]):
-/// nothing of a terminal agent ever runs through `cmd.exe`.
-pub fn launch_terminal(command: &str, roots: &[PathBuf], resolve: &ResolveFn) -> Result<ferrum_platform::cli::Program, String> {
-    let path = resolve(command, roots)?;
-    let program = launch_of(path, roots, resolve)?;
-    // `launch_of` keeps a batch file that is not a shim as the program itself (cmd.exe would run it)
+/// entry; a bare name may name an npm shim), then run as what it is: a binary as itself; an
+/// `env` script as its interpreter and the script; a Windows npm shim as its interpreter and
+/// the shim's script. Every interpreter is resolved by the same policy, strictly (never a
+/// batch file). Any other `.bat` / `.cmd` is refused ([`NOT_A_SHIM`]): nothing of a terminal
+/// agent ever runs through `cmd.exe`. The error keeps the policy's verdict: `NotFound` when
+/// the program or its interpreter is not there, `Refused` for everything else.
+pub fn launch_terminal(command: &str, roots: &[PathBuf], resolve: &TermResolveFn<'_>) -> Result<ferrum_platform::cli::Program, ResolveError> {
+    let path = resolve(command, roots, true).map_err(|e| match e {
+        // the fixed sentence ("gemini was not found on your PATH.")
+        ResolveError::NotFound(_) => ResolveError::NotFound(not_found_text(command)),
+        refused => refused,
+    })?;
+    // the verdict of the last interpreter lookup (`of_path` reports text)
+    let refused = std::cell::Cell::new(None::<bool>);
+    let strict = |n: &str, r: &[PathBuf]| {
+        resolve(n, r, false).map_err(|e| {
+            refused.set(Some(matches!(e, ResolveError::Refused(_))));
+            e.to_string()
+        })
+    };
+    let program = ferrum_platform::cli::Program::of_path(path, roots, &strict).map_err(|m| match refused.get() {
+        Some(false) => ResolveError::NotFound(m),
+        // refused by the policy, or a shim that cannot run as written (its script is missing,
+        // it starts another batch file)
+        _ => ResolveError::Refused(m),
+    })?;
+    // `of_path` keeps a batch file that is not a shim as the program itself (cmd.exe would run it)
     if ferrum_platform::program::is_batch(&program.exec.to_string_lossy()) {
-        return Err(NOT_A_SHIM.to_string());
+        return Err(ResolveError::Refused(NOT_A_SHIM.to_string()));
     }
     Ok(program)
 }
@@ -1113,10 +1164,12 @@ mod tests {
     // ---- terminal agents: `launch_terminal`
 
     /// The system's interpreter in the fake file system (it exists nowhere on disk).
+    #[cfg(unix)]
     const SYS_NODE: &str = "/opt/node/bin/node";
 
     /// A temporary world: `bin` (programs outside every folder), `npm` (a global npm folder),
     /// `ws` (the opened folder).
+    #[cfg(unix)]
     struct World {
         _dir: tempfile::TempDir,
         bin: PathBuf,
@@ -1124,6 +1177,7 @@ mod tests {
         ws: PathBuf,
     }
 
+    #[cfg(unix)]
     fn world() -> World {
         let d = tempfile::tempdir().unwrap();
         let base = std::fs::canonicalize(d.path()).unwrap();
@@ -1139,11 +1193,12 @@ mod tests {
     /// `path`, with `cwds` as the directories a relative entry resolves against. A file counts
     /// with or without a Windows program extension, as `PATHEXT` would make it; [`SYS_NODE`]
     /// exists.
-    fn policy(path: String, cwds: Vec<String>) -> impl Fn(&str, &[PathBuf]) -> Result<PathBuf, String> {
-        move |name: &str, roots: &[PathBuf]| {
+    #[cfg(unix)]
+    fn policy(path: String, cwds: Vec<String>) -> impl Fn(&str, &[PathBuf], bool) -> Result<PathBuf, ResolveError> { // Typed verdicts
+        move |name: &str, roots: &[PathBuf], _batch_by_name: bool| { // Unix has no batch files
             let is_exec = |p: &str| p == SYS_NODE || ["", ".exe", ".cmd", ".bat", ".com"].iter().any(|e| Path::new(&format!("{p}{e}")).is_file());
             let roots: Vec<String> = roots.iter().map(|r| r.to_string_lossy().into_owned()).collect();
-            ferrum_platform::program::resolve_unix(name, Some(&path), &cwds, &roots, &is_exec).map(PathBuf::from).map_err(|e| e.to_string())
+            ferrum_platform::program::resolve_unix(name, Some(&path), &cwds, &roots, &is_exec).map(PathBuf::from) // Typed verdicts
         }
     }
 
@@ -1158,6 +1213,7 @@ mod tests {
 
     /// `gemini.cmd` in the npm shim form (`cmd-shim`'s text for codex, pointed at gemini's
     /// script), and that script.
+    #[cfg(unix)]
     fn gemini_shim(w: &World) -> (PathBuf, PathBuf) {
         let text = shim_text("codex.cmd").replace(r"node_modules\@openai\codex\bin\codex.js", r"node_modules\@google\gemini-cli\dist\index.js");
         assert!(text.contains("gemini-cli"), "the fixture changed");
@@ -1168,6 +1224,7 @@ mod tests {
         (shim, script)
     }
 
+    #[cfg(unix)] // Unix rules on real files
     #[test]
     fn a_binary_launches_as_itself() {
         let w = world();
@@ -1176,6 +1233,7 @@ mod tests {
         assert_eq!(p, ferrum_platform::cli::Program { exec: w.bin.join("gemini"), pre: vec![] });
     }
 
+    #[cfg(unix)] // Unix rules on real files
     #[test]
     fn an_env_script_launches_as_interpreter_and_script() {
         let w = world();
@@ -1189,6 +1247,7 @@ mod tests {
     /// A `PATH` holding "." and "node_modules/.bin", both with a `node` in the folder the
     /// program would start in: the policy's node runs, or (when such an entry comes first)
     /// nothing does.
+    #[cfg(unix)] // Unix rules on real files
     #[test]
     fn a_relative_path_entry_never_supplies_the_interpreter() {
         let w = world();
@@ -1203,10 +1262,11 @@ mod tests {
         for first in [".", "node_modules/.bin"] {
             let path = format!("{}:{first}:/opt/node/bin", w.bin.display());
             let r = launch_terminal(&script.to_string_lossy(), &[], &policy(path, cwds.clone()));
-            assert!(r.as_ref().is_err_and(|e| e.contains("interpreter `node`") && e.contains("relative")), "{first}: {r:?}");
+            assert!(matches!(&r, Err(ResolveError::Refused(e)) if e.contains("interpreter `node`") && e.contains("relative")), "{first}: {r:?}"); // Typed verdicts
         }
     }
 
+    #[cfg(unix)] // Unix rules on real files
     #[test]
     fn the_interpreter_is_never_taken_from_inside_the_folder() {
         let w = world();
@@ -1215,15 +1275,16 @@ mod tests {
         file(&w.ws.join("node"), "planted");
         let roots = std::slice::from_ref(&w.ws);
         let r = launch_terminal(&script.to_string_lossy(), roots, &policy(format!("{}:{}:/opt/node/bin", w.bin.display(), w.ws.display()), vec![]));
-        assert!(r.as_ref().is_err_and(|e| e.contains("interpreter `node`") && e.contains("workspace")), "{r:?}");
+        assert!(matches!(&r, Err(ResolveError::Refused(e)) if e.contains("interpreter `node`") && e.contains("workspace")), "{r:?}"); // Typed verdicts
         let p = launch_terminal(&script.to_string_lossy(), roots, &policy(format!("{}:/opt/node/bin:{}", w.bin.display(), w.ws.display()), vec![])).unwrap();
         assert_eq!(p.exec, PathBuf::from(SYS_NODE));
         // the program itself inside the folder is refused like its interpreter
         file(&w.ws.join("tool"), "\x7fELF");
         let r = launch_terminal(&w.ws.join("tool").to_string_lossy(), roots, &policy("/opt/node/bin".into(), vec![]));
-        assert!(r.as_ref().is_err_and(|e| e.contains("workspace")), "{r:?}");
+        assert!(matches!(&r, Err(ResolveError::Refused(e)) if e.contains("workspace")), "{r:?}"); // Typed verdicts
     }
 
+    #[cfg(unix)] // Unix rules on real files
     #[test]
     fn an_npm_shim_launches_as_node_and_its_script() {
         let w = world();
@@ -1234,6 +1295,7 @@ mod tests {
 
     /// `node.cmd`, `node.exe`, `node.bat` and `node.com` in the opened folder's root: the shim
     /// runs the policy's node, or nothing when the folder comes first in `PATH`.
+    #[cfg(unix)] // Unix rules on real files
     #[test]
     fn a_node_cmd_in_the_folder_is_never_chosen_for_a_shim() {
         let w = world();
@@ -1247,10 +1309,11 @@ mod tests {
         assert_eq!(p, ferrum_platform::cli::Program { exec: PathBuf::from(SYS_NODE), pre: vec![script.into_os_string()] });
         for path in [".:/opt/node/bin".to_string(), format!("{}:/opt/node/bin", w.ws.display())] {
             let r = launch_terminal(&shim.to_string_lossy(), roots, &policy(path.clone(), cwds.clone()));
-            assert!(r.as_ref().is_err_and(|e| e.contains("interpreter `node`")), "{path}: {r:?}");
+            assert!(matches!(&r, Err(ResolveError::Refused(e)) if e.contains("interpreter `node`")), "{path}: {r:?}"); // Typed verdicts
         }
     }
 
+    #[cfg(unix)] // Unix rules on real files
     #[test]
     fn a_batch_file_that_is_not_a_shim_is_refused() {
         let w = world();
@@ -1258,8 +1321,115 @@ mod tests {
         file(&w.npm.join("run.bat"), "@ECHO off\r\nnode x.js %*\r\n");
         for f in ["npm.cmd", "run.bat"] {
             let r = launch_terminal(&w.npm.join(f).to_string_lossy(), std::slice::from_ref(&w.ws), &policy("/opt/node/bin".into(), vec![]));
-            assert_eq!(r, Err(NOT_A_SHIM.to_string()), "{f}");
+            assert_eq!(r, Err(ResolveError::Refused(NOT_A_SHIM.to_string())), "{f}"); // Typed verdicts
         }
+    }
+
+    // ---- the same launch on the Windows rules (`program::resolve` / `resolve_batch_by_name`,
+    // `PATHEXT`), on every platform
+
+    /// A world whose Windows paths under `C:\t\` are real files in a temporary folder (so
+    /// `of_path` reads the shims); `C:\node\node.exe` exists nowhere on disk.
+    struct WinWorld {
+        _dir: tempfile::TempDir,
+        base: PathBuf,
+    }
+
+    const WIN_NODE: &str = r"C:\node\node.exe";
+    const WIN_BASE: &str = r"C:\t\";
+
+    impl WinWorld {
+        fn new() -> WinWorld {
+            let d = tempfile::tempdir().unwrap();
+            let base = ferrum_platform::paths::canonicalize(d.path()).unwrap();
+            WinWorld { _dir: d, base }
+        }
+
+        /// The real file of a `C:\t\...` path.
+        fn real(&self, v: &str) -> Option<PathBuf> {
+            let rest = v.get(..WIN_BASE.len()).filter(|h| h.eq_ignore_ascii_case(WIN_BASE)).map(|_| &v[WIN_BASE.len()..])?;
+            let mut p = self.base.clone();
+            p.extend(rest.split('\\').filter(|c| !c.is_empty() && *c != "."));
+            Some(p)
+        }
+
+        fn file(&self, v: &str, text: &str) -> PathBuf {
+            let p = self.real(v).unwrap();
+            file(&p, text);
+            p
+        }
+
+        /// The Windows policy over `path` (`;`-separated), `PATHEXT` `.COM;.EXE;.BAT;.CMD`,
+        /// `cwds` for relative entries, the opened folder `C:\t\ws` forbidden.
+        fn policy<'a>(&'a self, path: &'a str, cwds: &'a [String]) -> impl Fn(&str, &[PathBuf], bool) -> Result<PathBuf, ResolveError> + 'a {
+            move |name: &str, _roots: &[PathBuf], batch_by_name: bool| {
+                let roots = vec![r"C:\t\ws".to_string()];
+                let q = ferrum_platform::program::Query { command: name, path_env: Some(path), pathext: Some(".COM;.EXE;.BAT;.CMD"), cwds, forbidden_roots: &roots };
+                let is_file = |v: &str| v.eq_ignore_ascii_case(WIN_NODE) || self.real(v).is_some_and(|p| p.is_file());
+                let found = match batch_by_name {
+                    true => ferrum_platform::program::resolve_batch_by_name(&q, &is_file)?,
+                    false => ferrum_platform::program::resolve(&q, &is_file)?,
+                };
+                Ok(self.real(&found).unwrap_or_else(|| PathBuf::from(found)))
+            }
+        }
+
+        /// `C:\t\npm\gemini.cmd` in the npm shim form, and its script (real path).
+        fn gemini(&self) -> PathBuf {
+            let text = shim_text("codex.cmd").replace(r"node_modules\@openai\codex\bin\codex.js", r"node_modules\@google\gemini-cli\dist\index.js");
+            self.file(r"C:\t\npm\gemini.cmd", &text);
+            self.file(r"C:\t\npm\node_modules\@google\gemini-cli\dist\index.js", "#!/usr/bin/env node\n")
+        }
+    }
+
+    /// "a bare name that resolves to a shim is accepted": `gemini` finds
+    /// `gemini.cmd` in `PATH` and runs as the policy's node and the shim's script.
+    #[test]
+    fn a_bare_name_of_an_npm_shim_launches_as_node_and_its_script_on_windows_rules() {
+        let w = WinWorld::new();
+        let script = w.gemini();
+        let want = ferrum_platform::cli::Program { exec: PathBuf::from(WIN_NODE), pre: vec![script.into_os_string()] };
+        let path = r"C:\Windows;C:\t\npm;C:\node";
+        for command in ["gemini", "gemini.cmd", r"C:\t\npm\gemini.cmd"] {
+            assert_eq!(launch_terminal(command, &[], &w.policy(path, &[])), Ok(want.clone()), "{command}");
+        }
+        // the interpreter itself is never a batch file: a `node.cmd` earlier in PATH refuses
+        w.file(r"C:\t\other\node.cmd", "@ECHO off\r\n");
+        let r = launch_terminal("gemini", &[], &w.policy(r"C:\t\npm;C:\t\other;C:\node", &[]));
+        assert!(matches!(&r, Err(ResolveError::Refused(e)) if e.contains("interpreter `node`")), "{r:?}");
+        // not there: not found, never refused
+        assert!(matches!(launch_terminal("opencode", &[], &w.policy(path, &[])), Err(ResolveError::NotFound(_))));
+    }
+
+    /// `node.cmd`, `node.exe`, `node.bat` and `node.com` in the opened folder's root, on the
+    /// Windows rules: the shim runs the policy's node, or nothing when the folder (or the
+    /// current directory) comes first.
+    #[test]
+    fn a_node_cmd_in_the_folder_is_never_chosen_for_a_shim_on_windows_rules() {
+        let w = WinWorld::new();
+        let script = w.gemini();
+        for n in ["node.cmd", "node.exe", "node.bat", "node.com"] {
+            w.file(&format!(r"C:\t\ws\{n}"), "planted");
+        }
+        let cwds = vec![r"C:\t\ws".to_string()];
+        let p = launch_terminal("gemini", &[], &w.policy(r"C:\t\npm;C:\node;.;C:\t\ws", &cwds)).unwrap();
+        assert_eq!(p, ferrum_platform::cli::Program { exec: PathBuf::from(WIN_NODE), pre: vec![script.into_os_string()] });
+        for path in [r"C:\t\npm;.;C:\node", r"C:\t\npm;C:\t\ws;C:\node"] {
+            let r = launch_terminal("gemini", &[], &w.policy(path, &cwds));
+            assert!(matches!(&r, Err(ResolveError::Refused(e)) if e.contains("interpreter `node`")), "{path}: {r:?}");
+        }
+    }
+
+    /// A bare name that finds a batch file that is not a shim (npm's own `npm.cmd`): refused.
+    #[test]
+    fn a_batch_file_that_is_not_a_shim_is_refused_on_windows_rules() {
+        let w = WinWorld::new();
+        w.file(r"C:\t\npm\npm.cmd", &shim_text("npm.cmd"));
+        w.file(r"C:\t\x\run.bat", "@ECHO off\r\nnode x.js %*\r\n");
+        let refused = Err(ResolveError::Refused(NOT_A_SHIM.to_string()));
+        assert_eq!(launch_terminal("npm", &[], &w.policy(r"C:\t\npm;C:\node", &[])), refused);
+        assert_eq!(launch_terminal("run", &[], &w.policy(r"C:\t\x;C:\node", &[])), refused);
+        assert_eq!(launch_terminal(r"C:\t\x\run.bat", &[], &w.policy(r"C:\node", &[])), refused);
     }
 
     #[test]

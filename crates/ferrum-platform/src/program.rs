@@ -182,6 +182,18 @@ pub fn split_path_list(s: &str) -> Vec<String> {
 /// Resolve `q.command` (see the module docs). `is_file` answers "is there a regular file
 /// at this absolute or relative path?".
 pub fn resolve(q: &Query<'_>, is_file: &dyn Fn(&str) -> bool) -> Result<String, ResolveError> {
+    resolve_as(q, is_file, false)
+}
+
+/// [`resolve`], except that a bare name may resolve to a batch file (`gemini` to
+/// `gemini.cmd`, the first match in the same `PATH` and `PATHEXT` order): for a caller that
+/// never runs a batch file through `cmd.exe` and accepts only what it can read as an npm shim
+/// (terminal agents: `ferrum_agent::registry::launch_terminal`).
+pub fn resolve_batch_by_name(q: &Query<'_>, is_file: &dyn Fn(&str) -> bool) -> Result<String, ResolveError> {
+    resolve_as(q, is_file, true)
+}
+
+fn resolve_as(q: &Query<'_>, is_file: &dyn Fn(&str) -> bool, batch_by_name: bool) -> Result<String, ResolveError> {
     let command = q.command.trim().trim_matches('"');
     if command.is_empty() {
         return Err(ResolveError::NotFound("empty command".into()));
@@ -213,7 +225,7 @@ pub fn resolve(q: &Query<'_>, is_file: &dyn Fn(&str) -> bool) -> Result<String, 
         }
     };
     let check = |cand: &str| -> Result<String, ResolveError> {
-        if is_batch(cand) && !explicit_batch {
+        if is_batch(cand) && !explicit_batch && !batch_by_name {
             return Err(ResolveError::Refused(format!(
                 "`{command}` resolves to the batch file `{cand}`, which runs through cmd.exe; to use it, name it explicitly \
                  (`{}`) in your settings",
@@ -284,6 +296,20 @@ pub fn resolve_here(
     path_env: Option<&std::ffi::OsStr>,
     forbidden_roots: &[std::path::PathBuf],
 ) -> Result<std::path::PathBuf, ResolveError> {
+    resolve_here_as(command, path_env, forbidden_roots, false)
+}
+
+/// [`resolve_here`] with [`resolve_batch_by_name`]'s rule.
+pub fn resolve_here_batch_by_name(command: &str, forbidden_roots: &[std::path::PathBuf]) -> Result<std::path::PathBuf, ResolveError> {
+    resolve_here_as(command, None, forbidden_roots, true)
+}
+
+fn resolve_here_as(
+    command: &str,
+    path_env: Option<&std::ffi::OsStr>,
+    forbidden_roots: &[std::path::PathBuf],
+    batch_by_name: bool,
+) -> Result<std::path::PathBuf, ResolveError> {
     let path = match path_env {
         Some(p) => p.to_str().map(str::to_string),
         None => std::env::var("PATH").ok(),
@@ -293,7 +319,7 @@ pub fn resolve_here(
     let mut roots: Vec<String> = forbidden_roots.iter().map(|r| r.to_string_lossy().into_owned()).collect();
     roots.extend(forbidden_roots.iter().filter_map(|r| crate::paths::canonicalize(r).ok()).map(|r| r.to_string_lossy().into_owned()));
     let q = Query { command, path_env: path.as_deref(), pathext: pathext.as_deref(), cwds: &cwds, forbidden_roots: &roots };
-    let found = std::path::PathBuf::from(resolve(&q, &|p| std::fs::metadata(p).is_ok_and(|m| m.is_file()))?);
+    let found = std::path::PathBuf::from(resolve_as(&q, &|p| std::fs::metadata(p).is_ok_and(|m| m.is_file()), batch_by_name)?);
     if let Ok(real) = crate::paths::canonicalize(&found)
         && let Some(r) = roots.iter().find(|r| winpath::starts_with(&real.to_string_lossy(), r))
     {
