@@ -49,6 +49,8 @@ struct Built {
     collapsed: BTreeSet<String>,
     day: i64,
     key: String,
+    /// What the settings name the agents (the marks' names and icons).
+    marks: u64,
 }
 
 #[derive(Default)]
@@ -188,7 +190,7 @@ pub fn is_open(wb: &Workbench) -> bool {
 // ---------------------------------------------------------------------------- model
 
 fn summary(r: &Row) -> Summary {
-    Summary { agent: r.agent.clone(), agent_name: None, id: r.id.clone(), title: r.title.clone(), created_ms: 0, updated_ms: r.updated_ms, messages: r.messages }
+    Summary { agent: r.agent.clone(), agent_name: r.agent_name.clone(), id: r.id.clone(), title: r.title.clone(), created_ms: 0, updated_ms: r.updated_ms, messages: r.messages }
 }
 
 fn current_ids(wb: &Workbench) -> Option<(String, String)> {
@@ -208,7 +210,7 @@ fn rebuild(wb: &mut Workbench, t: &mut Tab) {
         t.sources.clear();
         t.sources_version += 1;
     }
-    let want = Built { version: wb.agent.history.version, sources: t.sources_version, group_by: t.group_by, query: t.search.text().to_string(), collapsed: t.collapsed.clone(), day: nav::day_now(wb), key: key.clone() };
+    let want = Built { version: wb.agent.history.version, sources: t.sources_version, group_by: t.group_by, query: t.search.text().to_string(), collapsed: t.collapsed.clone(), day: nav::day_now(wb), key: key.clone(), marks: nav::marks_signature(wb) };
     if t.built.as_ref() == Some(&want) {
         return;
     }
@@ -224,11 +226,14 @@ fn rebuild(wb: &mut Workbench, t: &mut Tab) {
         }
     }
     t.untitled = listed.iter().filter(|s| s.title.is_empty()).map(|s| (s.agent.clone(), s.id.clone())).collect();
+    let configured = nav::configured_agents(wb);
     let rows: Vec<Row> = listed
         .into_iter()
         .map(|s| Row {
             folder: key.clone(),
+            mark: nav::mark_in(&configured, &s.agent, s.agent_name.as_deref()),
             agent: s.agent,
+            agent_name: s.agent_name,
             id: s.id,
             title: ferrum_agent::policy::reveal(if s.title.is_empty() { "(untitled chat)" } else { &s.title }),
             pinned: false,
@@ -329,6 +334,8 @@ fn paint_tab(wb: &mut Workbench, t: &mut Tab, scene: &mut Scene, cx: &mut Cx, re
     t.search.paint(scene, cx, search);
     let ssz = m.px(13.0);
     icons::draw(scene, Icon::Search, Rect::new(search.x + m.px(9.0), search.y + ((search.h - ssz) * 0.5).round(), ssz, ssz), th.icon_subtle);
+    // what the marks sit on: the chat panel (the editor's colour in Agent Mode, the side bar's in the IDE)
+    let bgs = crate::mark::list_backgrounds(&th, panel_bg(wb, &th));
     let row_y = search.bottom() + m.px(6.0);
     let toggle_h = m.px(24.0);
     let labels = ["By project", "By day"];
@@ -413,9 +420,8 @@ fn paint_tab(wb: &mut Workbench, t: &mut Tab, scene: &mut Scene, cx: &mut Cx, re
                     scene.border(rr, 1.0, m.px(6.0), th.list_focus_outline);
                     row_outlines += 1;
                 }
-                let sq = m.px(14.0);
-                scene.fill_rounded(Rect::new(rr.x + m.px(10.0), rr.y + ((h - sq) * 0.5).round(), sq, sq), m.px(4.0), nav::agent_colour(&th, &row.agent));
-                let tx = rr.x + m.px(10.0) + sq + m.px(8.0);
+                let mr = nav::mark_rect(&m, rr);
+                let tx = mr.right() + m.px(8.0);
                 let time = relative(now, row.updated_ms);
                 let tl = cx.text().shape(&time, FontId::UI, m.ui_small, th.text_subtle);
                 let mut time_x = (rr.right() - m.px(10.0) - tl.width()).round();
@@ -460,6 +466,8 @@ fn paint_tab(wb: &mut Workbench, t: &mut Tab, scene: &mut Scene, cx: &mut Cx, re
                     scene.pop_clip();
                     scene.draw_text_line(&tl, Point::new(time_x, rr.y), h);
                 }
+                // the agent's mark, after the title and the state slot; a logo is never dimmed
+                crate::mark::paint_on(scene, cx, &th, &m, mr, &row.mark, &row.agent, &bgs);
                 painted_rows.push(json!({"title": row.title, "time": time, "agent": row.agent, "id": row.id, "rect": rj(rr), "current": on_screen, "selected": selected, "hover": hovered, "state": term_state}));
                 t.geo.lines.push((it, rr));
             }
@@ -499,9 +507,45 @@ fn rj(r: Rect) -> Value {
     json!([r.x, r.y, r.w, r.h])
 }
 
-/// dump-state `/chat/historyTab`.
+/// The chat panel's background: the editor's colour in Agent Mode (Hearth), the side bar's in the IDE.
+fn panel_bg(wb: &Workbench, th: &crate::theme::UiTheme) -> ferrum_gfx::Color {
+    if crate::agent_mode::is_agent(wb) { th.editor_bg } else { th.sidebar_bg }
+}
+
+/// dump-state `/chat/historyTab`: what the last paint drew, and for each row its mark, label and
+/// tooltip (built here, for the dump only).
 pub fn dump(wb: &Workbench) -> Value {
-    wb.agent.history.tab.as_ref().map_or(Value::Null, |t| t.painted.clone())
+    let Some(t) = wb.agent.history.tab.as_ref() else { return Value::Null };
+    let mut v = t.painted.clone();
+    let (m, th, now) = (wb.m, &wb.theme, super::history::grouping_now_ms());
+    let root = crate::agent_mode::scratch::root().ok();
+    if let Some(rows) = v.get_mut("rows").and_then(Value::as_array_mut) {
+        for pr in rows {
+            let (agent, id) = (pr["agent"].as_str().unwrap_or(""), pr["id"].as_str().unwrap_or(""));
+            let Some(row) = t.sections.iter().flat_map(|s| s.rows.iter()).find(|r| r.agent == agent && r.id == id) else { continue };
+            let rect = pr["rect"].as_array().and_then(|a| Some(Rect::new(a.first()?.as_f64()? as f32, a.get(1)?.as_f64()? as f32, a.get(2)?.as_f64()? as f32, a.get(3)?.as_f64()? as f32)));
+            let project = nav::project_of(&row.folder, root.as_deref());
+            pr["mark"] = crate::mark::json(&row.mark, rect.map(|r| nav::mark_rect(&m, r)), th);
+            pr["label"] = json!(nav::row_label(wb, row, now));
+            pr["tooltip"] = json!(nav::row_tooltip(wb, row, &project, &super::history::when_text(wb, row.updated_ms)));
+        }
+    }
+    v
+}
+
+/// The tooltip of the History tab's row under `pos`: its title, the agent, the project and the
+/// time, and the state of a terminal chat of this window. Through the one
+/// tooltip mechanism (`tooltip.rs`), as every other row.
+pub fn tooltip_at(wb: &Workbench, pos: Point) -> Option<crate::tooltip::Target> {
+    let t = wb.agent.history.tab.as_ref()?;
+    if t.renaming.is_some() || !t.geo.list.contains(pos) {
+        return None;
+    }
+    let (it, rect) = t.geo.lines.iter().find(|(_, r)| r.contains(pos))?;
+    let row = row_of(&t.sections, *it)?;
+    let root = crate::agent_mode::scratch::root().ok();
+    let text = nav::row_tooltip(wb, row, &nav::project_of(&row.folder, root.as_deref()), &super::history::when_text(wb, row.updated_ms));
+    Some(crate::tooltip::Target::new(*rect, text, crate::tooltip::Place::Below))
 }
 
 // ---------------------------------------------------------------------------- input

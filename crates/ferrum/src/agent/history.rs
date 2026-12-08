@@ -460,6 +460,12 @@ pub(crate) fn when(wb: &mut Workbench, ms: i64) -> (&'static str, String) {
     day_group(zone, grouping_now_ms(), ms)
 }
 
+/// The time [`when`] shows for `ms`, for a caller with only a shared borrow (a tooltip, a dump):
+/// empty while the zone is not known yet (a list sets it when it is built).
+pub(crate) fn when_text(wb: &Workbench, ms: i64) -> String {
+    wb.agent.history.zone.as_ref().map(|z| day_group(z, grouping_now_ms(), ms).1).unwrap_or_default()
+}
+
 /// The day group of `ms` seen at `now` (both ms since the epoch) in `zone`: calendar days
 /// in local time, not 24-hour spans (a chat at 23:59 is "Yesterday" at 00:01).
 fn day_group(zone: &ferrum_agent::routines::Zone, now: i64, ms: i64) -> (&'static str, String) {
@@ -476,6 +482,11 @@ fn day_group(zone: &ferrum_agent::routines::Zone, now: i64, ms: i64) -> (&'stati
         2..=6 => ("Last 7 days", t.short()),
         _ => ("Older", t.long()),
     }
+}
+
+/// The newest name the chat index stored with a chat of `agent` (untrusted text: a mark reveals it).
+pub(crate) fn stored_agent_name(wb: &Workbench, agent: &str) -> Option<String> {
+    wb.agent.history.index.as_ref().and_then(|ix| ix.entries.iter().filter(|e| e.agent == agent && e.agent_name.is_some()).max_by_key(|e| e.updated_ms)).and_then(|e| e.agent_name.clone())
 }
 
 pub(crate) fn agent_name(wb: &Workbench, agent: &str) -> String {
@@ -536,9 +547,12 @@ fn open_list(wb: &mut Workbench, purpose: Purpose2, all: Vec<Summary>, notes: Ve
     let mut items = Vec::new();
     let mut last_group = "";
     let mut shown = Vec::new();
+    let configured = crate::agent_mode::nav::configured_agents(wb);
     for s in all.iter() {
         let (group, time) = when(wb, s.updated_ms);
-        let mut desc = vec![agent_name(wb, &s.agent)];
+        // the agent as its mark names it: a terminal agent's says "(terminal)", a stored
+        // name is revealed
+        let mut desc = vec![crate::mark::label(&crate::agent_mode::nav::mark_in(&configured, &s.agent, s.agent_name.as_deref()))];
         if !time.is_empty() {
             desc.push(time);
         }

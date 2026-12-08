@@ -158,7 +158,13 @@ impl ChatView {
         let right_edge = changes.as_ref().map_or(more_r.x, |c| c.0.x) - m.px(12.0);
         // left: the title, then the chip
         let title = chat_title(wb);
-        let x0 = header.x + m.px(16.0);
+        // the chat's agent: its mark, left of the title; the title follows 8 px after it
+        let ms = m.px(crate::mark::SIZE);
+        let agent = super::header_agent(wb);
+        let mark = self.agent_mark(wb, &agent);
+        let mark_r = Rect::new(header.x + m.px(16.0), (header.y + (header.h - ms) * 0.5).round(), ms, ms);
+        crate::mark::paint_on(scene, cx, &th, &m, mark_r, &mark, &agent, &crate::mark::plain_backgrounds(super::panel_bg(wb)));
+        let x0 = mark_r.right() + m.px(8.0);
         let (chip, tag) = chip_text(wb);
         let chip_label = match &tag {
             Some(t) => format!("{chip} \u{b7} {t}"),
@@ -211,6 +217,7 @@ impl ChatView {
         self.painted.chip = chip_r;
         self.painted.agent_header = Some(json!({
             "title": title,
+            "mark": crate::mark::json(&mark, Some(mark_r), &th),
             "titleRect": rj(title_r),
             "projectChip": {"text": chip_label, "tag": tag, "rect": rj(chip_r), "fixed": chat_fixed(wb)},
             "changes": changes_v,

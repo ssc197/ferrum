@@ -22,6 +22,7 @@ use ferrum_gfx::{Color, Cx, Event, FontId, Key, MouseButton, Point, Rect, Scene}
 use serde_json::{Value, json};
 
 use crate::icons::{self, Icon};
+use crate::mark::{self, Mark};
 use crate::menu::MenuEntry;
 use crate::theme::UiTheme;
 use crate::workbench::{Focus, Workbench};
@@ -89,6 +90,11 @@ impl Part {
 pub struct Row {
     pub folder: String,
     pub agent: String,
+    /// The agent's name as the chat index stored it. Untrusted text from a file: never
+    /// painted raw; `mark` carries it revealed.
+    pub agent_name: Option<String>,
+    /// The agent's mark, built when the row is (the model rebuild), never at paint.
+    pub mark: Mark,
     pub id: String,
     pub title: String,
     pub pinned: bool,
@@ -150,6 +156,8 @@ struct BuiltFor {
     day: i64,
     /// Remote development: the list leaves out remote projects while it is off.
     remote: bool,
+    /// What the settings name the agents (the marks' names and icons).
+    marks: u64,
 }
 
 pub struct Nav {
@@ -314,8 +322,83 @@ pub(crate) fn remote_target(wb: &Workbench, key: &str) -> Option<(crate::host::A
     Some((a, rp))
 }
 
-fn agent_label(wb: &Workbench, agent: &str) -> String {
-    crate::agent::history::agent_name(wb, agent)
+/// What the settings name each agent a chat row may show: (agent id, name, icon): the terminal
+/// agents of the user settings and the added ACP agents. Read when a model is built.
+pub(crate) fn configured_agents(wb: &Workbench) -> Vec<(String, String, Option<char>)> {
+    let terminal = wb.agent.term.agents.iter().map(|a| (a.agent_id(), a.name.clone(), a.icon));
+    terminal.chain(wb.agent.entries.iter().map(|e| (e.id.clone(), e.display_name.clone(), None))).collect()
+}
+
+/// The mark of a chat of `agent` whose index entry stored `stored_name`: its configured name and
+/// icon when the agent is still in the settings (`configured`: [`configured_agents`]).
+pub(crate) fn mark_in(configured: &[(String, String, Option<char>)], agent: &str, stored_name: Option<&str>) -> Mark {
+    mark::mark_for(agent, stored_name, configured.iter().find(|c| c.0 == agent).map(|c| (c.1.as_str(), c.2)))
+}
+
+/// A number that changes when what [`configured_agents`] reads does (no allocation): the models
+/// are rebuilt then, so a renamed agent or a new icon reaches the rows.
+pub(crate) fn marks_signature(wb: &Workbench) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    for a in &wb.agent.term.agents {
+        (&a.id, &a.name, a.icon).hash(&mut h);
+    }
+    for e in &wb.agent.entries {
+        (&e.id, &e.display_name).hash(&mut h);
+    }
+    h.finish()
+}
+
+/// The mark's square in a row `rr` (a list's 30 px row): 14 px (`mark::SIZE`), 10 px from the
+/// left, centred top to bottom. Painted and dumped from here.
+pub(crate) fn mark_rect(m: &crate::workbench::Metrics, rr: Rect) -> Rect {
+    let sq = m.px(mark::SIZE);
+    Rect::new(rr.x + m.px(10.0), rr.y + ((rr.h - sq) * 0.5).round(), sq, sq)
+}
+
+/// The label of a chat row (its accessible name in this code base's sense): "<title> \u{2014} <mark
+/// label>, <relative time>", and for a terminal chat of this window its state.
+pub(crate) fn row_label(wb: &Workbench, r: &Row, now_ms: i64) -> String {
+    let mut l = format!("{} \u{2014} {}", r.title, mark::label(&r.mark));
+    let time = crate::agent::history_tab::relative(now_ms, r.updated_ms);
+    if !time.is_empty() {
+        l.push_str(&format!(", {time}"));
+    }
+    if crate::agent::termchat::is_terminal(&r.agent)
+        && let Some(state) = crate::agent::termchat::row_state(wb, &r.agent, &r.id)
+    {
+        l.push_str(match state {
+            "waiting" => ", waiting for you",
+            "running" => ", running",
+            _ => ", ended",
+        });
+    }
+    l
+}
+
+/// The tooltip of a chat row: its title, then "<agent name> \u{b7} <project> \u{b7}
+/// <date and time>" (a terminal agent's name says "(terminal)"), "N messages", and for a terminal
+/// chat of this window its state.
+pub(crate) fn row_tooltip(wb: &Workbench, r: &Row, project: &str, when: &str) -> String {
+    let mut t = format!("{}\n{} \u{b7} {project}", r.title, mark::label(&r.mark));
+    if !when.is_empty() {
+        t.push_str(&format!(" \u{b7} {when}"));
+    }
+    if let Some(n) = r.messages {
+        t.push_str(&format!("\n{n} message{}", if n == 1 { "" } else { "s" }));
+    }
+    // a terminal chat of this window: its state ("running; this agent sends no status")
+    if crate::agent::termchat::is_terminal(&r.agent)
+        && let Some(state) = crate::agent::termchat::state_text(wb, &r.id)
+    {
+        t.push_str(&format!("\n{state}"));
+    }
+    t
+}
+
+/// The project a row's tooltip names.
+pub(crate) fn project_of(key: &str, scratch_root: Option<&Path>) -> String {
+    if is_scratch_key(key, scratch_root) { "No project".to_string() } else { folder_name(key) }
 }
 
 pub(crate) fn day_now(wb: &mut Workbench) -> i64 {
@@ -330,7 +413,7 @@ fn rebuild(wb: &mut Workbench) {
         let _ = crate::agent::history::index(wb);
         wb.agent.history.version
     };
-    let want = BuiltFor { version, group_by: wb.am.nav.group_by, query: wb.am.nav.search.text().to_string(), collapsed: wb.am.nav.collapsed.clone(), day: day_now(wb), remote: wb.features.on(crate::features::Feature::Remote) };
+    let want = BuiltFor { version, group_by: wb.am.nav.group_by, query: wb.am.nav.search.text().to_string(), collapsed: wb.am.nav.collapsed.clone(), day: day_now(wb), remote: wb.features.on(crate::features::Feature::Remote), marks: marks_signature(wb) };
     if wb.am.nav.built.as_ref() == Some(&want) {
         return;
     }
@@ -338,6 +421,7 @@ fn rebuild(wb: &mut Workbench) {
     // a terminal chat of this window that was not renamed shows its program's title of
     // now (through `title_text`; written to the index on exit)
     let live = crate::agent::termchat::live_titles(wb);
+    let configured = configured_agents(wb);
     let ix = crate::agent::history::index(wb);
     let hidden_projects = ix.hidden_projects.clone();
     let rows: Vec<Row> = ix
@@ -349,6 +433,8 @@ fn rebuild(wb: &mut Workbench) {
         .map(|e| Row {
             folder: e.folder.clone(),
             agent: e.agent.clone(),
+            agent_name: e.agent_name.clone(),
+            mark: mark_in(&configured, &e.agent, e.agent_name.as_deref()),
             id: e.id.clone(),
             title: ferrum_agent::policy::reveal(e.renamed.as_deref().filter(|t| !t.is_empty()).or_else(|| live.iter().find(|(a, i, _)| *a == e.agent && *i == e.id).map(|(_, _, t)| t.as_str())).unwrap_or(if e.title.is_empty() { "(untitled chat)" } else { &e.title })),
             pinned: e.pinned,
@@ -383,7 +469,7 @@ pub(crate) fn build(wb: &mut Workbench, mut rows: Vec<Row>, group_by: GroupBy, q
         for mut r in rows {
             let project = if is_scratch_key(&r.folder, scratch_root.as_deref()) { "No project".to_string() } else { folder_name(&r.folder) };
             let t = crate::fuzzy::fuzzy_match(&query, &r.title);
-            let other = crate::fuzzy::fuzzy_match(&query, &project).map(|m| m.0).into_iter().chain(crate::fuzzy::fuzzy_match(&query, &agent_label(wb, &r.agent)).map(|m| m.0)).max();
+            let other = crate::fuzzy::fuzzy_match(&query, &project).map(|m| m.0).into_iter().chain(crate::fuzzy::fuzzy_match(&query, &mark::label(&r.mark)).map(|m| m.0)).max();
             let score = match (&t, other) {
                 (Some((s, _)), o) => (*s).max(o.unwrap_or(i32::MIN)),
                 (None, Some(o)) => o,
@@ -515,6 +601,7 @@ pub fn busy(wb: &Workbench) -> bool {
 
 /// The agent colour of a chat (the chat header's agent square); it lives with the
 /// marks.
+#[cfg_attr(not(test), allow(unused_imports))]
 pub(crate) use crate::mark::agent_colour;
 
 // ---------------------------------------------------------------------------- layout
@@ -691,6 +778,8 @@ fn paint_list(wb: &mut Workbench, scene: &mut Scene, cx: &mut Cx, th: &UiTheme, 
     let live = live_state(wb);
     let hover = wb.am.nav.hover;
     let focus_item = if wb.am.nav.focus == Part::List { wb.am.nav.focus_item } else { None };
+    // what the marks sit on: the side bar and its row states
+    let bgs = mark::row_backgrounds(th);
     let mut painted = 0;
     if wb.am.nav.items.is_empty() {
         let text = if wb.am.nav.search.text().trim().is_empty() { "No chats yet. Start one with New chat." } else { "No chats match." };
@@ -752,12 +841,24 @@ fn paint_list(wb: &mut Workbench, scene: &mut Scene, cx: &mut Cx, th: &UiTheme, 
                 if keyboard {
                     scene.border(rr, 1.0, m.px(6.0), th.list_focus_outline);
                 }
-                let sq = m.px(14.0);
-                scene.fill_rounded(Rect::new(rr.x + m.px(10.0), rr.y + ((h - sq) * 0.5).round(), sq, sq), m.px(4.0), agent_colour(th, &row.agent));
-                let tx = rr.x + m.px(10.0) + sq + m.px(8.0);
+                let mr = mark_rect(&m, rr);
+                let tx = mr.right() + m.px(8.0);
                 let more = Rect::new(rr.right() - m.px(8.0) - m.px(22.0), rr.y + ((h - m.px(22.0)) * 0.5).round(), m.px(22.0), m.px(22.0));
                 let fg = if on_screen { th.text_strong } else { th.sidebar_fg };
-                let tw = (more.x - m.px(6.0) - tx).max(0.0);
+                // the state slot: exactly one of the warning dot, the running dot, the pin, or a word
+                // ("handed off", "ended"); the title's text ends 8 px before it, whatever the word's width
+                let handed = crate::agent::handoff::handed_off(wb, &row.agent, &row.id).is_some();
+                let term_state = crate::agent::termchat::is_terminal(&row.agent).then(|| crate::agent::termchat::row_state(wb, &row.agent, &row.id)).flatten();
+                let word = if handed {
+                    Some("handed off")
+                } else if term_state == Some("ended") {
+                    Some("ended")
+                } else {
+                    None
+                };
+                let word_l = word.map(|w| cx.text().shape(w, FontId::UI, m.ui_small, th.text_subtle));
+                let slot_x = word_l.as_ref().map_or(more.x, |l| (more.right() - l.width()).min(more.x));
+                let tw = (slot_x - m.px(8.0) - tx).max(0.0);
                 let title = if row.highlights.is_empty() {
                     crate::view_kit::ellipsize(cx, &row.title, FontId::UI, m.ui, tw, fg)
                 } else {
@@ -766,24 +867,20 @@ fn paint_list(wb: &mut Workbench, scene: &mut Scene, cx: &mut Cx, th: &UiTheme, 
                 scene.push_clip(Rect::new(tx, rr.y, tw, h));
                 scene.draw_text_line(&title, Point::new(tx, rr.y), h);
                 scene.pop_clip();
-                // the state slot: exactly one of the warning dot, the running dot, the pin
+                // the slot and the mark are painted after the title
                 if hovered || keyboard {
                     crate::view_kit::icon_button(scene, th, more, hover == Some(Hover::More(si, ri)), |sc, r, c| icons::draw(sc, Icon::Ellipsis, r, c));
-                } else if crate::agent::handoff::handed_off(wb, &row.agent, &row.id).is_some() {
-                    let l = cx.text().shape("handed off", FontId::UI, m.ui_small, th.text_subtle);
-                    scene.draw_text_line(&l, Point::new(more.right() - l.width(), rr.y), h);
-                } else if let Some(ts) = crate::agent::termchat::is_terminal(&row.agent).then(|| crate::agent::termchat::row_state(wb, &row.agent, &row.id)).flatten() {
+                } else if let Some(l) = &word_l {
+                    scene.draw_text_line(l, Point::new(more.right() - l.width(), rr.y), h);
+                } else if let Some(ts) = term_state {
                     // a terminal chat: the Brass dot while it waits, the grey dot while
-                    // its program reports working, "ended" after its exit
+                    // its program reports working ("ended" is the word above)
                     let d = m.px(6.0);
                     let dot = Rect::new(more.right() - m.px(8.0) - d, rr.y + ((h - d) * 0.5).round(), d, d);
                     match ts {
                         "waiting" => scene.fill_rounded(dot, d * 0.5, th.state_warning),
                         "running" => scene.fill_rounded(dot, d * 0.5, th.desc_fg),
-                        _ => {
-                            let l = cx.text().shape("ended", FontId::UI, m.ui_small, th.text_subtle);
-                            scene.draw_text_line(&l, Point::new(more.right() - l.width(), rr.y), h);
-                        }
+                        _ => {}
                     }
                 } else {
                     let d = m.px(6.0);
@@ -795,6 +892,8 @@ fn paint_list(wb: &mut Workbench, scene: &mut Scene, cx: &mut Cx, th: &UiTheme, 
                         _ => {}
                     }
                 }
+                // the agent's mark: a logo, drawn as it is, or the shape of its kind; never dimmed
+                mark::paint_on(scene, cx, th, &m, mr, &row.mark, &row.agent, &bgs);
                 geo.lines.push((it, rr, more));
             }
         }
@@ -862,22 +961,9 @@ pub fn tooltip_at(wb: &mut Workbench, pos: Point) -> Option<(Rect, String)> {
             let r = wb.am.nav.sections.get(si)?.rows.get(ri)?.clone();
             let (rect, _) = rect_of(wb, Item::Row(si, ri))?;
             let root = super::scratch::root().ok();
-            let project = if is_scratch_key(&r.folder, root.as_deref()) { "No project".to_string() } else { folder_name(&r.folder) };
+            let project = project_of(&r.folder, root.as_deref());
             let (_, when) = crate::agent::history::when(wb, r.updated_ms);
-            let mut t = format!("{}\n{} \u{b7} {project}", r.title, agent_label(wb, &r.agent));
-            if !when.is_empty() {
-                t.push_str(&format!(" \u{b7} {when}"));
-            }
-            if let Some(n) = r.messages {
-                t.push_str(&format!("\n{n} message{}", if n == 1 { "" } else { "s" }));
-            }
-            //  a terminal chat of this window: its state ("running; this agent sends no status")
-            if crate::agent::termchat::is_terminal(&r.agent)
-                && let Some(state) = crate::agent::termchat::state_text(wb, &r.id)
-            {
-                t.push_str(&format!("\n{state}"));
-            }
-            Some((rect, t))
+            Some((rect, row_tooltip(wb, &r, &project, &when)))
         }
         Hover::More(si, ri) => rect_of(wb, Item::Row(si, ri)).map(|(_, b)| (b, "More actions".to_string())),
         Hover::HeaderPlus(si) => {
@@ -1572,6 +1658,7 @@ pub fn dump(wb: &mut Workbench) -> Value {
     }
     rebuild(wb);
     let cur = current(wb);
+    let (m, th, now, root) = (wb.m, wb.theme.clone(), crate::agent::history::grouping_now_ms(), super::scratch::root().ok());
     let nav = &wb.am.nav;
     let painted: Vec<(Item, Rect, Rect)> = nav.geo.lines.clone();
     let rect_of = |it: Item| painted.iter().find(|(i, _, _)| *i == it).map(|(_, r, b)| (*r, *b));
@@ -1591,6 +1678,9 @@ pub fn dump(wb: &mut Workbench) -> Value {
                     json!({
                         "title": r.title,
                         "agent": r.agent,
+                        "mark": mark::json(&r.mark, rr.map(|(r, _)| mark_rect(&m, r)), &th),
+                        "label": row_label(wb, r, now),
+                        "tooltip": row_tooltip(wb, r, &project_of(&r.folder, root.as_deref()), &crate::agent::history::when_text(wb, r.updated_ms)),
                         "folder": r.folder,
                         "pinned": r.pinned,
                         "state": row_state(wb, &cur, r),

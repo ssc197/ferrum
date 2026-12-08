@@ -1527,6 +1527,8 @@ impl Workbench {
                 "items": q.items.iter().take(30).map(|i| i.label.clone()).collect::<Vec<_>>(),
                 "ids": q.items.iter().take(30).map(|i| i.id.clone()).collect::<Vec<_>>(),
                 "descriptions": q.items.iter().take(30).map(|i| i.description.clone()).collect::<Vec<_>>(),
+                // the line under a row's name
+                "details": q.items.iter().take(30).map(|i| i.detail.clone()).collect::<Vec<_>>(),
                 "selected": q.selected,
                 "rect": q.dump_rects()["rect"],
                 "input": q.dump_rects()["input"],
