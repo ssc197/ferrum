@@ -66,12 +66,10 @@ use ferrum_gfx::Cx;
 pub const CHANGED_OUTSIDE: &str = "agent.terminal.changedOutside";
 /// Its text.
 pub const CHANGED_OUTSIDE_TEXT: &str = "Terminal agents in your settings changed outside Ferrum.";
-/// What a remote window whose server lacks the capability `terminal-agents` says.
-pub const TOO_OLD_TEXT: &str = "The Ferrum server on the remote host is too old for terminal agents. Reconnect to update it.";
+/// What a remote window whose server lacks the capability `terminal-agents` says
+pub const TOO_OLD_TEXT: &str = ferrum_remote::term::NO_CAPABILITY;
 /// A remote window that is not connected.
 const REMOTE_OFFLINE_TEXT: &str = "Terminal agents need the connection to the remote host.";
-/// A remote window whose server can run terminal agents: the start there is a later step
-const REMOTE_NOT_YET_TEXT: &str = "Terminal agents do not run in a remote window yet.";
 /// Restricted Mode: nothing of a terminal agent is looked for (Restricted Mode
 /// refuses terminal agents like all agents).
 pub const RESTRICTED_TEXT: &str = "Terminal agents need a trusted folder. Ferrum does not look for them in Restricted Mode.";
@@ -93,6 +91,9 @@ pub const GATE_BUSY_TEXT: &str = "Another agent is waiting for your answer about
 pub const WITHDRAWN_TEXT: &str = "Not started: the folder or the agents of this window changed.";
 /// Why a chat ended when the user stopped it (`workbench.action.chat.terminal.stop`).
 pub const STOPPED_TEXT: &str = "Stopped.";
+/// The chat's state line while its start resolves the program on the resolution thread with no
+/// dialog of it up (before or after the folder's gate): Stop ends the start.
+pub const RESOLVING_TEXT: &str = "Checking the program before the start\u{2026}";
 /// Why every chat ended when the feature was turned off.
 pub const TURNED_OFF_TEXT: &str = "Terminal agents was turned off.";
 /// This system cannot make sure the program stops when Ferrum stops (`die_with_parent`: Linux
@@ -197,12 +198,57 @@ pub struct TermChat {
     /// The child's `PATH`: Ferrum's own without empty or relative entries, computed with the
     /// start's resolution (on its thread); `None`: Ferrum has no `PATH`.
     child_path: Option<OsString>,
+    /// A start in a remote window: the agent host the program was resolved by and its
+    /// resolution there (what the server is told was shown); `None` on this machine.
+    remote: Option<RemoteStart>,
     /// The start's resolution of the program on its way (one at a time), with [`Self::child_path`].
     job: Option<Receiver<StartResolution>>,
 }
 
-/// A start's resolution of the program, and the child's `PATH` computed on the same thread.
-type StartResolution = (Result<Program, ResolveError>, Option<OsString>);
+/// A start's resolution of the program, the child's `PATH` computed on the same thread (this
+/// machine), and the host's resolution (a remote window).
+type StartResolution = (Result<Program, ResolveError>, Option<OsString>, Option<RemoteStart>);
+
+/// The host's (Posix) bytes of a launch item as the `OsString` a `Program` holds.
+fn os_bytes(b: &[u8]) -> OsString {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        std::ffi::OsStr::from_bytes(b).to_os_string()
+    }
+    #[cfg(not(unix))]
+    {
+        OsString::from(String::from_utf8_lossy(b).into_owned())
+    }
+}
+
+/// What a remote host's server resolved for a start: the program's path and the whole
+/// launch prefix (`AgentResolved`), sent back as `OpenTerminal.expect` / `expect_launch` so the
+/// server refuses any other resolution; and the agent host channel that resolved it (its folder
+/// and trust are the program's).
+#[derive(Clone)]
+struct RemoteStart {
+    agents: std::sync::Arc<super::remote::RemoteAgents>,
+    path: ferrum_remote::RemotePath,
+    launch: Vec<Vec<u8>>,
+}
+
+/// The host's resolution of a terminal agent's `command` (`AgentResolve` of
+/// `AgentProgramW { terminal: true }`: the server's own program policy in its login `PATH`,
+/// never inside the folder; nothing is run). Blocking: a resolution thread only.
+fn resolve_on_host(agents: &std::sync::Arc<super::remote::RemoteAgents>, command: &str) -> (Result<Program, ResolveError>, Option<RemoteStart>) {
+    match agents.resolve_terminal(command) {
+        Ok(r) => {
+            let launch: Vec<OsString> = r.launch.iter().map(|b| os_bytes(b)).collect();
+            match Program::from_launch(&launch) {
+                Some(p) => (Ok(p), Some(RemoteStart { agents: agents.clone(), path: r.path, launch: r.launch })),
+                None => (Err(ResolveError::Refused("The remote host did not say which program it starts.".into())), None),
+            }
+        }
+        Err((true, why)) => (Err(ResolveError::Refused(why)), None),
+        Err((false, why)) => (Err(ResolveError::NotFound(why)), None),
+    }
+}
 
 /// Whether a terminal agent can start here.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -338,6 +384,9 @@ pub fn reload(wb: &mut Workbench, from_file_event: bool) {
         // stopped by `stop_all` / `stop_all_resuming` before; one left would be ended by the drop
         // below: hangup, then kill.)
         withdraw_all(wb, true);
+        // the chats' snapshots are dropped off the UI thread; the count stays
+        review::forget_all(wb);
+        let review = std::mem::take(&mut wb.agent.term.review);
         // nothing of the setting is read while the feature is not in effect
         let counts = std::mem::take(&mut wb.agent.term.counts);
         let skipped = std::mem::take(&mut wb.agent.term.skipped_custom);
@@ -345,7 +394,7 @@ pub fn reload(wb: &mut Workbench, from_file_event: bool) {
         // a past chat's page stays (listed, not startable): no program belongs to it
         let past: Vec<TermChat> = std::mem::take(&mut wb.agent.term.chats).into_iter().filter(|c| c.past.is_some() && c.surface.is_none()).collect();
         let shown = wb.agent.term.shown.clone().filter(|s| past.iter().any(|c| c.id == *s));
-        wb.agent.term = TermChats { counts, skipped_custom: skipped, busy, chats: past, current: shown.clone(), shown, ..Default::default() };
+        wb.agent.term = TermChats { counts, review, skipped_custom: skipped, busy, chats: past, current: shown.clone(), shown, ..Default::default() };
         wb.toasts.dismiss_key(CHANGED_OUTSIDE);
         return;
     }
@@ -400,7 +449,7 @@ pub fn ensure_resolved(wb: &mut Workbench) {
     let host = match (remote, wb.host.conn()) {
         (false, _) => host_key(wb),
         (true, None) => format!("{} offline", host_key(wb)),
-        (true, Some(c)) => format!("{} {}", host_key(wb), c.server_has(ferrum_remote::version::CAP_TERMINAL_AGENTS)),
+        (true, Some(c)) => format!("{} {} {}", host_key(wb), c.server_has(ferrum_remote::version::CAP_TERMINAL_AGENTS), wb.host.generation()),
     };
     let key = (format!("{host} trusted={trusted}"), roots.clone());
     if wb.agent.term.resolved_for.as_ref() == Some(&key) {
@@ -427,12 +476,13 @@ pub fn ensure_resolved(wb: &mut Workbench) {
     let fixed = if !trusted {
         Some(TermAvail::Refused { reason: RESTRICTED_TEXT.into() })
     } else if remote {
-        // the capability treated as absent is the start refused
-        Some(match wb.host.conn() {
-            None => TermAvail::Refused { reason: REMOTE_OFFLINE_TEXT.into() },
-            Some(c) if !c.server_has(ferrum_remote::version::CAP_TERMINAL_AGENTS) => TermAvail::TooOld,
-            Some(_) => TermAvail::Refused { reason: REMOTE_NOT_YET_TEXT.into() },
-        })
+        // a server without the capability is asked nothing; one with it resolves the
+        // programs itself (below)
+        match wb.host.conn() {
+            None => Some(TermAvail::Refused { reason: REMOTE_OFFLINE_TEXT.into() }),
+            Some(c) if !c.server_has(ferrum_remote::version::CAP_TERMINAL_AGENTS) => Some(TermAvail::TooOld),
+            Some(_) => None,
+        }
     } else {
         None
     };
@@ -440,6 +490,19 @@ pub fn ensure_resolved(wb: &mut Workbench) {
         wb.agent.term.avail = ids.into_iter().map(|id| (id, a.clone())).collect();
         return;
     }
+    // a remote window's programs are the host's: its agent host channel (opened here,
+    // the first request on it is the first resolution) resolves them by the server's own policy
+    let host_agents = match remote {
+        true => match super::ensure_remote(wb) {
+            Some(a) => Some(a),
+            None => {
+                let reason = super::unavailable_reason(wb).unwrap_or_else(|| REMOTE_OFFLINE_TEXT.into());
+                wb.agent.term.avail = ids.into_iter().map(|id| (id, TermAvail::Refused { reason: reason.clone() })).collect();
+                return;
+            }
+        },
+        false => None,
+    };
     let commands: Vec<(String, String)> = wb.agent.term.agents.iter().map(|a| (a.agent_id(), a.command.clone())).collect();
     let t = &mut wb.agent.term;
     for id in &ids {
@@ -453,7 +516,13 @@ pub fn ensure_resolved(wb: &mut Workbench) {
     let spawned = std::thread::Builder::new().name("ferrum-agent-term-detect".into()).spawn({
         let busy = busy.clone();
         move || {
-            let out: Vec<(String, TermAvail)> = commands.into_iter().map(|(id, command)| (id, avail_of(registry::launch_terminal(&command, &roots, &registry::resolve_terminal)))).collect();
+            let out: Vec<(String, TermAvail)> = commands
+                .into_iter()
+                .map(|(id, command)| match &host_agents {
+                    Some(a) => (id, avail_of(resolve_on_host(a, &command).0)),
+                    None => (id, avail_of(registry::launch_terminal(&command, &roots, &registry::resolve_terminal))),
+                })
+                .collect();
             busy.store(false, std::sync::atomic::Ordering::SeqCst);
             let _ = tx.send(out);
             // also when nobody waits for the answer: a queued resolution starts on this wake
@@ -642,7 +711,9 @@ pub fn dump(wb: &Workbench) -> Value {
             // What changed in the folder since the chat started (`null` before a comparison)
             "review": review::dump(wb, &c.id),
             "rowState": row_state(wb, &c.agent, &c.id),
-            "stateText": signals::state_text(c),
+            "stateText": state_text(wb, &c.id),
+            // the chat has a "before" snapshot to compare with
+            "reviewSnapshot": review::has_snapshot(wb, &c.id),
             // what was approved: never a value of the definition
             "approved": c.approved.as_ref().map(|a| json!({"fingerprint": ferrum_agent::sha256::hex(&a.fingerprint), "host": a.host, "resume": a.resume, "program": a.program.exec.to_string_lossy()})),
         })).collect::<Vec<_>>(),
@@ -652,6 +723,8 @@ pub fn dump(wb: &Workbench) -> Value {
         "current": t.current,
         "confirm": confirm::dump(wb),
         "resolving": t.resolve_rx.is_some(),
+        // the chat whose folder snapshot is being taken
+        "snapshotFor": review::job_chat(wb),
         "queued": t.queued,
         "counts": {"changedOutside": t.counts.changed_outside, "resolveJobs": t.counts.resolve_jobs, "spawns": t.counts.spawns, "stops": t.counts.stops, "exits": t.counts.exits, "restartsFromChange": t.counts.restarts_from_change, "refusedLimit": t.counts.refused_limit, "startResolves": t.counts.start_resolves, "snapshots": t.review.snapshots},
     })
@@ -703,6 +776,7 @@ pub fn new_chat(wb: &mut Workbench, cx: &mut Cx, agent_id: &str) {
         focus_told: None,
         error: None,
         child_path: None,
+        remote: None,
         job: None,
     });
     wb.agent.term.current = Some(id.clone());
@@ -724,11 +798,12 @@ fn refusal(wb: &Workbench) -> Option<String> {
     if super::hostfs::root_display(wb).is_none() {
         return Some(NO_FOLDER_TEXT.into());
     }
-    // Nothing is resolved or started there yet
+    // a remote folder: the connection and a server with the capability, or nothing is
+    // sent to it (the start runs on the host, with the server's environment)
     let remote = super::hostfs::folder_is_remote(wb).then(|| match wb.host.conn() {
-        None => REMOTE_OFFLINE_TEXT.into(),
-        Some(c) if !c.server_has(ferrum_remote::version::CAP_TERMINAL_AGENTS) => TOO_OLD_TEXT.into(),
-        Some(_) => REMOTE_NOT_YET_TEXT.into(),
+        None => Some(REMOTE_OFFLINE_TEXT.into()),
+        Some(c) if !c.server_has(ferrum_remote::version::CAP_TERMINAL_AGENTS) => Some(TOO_OLD_TEXT.into()),
+        Some(_) => None,
     });
     // Windows: known before the first question, so the user is not asked twice and then
     // refused; `spawn` asks again right before the start
@@ -736,12 +811,13 @@ fn refusal(wb: &Workbench) -> Option<String> {
 }
 
 /// The last checks of [`refusal`] in their order (m2): a folder on a remote
-/// host is refused for that (`remote`); only a local start, whose child inherits Ferrum's own
-/// environment, is refused for a `FERRUM_` name (`windows_env`, asked only then). A remote start
-/// runs with the server's environment, never the client's.
-fn local_or_remote_refusal(remote: Option<String>, windows_env: impl FnOnce() -> Option<&'static str>) -> Option<String> {
+/// host (`remote`: `Some`) is refused only for the host's reason, if it has one; only a local
+/// start, whose child inherits Ferrum's own environment, is refused for a `FERRUM_` name
+/// (`windows_env`, asked only then). A remote start runs with the server's environment, never
+/// the client's.
+fn local_or_remote_refusal(remote: Option<Option<String>>, windows_env: impl FnOnce() -> Option<&'static str>) -> Option<String> {
     match remote {
-        Some(why) => Some(why),
+        Some(why) => why,
         None => windows_env().map(str::to_string),
     }
 }
@@ -759,6 +835,7 @@ pub(crate) fn fail(wb: &mut Workbench, chat: &str, why: &str) {
         c.state = State::Ended;
         c.error = Some(why.to_string());
         c.job = None;
+        c.remote = None;
         agent_id = Some(c.agent.clone());
     }
     if dialog {
@@ -768,12 +845,21 @@ pub(crate) fn fail(wb: &mut Workbench, chat: &str, why: &str) {
         // the gate's leftovers of this start are not used by a later one
         super::guard::terminal_attempt_over(wb, &a, true);
     }
+    // the start's "before" snapshot, or the one on its way, is not used later
+    review::start_over(wb, chat);
     wb.agent.chat_dirty = true;
 }
 
-/// the first-run dialog, the gate (its scan and its dialog) and the resolution's wake. Every
-/// entry resolves the program again first; nothing runs before [`spawn`], and `spawn` is reached
-/// only right after a fresh resolution matched what the dialog showed.
+/// The start of `chat` (`resume`: Continue's arguments): the ONE start path,
+/// re-entered from the folder snapshot's wake, the first-run dialog, the gate (its scan and its
+/// dialog) and the resolution's wake. The folder's "before" snapshot for Review comes FIRST
+/// Every check (the feature, the limit, the resolution, the first-run
+/// dialog's rules, the `PATH`, the folder, the gate) runs after it. After the gate's scan or its
+/// dialog the program is resolved once more on a thread (no time bound of its own: it reads the
+/// `PATH` folders; Stop ends it, see [`resolving`]) and the spawn follows its answer in the same
+/// UI turn. Every entry resolves the program again; nothing runs before
+/// [`spawn`], and `spawn` is reached only right after a fresh resolution matched what the dialog
+/// showed.
 pub fn start(wb: &mut Workbench, cx: &mut Cx, chat: &str, resume: bool) {
     let _ = cx;
     let Some(c) = wb.agent.term.chats.iter().find(|c| c.id == chat) else { return };
@@ -794,17 +880,65 @@ pub fn start(wb: &mut Workbench, cx: &mut Cx, chat: &str, resume: bool) {
         return fail(wb, chat, LIMIT_TEXT);
     }
     let Some(def) = agent(wb, &agent_id).cloned() else { return fail(wb, chat, GONE_TEXT) };
+    // a remote folder: its agent host channel, before anything else (the folder's
+    // snapshot, the resolution and the start all go to that host); none: nothing starts
+    let host_agents = match super::hostfs::folder_is_remote(wb) {
+        true => match super::ensure_remote(wb) {
+            Some(a) => Some(a),
+            None => return fail(wb, chat, &super::unavailable_reason(wb).unwrap_or_else(|| REMOTE_OFFLINE_TEXT.into())),
+        },
+        false => None,
+    };
+    // the folder's "before" snapshot first; its wake enters here again
+    match review::before_for_start(wb, chat) {
+        review::Before::Ready => {}
+        review::Before::Wait => {
+            if wb.agent.term.gating.as_deref() == Some(chat) {
+                // nothing of a gate pass from before the wait is used after it
+                wb.agent.term.gating = None;
+                super::guard::terminal_attempt_over(wb, &agent_id, false);
+            }
+            if let Some(c) = chat_mut(wb, chat) {
+                c.resumed = resume;
+                c.error = None;
+                c.state = State::Confirming;
+            }
+            wb.agent.chat_dirty = true;
+            return;
+        }
+        review::Before::Failed(why) => return fail(wb, chat, why),
+    }
     let roots: Vec<PathBuf> = super::hostfs::root_display(wb).into_iter().collect();
     let (tx, rx) = unbounded();
     let waker = wb.waker.clone();
     let command = def.command.clone();
+    // tests (a debug build's scripted run only; a release binary holds no such name): the
+    // resolution takes this long (a slow `PATH` folder), so Stop can be tried while it runs
+    #[cfg(debug_assertions)]
+    let slow = wb.start.test_mode.then(|| std::env::var("FERRUM_TEST_TERMINAL_RESOLVE_MS").ok().and_then(|v| v.parse::<u64>().ok())).flatten();
+    #[cfg(not(debug_assertions))]
+    let slow: Option<u64> = None;
     let spawned = std::thread::Builder::new().name("ferrum-agent-term-start".into()).spawn(move || {
-        let program = registry::launch_terminal(&command, &roots, &registry::resolve_terminal);
-        // the child's PATH (here: `sanitize_path` looks at the file system): an ACP agent's rule,
-        // without relative, empty or in-folder entries; `None` (nothing left)
-        // refuses the start, never an empty PATH
-        let path = roots.first().and_then(|r| ferrum_agent::transport::sanitized_path_in(r));
-        let _ = tx.send((program, path));
+        if let Some(ms) = slow {
+            std::thread::sleep(std::time::Duration::from_millis(ms));
+        }
+        let sent = match &host_agents {
+            // the host's server resolves it (its own policy and login PATH; the child's
+            // PATH is the server's to give)
+            Some(a) => {
+                let (program, remote) = resolve_on_host(a, &command);
+                (program, None, remote)
+            }
+            None => {
+                let program = registry::launch_terminal(&command, &roots, &registry::resolve_terminal);
+                // the child's PATH (here: `sanitize_path` looks at the file system): an ACP agent's rule,
+                // without relative, empty or in-folder entries; `None` (nothing left)
+                // refuses the start, never an empty PATH
+                let path = roots.first().and_then(|r| ferrum_agent::transport::sanitized_path_in(r));
+                (program, path, None)
+            }
+        };
+        let _ = tx.send(sent);
         waker();
     });
     if let Err(e) = spawned {
@@ -824,21 +958,22 @@ pub fn start(wb: &mut Workbench, cx: &mut Cx, chat: &str, resume: bool) {
 
 /// The starts' resolutions that came back (on their wake).
 fn starts_on_wake(wb: &mut Workbench, cx: &mut Cx) -> bool {
-    let mut done: Vec<(String, Result<Program, ResolveError>, Option<OsString>)> = Vec::new();
+    let mut done: Vec<(String, StartResolution)> = Vec::new();
     for c in &wb.agent.term.chats {
         if let Some(rx) = &c.job {
             match rx.try_recv() {
-                Ok((r, path)) => done.push((c.id.clone(), r, path)),
-                Err(TryRecvError::Disconnected) => done.push((c.id.clone(), Err(ResolveError::Refused("Ferrum could not look for the program.".into())), None)),
+                Ok(r) => done.push((c.id.clone(), r)),
+                Err(TryRecvError::Disconnected) => done.push((c.id.clone(), (Err(ResolveError::Refused("Ferrum could not look for the program.".into())), None, None))),
                 Err(TryRecvError::Empty) => {}
             }
         }
     }
     let any = !done.is_empty();
-    for (chat, r, path) in done {
+    for (chat, (r, path, remote)) in done {
         if let Some(c) = chat_mut(wb, &chat) {
             c.job = None;
             c.child_path = path;
+            c.remote = remote;
         }
         resolved(wb, cx, &chat, r);
     }
@@ -859,8 +994,15 @@ fn resolved(wb: &mut Workbench, cx: &mut Cx, chat: &str, r: Result<Program, Reso
         Ok(p) => p,
         Err(ResolveError::NotFound(why)) | Err(ResolveError::Refused(why)) => return fail(wb, chat, &why),
     };
-    // nothing of Ferrum's PATH can be given to the child: refused before any question
-    if wb.agent.term.chats.iter().find(|c| c.id == chat).is_some_and(|c| c.child_path.is_none()) {
+    // the resolution is the host's in a remote window and this machine's otherwise: a
+    // folder that changed sides meanwhile starts nothing
+    let remote_folder = super::hostfs::folder_is_remote(wb);
+    if wb.agent.term.chats.iter().find(|c| c.id == chat).is_some_and(|c| c.remote.is_some() != remote_folder) {
+        return fail(wb, chat, WITHDRAWN_TEXT);
+    }
+    // nothing of Ferrum's PATH can be given to the child: refused before any question; a
+    // remote host's child gets the server's own PATH
+    if !remote_folder && wb.agent.term.chats.iter().find(|c| c.id == chat).is_some_and(|c| c.child_path.is_none()) {
         return fail(wb, chat, NO_PATH_TEXT);
     }
     let Some(def) = agent(wb, &agent_id).cloned() else { return fail(wb, chat, GONE_TEXT) };
@@ -912,10 +1054,14 @@ fn resolved(wb: &mut Workbench, cx: &mut Cx, chat: &str, r: Result<Program, Reso
         c.state = State::Gating;
     }
     match super::guard::project_gate(wb, &agent_id) {
-        Ok(_) => {
+        Ok(key) => {
+            // what the gate passed, for a remote host's own check of the folder right
+            // before its start: the profile of this start (the approved definition's fingerprint
+            // is in it, so it is taken while this chat holds the gate) and the accepted key
+            let pass = GatePass { tag: super::guard::family_and_profile(wb, &agent_id).1.tag, key };
             wb.agent.term.gating = None;
             super::guard::terminal_attempt_over(wb, &agent_id, true);
-            spawn(wb, cx, chat);
+            spawn(wb, cx, chat, pass);
         }
         // the scan's wake ([`gate_polled`]) or the gate dialog's answer ([`gate_answered`]) goes on
         Err(e) if e.starts_with(super::guard::GATE_PENDING) => {}
@@ -934,11 +1080,46 @@ pub(crate) fn still_what_was_shown(wb: &Workbench, a: &Approved) -> bool {
     *def == a.agent && *program == a.program && host == a.host && def.fingerprint(&host, program) == a.fingerprint
 }
 
+/// What the folder's gate passed for a start: a remote host checks the folder again
+/// itself right before its start (`OpenTerminal.gate`), with this profile and key.
+pub(crate) struct GatePass {
+    /// The launch profile's tag ("term:<id> terminal <hex fingerprint>").
+    tag: String,
+    /// The key the user accepted (`None`: a decision about a scan that could not be remembered,
+    /// usable once).
+    key: Option<[u8; 32]>,
+}
+
+impl GatePass {
+    /// The gate as the server takes it: the accepted key, or a once-only decision with an id of
+    /// its own (the server uses each id once).
+    fn wire(&self) -> ferrum_remote::msg_types::AgentGateW {
+        let once = self.key.is_none();
+        let decision = if once { nonzero_random() } else { 0 };
+        ferrum_remote::msg_types::AgentGateW { tag: self.tag.clone(), accepted: self.key.map(|k| ferrum_remote::wire::Bytes(k.to_vec())), once, decision }
+    }
+}
+
+/// A random non-zero number (the hasher's keys come from the OS).
+fn nonzero_random() -> u64 {
+    use std::hash::{BuildHasher, Hasher};
+    loop {
+        let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+        h.write_u128(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos()));
+        let n = h.finish();
+        if n != 0 {
+            return n;
+        }
+    }
+}
+
 /// Step 6: the process. Called only by [`resolved`], right after the check of
-/// [`still_what_was_shown`] with a fresh resolution and the gate. Asks the feature again and
-/// checks the approved copy once more first; starts the [`Approved`] copy only, through
-/// [`child_config`] (never a shell). A refusal or a failed start ends the start with a sentence.
-pub(crate) fn spawn(wb: &mut Workbench, cx: &mut Cx, chat: &str) {
+/// [`still_what_was_shown`] with a fresh resolution and the gate (nothing waits between them: the
+/// folder's snapshot was taken before both). Asks the feature again and checks the approved copy
+/// once more first; starts the [`Approved`] copy only, through [`child_config`] (never a shell).
+/// A refusal or a failed start ends the start with a sentence. In a remote window the
+/// host's server starts it ([`remote_terminal`]), under its own checks.
+pub(crate) fn spawn(wb: &mut Workbench, cx: &mut Cx, chat: &str, pass: GatePass) {
     let _ = cx;
     // the feature (and everything else of step 1) asked again right before the spawn
     if let Some(why) = refusal(wb) {
@@ -954,32 +1135,46 @@ pub(crate) fn spawn(wb: &mut Workbench, cx: &mut Cx, chat: &str) {
         wb.agent.term.counts.restarts_from_change += 1;
         return fail(wb, chat, WITHDRAWN_TEXT);
     }
-    let Some(path) = c.child_path.clone() else { return fail(wb, chat, NO_PATH_TEXT) };
+    let (remote, child_path) = (c.remote.clone(), c.child_path.clone());
     if running(wb) >= MAX_RUNNING {
         wb.agent.term.counts.refused_limit += 1;
         return fail(wb, chat, LIMIT_TEXT);
     }
-    let Some(cwd) = super::hostfs::root_display(wb) else { return fail(wb, chat, NO_FOLDER_TEXT) };
-    // Windows: an inherited FERRUM_ name cannot be left out there yet, so none may exist
-    if let Some(why) = windows_env_refusal(cfg!(windows), std::env::vars_os().map(|(k, _)| k)) {
-        return fail(wb, chat, why);
-    }
-    let cfg = match child_config(&a, cwd, Some(path), crate::terminal::read_settings(wb).scrollback) {
-        Ok(cfg) => cfg,
-        Err(why) => return fail(wb, chat, &why),
-    };
-    //  the folder's "before" snapshot precedes the process: the start waits for it (this
-    // function is called again on the wake that brings it, with every check above made again)
-    match review::before_for_spawn(wb, chat) {
-        review::Before::Ready => {}
-        review::Before::Wait => {
-            wb.agent.chat_dirty = true;
-            return;
-        }
-        review::Before::Failed(why) => return fail(wb, chat, why),
-    }
     let name = a.agent.printed();
-    match HostTerminal::spawn_local(cfg, wb.waker.clone()) {
+    let scrollback = crate::terminal::read_settings(wb).scrollback;
+    let term = match (super::hostfs::folder_is_remote(wb), remote) {
+        // the host's server starts it
+        (true, Some(r)) => {
+            let term = match remote_terminal(wb, &a, &r, &pass, scrollback) {
+                Ok(t) => t,
+                Err(why) => return fail(wb, chat, &why),
+            };
+            if !review::holds(wb, chat) {
+                return fail(wb, chat, review::NO_SNAPSHOT_TEXT);
+            }
+            Ok(term())
+        }
+        (true, None) | (false, Some(_)) => return fail(wb, chat, WITHDRAWN_TEXT),
+        (false, None) => {
+            let Some(path) = child_path else { return fail(wb, chat, NO_PATH_TEXT) };
+            let Some(cwd) = super::hostfs::root_display(wb) else { return fail(wb, chat, NO_FOLDER_TEXT) };
+            // Windows: an inherited FERRUM_ name cannot be left out there yet, so none may exist
+            if let Some(why) = windows_env_refusal(cfg!(windows), std::env::vars_os().map(|(k, _)| k)) {
+                return fail(wb, chat, why);
+            }
+            let cfg = match child_config(&a, cwd, Some(path), scrollback) {
+                Ok(cfg) => cfg,
+                Err(why) => return fail(wb, chat, &why),
+            };
+            // the folder's "before" snapshot precedes the process: taken at the start's first
+            // step; never a process without it
+            if !review::holds(wb, chat) {
+                return fail(wb, chat, review::NO_SNAPSHOT_TEXT);
+            }
+            HostTerminal::spawn_local(cfg, wb.waker.clone())
+        }
+    };
+    match term {
         Ok(term) => {
             let mut surface = crate::terminal::surface::Surface::new(term);
             surface.strict_paste = true;
@@ -1034,6 +1229,87 @@ fn windows_env_refusal(windows: bool, names: impl Iterator<Item = OsString>) -> 
 /// Does any of `names` (Ferrum's own environment) match `terminal_agent::removed_from_inherited`?
 pub(crate) fn inherits_a_removed_name(names: impl Iterator<Item = OsString>) -> bool {
     names.into_iter().any(|n| terminal_agent::removed_from_inherited(&n.to_string_lossy()))
+}
+
+/// A start on a remote host, checked and built here and opened by the
+/// returned call (after the caller's last check): an `OpenTerminal` naming the agent host channel
+/// that resolved the program (its folder is the working directory, its trust the start's), the
+/// program as the user was shown it (`expect`, `expect_launch`: the server refuses any other
+/// resolution of its own), the gate this start passed (the server scans the folder again and
+/// compares right before its start), the definition's command, arguments and environment as
+/// approved (never a `FERRUM_` name; the server adds nothing of the client's), notifications on,
+/// OSC 52 refused. Sent only on the channel of the window's agent host of NOW and only to a server
+/// with the capability `terminal-agents`.
+fn remote_terminal(wb: &Workbench, a: &Approved, r: &RemoteStart, pass: &GatePass, scrollback: usize) -> Result<Box<dyn FnOnce() -> HostTerminal>, String> {
+    // the same agent host channel as the window's now: a reconnect, another folder or a trust
+    // change made another one (and closed this one)
+    let same = wb.agent.remote.as_ref().is_some_and(|now| std::sync::Arc::ptr_eq(now, &r.agents)) && r.agents.generation == wb.host.generation() && r.agents.host.dead().is_none();
+    if !same {
+        return Err(WITHDRAWN_TEXT.into());
+    }
+    let Some(conn) = wb.host.conn().cloned() else { return Err(REMOTE_OFFLINE_TEXT.into()) };
+    if !conn.server_has(ferrum_remote::version::CAP_TERMINAL_AGENTS) {
+        return Err(TOO_OLD_TEXT.into());
+    }
+    let mut env = a.agent.env.clone();
+    // (the definition refuses every FERRUM_ name; the server removes its own inherited ones)
+    env.retain(|(k, _)| !terminal_agent::removed_from_inherited(k));
+    #[allow(unused_mut)]
+    let mut cfg = ferrum_remote::RemoteTerminalConfig {
+        shell: Some(a.agent.command.clone()),
+        args: a.agent.argv(a.resume).to_vec(),
+        cwd: Some(r.agents.root_remote.clone()),
+        env,
+        notify: true,
+        agent: Some(ferrum_remote::RemoteTermAgent {
+            host: r.agents.host.channel(),
+            expect: Some(r.path.clone()),
+            expect_launch: r.launch.iter().map(|b| ferrum_remote::wire::Bytes(b.clone())).collect(),
+            gate: pass.wire(),
+        }),
+        scrollback_lines: scrollback,
+        osc52: ferrum_term::Osc52Policy::Deny,
+        ..Default::default()
+    };
+    let waker = wb.waker.clone();
+    // tests (a debug build's scripted run only; a release binary holds no such name): a confused
+    // client, to show that the SERVER refuses on its own what the client let through: a name the
+    // definition reader refuses added to the environment, another program claimed as the one
+    // shown, or the start sent without its gate
+    #[cfg(debug_assertions)]
+    if wb.start.test_mode {
+        if let Some(name) = std::env::var("FERRUM_TEST_TERMINAL_EXTRA_ENV").ok().filter(|n| !n.is_empty()) {
+            cfg.env.push((name, "/nonexistent".into()));
+        }
+        if let Some(claim) = std::env::var("FERRUM_TEST_TERMINAL_CLAIM").ok().and_then(|c| ferrum_remote::RemotePath::parse(&c).ok())
+            && let Some(ag) = cfg.agent.as_mut()
+        {
+            ag.expect_launch = vec![ferrum_remote::wire::Bytes(claim.as_bytes().to_vec())];
+            ag.expect = Some(claim);
+        }
+        if std::env::var_os("FERRUM_TEST_TERMINAL_NO_GATE").is_some()
+            && let Some(ag) = cfg.agent.take()
+        {
+            let open = ferrum_remote::msg_types::OpenTerminal {
+                shell: cfg.shell,
+                args: cfg.args,
+                cwd: cfg.cwd,
+                env: cfg.env,
+                cols: cfg.cols.max(2),
+                rows: cfg.rows.max(1),
+                scrollback: cfg.scrollback_lines.min(u32::MAX as usize) as u32,
+                osc52: cfg.osc52 as u8,
+                visibility: 0,
+                agent_host: ag.host,
+                expect: ag.expect,
+                gate: None,
+                notify: cfg.notify,
+                expect_launch: ferrum_remote::msg_types::LaunchW(ag.expect_launch),
+            };
+            return Ok(Box::new(move || HostTerminal::Remote { t: ferrum_remote::RemoteTerminal::open(&conn, open, waker), frames: 0, started: false }));
+        }
+    }
+    Ok(Box::new(move || HostTerminal::spawn_remote(&conn, cfg, waker)))
 }
 
 /// The terminal of an approved start (step 6): `program.exec` executed
@@ -1100,11 +1376,22 @@ fn dismiss_toasts(wb: &mut Workbench, prefix: &str) {
 /// killed 500 ms later with its process group (`Terminal::end`: on its reaper thread, never
 /// waited for here); the chat is `Exited` and keeps its place and its screen. The chat's toasts go. A start that
 /// waits for the first-run dialog or the folder's question is left to that dialog: no command
-/// answers or withdraws it (`stop_all` withdraws it without a decision).
+/// answers or withdraws it (`stop_all` withdraws it without a decision). A start that waits for
+/// the folder's snapshot (before any dialog) ends with `why`.
 pub fn stop(wb: &mut Workbench, chat: &str, why: &str) {
     let Some(state) = wb.agent.term.chats.iter().find(|c| c.id == chat).map(|c| c.state.clone()) else { return };
     match state {
-        State::Confirming | State::Gating => return,
+        State::Confirming | State::Gating => {
+            //  a start that waits for the folder's snapshot (no dialog is up
+            // yet) is ended: nothing starts when the snapshot comes
+            // (G1) so is one whose program is being resolved with no dialog of it up: `fail` drops
+            // the resolution's receiver (its late answer goes nowhere) and releases the gate. A
+            // dialog on screen decides its start (no command answers it)
+            if review::waiting_for_before(wb, chat) || resolving(wb, chat) {
+                fail(wb, chat, why);
+            }
+            return;
+        }
         State::Starting | State::Running => {
             if let Some(c) = chat_mut(wb, chat) {
                 c.state = State::Exited(None);
@@ -1391,8 +1678,33 @@ pub fn row_state(wb: &Workbench, agent: &str, id: &str) -> Option<&'static str> 
     }
 }
 
+/// Does the start of `chat` wait for its program's resolution (the resolution thread) with no
+/// dialog of it on screen (its first-run dialog, or the folder's question for it)?
+pub fn resolving(wb: &Workbench, chat: &str) -> bool {
+    let t = &wb.agent.term;
+    let Some(c) = t.chats.iter().find(|c| c.id == chat) else { return false };
+    let gate_asks = t.gating.as_deref() == Some(chat) && super::guard::asks_for(wb, &c.agent);
+    c.job.is_some() && matches!(c.state, State::Confirming | State::Gating) && t.dialog.as_deref() != Some(chat) && !gate_asks
+}
+
+/// The line a start that waits shows in the chat (the empty body, a past chat's page, the
+/// banner's slot over a kept screen): the folder's snapshot, or the program's resolution.
+pub fn start_line(wb: &Workbench, chat: &str) -> Option<&'static str> {
+    if review::waiting_for_before(wb, chat) {
+        Some(review::WAIT_TEXT)
+    } else if resolving(wb, chat) {
+        Some(RESOLVING_TEXT)
+    } else {
+        None
+    }
+}
+
 /// The state line of the tooltip of terminal chat `id`'s row.
 pub fn state_text(wb: &Workbench, id: &str) -> Option<&'static str> {
+    // the start waits for the folder's snapshot (or its program)
+    if let Some(line) = start_line(wb, id) {
+        return Some(line);
+    }
     wb.agent.term.chats.iter().find(|c| c.id == id).and_then(signals::state_text)
 }
 
@@ -1526,13 +1838,20 @@ pub fn withdraw_all(wb: &mut Workbench, resume: bool) {
         }
     }
     let mut any = false;
+    let mut over = Vec::new();
     for c in wb.agent.term.chats.iter_mut() {
         if matches!(c.state, State::Confirming | State::Gating) {
             c.state = State::Ended;
             c.error = Some(WITHDRAWN_TEXT.into());
             c.job = None;
+            c.remote = None;
             any = true;
+            over.push(c.id.clone());
         }
+    }
+    // their snapshots, and one on its way, are dropped
+    for id in &over {
+        review::start_over(wb, id);
     }
     if any {
         wb.agent.chat_dirty = true;
@@ -1652,6 +1971,7 @@ fn past_chat(wb: &mut Workbench, agent_id: &str, id: &str) -> Option<TermChat> {
         focus_told: None,
         error: None,
         child_path: None,
+        remote: None,
         job: None,
     })
 }
@@ -1807,7 +2127,10 @@ mod tests {
             asked.set(true);
             Some(WINDOWS_ENV_TEXT)
         };
-        assert_eq!(local_or_remote_refusal(Some(REMOTE_NOT_YET_TEXT.into()), windows).as_deref(), Some(REMOTE_NOT_YET_TEXT));
+        assert_eq!(local_or_remote_refusal(Some(Some(REMOTE_OFFLINE_TEXT.into())), windows).as_deref(), Some(REMOTE_OFFLINE_TEXT)); // the remote reason is an offline host (no "not yet" any more)
+        assert!(!asked.get(), "a remote start does not look at the client's environment");
+        // a host that can start it: no refusal, and still not the client's environment
+        assert_eq!(local_or_remote_refusal(Some(None), || { asked.set(true); Some(WINDOWS_ENV_TEXT) }), None);
         assert!(!asked.get(), "a remote start does not look at the client's environment");
         assert_eq!(local_or_remote_refusal(None, || Some(WINDOWS_ENV_TEXT)).as_deref(), Some(WINDOWS_ENV_TEXT));
         assert_eq!(local_or_remote_refusal(None, || None), None);

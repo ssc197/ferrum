@@ -535,6 +535,16 @@ impl ProbeRunner for RemoteAgents {
     }
 }
 
+impl RemoteAgents {
+    /// A terminal agent's `command` resolved by the server (`AgentResolve` of
+    /// `AgentProgramW { terminal: true }`): its program policy in the host's login
+    /// `PATH`, never inside the folder, the `env` interpreter by the same policy; nothing is run.
+    /// `Err((refused, why))`. Blocking (at most 20 s): never on the UI thread.
+    pub fn resolve_terminal(&self, command: &str) -> Result<ferrum_remote::RemoteProgram, (bool, String)> {
+        self.host.resolve(&AgentProgramW { name: command.to_string(), user_defined: true, terminal: true })
+    }
+}
+
 impl ProgramHost for RemoteAgents {
     fn resolve(&self, program: &ProgramRef, _workspace_roots: &[PathBuf]) -> Result<Resolved, String> {
         // the server keeps the program out of its channel's folder itself

@@ -827,9 +827,13 @@ pub struct TerminalStart {
 /// 3. `cwd` is exactly its folder, by the real path;
 /// 4. the start carries a gate;
 /// 5. it names a program (`shell`);
-/// 6. no argument holds a NUL; every environment name is valid, none loads code or chooses
-///    the program (`policy::loader_env`, any case), no locale value holds a path, no two
-///    names differ only by case, no value holds a NUL;
+/// 6. no argument holds a NUL;
+///    6b. the arguments and the environment are within a definition's own limits
+/// refused with [`TOO_LARGE`] before anything is
+///    resolved;
+///    then every environment name is valid, none loads code or chooses the program
+///    (`policy::loader_env`, any case), no locale value holds a path, no two names differ only
+///    by case, no value holds a NUL;
 /// 7. it carries what the user was shown: `expect` and a non-empty `expect_launch`;
 /// 8. the program resolves by the server's own policy ([`resolve_terminal`]);
 /// 9. that resolution is `expect` and, item by item and byte for byte, `expect_launch`;
@@ -861,6 +865,9 @@ pub fn check_terminal_agent(hosts: &AgentHosts, o: &msg::OpenTerminal) -> Result
     if o.args.iter().any(|a| a.contains('\0')) {
         return Err(refuse("refused: an argument holds a NUL character"));
     }
+    if terminal_too_large(&o.args, &o.env) {
+        return Err(refuse(TOO_LARGE));
+    }
     terminal_env_refusal(&o.env).map_err(|m| (code::REFUSED, m))?;
     let Some(expect) = o.expect.as_ref().filter(|_| !o.expect_launch.0.is_empty()) else {
         return Err(refuse("refused: the start does not carry the program that was shown; nothing was started"));
@@ -882,6 +889,26 @@ pub fn check_terminal_agent(hosts: &AgentHosts, o: &msg::OpenTerminal) -> Result
     pass_gate(&sh, g).map_err(|m| (code::REFUSED, m))?;
     let env_remove = ferrum_agent::terminal_agent::INHERITED_ENV_REMOVED.iter().map(|n| n.to_string()).collect();
     Ok(TerminalStart { program, cwd: sh.root.clone(), env_remove, path })
+}
+
+/// The refusal of a terminal agent whose arguments or environment exceed a definition's limits
+/// (rule 6b of [`check_terminal_agent`]). Fixed: no name, value or count of the client's.
+pub const TOO_LARGE: &str = "refused: the terminal agent's arguments or environment are larger than a definition allows";
+
+/// Do `args` and `env` exceed what a definition may hold (`terminal_agent`'s limits: at most
+/// [`MAX_ARGS`](ferrum_agent::terminal_agent::MAX_ARGS) arguments of at most
+/// [`ARG_MAX`](ferrum_agent::terminal_agent::ARG_MAX) bytes and
+/// [`ARGS_TOTAL_MAX`](ferrum_agent::terminal_agent::ARGS_TOTAL_MAX) together; at most
+/// [`MAX_ENV`](ferrum_agent::terminal_agent::MAX_ENV) variables, names of at most
+/// [`ENV_NAME_MAX`](ferrum_agent::terminal_agent::ENV_NAME_MAX) bytes, values of at most
+/// [`ENV_VALUE_MAX`](ferrum_agent::terminal_agent::ENV_VALUE_MAX) bytes)?
+fn terminal_too_large(args: &[String], env: &[(String, String)]) -> bool {
+    use ferrum_agent::terminal_agent::{ARG_MAX, ARGS_TOTAL_MAX, ENV_NAME_MAX, ENV_VALUE_MAX, MAX_ARGS, MAX_ENV};
+    args.len() > MAX_ARGS
+        || args.iter().any(|a| a.len() > ARG_MAX)
+        || args.iter().map(String::len).sum::<usize>() > ARGS_TOTAL_MAX
+        || env.len() > MAX_ENV
+        || env.iter().any(|(k, v)| k.len() > ENV_NAME_MAX || v.len() > ENV_VALUE_MAX)
 }
 
 /// The refused environment of a terminal agent, as the

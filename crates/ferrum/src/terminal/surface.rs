@@ -846,7 +846,7 @@ impl Surface {
             "scrollOffset": self.buf.scroll_offset,
             "altScreen": self.buf.flags.alt_screen,
             // A remote terminal is never asked from here (a dump must not send requests).
-            "selection": if self.term.is_remote() {
+            "selection": if self.term.is_remote() && !self.term.is_ended() { // an ended remote terminal answers from its kept screen
                 self.last_selection.clone()
             } else {
                 match self.term.selection_text() {

@@ -732,6 +732,12 @@ pub fn scan_waiting(wb: &Workbench, id: &str) -> bool {
     wb.agent.project.cfg.as_ref().is_some_and(|(a, _, _, _)| a == id)
 }
 
+/// Is the folder's question (the gate's dialog) on screen for agent `id`?
+pub fn asks_for(wb: &Workbench, id: &str) -> bool {
+    let g = &wb.agent.project;
+    g.asking && g.asking_for.as_deref() == Some(id)
+}
+
 /// May agent `id`'s start go to the gate now without waiting for another agent's scan or
 /// dialog (the gate has one slot)? Its own pass, scan or job: yes. (a terminal start
 /// fails with a sentence instead of waiting for a scan of its own that never comes.)
@@ -1304,11 +1310,18 @@ fn tracker(wb: &mut Workbench, root: &Path) -> Arc<std::sync::Mutex<manifest::Tr
         // reset with every folder switch)
         return t.clone();
     }
-    // tests: a lowered entry bound (a folder "larger than the snapshot bound")
-    let bound = std::env::var("FERRUM_TEST_SNAPSHOT_MAX_ENTRIES").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(manifest::MAX_ENTRIES);
-    let mut tr = manifest::Tracker::new(root, bound);
-    // tests: a file system that reports no change and walks slowly (a WSL share)
-    if let Some(ms) = std::env::var("FERRUM_TEST_UNWATCHED_WALK_MS").ok().and_then(|v| v.parse::<u64>().ok()) {
+    // tests (a debug build's scripted run only; a release binary holds
+    // neither name): a lowered entry bound (a folder "larger than the snapshot bound"), and a file
+    // system that reports no change and walks slowly (a WSL share)
+    #[cfg(debug_assertions)]
+    let (bound, walk_ms) = {
+        let test = |name: &str| wb.start.test_mode.then(|| std::env::var(name).ok().and_then(|v| v.parse::<u64>().ok())).flatten();
+        (test("FERRUM_TEST_SNAPSHOT_MAX_ENTRIES").map(|v| v as usize), test("FERRUM_TEST_UNWATCHED_WALK_MS"))
+    };
+    #[cfg(not(debug_assertions))]
+    let (bound, walk_ms): (Option<usize>, Option<u64>) = (None, None);
+    let mut tr = manifest::Tracker::new(root, bound.unwrap_or(manifest::MAX_ENTRIES));
+    if let Some(ms) = walk_ms {
         tr = tr.unwatched_for_test(std::time::Duration::from_millis(ms));
     }
     let t = Arc::new(std::sync::Mutex::new(tr));
@@ -1412,9 +1425,17 @@ pub(crate) fn snapshot_for(wb: &mut Workbench, before: Option<super::remote::Sna
     let root = super::root(wb)?;
     // the folder is walked where it is: on this machine, or by the server of the remote host
     let remote = super::hostfs::remote(wb).filter(|_| super::hostfs::folder_is_remote(wb)).cloned();
-    let local = remote.is_none().then(|| tracker(wb, &root));
+    // a remote folder is never walked here: without its host's channel the snapshot
+    // fails (fail closed; a remote start opens the channel before it asks)
+    let local = (remote.is_none() && !super::hostfs::folder_is_remote(wb)).then(|| tracker(wb, &root));
     let walks = wb.agent.walks.clone();
     let recent = wb.agent.scans.recent.clone();
+    // tests (a debug build's scripted run only; a release binary holds no
+    // such name): every snapshot of this machine's folder reports a missed control entry
+    #[cfg(debug_assertions)]
+    let force_missed = wb.start.test_mode && std::env::var_os("FERRUM_TEST_SNAPSHOT_MISSED").is_some();
+    #[cfg(not(debug_assertions))]
+    let force_missed = false;
     let (tx, rx) = unbounded();
     let waker = wb.waker.clone();
     std::thread::Builder::new()
@@ -1422,7 +1443,11 @@ pub(crate) fn snapshot_for(wb: &mut Workbench, before: Option<super::remote::Sna
         .spawn(move || {
             let r: SnapResult = match (remote, local) {
                 (Some(r), _) => r.snapshot(before.as_ref()),
-                (None, Some(t)) => local_snapshot(&t, &walks, before, &recent),
+                // the test hook above
+                (None, Some(t)) => local_snapshot(&t, &walks, before, &recent).map(|(mut s, d)| {
+                    s.missed |= force_missed;
+                    (s, d)
+                }),
                 (None, None) => Err("no folder".into()),
             };
             let _ = tx.send(r);

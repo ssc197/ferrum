@@ -98,6 +98,10 @@ impl ferrum_agent::replay::DocLookup for Lookup<'_> {
     }
 }
 
+/// A Review whose "before" snapshot is the folder's last complete one, not one taken for it (a
+/// folder whose file system does not report changes): a turn's, and a terminal chat's run's
+pub(crate) const APPROX_TEXT: &str = "This folder's file system does not report changes (a WSL or network folder opened from Windows), so the message did not wait for a new snapshot: changes made between the turns may be listed too. Reopen the folder in WSL for exact, fast snapshots.";
+
 /// The turn under review: (conn, turn).
 fn target(wb: &Workbench) -> Option<(String, TurnId)> {
     let id = wb.agent.selected.clone();
@@ -249,6 +253,10 @@ fn arg_turn(wb: &mut Workbench, a: &Value) {
 
 /// Keep: accept the turn's changes (marks every hunk reviewed).
 pub fn keep_turn_cmd(wb: &mut Workbench, _cx: &mut Cx, a: &Value) {
+    // a terminal chat on screen has no turns: nothing of a hidden chat's
+    if super::termchat::shown(wb).is_some() {
+        return;
+    }
     arg_turn(wb, a);
     let Some(c) = compute(wb) else { return };
     for f in &c.review.files {
@@ -285,6 +293,10 @@ fn created_files(wb: &Workbench, conn: &str, turn: TurnId) -> Vec<PathBuf> {
 /// revert is visible; files the turn created are offered for deletion (a revert would only
 /// empty them).
 pub fn revert_turn_cmd(wb: &mut Workbench, cx: &mut Cx, a: &Value) {
+    // a terminal chat on screen has no turns: nothing of a hidden chat's
+    if super::termchat::shown(wb).is_some() {
+        return;
+    }
     arg_turn(wb, a);
     let Some(c) = compute(wb) else { return };
     let not_undone = if c.side_effects.is_empty() { String::new() } else { format!(" Not undone: {}.", c.side_effects.join("; ")) };
@@ -482,6 +494,10 @@ pub fn revert_hunk(wb: &mut Workbench, cx: &mut Cx, path: &Path, key: HunkKey) {
 
 /// `agent.revertFile {"path"}`: Revert File on the turn under review.
 pub fn revert_file_cmd(wb: &mut Workbench, cx: &mut Cx, a: &Value) {
+    // a terminal chat on screen has no turns: nothing of a hidden chat's
+    if super::termchat::shown(wb).is_some() {
+        return;
+    }
     arg_turn(wb, a);
     if let Some(p) = a.get("path").and_then(Value::as_str) {
         revert_file(wb, cx, Path::new(p));
@@ -491,6 +507,10 @@ pub fn revert_file_cmd(wb: &mut Workbench, cx: &mut Cx, a: &Value) {
 /// `agent.revertHunk {"path", "hunk": n}`: Revert Hunk on the n-th hunk of that file in the
 /// turn under review.
 pub fn revert_hunk_cmd(wb: &mut Workbench, cx: &mut Cx, a: &Value) {
+    // as `revert_file_cmd`
+    if super::termchat::shown(wb).is_some() {
+        return;
+    }
     arg_turn(wb, a);
     let Some(p) = a.get("path").and_then(Value::as_str).map(PathBuf::from) else { return };
     let n = a.get("hunk").and_then(Value::as_u64).unwrap_or(0) as usize;
@@ -501,6 +521,10 @@ pub fn revert_hunk_cmd(wb: &mut Workbench, cx: &mut Cx, a: &Value) {
 
 /// Replay: `{"step": k}` (or `{"delta": ±1}`), opens the document state at that step.
 pub fn replay_cmd(wb: &mut Workbench, cx: &mut Cx, a: &Value) {
+    // no replay of a hidden chat's turn while a terminal chat is on screen
+    if super::termchat::shown(wb).is_some() {
+        return;
+    }
     arg_turn(wb, a);
     let Some(c) = compute(wb) else { return };
     let (n, step_text, doc_text, path, k) = {
@@ -637,6 +661,10 @@ enum Act {
     /// The header's History button: the chat list picker.
     History,
     PickTurn,
+    /// A terminal chat's list: compare the folder again.
+    Refresh,
+    /// A terminal chat's row: its changes in the repository.
+    OpenChanges(PathBuf),
     Keep,
     Revert,
     ReplayPrev,
@@ -651,10 +679,6 @@ enum Act {
     ExtBack,
     ExtDiff(String),
     ExtRevert(String),
-    /// A terminal chat's list: compare the folder again.
-    Refresh,
-    /// A terminal chat's row: its changes in the repository.
-    OpenChanges(PathBuf),
 }
 
 /// Syntax colours of one hunk side: per line, the style runs.
@@ -952,7 +976,7 @@ impl SidebarView for ReviewView {
                     para(cx, scene, &mut y, &format!("Saved in Ferrum during the turn ({}): {shown}", saved.len()), th.desc_fg, false);
                 }
                 if target(wb).is_some_and(|k| wb.agent.scans.approx.contains(&k)) {
-                    para(cx, scene, &mut y, "This folder's file system does not report changes (a WSL or network folder opened from Windows), so the message did not wait for a new snapshot: changes made between the turns may be listed too. Reopen the folder in WSL for exact, fast snapshots.", th.warning_icon, false);
+                    para(cx, scene, &mut y, APPROX_TEXT, th.warning_icon, false);
                 }
                 if truncated {
                     para(cx, scene, &mut y, "This folder has more files than Ferrum compares per turn: changes beyond that bound (other than Git and agent control files) are not listed.", th.warning_icon, false);
@@ -1197,25 +1221,45 @@ impl ReviewView {
         };
         para(cx, scene, &mut y, tr::HEADING, th.fg, true);
         para(cx, scene, &mut y, tr::NOTE, th.desc_fg, false);
+        //  the run's "before" snapshot is the folder's last one
+        //  a terminal chat's own sentence (it has no message and no turns)
+        let approx = tr::approx(wb, chat).then_some(tr::APPROX_TEXT);
+        if let Some(t) = approx {
+            para(cx, scene, &mut y, t, th.warning_icon, false);
+        }
         y += m.px(4.0);
         let repo = crate::scm::shared(wb).is_some_and(|s| s.borrow().is_repo == Some(true));
+        // a chat whose snapshot the cap dropped keeps its last list, without
+        // Refresh (nothing to compare with)
+        let dropped = tr::dropped(wb, chat);
         let mut buttons: Vec<Value> = Vec::new();
-        self.term_button(scene, cx, wb, &mut buttons, x, y, "Refresh", Act::Refresh);
-        let refresh = buttons[0]["rect"].clone();
-        y += m.px(32.0);
+        if !dropped {
+            self.term_button(scene, cx, wb, &mut buttons, x, y, "Refresh", Act::Refresh);
+            y += m.px(32.0);
+        }
+        let refresh = buttons.first().map_or(Value::Null, |b| b["rect"].clone());
         let mut lines: Vec<Value> = Vec::new();
+        // the line that stands for the list or above it (dump-state `status`)
+        let mut status: Option<&str> = None;
         match tr::changes(wb, chat) {
             None => {
                 let t = if tr::comparing(wb, chat) {
                     tr::COMPARING_TEXT
                 } else if tr::has_snapshot(wb, chat) {
                     tr::NOT_COMPARED_TEXT
+                } else if dropped {
+                    tr::DROPPED_TEXT
                 } else {
                     tr::NO_SNAPSHOT_YET_TEXT
                 };
                 para(cx, scene, &mut y, t, th.desc_fg, false);
+                status = Some(t);
             }
             Some(c) => {
+                if dropped {
+                    para(cx, scene, &mut y, tr::DROPPED_TEXT, th.desc_fg, false);
+                    status = Some(tr::DROPPED_TEXT);
+                }
                 let root = super::hostfs::root_display(wb);
                 if c.partial {
                     // the first row of the list
@@ -1226,6 +1270,7 @@ impl ReviewView {
                     para(cx, scene, &mut y, tr::NO_CHANGES_TEXT, th.desc_fg, false);
                 }
                 let rows = c.rows.clone();
+                let dirs = c.dirs.clone();
                 for u in rows.iter().take(100) {
                     let rel = crate::pathfmt::escape(&rel_of(root.as_deref(), &u.path));
                     let (line, danger) = match u.dangerous {
@@ -1235,10 +1280,13 @@ impl ReviewView {
                     para(cx, scene, &mut y, &line, if danger { th.error_fg } else { th.fg }, false);
                     lines.push(json!({"text": line, "dangerous": danger, "change": u.change}));
                     let mut bx = x + m.px(12.0);
-                    if u.change != "deleted" {
+                    // a directory is not opened in the editor
+                    if u.change != "deleted" && !dirs.contains(&u.path) {
                         bx = self.term_button(scene, cx, wb, &mut buttons, bx, y, "Open File", Act::OpenFile(u.path.clone(), 1));
                     }
-                    if repo {
+                    // a name that is not UTF-8 is never handed to a command
+                    // as a lossy string (it could name another file): no Open Changes for it
+                    if repo && u.path.to_str().is_some() {
                         self.term_button(scene, cx, wb, &mut buttons, bx, y, "Open Changes", Act::OpenChanges(u.path.clone()));
                     }
                     y += m.px(30.0);
@@ -1249,7 +1297,7 @@ impl ReviewView {
             }
         }
         self.content_h = y + self.scroll - rect.y;
-        self.term_dump = Some(json!({"heading": tr::HEADING, "note": tr::NOTE, "refresh": refresh, "buttons": buttons, "rows": lines}));
+        self.term_dump = Some(json!({"heading": tr::HEADING, "note": tr::NOTE, "approx": approx, "refresh": refresh, "status": status, "buttons": buttons, "rows": lines}));
     }
 
     /// A button of a terminal chat's list, recorded for dump-state (its label and rectangle).

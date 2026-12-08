@@ -598,6 +598,59 @@ fn loader_environment_names_are_refused_by_the_server() {
     t.finish();
 }
 
+/// The server bounds a terminal agent's arguments and
+/// environment by the definition's own limits, before it resolves anything:
+/// 64 arguments, 1024 bytes an argument, 8192 bytes together; 32 variables, a name of 64
+/// bytes, a value of 1024 bytes. At each limit it starts; one over, it is refused with one
+/// fixed sentence that holds no name, value or count of the client's.
+#[test]
+fn oversized_arguments_or_environment_are_refused_by_the_server() {
+    const TOO_LARGE: &str = "refused: the terminal agent's arguments or environment are larger than a definition allows";
+    let t = setup();
+    let marker = t.base.join("ran");
+    script(&t.bin.join("sizeagent"), &format!("echo ran >> {}", marker.display()));
+    let h = host(&t, true);
+    let good = agent_open(&t, &h, "sizeagent", &[]);
+    let pad = |n: usize| -> String { format!("zq7canary{}", "x".repeat(n - 9)) };
+    let args_of = |v: Vec<String>| v;
+    let env_of = |n: usize, name_len: usize, value_len: usize| -> Vec<(String, String)> {
+        (0..n).map(|i| (format!("ZQ{i:02}{}", "A".repeat(name_len.saturating_sub(4))), pad(value_len))).collect()
+    };
+    // (what is varied, the arguments, the environment) at the limit and one over it
+    type Case = (&'static str, Vec<String>, Vec<(String, String)>);
+    let cases = |over: usize| -> Vec<Case> {
+        vec![
+            ("the number of arguments", args_of((0..64 + over).map(|i| format!("a{i}")).collect()), vec![]),
+            ("the length of an argument", args_of(vec![pad(1024 + over)]), vec![]),
+            ("the arguments together", args_of((0..8).map(|_| pad(1024)).chain((0..over).map(|_| "b".to_string())).collect()), vec![]),
+            ("the number of variables", vec![], env_of(32 + over, 8, 10)),
+            ("the length of a name", vec![], (0..1).map(|_| (format!("ZQ_{}", "N".repeat(61 + over)), "1".to_string())).collect()),
+            ("the length of a value", vec![], env_of(1, 8, 1024 + over)),
+        ]
+    };
+    for (what, args, env) in cases(1) {
+        let mut o = good.clone();
+        o.args = args;
+        o.env = env;
+        let r = start(&t, o).map(|s| s.pid);
+        let Err(e) = r else { panic!("{what} one over the limit started") };
+        assert_eq!(e, TOO_LARGE, "{what}: the fixed sentence");
+        assert!(!e.to_ascii_lowercase().contains("zq7canary"));
+    }
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(!marker.exists(), "nothing ran");
+    for (what, args, env) in cases(0) {
+        let mut o = good.clone();
+        o.args = args;
+        o.env = env;
+        let r = run(&t, o);
+        assert!(r.is_ok(), "{what} at the limit is started: {r:?}");
+    }
+    assert_eq!(read_when(&marker).lines().count(), 6, "each start at the limit ran");
+    drop(h);
+    t.finish();
+}
+
 /// The server's resolution must be exactly what the user was shown: `expect` (the program)
 /// and `expect_launch` (exec, its arguments, the script), item by item, byte for byte; an
 /// empty `expect_launch` or no `expect` is refused. The refusal is one fixed sentence (no

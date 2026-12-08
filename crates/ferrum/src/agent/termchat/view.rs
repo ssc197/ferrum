@@ -69,7 +69,7 @@ pub fn layout(wb: &Workbench, body: Rect) -> Layout {
     let strip = Rect::new(inner.x, (inner.bottom() - strip_h).max(inner.y), inner.w, strip_h);
     let mut bottom = strip.y - gap;
     // a past chat's buttons are on its page, not in a banner
-    let banner = shown(wb).filter(|c| c.past.is_none()).and_then(banner_text).map(|_| {
+    let banner = shown(wb).filter(|c| c.past.is_none()).and_then(|c| banner_line(wb, c)).map(|_| {
         let r = Rect::new(inner.x, (bottom - banner_h).max(inner.y), inner.w, banner_h);
         bottom = r.y - gap;
         r
@@ -89,6 +89,13 @@ pub fn banner_text(c: &TermChat) -> Option<String> {
         State::Ended => c.error.as_deref().map(ferrum_agent::policy::reveal),
         _ => None,
     }
+}
+
+/// The line in the banner's slot: [`banner_text`], or, over a kept screen, the line of a start that
+/// waits for the folder's snapshot (no buttons then).
+fn banner_line(wb: &Workbench, c: &TermChat) -> Option<String> {
+    // (G2: or the line of a start that resolves its program)
+    banner_text(c).or_else(|| c.surface.as_ref().and(super::start_line(wb, &c.id)).map(str::to_string))
 }
 
 /// A past chat's page: its first line, the line where the buttons are
@@ -114,6 +121,11 @@ pub fn page(wb: &Workbench, c: &TermChat) -> Option<Page> {
         (Some(crate::features::terminal_agents_off_text(wb).to_string()), false)
     } else if configured.is_none() {
         (Some(GONE_TEXT.to_string()), false)
+    } else if let Some(line) = super::start_line(wb, &c.id) {
+        // Start Again or Continue waits for the folder's snapshot: its line
+        // stands where the buttons were
+        // (G2: or the program's resolution)
+        (Some(line.to_string()), false)
     } else {
         (c.error.as_deref().map(ferrum_agent::policy::reveal), matches!(c.state, State::Ended | State::Exited(_) | State::Lost(_)))
     };
@@ -241,9 +253,15 @@ impl Ui {
         let name = ferrum_agent::policy::reveal(&chat.name);
         // a past chat: its page instead of a banner
         let page = page(wb, chat);
-        let banner = if chat.past.is_some() { None } else { banner_text(chat) };
+        let banner = if chat.past.is_some() { None } else { banner_line(wb, chat) };
         let (buttons_up, has_continue) = buttons_of(wb, chat);
         let (agent_id, state_name) = (chat.agent.clone(), chat.state.name().to_string());
+        //  the start waits for the folder's snapshot: its line in the body
+        // (G2) or the start resolves its program: its own line in the same places
+        let status = super::start_line(wb, &id);
+        //  where the line was painted: the empty body, a past chat's page (in
+        // place of its buttons) or the banner's slot over a kept screen; the dump says it only then
+        let mut status_painted = false;
         let lay = layout(wb, body);
         // a banner that is new (or another chat's) starts unfocused and unarmed
         let key = buttons_up.then(|| (id.clone(), state_name.clone(), started));
@@ -321,6 +339,12 @@ impl Ui {
             None => {
                 // no program yet (the question is up) or none any more: the terminal's own colour, empty
                 scene.fill_rect(lay.terminal, ferrum_gfx::Color::from_u8(self.style.style.grid.pal.bg));
+                if let Some(t) = status {
+                    let pad = m.px(12.0);
+                    let l = crate::view_kit::ellipsize(cx, t, FontId::UI, m.ui, (lay.terminal.w - pad * 2.0).max(m.px(20.0)), th.desc_fg);
+                    scene.draw_text_line(&l, Point::new(lay.terminal.x + pad, lay.terminal.y + pad), m.px(24.0));
+                    status_painted = true;
+                }
                 self.geo = SurfaceGeo { rect: lay.terminal, grid: lay.terminal, track: Rect::ZERO, cw, ch };
                 screen = if wb.commands.test_mode { Value::String(String::new()) } else { Value::Null };
             }
@@ -346,23 +370,31 @@ impl Ui {
             let bh = m.px(28.0);
             let by = r.y + (r.h - bh) * 0.5;
             let bw = |cx: &mut Cx, label: &str| cx.text().shape(label, FontId::UI, m.ui, th.fg).width() + m.px(24.0);
-            let mut right = r.right() - pad;
-            if has_continue {
-                let w = bw(cx, CONTINUE);
-                self.cont = Rect::new(right - w, by, w, bh);
-                right = self.cont.x - m.px(8.0);
+            // the wait line over a kept screen has no buttons
+            let mut text_right = r.right() - pad;
+            if buttons_up {
+                let mut right = r.right() - pad;
+                if has_continue {
+                    let w = bw(cx, CONTINUE);
+                    self.cont = Rect::new(right - w, by, w, bh);
+                    right = self.cont.x - m.px(8.0);
+                }
+                let w = bw(cx, START_AGAIN);
+                self.start_again = Rect::new(right - w, by, w, bh);
+                text_right = self.start_again.x - m.px(12.0);
             }
-            let w = bw(cx, START_AGAIN);
-            self.start_again = Rect::new(right - w, by, w, bh);
-            let text_w = (self.start_again.x - m.px(12.0) - (r.x + pad)).max(m.px(20.0));
-            let l = crate::view_kit::ellipsize(cx, text, FontId::UI, m.ui, text_w, th.fg);
+            let text_w = (text_right - (r.x + pad)).max(m.px(20.0));
+            let l = crate::view_kit::ellipsize(cx, text, FontId::UI, m.ui, text_w, if buttons_up { th.fg } else { th.desc_fg });
             scene.draw_text_line(&l, Point::new(r.x + pad, r.y), r.h);
-            let again_hot = self.hover == Some(Hit::StartAgain);
-            crate::view_kit::paint_button(scene, cx, &th, &m, self.start_again, START_AGAIN, again_hot, true);
-            if self.focus == Focus::Banner(0) && focused {
-                crate::view_kit::focus_ring(scene, &th, &m, self.start_again, m.px(8.0));
+            status_painted |= !buttons_up && status.is_some_and(|s| s == text.as_str());
+            if buttons_up {
+                let again_hot = self.hover == Some(Hit::StartAgain);
+                crate::view_kit::paint_button(scene, cx, &th, &m, self.start_again, START_AGAIN, again_hot, true);
+                if self.focus == Focus::Banner(0) && focused {
+                    crate::view_kit::focus_ring(scene, &th, &m, self.start_again, m.px(8.0));
+                }
             }
-            if has_continue {
+            if buttons_up && has_continue {
                 crate::view_kit::paint_secondary_button(scene, cx, &th, &m, self.cont, CONTINUE, self.hover == Some(Hit::Continue));
                 if self.focus == Focus::Banner(1) && focused {
                     crate::view_kit::focus_ring(scene, &th, &m, self.cont, m.px(8.0));
@@ -370,8 +402,9 @@ impl Ui {
             }
             banner_dump = json!({
                 "text": text,
-                "startAgain": crate::script::rect_json(self.start_again),
-                "continue": has_continue.then(|| crate::script::rect_json(self.cont)),
+                "rect": crate::script::rect_json(r),
+                "startAgain": buttons_up.then(|| crate::script::rect_json(self.start_again)),
+                "continue": (buttons_up && has_continue).then(|| crate::script::rect_json(self.cont)),
                 "focus": match self.focus { Focus::Banner(0) => json!("startAgain"), Focus::Banner(_) => json!("continue"), Focus::Terminal => Value::Null },
             });
         }
@@ -392,8 +425,11 @@ impl Ui {
             scene.draw_text_line(&said, Point::new(x, y), line_h);
             y += line_h;
             if let Some(n) = &p.note {
-                let l = crate::view_kit::ellipsize(cx, n, FontId::UI, m.ui, w, th.fg);
+                // the wait line in place of the buttons
+                let waits = status.is_some_and(|s| s == n.as_str());
+                let l = crate::view_kit::ellipsize(cx, n, FontId::UI, m.ui, w, if waits { th.desc_fg } else { th.fg });
                 scene.draw_text_line(&l, Point::new(x, y), line_h);
+                status_painted |= waits;
                 y += line_h;
                 lines.push(n.clone());
             }
@@ -464,6 +500,7 @@ impl Ui {
                 "mark": crate::mark::json(&mark, Some(mark_r), &th),
             },
             "banner": banner_dump,
+            "status": status.filter(|_| status_painted),
             "page": page_dump,
             "input": Value::Null,
             "screen": screen,
@@ -790,6 +827,7 @@ mod tests {
             focus_told: None,
             error: error.map(str::to_string),
             child_path: None,
+            remote: None, // the field of a remote start
             job: None,
         }
     }
