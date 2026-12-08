@@ -3179,7 +3179,7 @@ impl ChatView {
     /// Send Now (Send when it waits for the user) / Remove as icons. Why it waits, when it
     /// does, on a second line. Several stack 6 px apart. Returns the height.
     #[allow(clippy::too_many_arguments)]
-    fn paint_queued(&mut self, wb: &Workbench, scene: &mut Scene, cx: &mut Cx, at: Point, w: f32, _clip: Rect, paint: bool, key: u64) -> f32 {
+    fn paint_queued(&mut self, wb: &Workbench, scene: &mut Scene, cx: &mut Cx, at: Point, w: f32, clip: Rect, paint: bool, key: u64) -> f32 {
         let th = &wb.theme;
         let m = wb.m;
         let Some(q) = wb.agent.send.queued.iter().find(|q| q.key == key).cloned() else { return 0.0 };
@@ -3244,7 +3244,12 @@ impl ChatView {
             let l = fit(cx, n, m.px(12.0), if q.paused.is_some() { th.fg } else { th.desc_fg }, r.w - m.px(24.0));
             scene.draw_text_line(&l, Point::new(r.x + m.px(12.0), r.y + row_h - m.px(8.0)), m.px(18.0));
         }
-        let rj = |r: Rect| json!([r.x, r.y, r.w, r.h]);
+        // (the rects as they are hit: the part inside the conversation, which a held card can leave
+        // only partly in view; a click at the middle of what is shown presses the button)
+        let rj = |r: Rect| {
+            let r = r.intersect(&clip);
+            json!([r.x, r.y, r.w, r.h])
+        };
         self.painted.queued.push(json!({"key": key, "tag": tag, "text": q.text, "note": note, "rect": rj(r), "edit": rj(ed), "send": rj(sn), "remove": rj(rm)}));
         h + m.px(6.0)
     }
