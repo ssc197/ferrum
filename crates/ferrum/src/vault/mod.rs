@@ -137,6 +137,10 @@ pub struct VaultUi {
     /// The passphrase switch is offered in this window ([`store_offered`]; the service's
     /// `protection_switch`, the dump's `/vault/storeOffered`). Set when the service starts.
     pub store_offered: bool,
+    /// Require a Passphrase... was sent and has not answered (`protect`): the status row says the
+    /// change runs and the command asks nothing meanwhile. Cleared by its answer (also the one a
+    /// stopped service gives every command in flight).
+    pub switching: bool,
     /// Vault is being switched off and its open prompts are being closed: their cancel hooks say
     /// nothing (the user asked for no prompt to be cancelled).
     pub closing: bool,

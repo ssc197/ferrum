@@ -35,6 +35,10 @@ pub const CHOOSE: &str = "Choose Passphrase...";
 pub const ON_DONE: &str = "The vault now needs your passphrase.";
 /// The switch landed but the file could not be read back: the next Unlock finishes it.
 pub const ON_REOPEN: &str = "The vault now needs your passphrase. Unlock it to finish.";
+/// The switch was sent and has not answered yet: the status row, and the command again.
+pub const SWITCHING: &str = "The vault's protection is being changed.";
+/// No vault, and no store answered at setup: Set Passphrase... makes it.
+pub const NO_STORE_NOW: &str = "No system keyring answered; use Set Passphrase... to make the vault.";
 /// A passphrase vault asked to require one.
 pub const ALREADY: &str = "The vault already needs a passphrase.";
 /// The command where no store is offered (macOS in v1, a run without a store).
@@ -111,7 +115,8 @@ pub fn form_status(state: &VaultState, kind: Option<KeyKind>, store_offered: boo
 /// for a passphrase vault; Lock for an open vault.
 pub fn menu_entries(state: &VaultState, kind: Option<KeyKind>, store_offered: bool) -> Vec<MenuEntry> {
     let mut out = Vec::new();
-    let none = matches!(state, VaultState::None { .. });
+    // (no store answered at setup: the no-keyring banner offers Set Passphrase... instead)
+    let none = matches!(state, VaultState::None { setup: Setup::KeyStore });
     let failed = matches!(state, VaultState::Failed(_));
     if store_offered && !failed && (kind == Some(KeyKind::KeyStore) || (none && kind.is_none())) {
         out.push(MenuEntry::item(REQUIRE_TITLE, "vault.requirePassphrase"));
@@ -137,6 +142,9 @@ pub fn status(wb: &Workbench) -> Option<String> {
         return None;
     }
     let s = wb.agent.custom.vault.snap.as_deref()?;
+    if wb.agent.custom.vault.switching && offered(wb) {
+        return Some(SWITCHING.into());
+    }
     form_status(&s.vault, s.kind, offered(wb), store())
 }
 
@@ -150,18 +158,32 @@ pub fn leftover(wb: &Workbench) -> Option<String> {
 /// The entries [`menu_entries`] gives this window.
 pub fn entries(wb: &Workbench) -> Vec<MenuEntry> {
     match wb.agent.custom.vault.snap.as_deref() {
+        // (nothing while the switch runs: the form is about to change)
+        Some(_) if wb.agent.custom.vault.switching => Vec::new(),
         Some(s) if !guest(wb) => menu_entries(&s.vault, s.kind, offered(wb)),
         _ => Vec::new(),
     }
 }
 
+/// The palette lists Require a Passphrase... exactly where the menu offers it.
+fn require_listed(wb: &Workbench) -> bool {
+    entries(wb).iter().any(|e| matches!(e, MenuEntry::Item { command, .. } if command == "vault.requirePassphrase"))
+}
+
+/// The palette lists Remove Old Key from Keyring only while the store kept an old key.
+fn remove_listed(wb: &Workbench) -> bool {
+    !guest(wb) && leftover(wb).is_some()
+}
+
 /// A command's body (run only outside a guest window; it reads no argument).
 type Action = fn(&mut Workbench, &mut Cx);
 
-/// The commands of this file: id, title, body.
-const COMMANDS: [(&str, &str, Action); 2] = [
-    ("vault.requirePassphrase", REQUIRE_TITLE, |wb, cx| unlock::after_load(wb, cx, require_passphrase)),
-    ("vault.removeLeftoverKey", REMOVE_TITLE, |wb, _| remove_leftover_key(wb)),
+/// The commands of this file: id, title, body, when the palette lists it (never
+/// where it would only say it cannot; still runnable by id).
+#[allow(clippy::type_complexity)]
+const COMMANDS: [(&str, &str, Action, fn(&Workbench) -> bool); 2] = [
+    ("vault.requirePassphrase", REQUIRE_TITLE, |wb, cx| unlock::after_load(wb, cx, require_passphrase), require_listed),
+    ("vault.removeLeftoverKey", REMOVE_TITLE, |wb, _| remove_leftover_key(wb), remove_listed),
 ];
 
 /// What a command of this file says instead of running: in a guest window, every one of them
@@ -173,27 +195,32 @@ fn refusal(guest: bool, _id: &str) -> Option<&'static str> {
 /// Register the commands (palette category "Vault"; a guest window refuses each).
 pub fn register(wb: &mut Workbench) {
     use crate::commands::Command as Cmd;
-    for (id, title, f) in COMMANDS {
+    for (id, title, f, listed) in COMMANDS {
         // the arguments are never read: no argument answers the dialog or a prompt
         wb.commands.register(
             Cmd::new(id, title, move |wb: &mut Workbench, cx: &mut Cx, _: &Value| match refusal(guest(wb), id) {
                 Some(n) => wb.notify(Level::Info, n),
                 None => f(wb, cx),
             })
-            .category("Vault"),
+            .category("Vault")
+            .palette_when(listed),
         );
     }
 }
 
 /// Require a Passphrase...: a key-store vault, or no vault, where a store is offered.
 fn require_passphrase(wb: &mut Workbench, _cx: &mut Cx) {
+    if st(wb).switching {
+        return wb.notify(Level::Info, SWITCHING);
+    }
     let Some((state, kind)) = vault(wb) else { return };
     let existing = match (&state, kind) {
         (VaultState::Failed(why), _) => return wb.notify(Level::Error, &format!("The vault could not be opened: {why}")),
         (_, Some(KeyKind::Passphrase)) => return wb.notify(Level::Info, ALREADY),
         _ if !offered(wb) => return wb.notify(Level::Info, NOT_OFFERED),
         (_, Some(KeyKind::KeyStore)) => true,
-        (VaultState::None { .. }, None) => false,
+        (VaultState::None { setup: Setup::KeyStore }, None) => false,
+        (VaultState::None { .. }, _) => return wb.notify(Level::Info, NO_STORE_NOW),
         _ => return,
     };
     let detail = on_detail(store(), existing);
@@ -204,7 +231,11 @@ fn require_passphrase(wb: &mut Workbench, _cx: &mut Cx) {
         unlock::ask_new_twice(wb, None, None, move |wb, new| {
             // the command the dialog described: the service refuses it if the vault changed since
             let c = if existing { Command::RequirePassphrase { new } } else { Command::SetPassphrase { new } };
-            send(wb, c, move |wb, _, r| done(wb, existing, r));
+            // (a second command meanwhile asks nothing; the status row says the change runs;
+            // only for a command sent: `done` then always runs, the service's end included)
+            if send(wb, c, move |wb, _, r| done(wb, existing, r)) != 0 {
+                st(wb).switching = true;
+            }
         });
     });
     super::show_modal(wb, m);
@@ -212,6 +243,7 @@ fn require_passphrase(wb: &mut Workbench, _cx: &mut Cx) {
 
 /// What the switch's answer says.
 fn done(wb: &mut Workbench, existing: bool, r: Result<ferrum_vault::service::Outcome, ferrum_vault::service::Failure>) {
+    st(wb).switching = false;
     match r {
         Ok(_) if !existing => wb.notify(Level::Info, ON_DONE),
         // the snapshot before this answer carries the settle's result (`key_leftover`)
@@ -299,6 +331,8 @@ mod tests {
         assert_eq!(labels(&menu_entries(&VaultState::Locked, Some(KeyKind::Passphrase), true)), ["Change Passphrase..."]);
         assert_eq!(labels(&menu_entries(&VaultState::Open, Some(KeyKind::Passphrase), false)), ["Change Passphrase...", "Lock"]);
         assert!(labels(&menu_entries(&VaultState::Failed("x".into()), Some(KeyKind::KeyStore), true)).is_empty());
+        // no store answered at setup: the no-keyring banner offers Set Passphrase...
+        assert!(labels(&menu_entries(&VaultState::None { setup: Setup::Passphrase { why: "no keyring".into() } }, None, true)).is_empty());
     }
 
     /// A guest window refuses every command of this file, and only a guest window
@@ -307,7 +341,7 @@ mod tests {
     #[test]
     fn every_command_refuses_in_a_guest_window() {
         assert_eq!(COMMANDS.map(|c| c.0), ["vault.requirePassphrase", "vault.removeLeftoverKey"]);
-        for (id, _, _) in COMMANDS {
+        for (id, _, _, _) in COMMANDS {
             assert_eq!(refusal(true, id), Some(unlock::GUEST), "{id}");
             assert_eq!(refusal(false, id), None, "{id}");
         }

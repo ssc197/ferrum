@@ -305,7 +305,8 @@ fn feature_words(e: &Env, dumps: &[&str], paints: &[&str]) -> Vec<String> {
 /// The no-nag test: a key-store vault over a session (the view, Add key, lock, unlock, a
 /// restart) shows the status row and nothing else of the feature: no banner row, notice, toast or
 /// dialog; "passphrase" and "Require" are only in the menu (and the Lock note on Windows).
-/// The Add key form, the Agent Mode row and the drift rows say nothing about it.
+/// The Add key form, the Agent Mode row and the drift row with Review and Restore (an address
+/// changed before the restart) say nothing about it.
 #[test]
 fn a_key_store_vault_shows_nothing_else_about_the_feature() {
     let e = env();
@@ -325,13 +326,34 @@ fn a_key_store_vault_shows_nothing_else_about_the_feature() {
     let (code, out) = run_with_store(&e, &s);
     assert_eq!(code, 0, "{out}");
     assert_eq!(state(&e, "s1.json")["vault"]["file"]["kind"], "keystore", "Add key made a key-store vault");
+    // an address changed outside Ferrum: the restart shows the drift row, Review and
+    // Restore, which say nothing of the feature either (the save Add key tries there opens the
+    // vault and is refused until the review: the form says so, without a word of the feature)
+    let mut c = connections_json(&e);
+    c["templates"][0]["base_url"] = json!("https://other.example.test/v1");
+    write_connections_json(&e, &c);
     // the restart
-    let (code, out2) = run_with_store(&e, &format!("{SHOWN}{PAINTED}{}{}{}{}{}", dump(&e, "s4.json"), painted(&e, "p4.json"), add_key("third-key"), dump(&e, "s5.json"), painted(&e, "p5.json")));
+    let (code, out2) = run_with_store(
+        &e,
+        &format!(
+            "{SHOWN}{PAINTED}{}{}cmd vault.addKey\nwait-for 5000 /vault/quick/focus == \"name\"\nsettle\ntext third-key\nkey tab\ntext {ADDRESS}\nkey tab\ntext {KEY}\nsettle\nkey enter\nwait-for 15000 /vault/file/state == \"open\"\nwait-for 15000 /vault/drift != []\nwait-for 15000 /vault/quick/failure != null\nclick-at /vault/quick/cancel/rect\nwait-for 5000 /vault/quick == null\n{PAINTED}{}{}",
+            dump(&e, "s4.json"),
+            painted(&e, "p4.json"),
+            dump(&e, "s5.json"),
+            painted(&e, "p5.json")
+        ),
+    );
     assert_eq!(code, 0, "{out2}");
 
     assert_eq!(banner(&e, "s0.json"), [new_vault()]);
+    let drift = [kept(), ferrum::vault::unlock::CHANGED_ROW.to_string(), ferrum::vault::unlock::REVIEW_LINK.to_string(), ferrum::vault::unlock::RESTORE_LINK.to_string()];
+    assert_eq!(banner(&e, "s5.json"), drift, "the drift row and both links after the restart");
+    assert!(painted_texts(&e, "p5.json").iter().any(|t| t.contains("Restore")), "the Restore link was painted: {:?}", painted_texts(&e, "p5.json"));
     for d in ["s1.json", "s2.json", "s3.json", "s4.json", "s5.json"] {
-        assert_eq!(banner(&e, d), [kept()], "{d}: the status row only");
+        // s5's banner is the drift one, checked above
+        if d != "s5.json" {
+            assert_eq!(banner(&e, d), [kept()], "{d}: the status row only");
+        }
         let n = state(&e, d)["notifications"].clone();
         assert!(n.as_array().is_some_and(|a| a.iter().all(|m| !m.as_str().unwrap_or_default().to_lowercase().contains("passphrase"))), "{d}: {n}");
     }
@@ -739,4 +761,61 @@ fn a_guest_window_has_none_of_the_commands() {
         assert!(g["modal"].is_null() && g["quickInput"].is_null(), "{id}");
     }
     unchanged(&e, &item, &bin);
+}
+
+/// The palette's items of the dump `name` that start with "Vault: ".
+fn palette(e: &Env, name: &str) -> Vec<String> {
+    let st = state(e, name);
+    st["quickInput"]["items"].as_array().into_iter().flatten().filter_map(|i| i.as_str().or_else(|| i["label"].as_str())).filter(|t| t.starts_with("Vault: ")).map(str::to_string).collect()
+}
+
+/// The palette lists Require a Passphrase... where the menu offers it, and Remove Old Key from
+/// Keyring only while the store kept an old key; neither without a store.
+#[test]
+fn the_palette_lists_the_commands_only_where_they_do_something() {
+    let require = format!("Vault: {}", p::REQUIRE_TITLE);
+    let remove = format!("Vault: {}", p::REMOVE_TITLE);
+    let open_palette = "key ctrl+shift+p\ntype Vault: \nsettle\n";
+    let e = env();
+    seed_key_store_vault(&e);
+    store_fault(&e, "delete", true);
+    let s = format!("{REFRESH}{open_palette}{}key escape\nsettle\n{}wait-for 15000 /vault/protect/leftover == true\nsettle\n{open_palette}{}key escape\n", dump(&e, "ks.json"), turn_on(), dump(&e, "left.json"));
+    let (code, out) = run_with_store(&e, &s);
+    store_fault(&e, "delete", false);
+    assert_eq!(code, 0, "{out}");
+    let ks = palette(&e, "ks.json");
+    assert!(ks.contains(&require) && !ks.contains(&remove), "a key-store vault: {ks:?}");
+    let left = palette(&e, "left.json");
+    assert!(!left.contains(&require) && left.contains(&remove), "a passphrase vault whose old key is still there: {left:?}");
+    for (env, name) in [(env(), "none.json"), (e, "pp.json")] {
+        let (code, out) = run_without_store(&env, &format!("{REFRESH}{open_palette}{}", dump(&env, name)));
+        assert_eq!(code, 0, "{out}");
+        let got = palette(&env, name);
+        assert!(!got.is_empty() && !got.contains(&require) && !got.contains(&remove), "no store: {got:?}");
+    }
+}
+
+/// While the switch runs, the command again asks nothing (one sentence says so), the menu does
+/// not offer it, and the status row says the change is running.
+#[test]
+fn a_second_require_while_the_switch_runs_asks_nothing() {
+    let e = env();
+    seed_key_store_vault(&e);
+    let s = format!(
+        "{REFRESH}cmd vault.requirePassphrase\n{DIALOG_OK}{}text {PASSPHRASE}\nkey enter\n{}text {PASSPHRASE}\nkey enter\ncmd vault.requirePassphrase\n{}wait-for 30000 /vault/file/kind == \"passphrase\"\nsettle\n{}",
+        asking("set"),
+        asking("repeat"),
+        dump(&e, "a.json"),
+        dump(&e, "b.json")
+    );
+    let (code, out) = run_with_store(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    let a = state(&e, "a.json");
+    assert!(a["modal"].is_null() && a["quickInput"].is_null(), "nothing asked again: {} {}", a["modal"], a["quickInput"]);
+    assert_eq!(a["notifications"], json!([p::SWITCHING]));
+    assert_eq!(a["vault"]["protect"]["status"], json!(p::SWITCHING), "the status row says it runs");
+    assert_eq!(a["vault"]["protect"]["offered"], json!([]), "the menu does not offer it meanwhile");
+    let b = state(&e, "b.json");
+    assert_eq!(b["vault"]["protect"]["status"], json!(unlocks()));
+    assert!(toasts(&e, "b.json").contains(&("Info".to_string(), p::on_removed(store()))), "{:?}", toasts(&e, "b.json"));
 }

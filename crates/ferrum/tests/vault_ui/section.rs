@@ -84,7 +84,8 @@ fn the_section_lists_templates_projects_and_environments() {
     let (code, out) = run(&e, &s);
     assert_eq!(code, 0, "{out}");
     let t = tree(&e, "a.json");
-    let list = t["list"].as_array().expect("list");
+    // The rows under it, indexed as before
+    let list = &below_status(t["list"].as_array().expect("list"));
     let got: Vec<(String, String, serde_json::Value, String, String)> = list
         .iter()
         .map(|r| (r["kind"].as_str().unwrap().to_string(), r["label"].as_str().unwrap().to_string(), r["count"].clone(), r["text"].as_str().unwrap().to_string(), r["state"].as_str().unwrap().to_string()))
@@ -105,7 +106,7 @@ fn the_section_lists_templates_projects_and_environments() {
     assert_eq!(list[0]["key"], "t:catalogs");
     assert_eq!(list[2]["key"], "i:catalogs/catalog/stage");
     assert_eq!((list[0]["indent"].as_u64(), list[1]["indent"].as_u64(), list[2]["indent"].as_u64()), (Some(0), Some(1), Some(2)));
-    assert_eq!(t["rows"], 5, "no row of the Vault's own on top: the view's title is its header");
+    assert_eq!(t["rows"].as_u64(), Some(5 + status_rows() as u64), "no row of the Vault's own on top: the view's title is its header");
     assert_eq!((t["shown"].as_u64(), t["total"].as_u64()), (Some(3), Some(3)));
     assert!(list[0]["rect"].is_array() && list[0]["twistie"].is_array(), "painted rows carry their rects: {}", list[0]);
     assert!(list[2]["twistie"].is_null(), "an environment has no twistie");
@@ -130,19 +131,22 @@ fn a_click_on_the_twistie_collapses_and_expands() {
     // an open vault: no banner rows above the tree (the vault tests cover those)
     let unlocked = unlock();
     seed_one_project(&e);
+    let r = status_rows();
     let s = format!(
-        "{SHOWN}{unlocked}{PAINTED}{}click-at /vault/tree/list/0/twistie\n{}click-at /vault/tree/list/0/twistie\n{}",
+        // The template row's index
+        "{SHOWN}{unlocked}{PAINTED}{}click-at /vault/tree/list/{r}/twistie\n{}click-at /vault/tree/list/{r}/twistie\n{}",
         dump(&e, "a.json"),
         dump(&e, "b.json"),
         dump(&e, "c.json")
     );
     let (code, out) = run(&e, &s);
     assert_eq!(code, 0, "{out}");
-    let rows = |n: &str| tree(&e, n)["rows"].as_u64().unwrap();
+    // The rows under it
+    let rows = |n: &str| tree(&e, n)["rows"].as_u64().unwrap() - r as u64;
     assert_eq!(rows("a.json"), 2, "template, project (collapsed)");
     assert_eq!(rows("b.json"), 1, "the template collapsed");
     assert_eq!(rows("c.json"), 2, "and expanded again");
-    assert_eq!(tree(&e, "b.json")["list"][0]["expanded"], false);
+    assert_eq!(below_status(tree(&e, "b.json")["list"].as_array().unwrap())[0]["expanded"], false);
 }
 
 #[test]
@@ -151,8 +155,10 @@ fn a_click_selects_a_row() {
     // an open vault: no banner rows above the tree (the vault tests cover those)
     let unlocked = unlock();
     seed_one_project(&e);
+    let r = 2 + status_rows();
     let s = format!(
-        "{SHOWN}{unlocked}{PAINTED}{}click-at /vault/tree/list/2/rect\n{}",
+        // The stage row's index
+        "{SHOWN}{unlocked}{PAINTED}{}click-at /vault/tree/list/{r}/rect\n{}",
         cmd("vault.test.toggle", serde_json::json!({"key": "p:catalogs/catalog"})),
         dump(&e, "a.json")
     );
@@ -188,7 +194,7 @@ fn the_view_has_no_header_row_of_its_own() {
     assert_eq!(code, 0, "{out}");
     let t = tree(&e, "a.json");
     assert!(t["list"].as_array().unwrap().iter().all(|r| r["label"] != "Vault" && r["kind"] != "Header"), "{}", t["list"]);
-    assert_eq!(t["list"][0]["kind"], "Template", "{}", t["list"]);
+    assert_eq!(below_status(t["list"].as_array().unwrap())[0]["kind"], "Template", "{}", t["list"]);
     assert!(t.get("sectionCollapsed").is_none(), "nothing collapses the whole view: {t}");
     // no connections: the hint is the one row
     let e = env();
@@ -198,9 +204,11 @@ fn the_view_has_no_header_row_of_its_own() {
     assert_eq!(code, 0, "{out}");
     let t = tree(&e, "b.json");
     // the hint and the Add key link are the two rows
-    assert_eq!(t["rows"], 2, "{}", t["list"]);
-    assert_eq!((t["list"][0]["kind"].as_str(), t["list"][0]["label"].as_str()), (Some("Empty"), Some("No keys yet.")));
-    assert_eq!((t["list"][1]["kind"].as_str(), t["list"][1]["label"].as_str()), (Some("Link"), Some("Add key")));
+    // The two rows under it
+    assert_eq!(t["rows"].as_u64(), Some(2 + status_rows() as u64), "{}", t["list"]);
+    let list = below_status(t["list"].as_array().unwrap());
+    assert_eq!((list[0]["kind"].as_str(), list[0]["label"].as_str()), (Some("Empty"), Some("No keys yet.")));
+    assert_eq!((list[1]["kind"].as_str(), list[1]["label"].as_str()), (Some("Link"), Some("Add key")));
 }
 
 #[test]
@@ -250,7 +258,7 @@ fn a_long_description_is_cut_not_overlapping() {
     );
     let (code, out) = run(&e, &s);
     assert_eq!(code, 0, "{out}");
-    let row = &tree(&e, "a.json")["list"][0];
+    let row = below_status(tree(&e, "a.json")["list"].as_array().unwrap())[0].clone();
     assert_eq!(row["count"], serde_json::json!([1, 1]), "{row}");
     let r: Vec<f64> = row["rect"].as_array().expect("painted").iter().map(|v| v.as_f64().unwrap()).collect();
     let painted: Vec<serde_json::Value> = serde_json::from_str(&std::fs::read_to_string(e.root.join("p.json")).unwrap()).unwrap();
@@ -322,9 +330,11 @@ fn enter_on_a_connection_row_warns_nothing() {
     // an open vault: no banner rows above the tree (the vault tests cover those)
     let unlocked = unlock();
     seed_one_project(&e);
+    // The stage row's index
+    let r = 2 + status_rows();
     let s = format!(
         "{SHOWN}{unlocked}{PAINTED}cmd notifications.clearAll
-{}click-at /vault/tree/list/2/rect
+{}click-at /vault/tree/list/{r}/rect
 key enter
 wait-for 60000 /vault/tests/running == false
 settle
@@ -512,8 +522,10 @@ fn the_context_menu_of_each_kind() {
     let unlocked = unlock();
     seed_one_project(&e);
     // bottom up: a right click selects its row, and the details shift the rows below it
+    // The rows' indexes under it
+    let (r0, r1, r2) = (status_rows(), 1 + status_rows(), 2 + status_rows());
     let s = format!(
-        "{SHOWN}{unlocked}{PAINTED}{}settle\nrclick-at /vault/tree/list/2/rect\n{}key escape\nsettle\nrclick-at /vault/tree/list/1/rect\n{}key escape\nsettle\nrclick-at /vault/tree/list/0/rect\n{}",
+        "{SHOWN}{unlocked}{PAINTED}{}settle\nrclick-at /vault/tree/list/{r2}/rect\n{}key escape\nsettle\nrclick-at /vault/tree/list/{r1}/rect\n{}key escape\nsettle\nrclick-at /vault/tree/list/{r0}/rect\n{}",
         cmd("vault.test.toggle", serde_json::json!({"key": "p:catalogs/catalog"})),
         dump(&e, "e.json"),
         dump(&e, "p.json"),
@@ -551,8 +563,10 @@ fn the_context_menu_of_each_kind() {
 fn rename_waits_for_the_vault_and_moves_the_template() {
     let e = env();
     seed_one_project(&e);
+    // The template row's index
+    let r = status_rows();
     let s = format!(
-        "{SHOWN}{}wait-for 5000 /quickInput/mode == \"prompt\"\ntext towns\nkey enter\n{}wait-for 15000 /vault/tree/list/0/key == \"t:towns\"\n{}wait-for 5000 /quickInput/mode == \"prompt\"\nkey enter\nwait-for 15000 /vault/counts/templates == 2\n{}",
+        "{SHOWN}{}wait-for 5000 /quickInput/mode == \"prompt\"\ntext towns\nkey enter\n{}wait-for 15000 /vault/tree/list/{r}/key == \"t:towns\"\n{}wait-for 5000 /quickInput/mode == \"prompt\"\nkey enter\nwait-for 15000 /vault/counts/templates == 2\n{}",
         cmd("vault.rename", serde_json::json!({"key": "t:catalogs"})),
         answer_unlock(),
         cmd("vault.duplicateTemplate", serde_json::json!({"key": "t:towns"})),
@@ -949,12 +963,16 @@ fn the_palette_has_exactly_the_vault_commands() {
         "Focus Filter",
         "Export Templates (No Keys)...",
         "Forget All Keys...",
-        "Require a Passphrase...",
-        "Remove Old Key from Keyring",
     ]
     .iter()
     .map(|t| format!("Vault: {t}"))
     .collect();
+    // Require a Passphrase... only where the switch is
+    // offered (Windows' test store); Remove Old Key from Keyring only while an old key is left,
+    // never here (no vault, no old key)
+    if store_offered_by_default() {
+        want.push("Vault: Require a Passphrase...".to_string());
+    }
     want.sort();
     assert_eq!(got, want, "{items:?}");
 

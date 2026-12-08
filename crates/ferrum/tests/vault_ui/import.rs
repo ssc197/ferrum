@@ -598,7 +598,8 @@ fn test_first_imports_147_of_150() {
     assert_eq!(code, 0, "{out}");
     assert_eq!(state(&e, "checked.json")["modal"]["check"]["on"], true);
     let running = state(&e, "running.json");
-    let first = &running["vault"]["tree"]["list"][0];
+    // The first row under it
+    let first = below_status(running["vault"]["tree"]["list"].as_array().unwrap())[0].clone();
     assert_eq!(first["kind"], "Progress", "{first}");
     assert!(first["label"].as_str().unwrap().starts_with("Testing ") && first["label"].as_str().unwrap().ends_with(" of 150"), "{first}");
     assert_eq!(first["text"], "Cancel");

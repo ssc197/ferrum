@@ -500,6 +500,11 @@ pub fn banner(wb: &Workbench) -> Vec<CRow> {
 /// Characters of a banner line: the default side bar's text width at the small size.
 const BANNER_CHARS: usize = 32;
 
+/// How many rows the banner sentence `text` takes in the view (tests count the status row's).
+pub fn banner_lines(text: &str) -> usize {
+    super::form_view::wrap(text, BANNER_CHARS).len()
+}
+
 /// The banners as sentences, one row each, and the links under them.
 fn banner_whole(wb: &Workbench) -> Vec<CRow> {
     if guest(wb) {

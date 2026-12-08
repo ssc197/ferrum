@@ -99,13 +99,14 @@ fn test_all_shows_progress_and_finishes() {
     assert_eq!(t, json!({"running": false, "done": 150, "total": 150, "failed": 0, "cancelled": false}));
     assert_eq!(server.requests().len(), 150);
     let ended = state(&e, "ended.json");
-    let first = &ended["vault"]["tree"]["list"][0];
+    // The first row under it
+    let first = below_status(ended["vault"]["tree"]["list"].as_array().unwrap())[0].clone();
     assert_eq!(first["kind"], "Progress", "the note on top: {first}");
     assert_eq!(first["label"], "Tested 150: 150 passed, 0 failed");
     assert!(first["text"] == "" || first["text"].is_null(), "no Cancel on the note: {first}");
     // the note went, the timer stopped, and nothing woke for 3 s
     let (a, b) = (state(&e, "a.json"), state(&e, "b.json"));
-    assert_eq!(a["vault"]["tree"]["list"][0]["kind"], "Template", "the note went");
+    assert_eq!(below_status(a["vault"]["tree"]["list"].as_array().unwrap())[0]["kind"], "Template", "the note went");
     assert_eq!(a["wakes"], b["wakes"], "woke after the run");
     assert_eq!(a["redraws"], b["redraws"]);
     assert_eq!(a["timers"], b["timers"], "a timer after the run: {}", b["timers"]);
@@ -182,7 +183,8 @@ fn cancel_stops_under_the_rate_limit() {
     // while it ran: the progress row first, with Cancel; the thin bar's timer
     let r = state(&e, "running.json");
     assert_eq!(r["vault"]["tests"]["running"], true);
-    let p = &r["vault"]["tree"]["list"][0];
+    // The first row under it
+    let p = below_status(r["vault"]["tree"]["list"].as_array().unwrap())[0].clone();
     assert_eq!(p["kind"], "Progress", "{p}");
     assert!(p["label"].as_str().unwrap().starts_with("Testing ") && p["label"].as_str().unwrap().ends_with(" of 150"), "{p}");
     assert_eq!(p["text"], "Cancel");
@@ -194,7 +196,8 @@ fn cancel_stops_under_the_rate_limit() {
     assert!(t["done"].as_u64().unwrap() < 150, "{t}");
     let sent = server.requests().len();
     assert!(sent < 150, "{sent}");
-    let note = &state(&e, "a.json")["vault"]["tree"]["list"][0];
+    // The first row under it
+    let note = below_status(state(&e, "a.json")["vault"]["tree"]["list"].as_array().unwrap())[0].clone();
     assert_eq!(note["label"], format!("Cancelled after {} of 150.", t["done"]), "{note}");
     // GCRA at 5 a second, no burst: requests go >= 200 ms apart, so a window of 1 s holds at
     // most 5 (a sixth would be 1 s after the first: outside a half-open window). The samples

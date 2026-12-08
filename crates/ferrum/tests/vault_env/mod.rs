@@ -110,6 +110,11 @@ pub fn app_command(e: &Env, script: &str, rendered: bool, folder: bool, vars: &[
     std::fs::create_dir_all(&home).unwrap();
     cmd.env("HOME", &home).env("USERPROFILE", &home);
     cmd.env_remove("FERRUM_TEST_KEYSTORE");
+    // Linux and macOS, when the test process sets [`OFFER_STORE_VAR`]: the test key store Windows
+    // gets by default, so a run there shows what a Windows run shows (the status row)
+    if !cfg!(windows) && std::env::var_os(OFFER_STORE_VAR).is_some() {
+        cmd.env("FERRUM_TEST_KEYSTORE", test_keystore_dir(e));
+    }
     for (k, v) in vars {
         cmd.env(k, v);
     }
@@ -244,6 +249,51 @@ pub fn quick_key(e: &Env, origin: &str, name: &str, key: &str) {
 /// config directory (on Windows; elsewhere the default is no store). Never the OS store.
 pub fn test_keystore_dir(e: &Env) -> PathBuf {
     ferrum::vault::test_store::default_dir(&e.cfg)
+}
+
+/// Set in the test process (any value) to run the app outside Windows with the test key store
+/// Windows' scripted runs get by default: the passphrase switch is then offered, as there
+/// (how the Windows shift of the rows is exercised on Linux).
+pub const OFFER_STORE_VAR: &str = "FERRUM_TEST_VAULT_OFFER_STORE";
+
+/// A plain run ([`run`], [`run_isolated`], [`run_rendered`]) offers the passphrase switch: on
+/// Windows (its default test key store), or with [`OFFER_STORE_VAR`] set.
+pub fn store_offered_by_default() -> bool {
+    cfg!(windows) || std::env::var_os(OFFER_STORE_VAR).is_some()
+}
+
+/// The status row's sentence for a vault [`seed`] wrote, in a plain run: its key in the test
+/// store on Windows, a passphrase vault elsewhere; None where no store is offered.
+pub fn seeded_form() -> Option<String> {
+    let store = ferrum::vault::protect::store_name(cfg!(windows));
+    store_offered_by_default().then(|| if cfg!(windows) { format!("Key kept in {store}.") } else { "Unlocks with your passphrase.".to_string() })
+}
+
+/// The status row's sentence with no vault yet, in a plain run (None where no store is offered).
+pub fn new_vault_form() -> Option<String> {
+    store_offered_by_default().then(|| format!("A new vault's key is kept in {}.", ferrum::vault::protect::store_name(cfg!(windows))))
+}
+
+/// The rows the status row takes above the tree of a vault [`seed`] wrote, in a plain run: what a
+/// row index of the tree shifts by (0 where no store is offered).
+pub fn status_rows() -> usize {
+    seeded_form().map_or(0, |s| ferrum::vault::unlock::banner_lines(&s))
+}
+
+/// A dumped tree `list` without the status row's rows on top: the first [`status_rows`] rows must
+/// be of kind Status; the rest come back, indexed as the tree was before the status row.
+pub fn below_status(list: &[serde_json::Value]) -> Vec<serde_json::Value> {
+    let n = status_rows();
+    assert!(list.len() >= n && list[..n].iter().all(|r| r["kind"] == "Status"), "the status row's {n} rows on top: {list:?}");
+    list[n..].to_vec()
+}
+
+/// `text` and the status row's sentence after it, as the status item's tooltip has them.
+pub fn with_form(text: &str, form: Option<String>) -> String {
+    match form {
+        Some(f) => format!("{text} {f}"),
+        None => text.to_string(),
+    }
 }
 
 /// The app on the workspace (`--no-render --script`) with the test key store of this config
