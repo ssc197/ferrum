@@ -134,8 +134,8 @@ pub const CAPABILITIES: &[&str] = &[
     CAP_AGENT_PATHS,
     CAP_AGENT_SCRATCH,
     CAP_VAULT_RELAY,
-    CAP_GIT_WORKTREES,
     CAP_GIT_PROBLEM,
+    CAP_GIT_WORKTREES,
 ];
 
 /// The git channel reports why a repository cannot be read and answers `GitCancelLoad`

@@ -1516,7 +1516,11 @@ fn fake_remote_git(e: &Env, mode: &str) -> Vec<(String, String)> {
         "#!/bin/sh\nwhile [ $# -gt 0 ]; do\n  case \"$1\" in\n    -c|-C) shift 2;;\n    --*) shift;;\n    *) break;;\n  esac\ndone\n\
          sub=\"$1\"; WS='{ws}'; ROOT='{root}'\n\
          case \"$sub\" in\n\
-           rev-parse) printf '%s\\n%s\\n' \"$WS\" \"$WS/.git\"; exit 0;;\n\
+           rev-parse)\n\
+             if [ \"$(cat \"$ROOT/mode\" 2>/dev/null)\" = revparse-unsafe ]; then\n\
+               printf \"fatal: detected dubious ownership in repository at '/srv/my repo'\\nTo add an exception for this directory, call:\\n\\n\\tgit config --global --add safe.directory '/srv/my repo'\\n\" >&2; exit 128\n\
+             fi\n\
+             printf '%s\\n%s\\n' \"$WS\" \"$WS/.git\"; exit 0;;\n\
            status)\n\
              case \"$(cat \"$ROOT/mode\" 2>/dev/null)\" in\n\
                unsafe) printf \"fatal: detected dubious ownership in repository at '/srv/my repo'\\nTo add an exception for this directory, call:\\n\\n\\tgit config --global --add safe.directory '/srv/my repo'\\n\" >&2; exit 128;;\n\
@@ -1623,4 +1627,22 @@ fn an_older_server_leaves_todays_behaviour() {
     // A readable repository loads as before.
     let r = run_fake(&e, &format!("settle\ncmd workbench.view.scm\nwait-state 20000 {SCM}/branch \"main\"\nassert-state {SCM}/notice null"), "ok", &[("FERRUM_SERVER_WITHOUT_CAPS", "git-problem")]);
     assert_eq!(r.code, 0, "{}", tail(&r.err));
+}
+
+/// A real case: git refuses at DISCOVERY (`rev-parse`), so the server sends the
+/// problem and then "no repository". The view must show the refusal, never Initialize
+/// Repository (it would invite `git init` on an existing repository); after the fix on the
+/// remote host, Retry reads the repository.
+#[test]
+fn a_remote_refusal_at_discovery_never_offers_initialize() {
+    let e = env();
+    record_remote_trust(&e, true);
+    let script = format!(
+        "settle\ncmd workbench.view.scm\nwait-state 20000 {SCM}/notice/kind \"unsafe\"\nwait 1000\n\
+         assert-state {SCM}/notice/kind \"unsafe\"\nassert-state {SCM}/repo null\nassert-state {SCM}/notice/actions [\"retry\"]\n\
+         write-file {root}/mode ok\nclick-at {SCM}/noticeHits/retry\nwait-state 20000 {SCM}/branch \"main\"\nassert-state {SCM}/notice null",
+        root = e.root.display()
+    );
+    let r = run_fake(&e, &script, "revparse-unsafe", &[]);
+    assert_eq!(r.code, 0, "{}\n{}", tail(&r.err), r.state["sidebarViews"][2]["state"]["notice"]);
 }
