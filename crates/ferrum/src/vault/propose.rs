@@ -1,5 +1,7 @@
-//! A key proposed by the agent, in the app
-//! row (`agent::Extra::KeyProposal`); until then its state is read from the dump.
+//! A key proposed by the agent, in the app (plan "Vault: a key proposed by
+//! the agent"): the answer, the row's state and the turn's limits. The chat paints the
+//! row (`agent::Extra::KeyProposal`, `agent/chat.rs`) from [`row`]; its buttons call
+//! [`review`], [`dismiss`] and [`open_again`].
 //!
 //! * **One fixed answer, at once, and nothing after**. [`taken`] answers every taken
 //!   proposal with `propose::TAKEN` (the same bytes whether it is shown, dropped, later opened,
@@ -217,13 +219,14 @@ fn held_key_notice(wb: &mut Workbench, conn: &str, session: &str) {
 }
 
 /// The door of a click: Vault on, a trusted folder open, not a collaboration guest or host.
-fn door_open(wb: &Workbench) -> bool {
+pub(super) fn door_open(wb: &Workbench) -> bool {
     wb.features.on(crate::features::Feature::Vault) && wb.workspace.is_some() && wb.is_trusted() && !super::unlock::guest(wb) && wb.collab.host.is_none()
 }
 
 /// The user's "Review in Add key…" on row `id`: the door checked again (closed: the row says
 /// [`NO_DOOR`] and nothing opens), then Add key filled from the proposal; the row becomes
-/// `Opened`. Sends the agent nothing.
+/// `Opened` when the form opens ([`opened`]: not when a "Replace…?" question was cancelled).
+/// Sends the agent nothing.
 pub fn review(wb: &mut Workbench, cx: &mut Cx, id: u64) {
     if ui(wb).rows.get(&id).is_none_or(|r| r.state != RowState::Waiting) {
         return;
@@ -251,12 +254,32 @@ fn open_row(wb: &mut Workbench, cx: &mut Cx, id: u64) {
         return;
     }
     let Some((checked, agent)) = ui(wb).rows.get(&id).and_then(|r| r.checked.clone().map(|c| (c, r.agent))) else { return };
-    if let Some(r) = st(wb).rows.get_mut(&id) {
+    // the row says Opened when the form opens (`quick::open_proposed` calls [`may_open`] and
+    // [`opened`] where it fills the form, after any question)
+    super::quick::open_proposed(wb, cx, &checked, agent, id);
+}
+
+/// The form of row `id` is about to be filled (after any "Replace…?" question): the door is
+/// checked again (closed: the row says [`NO_DOOR`]) and the row must still hold its proposal
+/// (a Dismiss meanwhile dropped it). False: nothing is filled or wiped.
+pub(super) fn may_open(wb: &mut Workbench, id: u64) -> bool {
+    if !door_open(wb) {
+        if let Some(r) = st(wb).rows.get_mut(&id) {
+            r.no_door = true;
+        }
+        wb.agent.chat_dirty = true;
+        return false;
+    }
+    ui(wb).rows.get(&id).is_some_and(|r| r.checked.is_some())
+}
+
+/// The form of row `id` opened: the row says [`OPENED`].
+pub(super) fn opened(wb: &mut Workbench, id: u64) {
+    if let Some(r) = st(wb).rows.get_mut(&id).filter(|r| r.state != RowState::Dismissed) {
         r.state = RowState::Opened;
         r.no_door = false;
     }
     wb.agent.chat_dirty = true;
-    super::quick::open_proposed(wb, cx, &checked, agent, id);
 }
 
 /// "Dismiss" on row `id`: its proposal's data is dropped, and later proposals of its turn are
@@ -275,8 +298,8 @@ pub fn dismiss(wb: &mut Workbench, id: u64) {
     wb.agent.chat_dirty = true;
 }
 
-/// Chat `<conn>/<session>` ended in Ferrum (deleted, or another chat took its place): its rows
-/// and its notice go with it.
+/// Chat `<conn>/<session>` was deleted: its rows and its notice go with it. (A chat that only
+/// left the Chat tab keeps them: it can be shown again through History.)
 pub fn chat_gone(wb: &mut Workbench, conn: &str, session: &str) {
     let s = st(wb);
     s.rows.retain(|_, r| !(r.conn == conn && r.session == session));
@@ -305,25 +328,6 @@ pub fn all_ended(wb: &mut Workbench) {
 /// Row `id` (for its paint).
 pub fn row(wb: &Workbench, id: u64) -> Option<&Row> {
     ui(wb).rows.get(&id)
-}
-
-/// `vault.test.proposalRow {"id": n, "action": "review" | "openAgain" | "dismiss"}` (scripted
-fn test_row(wb: &mut Workbench, cx: &mut Cx, a: &Value) {
-    let Some(id) = a.get("id").and_then(Value::as_u64) else { return };
-    match a.get("action").and_then(Value::as_str) {
-        Some("review") => review(wb, cx, id),
-        Some("openAgain") => open_again(wb, cx, id),
-        Some("dismiss") => dismiss(wb, id),
-        _ => {}
-    }
-}
-
-/// This part's command: test-only (a debug build in a scripted run; hidden, never external).
-/// Remove it when the row's buttons are painted, with its line in
-/// tests/commands.txt.
-pub fn register(wb: &mut Workbench) {
-    use crate::commands::Command as Cmd;
-    wb.commands.register(Cmd::new("vault.test.proposalRow", "Test Click a Proposal Row", test_row).test_only());
 }
 
 /// `/vault/propose`: counts, and each row's plain facts (what the row shows); never anything of

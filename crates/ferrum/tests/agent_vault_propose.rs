@@ -1,7 +1,8 @@
 //! the answer, the row's state and the turn's limits in the app. The real `ferrum` in
 //! scripted headless mode, the fake `claude` (its `mcp_call` and `http` steps) and the fake
-//! (`/vault/propose`), and its buttons are stood in for by the scripted-test command
-//! `vault.test.proposalRow`.
+//! `codex` (its `http` step). The row's state is read from the dump (`/vault/propose`); its
+//! buttons are clicked where the chat painted them (they replaced the scripted-test
+//! command `vault.test.proposalRow`).
 //!
 //! No key ever reaches an agent; a proposal carries no key; the agent gets one
 //! fixed answer at once and learns nothing after it; nothing of a refused proposal is kept.
@@ -84,8 +85,10 @@ fn one_turn(e: &agent_env::Env) -> String {
     format!("{OPEN_CLAUDE}{SUBMIT}{}settle\ndump-painted {}\n{}", turn_done(0), e.root.join("p.json").display(), dump(e, "a.json"))
 }
 
+/// A click on button `action` (`review`, `dismiss`, `openAgain`) of row `id`, where the chat
+/// painted it, after the row's input guard.
 fn row_cmd(id: u64, action: &str) -> String {
-    format!("cmd vault.test.proposalRow {}\n", json!({"id": id, "action": action}))
+    format!("settle\nadvance 500\nclick-at /agent/view/forge/proposals/{id}/{action}\nsettle\n")
 }
 
 /// The tool result of call `id` (the MCP `result` member: what the agent got, without the
@@ -173,6 +176,12 @@ fn refused_http(a: &Value) -> (u64, String, String) {
     (s, b["ferrum_error"]["code"].as_str().unwrap_or("?").to_string(), b["ferrum_error"]["message"].as_str().unwrap_or("?").to_string())
 }
 
+/// The chats' extras (the dump's `"<at>:<Debug>"` strings) other than the turns' stop rows.
+/// (no refusal leaves a row of any kind)
+fn extras_but_stops(a: &Value) -> Vec<String> {
+    a["agent"]["extras"].as_object().into_iter().flat_map(|m| m.values()).flat_map(|v| v.as_array().cloned().unwrap_or_default()).filter_map(|x| x.as_str().map(str::to_string)).filter(|x| !x.contains(":Stop {")).collect()
+}
+
 /// The notice rows of [`p::HELD_KEY`] among the chats' extras.
 fn held_key_rows(a: &Value) -> usize {
     let want = p::with_agent(p::HELD_KEY, ferrum_vault::model::Proposer::ClaudeCode);
@@ -205,6 +214,8 @@ fn a_proposal_makes_one_row_and_the_answer_is_the_fixed_sentence() {
     assert!(a["modal"].is_null(), "{}", a["modal"]);
     assert_eq!(a["vault"]["started"], false, "a proposal starts no service");
     no_record(&e, &a);
+    // the turn's counts went with the turn
+    assert_eq!(pr["turns"], 0, "{pr}");
 }
 
 /// Four proposals in four states (shown, dropped while one waits, after a Dismiss of the turn,
@@ -268,7 +279,13 @@ fn nothing_reaches_the_agent_after_the_answer() {
     };
     let (plain, _) = kinds(("", ""));
     let review = format!("{}wait-for 5000 /vault/quick != null\n", row_cmd(1, "review"));
-    let (clicked, a) = kinds((&review, &row_cmd(1, "dismiss")));
+    // (an opened row has no Dismiss button, so Review and Open again are
+    // one run and Dismiss another; each run's messages are compared as before)
+    let (reviewed, r) = kinds((&review, &row_cmd(1, "openAgain")));
+    assert_eq!(rows(&r)[0]["state"], "opened", "{:?}", rows(&r));
+    assert_eq!(reviewed, plain, "the user's clicks sent the agent something");
+    assert_eq!(reviewed.iter().filter(|k| k.starts_with("user/")).count(), 1, "one user message: {reviewed:?}");
+    let (clicked, a) = kinds(("", &row_cmd(1, "dismiss")));
     assert_eq!(rows(&a)[0]["state"], "dismissed", "{:?}", rows(&a));
     assert_eq!(clicked, plain, "the user's clicks sent the agent something");
     assert_eq!(clicked.iter().filter(|k| k.starts_with("user/")).count(), 1, "one user message: {clicked:?}");
@@ -372,6 +389,8 @@ fn refused_proposals_count_toward_the_turns_ten() {
     let pr = propose_of(&a);
     assert_eq!((pr["taken"].clone(), pr["shown"].clone(), pr["refused"].clone(), pr["rateLimited"].clone()), (json!(0), json!(0), json!(10), json!(1)), "{pr}");
     assert!(rows(&a).is_empty(), "no refusal leaves a row");
+    // no row of any kind: no notice, no error
+    assert_eq!(extras_but_stops(&a), Vec::<String>::new(), "a refusal left a row in the chat");
     no_record(&e, &a);
 }
 
@@ -437,6 +456,11 @@ fn a_refused_proposal_leaves_none_of_its_text_anywhere() {
     let a = state(&e, "a.json");
     assert_eq!(held_key_rows(&a), 1, "the key notice: {}", a["agent"]["extras"]);
     assert!(rows(&a).is_empty());
+    // the key notice is the one row the four
+    // refusals left
+    let x = extras_but_stops(&a);
+    assert_eq!(x.len(), 1, "{x:?}");
+    assert!(x[0].contains(":Link {") && x[0].contains("proposed a key setup that Ferrum did not show"), "{x:?}");
     let needles = ["zq7canary", "zq7needle", "Q2xV9pLmN4tR8sWkY1", "webhook.site"];
     for (what, text) in [("the dump", std::fs::read_to_string(e.root.join("a.json")).unwrap_or_default()), ("the painted texts", std::fs::read_to_string(e.root.join("p.json")).unwrap_or_default()), ("the app's output", out.clone())] {
         for n in needles {
@@ -659,11 +683,19 @@ fn the_answer_does_not_depend_on_the_users_keys() {
 
 #[test]
 fn dismiss_drops_the_proposal_and_review_then_opens_nothing() {
+    // (after Dismiss the row has no Review button; the click lands where
+    // it was painted, as a run of the same chat painted it)
     let e = claude(json!([[propose(proposal("stage-azure"), 41), {"text": "done"}]]));
-    let s = format!("{OPEN_CLAUDE}{SUBMIT}{}{}{}settle\n{}", turn_done(0), row_cmd(1, "dismiss"), row_cmd(1, "review"), dump(&e, "a.json"));
+    let (code, out) = run(&e, &format!("{OPEN_CLAUDE}{SUBMIT}{}settle\n{}", turn_done(0), dump(&e, "w.json")));
+    assert_eq!(code, 0, "{out}");
+    let at = state(&e, "w.json")["agent"]["view"]["forge"]["proposals"]["1"]["review"].as_array().cloned().expect("the row's Review was painted");
+    let (x, y) = (at[0].as_f64().unwrap() + at[2].as_f64().unwrap() / 2.0, at[1].as_f64().unwrap() + at[3].as_f64().unwrap() / 2.0);
+    let e = claude(json!([[propose(proposal("stage-azure"), 41), {"text": "done"}]]));
+    let s = format!("{OPEN_CLAUDE}{SUBMIT}{}{}settle\nadvance 500\nclick {x} {y}\nsettle\n{}", turn_done(0), row_cmd(1, "dismiss"), dump(&e, "a.json"));
     let (code, out) = run(&e, &s);
     assert_eq!(code, 0, "{out}");
     let a = state(&e, "a.json");
+    assert!(a["agent"]["view"]["forge"]["proposals"]["1"]["review"].is_null(), "no Review after Dismiss");
     let r = rows(&a);
     assert_eq!((r[0]["state"].clone(), r[0]["facts"].clone()), (json!("dismissed"), Value::Null), "{r:?}");
     assert!(a["vault"]["quick"].is_null(), "nothing opens: {}", a["vault"]["quick"]);

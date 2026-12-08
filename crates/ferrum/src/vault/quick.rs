@@ -2042,16 +2042,25 @@ pub fn open_proposed(wb: &mut Workbench, cx: &mut Cx, p: &propose::Checked, agen
             q.set_focus(Some(Field::Address));
         }
         super::show(wb, cx);
+        super::propose::opened(wb, row);
         return;
     }
     let p = p.clone();
     let fill = move |wb: &mut Workbench, cx: &mut Cx| {
+        // the door again, and the row still holds its proposal (after a question the user may
+        // have dismissed it, or the window may have lost the door): else nothing is wiped
+        if !super::propose::may_open(wb, row) {
+            cx.request_redraw();
+            return;
+        }
         close(wb);
         let c = st(wb);
         c.form = None;
         c.quick = Some(QuickForm::from_proposal(&p, agent, row));
         wb.agent.custom.form = None;
         super::show(wb, cx);
+        // the row says Opened now that the form opened (never at a cancelled question)
+        super::propose::opened(wb, row);
         cx.request_redraw();
     };
     let typed = form(wb).is_some_and(|q| q.changed() && !q.untouched());
@@ -2294,23 +2303,6 @@ pub fn register(wb: &mut Workbench) {
     wb.commands.register(Cmd::new("vault.addKey", "Add Key", |wb, cx, _| open(wb, cx)).category("Vault"));
     wb.commands.register(Cmd::new("vault.changeKey", "Change Key...", change_key).hidden());
     wb.commands.register(Cmd::new("vault.removeKey", "Remove Key...", remove_key).hidden());
-    // scripted tests: what a proposal's row does on its click. Test-only (a debug build in a
-    // scripted run; hidden, never external). Remove it when the row opens the form
-    // with its line in tests/commands.txt.
-    wb.commands.register(Cmd::new("vault.test.propose", "Test Open a Proposal in Add Key", test_propose).test_only());
-}
-
-/// `vault.test.propose {"proposal": {…}, "agent": "claude-code" | "codex" | …, "row": n}`
-/// (scripted tests of a debug build only): the members go through [`propose::check`], as an
-/// agent's do, and a checked proposal is opened as its row's click opens it.
-fn test_propose(wb: &mut Workbench, cx: &mut Cx, a: &Value) {
-    let Some(Ok(p)) = a.get("proposal").and_then(Value::as_object).map(propose::check) else {
-        wb.notify(Level::Info, "The proposal was refused.");
-        return;
-    };
-    let agent = a.get("agent").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or(Proposer::ClaudeCode);
-    let row = a.get("row").and_then(Value::as_u64).unwrap_or(1);
-    open_proposed(wb, cx, &p, agent, row);
 }
 
 // -------------------------------------------------------------------- the dump
@@ -2394,6 +2386,15 @@ pub fn dump(wb: &Workbench) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The banner names only an agent Ferrum knows; any other kind is "an agent" (propose key
+    /// kind Ferrum does not know has no row in a chat, so it is tested here).
+    #[test]
+    fn the_banner_of_an_unknown_kind_says_an_agent() {
+        assert_eq!(proposed_by(Proposer::ClaudeCode), "Proposed by Claude Code");
+        assert_eq!(proposed_by(Proposer::Codex), "Proposed by Codex");
+        assert_eq!(proposed_by(Proposer::Other), "Proposed by an agent");
+    }
 
     /// The form's own guard (the parser has another): with a key in the path, no example and
     /// no test are taken, whatever the parsed command carries.

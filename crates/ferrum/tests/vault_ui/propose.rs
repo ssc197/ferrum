@@ -2,9 +2,11 @@
 //! by the agent"). No key ever reaches an agent. The form is filled
 //! from the checked proposal (name, address, how the key is sent), the user types the key, the
 //! Key box is never filled or carried over by a proposal, the first request of the key always
-//! shows a card (no reads switch), and the host is shown whole. The row's click is stood in for
-//! by the scripted-test command `vault.test.propose`, which passes the members through
-//! `propose::check` as an agent's are. Every typed key holds `zq7canary`.
+//! shows a card (no reads switch), and the host is shown whole. Every form is opened through a
+//! proposal's row in the chat: the fake Claude Code (or Codex) proposes, Ferrum checks it as
+//! every proposal, and the row's "Review in Add key…" is clicked where the chat painted it
+//! Every typed key holds
+//! `zq7canary`.
 
 use crate::vault_env::*;
 use ferrum_vault::model::{Auth, Template, quick_template};
@@ -38,14 +40,92 @@ const TO_END: &str = "scroll-at /vault/quick/notes/rect 3000\nsettle\n";
 /// The body scrolled to its end (what agents can see was in view), then Save.
 const SAVE: &str = "scroll-at /vault/quick/name/rect -3000\nsettle\nscroll-at /vault/quick/notes/rect 3000\nsettle\nwait-for 5000 /vault/quick/save/enabled == true\nclick-at /vault/quick/save/rect\n";
 
-/// The script line that opens `proposal(origin, name)` as the row `row` of `agent` would.
-fn propose_line(origin: &str, name: &str, agent: &str, row: u64) -> String {
-    cmd("vault.test.propose", json!({"proposal": Value::Object(proposal(origin, name)), "agent": agent, "row": row}))
+const FAKE_CLAUDE: &str = env!("CARGO_BIN_EXE_ferrum-fake-claude");
+const FAKE_CODEX: &str = env!("CARGO_BIN_EXE_ferrum-fake-codex");
+
+/// The fake agent `exe` as `name` on the runs' PATH, playing `script`.
+fn agent_on_path(e: &Env, exe: &str, name: &str, script: Value) {
+    let bin = e.root.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(exe, bin.join(name)).unwrap();
+    #[cfg(not(unix))]
+    std::fs::copy(exe, bin.join(format!("{name}.exe"))).unwrap();
+    std::fs::write(bin.join(format!("{name}.json")), script.to_string()).unwrap();
 }
 
-/// [`propose_line`] of Claude Code's row 1 for `stage-azure` at [`ORIGIN`], and the form opened.
+/// The user settings: the default agent and `more`.
+fn agent_settings(e: &Env, agent: &str, more: Value) {
+    let mut v = json!({"ferrum.agent.defaultAgent": agent});
+    for (k, x) in more.as_object().cloned().unwrap_or_default() {
+        v[k] = x;
+    }
+    settings(e, v);
+}
+
+/// A vault with `templates`, and the fake Claude Code proposing `proposals[n - 1]` in its n-th
+/// turn (each turn's proposal is row `n`).
+fn proposing(templates: &[Template], proposals: &[Value]) -> Env {
+    let e = vault_with(templates);
+    agent_settings(&e, "claude-code", json!({}));
+    let turns: Vec<Value> = proposals.iter().enumerate().map(|(i, p)| json!([{"mcp_call": {"name": "propose_connection", "arguments": p}, "id": 41 + i, "quiet": true}, {"text": "done"}])).collect();
+    agent_on_path(&e, FAKE_CLAUDE, "claude", json!({"turns": turns, "unique_rids": true}));
+    e
+}
+
+/// [`proposing`] of `proposal(origin, name)` for each pair.
+fn proposing_at(templates: &[Template], at: &[(&str, &str)]) -> Env {
+    let ps: Vec<Value> = at.iter().map(|(o, n)| Value::Object(proposal(o, n))).collect();
+    proposing(templates, &ps)
+}
+
+/// The fake agents found on the PATH only (no real agent is ever detected).
+fn agent_path(e: &Env) -> String {
+    if let Ok(p) = std::env::var("FERRUM_TEST_PATH") {
+        return p;
+    }
+    let bin = e.root.join("bin");
+    #[cfg(unix)]
+    return format!("{}:/usr/bin:/bin", bin.display());
+    #[cfg(not(unix))]
+    return format!("{};{}\\System32", bin.display(), std::env::var("SystemRoot").unwrap_or_default());
+}
+
+/// `vault_env::run` with the fake agents on the PATH.
+fn run(e: &Env, script: &str) -> (i32, String) {
+    let path = agent_path(e);
+    let out = e.root.join("vault-url.txt").to_string_lossy().into_owned();
+    run_with_env(e, script, &[("PATH", &path), ("FAKE_CODEX_VAULT_URL_OUT", &out)])
+}
+
+/// The chat opened (once, before the first turn) and the agent detected.
+const CHAT: &str = "cmd workbench.action.chat.open\nwait-for 15000 /agent/availKind/claude-code == \"ready\"\n";
+
+/// The agent's turn `n` (1, 2, ...): a message sent, the turn over, its row painted.
+fn turn(n: u64) -> String {
+    let open = if n == 1 { CHAT } else { "" };
+    format!("{open}cmd workbench.action.chat.submit {{\"text\": \"p{n}\"}}\nwait-for 120000 /agent/conns/0/turns/{}/running == false\nsettle\n", n - 1)
+}
+
+/// A click on button `what` of row `n` where the chat painted it, after its input guard.
+fn row_click(n: u64, what: &str) -> String {
+    format!("settle\nadvance 500\nclick-at /agent/view/forge/proposals/{n}/{what}\nsettle\n")
+}
+
+/// Row `n`'s "Review in Add key…".
+fn review(n: u64) -> String {
+    row_click(n, "review")
+}
+
+/// The agent's turn `n` proposes, and its row's Review is clicked (the form opens, or a question
+/// is asked).
+fn propose_row(n: u64) -> String {
+    format!("{}{}", turn(n), review(n))
+}
+
+/// Row 1 of [`proposing`]'s first proposal, and the form opened.
 fn propose_default() -> String {
-    format!("{}{OPENED}", propose_line(ORIGIN, "stage-azure", "claude-code", 1))
+    format!("{}{OPENED}", propose_row(1))
 }
 
 fn quick(e: &Env, name: &str) -> Value {
@@ -123,7 +203,7 @@ fn saved_template(e: &Env, name: &str) -> Value {
 
 #[test]
 fn a_proposal_fills_the_plain_boxes_and_the_key_box_is_empty() {
-    let e = vault_with(&[]);
+    let e = proposing_at(&[], &[(ORIGIN, "staging-api")]); // (a real row)
     let s = format!("{START}{}{}{}", propose_default(), dump(&e, "a.json"), painted(&e, "p.json"));
     let (code, out) = run(&e, &s);
     assert_eq!(code, 0, "{out}");
@@ -143,13 +223,15 @@ fn a_proposal_fills_the_plain_boxes_and_the_key_box_is_empty() {
 
 #[test]
 fn a_typed_key_is_never_carried_into_a_proposed_form() {
-    let e = vault_with(&[]);
+    // (the proposal is row 1 of a real turn; its Review clicked twice)
+    let e = proposing_at(&[], &[(ORIGIN, "stage-azure")]);
     let open = "cmd vault.addKey\nwait-for 5000 /vault/quick/focus == \"name\"\nsettle\n";
     let typed = format!("text mine\nkey tab\ntext https://mine.example.org\nkey tab\ntext {KEY}\nsettle\n");
-    let p = propose_line(ORIGIN, "stage-azure", "claude-code", 1);
+    let p = review(1);
     let s = format!(
-        "{START}{}{open}{typed}{}{p}settle\n{}{}{CANCEL}{}{}{p}{REPLACE}{OPENED}{}{}",
+        "{START}{}{}{open}{typed}{}{p}settle\n{}{}{CANCEL}{}{}{p}{REPLACE}{OPENED}{}{}",
         unlock(),
+        turn(1),
         dump(&e, "typed.json"),
         dump(&e, "asked.json"),
         painted(&e, "asked-painted.json"),
@@ -184,9 +266,11 @@ fn a_typed_key_is_never_carried_into_a_proposed_form() {
 
 #[test]
 fn opening_the_same_rows_form_again_keeps_the_typed_key_and_asks_nothing() {
-    let e = vault_with(&[]);
-    let p = propose_line(ORIGIN, "stage-azure", "claude-code", 7);
-    let s = format!("{START}{p}{OPENED}{TYPE_KEY}text {KEY}\nsettle\n{}{p}settle\n{}", dump(&e, "typed.json"), dump(&e, "again.json"));
+    // (the same row's second click is its "Open again")
+    let e = proposing_at(&[], &[(ORIGIN, "stage-azure")]);
+    let p = propose_row(1);
+    let again = row_click(1, "openAgain");
+    let s = format!("{START}{p}{OPENED}{TYPE_KEY}text {KEY}\nsettle\n{}{again}settle\n{}", dump(&e, "typed.json"), dump(&e, "again.json"));
     let (code, out) = run(&e, &s);
     assert_eq!(code, 0, "{out}");
     let (t, a) = (state(&e, "typed.json"), state(&e, "again.json"));
@@ -199,12 +283,13 @@ fn opening_the_same_rows_form_again_keeps_the_typed_key_and_asks_nothing() {
 
 #[test]
 fn an_untouched_proposed_form_is_replaced_without_the_question() {
-    let e = vault_with(&[]);
+    // (the other row is Claude Code's row 2 of a later turn, was Codex's)
+    let e = proposing_at(&[], &[(ORIGIN, "stage-azure"), ("https://billing.example.org", "billing")]);
     let s = format!(
         "{START}{}{}{}{OPENED}{}",
         propose_default(),
         dump(&e, "first.json"),
-        propose_line("https://billing.example.org", "billing", "codex", 2),
+        propose_row(2),
         dump(&e, "second.json")
     );
     let (code, out) = run(&e, &s);
@@ -219,8 +304,10 @@ fn an_untouched_proposed_form_is_replaced_without_the_question() {
 #[test]
 fn a_touched_proposed_form_of_another_row_asks_before_it_is_replaced() {
     // the key typed
-    let e = vault_with(&[]);
-    let other = propose_line("https://billing.example.org", "billing", "codex", 2);
+    // (the other row is Claude Code's row 2 of a later turn, was Codex's)
+    let two = || proposing_at(&[], &[(ORIGIN, "stage-azure"), ("https://billing.example.org", "billing")]);
+    let e = two();
+    let other = propose_row(2);
     let s = format!("{START}{}{TYPE_KEY}text {KEY}\nsettle\n{other}settle\n{}{CANCEL}{}", propose_default(), dump(&e, "asked.json"), dump(&e, "kept.json"));
     let (code, out) = run(&e, &s);
     assert_eq!(code, 0, "{out}");
@@ -229,13 +316,13 @@ fn a_touched_proposed_form_of_another_row_asks_before_it_is_replaced() {
     assert_eq!((k["proposal"]["row"].as_u64(), k["key"]["filled"].as_bool()), (Some(1), Some(true)), "Cancel keeps the form: {k}");
     no_canary(&e, &out);
     // a plain box edited (no key)
-    let e = vault_with(&[]);
+    let e = two();
     let s = format!("{START}{}click-at /vault/quick/name/rect\nkey end\ntext -two\nsettle\n{other}settle\n{}", propose_default(), dump(&e, "asked.json"));
     let (code, out) = run(&e, &s);
     assert_eq!(code, 0, "{out}");
     assert_eq!(state(&e, "asked.json")["modal"]["message"], "Replace what you typed in Add key?", "an edited name is typed text");
     // only the notes edited
-    let e = vault_with(&[]);
+    let e = two();
     let s = format!("{START}{}click-at /vault/quick/notes/rect\nkey end\ntext more\nsettle\n{other}settle\n{}", propose_default(), dump(&e, "asked.json"));
     let (code, out) = run(&e, &s);
     assert_eq!(code, 0, "{out}");
@@ -244,25 +331,39 @@ fn a_touched_proposed_form_of_another_row_asks_before_it_is_replaced() {
 
 #[test]
 fn the_banner_names_the_agent_and_never_the_chats_title() {
-    let e = vault_with(&[]);
-    // a chat on screen whose title an agent could have chosen
-    let chat = cmd("agent.test.history", json!({"do": "open", "agent": "codex", "id": "0b5a1c2d-0000-4000-8000-000000000001", "title": TITLE_NEEDLE}));
-    let mut s = format!("{START}{chat}settle\n{}", dump(&e, "chat.json"));
-    for (i, agent) in ["claude-code", "codex", "someone-else"].iter().enumerate() {
-        s += &format!("{}{OPENED}{}{}", propose_line(ORIGIN, &format!("stage-azure-{i}"), agent, i as u64 + 1), dump(&e, &format!("q{i}.json")), painted(&e, &format!("p{i}.json")));
-    }
-    let (code, out) = run(&e, &s);
-    assert_eq!(code, 0, "{out}");
-    let chat = state(&e, "chat.json");
-    assert_eq!(chat["agent"]["history"]["restored"]["title"], TITLE_NEEDLE, "the chat's title is in the window: {}", chat["agent"]["history"]);
-    for (i, want) in ["Proposed by Claude Code", "Proposed by Codex", "Proposed by an agent"].iter().enumerate() {
+    // (the form opens from a real row, so the agent is the chat's own:
+    // Claude Code and Codex each propose in a run of their own, in a chat titled with the needle
+    // (the chat's title an agent could have chosen); a kind Ferrum does not know has no row
+    // its banner is a unit test of `vault::quick`)
+    for (i, agent) in ["claude-code", "codex"].iter().enumerate() {
+        let e = vault_with(&[]);
+        agent_settings(&e, agent, json!({}));
+        let name = format!("stage-azure-{i}");
+        let open = if *agent == "codex" {
+            let body = Value::Object(proposal(ORIGIN, &name)).to_string();
+            let post = json!({"http": {"method": "POST", "path": "/_propose", "headers": [["Content-Type", "application/json"]], "body": body}, "quiet": true});
+            agent_on_path(&e, FAKE_CODEX, "codex", json!({"turns": [[post, {"text": "done"}]], "log": true, "unique_threads": true}));
+            "cmd workbench.action.chat.open\nwait-for 15000 /agent/availKind/codex == \"ready\"\ncmd workbench.action.chat.submit {\"text\": \"p1\"}\nwait-for 120000 /agent/conns/0/turns/0/running == false\nsettle\n".to_string()
+        } else {
+            let p = Value::Object(proposal(ORIGIN, &name));
+            agent_on_path(&e, FAKE_CLAUDE, "claude", json!({"turns": [[{"mcp_call": {"name": "propose_connection", "arguments": p}, "id": 41, "quiet": true}, {"text": "done"}]], "unique_rids": true}));
+            turn(1)
+        };
+        let title = cmd("agent.test.history", json!({"do": "rename", "agent": agent, "of": "current", "title": TITLE_NEEDLE}));
+        let s = format!("{START}{open}{title}settle\n{}{OPENED}cmd workbench.action.chat.close\nsettle\n{}{}", review(1), dump(&e, &format!("q{i}.json")), painted(&e, &format!("p{i}.json")));
+        let (code, out) = run(&e, &s);
+        assert_eq!(code, 0, "{out}");
+        // the chat has that title in this window (its history keeps it)
+        let titled = walk(&e.root.join("state")).iter().any(|f| std::fs::read_to_string(f).unwrap_or_default().contains(TITLE_NEEDLE));
+        assert!(titled, "the chat's title is in the window");
+        let want = ["Proposed by Claude Code", "Proposed by Codex"][i];
         let p = painted_text(&e, &format!("p{i}.json"));
         assert!(p.contains(want), "{want}: {p}");
         assert!(p.contains("The agent wrote the name, the address and how the key is sent. Check the address, then type the key yourself. The agent never sees it."), "{p}");
         // (its first bytes too: a painted line may be cut with an ellipsis)
         assert!(!p.contains(&TITLE_NEEDLE[..8]), "the chat's title is painted");
         let q = quick(&e, &format!("q{i}.json"));
-        assert_eq!(q["proposal"]["banner"][0], *want);
+        assert_eq!(q["proposal"]["banner"][0], want);
         assert!(!q.to_string().contains(&TITLE_NEEDLE[..8]), "the chat's title is in the form's dump");
     }
 }
@@ -276,11 +377,13 @@ fn the_host_is_on_a_line_of_its_own_whole_at_every_width() {
     let cases = [(AZURE, AZURE_HOST, None), (WIDE, WIDE_HOST, Some("sans-serif"))];
     for (origin, host, font) in cases {
     for (w, h) in [(420, 900), (700, 900), (1400, 900)] {
-        let e = vault_with(&[]);
+        // (the row clicked in a window wide enough for the chat, which is
+        // then hidden, so the side bar is as wide as before; then the width under test)
+        let e = proposing_at(&[], &[(origin, "stage-azure")]);
         if let Some(f) = font {
-            settings(&e, json!({"editor.fontFamily": f}));
+            agent_settings(&e, "claude-code", json!({"editor.fontFamily": f}));
         }
-        let s = format!("resize {w} {h}\n{START}resize {w} {h}\nsettle\n{}{OPENED}{}{}", propose_line(origin, "stage-azure", "claude-code", 1), dump(&e, "a.json"), painted(&e, "p.json"));
+        let s = format!("{START}{}{OPENED}cmd workbench.action.chat.close\nsettle\nresize {w} {h}\nsettle\n{}{}", propose_row(1), dump(&e, "a.json"), painted(&e, "p.json"));
         let (code, out) = run(&e, &s);
         assert_eq!(code, 0, "{out}");
         let texts = painted_texts(&e, "p.json");
@@ -313,7 +416,7 @@ fn the_host_is_on_a_line_of_its_own_whole_at_every_width() {
 
 #[test]
 fn a_proposed_form_has_no_reads_switch() {
-    let e = vault_with(&[]);
+    let e = proposing_at(&[], &[(ORIGIN, "staging-api")]); // (a real row)
     let mut s = format!("{START}{}{TO_END}{}{}", propose_default(), dump(&e, "a.json"), painted(&e, "p.json"));
     for i in 0..14 {
         s += &format!("key tab\nsettle\n{}", dump(&e, &format!("t{i}.json")));
@@ -335,7 +438,7 @@ fn a_proposed_form_has_no_reads_switch() {
 
 #[test]
 fn the_saved_template_always_asks_before_reads() {
-    let e = vault_with(&[]);
+    let e = proposing_at(&[], &[(ORIGIN, "staging-api")]); // (a real row)
     // Add key open first, its reads flag on (the default), untouched: replaced without a question
     let open = "cmd vault.addKey\nwait-for 5000 /vault/quick/focus == \"name\"\nsettle\n";
     let s = format!("{START}{}{open}{}{}{TYPE_KEY}text {KEY}\nsettle\n{SAVE}wait-for 15000 /vault/counts/templates == 1\nsettle\n", unlock(), dump(&e, "plain.json"), propose_default());
@@ -349,8 +452,8 @@ fn the_saved_template_always_asks_before_reads() {
 
 #[test]
 fn a_shared_ending_is_said_for_a_provider_host() {
-    let e = vault_with(&[]);
-    let s = format!("{START}{}{OPENED}{}{}", propose_line(AZURE, "stage-azure", "claude-code", 1), dump(&e, "a.json"), painted(&e, "p.json"));
+    let e = proposing_at(&[], &[(AZURE, "staging-api")]); // (a real row)
+    let s = format!("{START}{}{OPENED}{}{}", propose_row(1), dump(&e, "a.json"), painted(&e, "p.json"));
     let (code, out) = run(&e, &s);
     assert_eq!(code, 0, "{out}");
     let f = facts(&e, "a.json");
@@ -372,7 +475,7 @@ fn the_same_host_a_close_host_the_same_ending_and_a_new_host_each_say_so_in_that
         (vec![], ("None of your keys is sent to this host yet.", false)),
     ];
     for (templates, (want, warn)) in cases {
-        let e = vault_with(&templates);
+        let e = proposing_at(&templates, &[(ORIGIN, "staging-api")]); // (a real row)
         let s = format!("{START}{}{}{}", propose_default(), dump(&e, "a.json"), painted(&e, "p.json"));
         let (code, out) = run(&e, &s);
         assert_eq!(code, 0, "{out}");
@@ -384,8 +487,8 @@ fn the_same_host_a_close_host_the_same_ending_and_a_new_host_each_say_so_in_that
 
 #[test]
 fn a_name_close_to_an_existing_keys_with_another_host_says_so() {
-    let e = vault_with(&[key_at("stage-azure", "https://other.example.org")]);
-    let s = format!("{START}{}{OPENED}{}{}", propose_line(ORIGIN, "stage-azur", "claude-code", 1), dump(&e, "a.json"), painted(&e, "p.json"));
+    let e = proposing_at(&[key_at("staging-api", "https://other.example.org")], &[(ORIGIN, "staging-ap")]); // (a real row)
+    let s = format!("{START}{}{OPENED}{}{}", propose_row(1), dump(&e, "a.json"), painted(&e, "p.json"));
     let (code, out) = run(&e, &s);
     assert_eq!(code, 0, "{out}");
     let f = facts(&e, "a.json");
@@ -393,8 +496,8 @@ fn a_name_close_to_an_existing_keys_with_another_host_says_so() {
     assert!(f.contains(&(want.to_string(), false)), "{f:?}");
     assert!(painted_text(&e, "p.json").contains(want));
     // a close name of a key at this very host: that host's fact only
-    let e = vault_with(&[key_at("stage-azure", ORIGIN)]);
-    let s = format!("{START}{}{OPENED}{}", propose_line(ORIGIN, "stage-azur", "claude-code", 1), dump(&e, "a.json"));
+    let e = proposing_at(&[key_at("staging-api", ORIGIN)], &[(ORIGIN, "staging-ap")]); // (a real row)
+    let s = format!("{START}{}{OPENED}{}", propose_row(1), dump(&e, "a.json"));
     let (code, out) = run(&e, &s);
     assert_eq!(code, 0, "{out}");
     assert_eq!(facts(&e, "a.json"), vec![("Your key stage-azure is sent to this host too.".to_string(), false)]);
@@ -402,7 +505,7 @@ fn a_name_close_to_an_existing_keys_with_another_host_says_so() {
 
 #[test]
 fn an_existing_name_is_refused_and_no_stored_key_changes() {
-    let e = env();
+    let e = proposing_at(&[], &[(ORIGIN, "staging-api")]); // (a real row)
     let t = key_at("stage-azure", "https://other.example.org");
     seed(&e, &[t], &[("staging-api/default", &[("token", "sk-original-Q2xV9pLmN4tR8sWkY1zB6cH3dF7gJ0aE5")])]);
     let before = std::fs::read(vault_dir(&e).join("connections.json")).unwrap();
@@ -428,7 +531,7 @@ fn an_existing_name_is_refused_and_no_stored_key_changes() {
 
 #[test]
 fn a_proposed_form_has_no_test_request_and_its_button_says_save() {
-    let e = vault_with(&[]);
+    let e = proposing_at(&[], &[(ORIGIN, "staging-api")]); // (a real row)
     let s = format!("{START}{}{}{}{TYPE_KEY}text {KEY}\nsettle\n{SAVE}wait-for 15000 /vault/counts/templates == 1\nsettle\n", unlock(), propose_default(), dump(&e, "a.json"));
     let (code, out) = run(&e, &s);
     assert_eq!(code, 0, "{out}");
@@ -443,7 +546,7 @@ fn a_proposed_form_has_no_test_request_and_its_button_says_save() {
 
 #[test]
 fn the_saved_template_has_the_mark_unused_and_holds_only_what_was_in_view() {
-    let e = vault_with(&[]);
+    let e = proposing_at(&[], &[(ORIGIN, "staging-api")]); // (a real row)
     let before = ferrum_vault::today_utc();
     let s = format!(
         "{START}{}{}{}{TYPE_KEY}text {KEY}\nsettle\n{TO_END}click-at /vault/quick/headers/0/remove\nsettle\n{}{SAVE}wait-for 15000 /vault/counts/templates == 1\nsettle\n",
@@ -471,7 +574,7 @@ fn the_saved_template_has_the_mark_unused_and_holds_only_what_was_in_view() {
 
 #[test]
 fn the_block_follows_the_address_box_as_the_user_edits_it() {
-    let e = vault_with(&[]);
+    let e = proposing_at(&[], &[(ORIGIN, "staging-api")]); // (a real row)
     let edit = |a: &str| format!("click-at /vault/quick/address/rect\nkey ctrl+a\ntext {a}\nsettle\n");
     let s = format!(
         "{START}{}{}{}{}{}{}{}",
@@ -502,7 +605,7 @@ fn the_block_follows_the_address_box_as_the_user_edits_it() {
 
 #[test]
 fn the_fixed_headers_and_the_example_are_listed_under_agents_can_see_these_with_remove() {
-    let e = vault_with(&[]);
+    let e = proposing_at(&[], &[(ORIGIN, "staging-api")]); // (a real row)
     let s = format!("{START}{}{TO_END}{}{}", propose_default(), dump(&e, "a.json"), painted(&e, "p.json"));
     let (code, out) = run(&e, &s);
     assert_eq!(code, 0, "{out}");
@@ -518,7 +621,7 @@ fn the_fixed_headers_and_the_example_are_listed_under_agents_can_see_these_with_
 
 #[test]
 fn after_save_the_view_says_to_tell_the_agent() {
-    let e = vault_with(&[]);
+    let e = proposing_at(&[], &[(ORIGIN, "staging-api")]); // (a real row)
     let s = format!("{START}{}{}{TYPE_KEY}text {KEY}\nsettle\n{SAVE}wait-for 15000 /vault/counts/templates == 1\nsettle\n{}", unlock(), propose_default(), dump(&e, "saved.json"));
     let (code, out) = run(&e, &s);
     assert_eq!(code, 0, "{out}");
@@ -532,7 +635,7 @@ fn after_save_the_view_says_to_tell_the_agent() {
 
 #[test]
 fn the_typed_key_of_a_proposed_form_is_in_no_dump_and_no_painted_frame() {
-    let e = vault_with(&[]);
+    let e = proposing_at(&[], &[(ORIGIN, "staging-api")]); // (a real row)
     let mut s = format!("{START}{}{}{}{}", unlock(), propose_default(), dump(&e, "0.json"), painted(&e, "0p.json"));
     s += &format!("{TYPE_KEY}text {KEY}\nsettle\n{}{}", dump(&e, "1.json"), painted(&e, "1p.json"));
     // the Key box left and the form walked: every stop painted
@@ -546,19 +649,20 @@ fn the_typed_key_of_a_proposed_form_is_in_no_dump_and_no_painted_frame() {
     no_canary(&e, &out);
 }
 
-/// A proposal with its own members (the fixture's name and address).
-fn propose_members(members: Value, row: u64) -> String {
+/// A proposal with its own members (the fixture's name and address). (the
+/// members of a real turn's proposal: was the script line of the test-only command)
+fn members(members: Value) -> Value {
     let mut p = json!({"name": "stage-azure", "address": ADDRESS});
     for (k, v) in members.as_object().cloned().unwrap_or_default() {
         p[k] = v;
     }
-    cmd("vault.test.propose", json!({"proposal": p, "agent": "claude-code", "row": row}))
+    p
 }
 
 #[test]
 fn a_header_prefix_word_is_shown_and_saved() {
-    let e = vault_with(&[]);
-    let p = propose_members(json!({"sent_as": "header", "header_name": "Authorization", "prefix": "Token"}), 1);
+    let e = proposing(&[], &[members(json!({"sent_as": "header", "header_name": "Authorization", "prefix": "Token"}))]);
+    let p = propose_row(1);
     let s = format!("{START}{}{p}{OPENED}{}{}{TYPE_KEY}text {KEY}\nsettle\n{SAVE}wait-for 15000 /vault/counts/templates == 1\nsettle\n", unlock(), dump(&e, "a.json"), painted(&e, "p.json"));
     let (code, out) = run(&e, &s);
     assert_eq!(code, 0, "{out}");
@@ -572,14 +676,14 @@ fn a_header_prefix_word_is_shown_and_saved() {
 
 #[test]
 fn basic_basic_user_and_query_proposals_fill_their_boxes() {
-    let e = vault_with(&[]);
+    let e = proposing(&[], &[members(json!({"sent_as": "basic", "user_name": "svc-reader"})), members(json!({"sent_as": "basic_user"})), members(json!({"sent_as": "query", "parameter_name": "api_key"}))]);
     let s = format!(
         "{START}{}{OPENED}{}{}{OPENED}{}{}{OPENED}{}",
-        propose_members(json!({"sent_as": "basic", "user_name": "svc-reader"}), 1),
+        propose_row(1),
         dump(&e, "basic.json"),
-        propose_members(json!({"sent_as": "basic_user"}), 2),
+        propose_row(2),
         dump(&e, "user.json"),
-        propose_members(json!({"sent_as": "query", "parameter_name": "api_key"}), 3),
+        propose_row(3),
         dump(&e, "query.json")
     );
     let (code, out) = run(&e, &s);
@@ -598,7 +702,7 @@ fn basic_basic_user_and_query_proposals_fill_their_boxes() {
 
 #[test]
 fn advanced_from_a_proposed_form_asks_before_reads_keeps_the_mark_and_has_no_test() {
-    let e = vault_with(&[]);
+    let e = proposing_at(&[], &[(ORIGIN, "staging-api")]); // (a real row)
     let s = format!(
         "{START}{}{}{TO_END}click-at /vault/quick/advanced/rect\nwait-for 5000 /vault/form != null\nsettle\n{}cmd vault.form.save\nwait-for 15000 /vault/counts/templates == 1\nsettle\n",
         unlock(),
@@ -613,7 +717,7 @@ fn advanced_from_a_proposed_form_asks_before_reads_keeps_the_mark_and_has_no_tes
     assert_eq!((t["proposed"]["agent"].as_str(), t["proposed"]["used"].as_bool()), (Some("claude-code"), Some(false)), "the mark: {t}");
     assert!(t["test"].is_null(), "no test request: {t}");
     // a pasted GET in the proposed form gave a test request: Advanced... still carries none
-    let e = vault_with(&[]);
+    let e = proposing_at(&[], &[(ORIGIN, "staging-api")]); // (a real row)
     let s = format!(
         "{START}{}{}{TO_END}click-at /vault/quick/notes/rect\nkey ctrl+a\ntext curl https://api.example.com/v1/items -H \"Authorization: Bearer {KEY}\"\nsettle\n{}{TO_END}click-at /vault/quick/advanced/rect\nwait-for 5000 /vault/form != null\nsettle\ncmd vault.form.save\nwait-for 15000 /vault/counts/templates == 1\nsettle\n",
         unlock(),
@@ -632,11 +736,13 @@ fn advanced_from_a_proposed_form_asks_before_reads_keeps_the_mark_and_has_no_tes
 
 #[test]
 fn a_template_form_with_changes_asks_before_a_proposal_replaces_it() {
-    let e = vault_with(&[]);
+    // (the row's turn first, then the template form, then its Review)
+    let e = proposing_at(&[], &[(ORIGIN, "stage-azure")]);
     let s = format!(
-        "{START}cmd vault.addTemplate\nwait-for 5000 /vault/form != null\n{}settle\n{}settle\n{}",
+        "{START}{}cmd vault.addTemplate\nwait-for 5000 /vault/form != null\n{}settle\n{}settle\n{}",
+        turn(1),
         cmd("vault.form.set", json!({"field": "name", "value": "orders"})),
-        propose_line(ORIGIN, "stage-azure", "claude-code", 1),
+        review(1),
         dump(&e, "asked.json")
     );
     let (code, out) = run(&e, &s);
@@ -649,14 +755,14 @@ fn a_template_form_with_changes_asks_before_a_proposal_replaces_it() {
 #[test]
 fn a_port_other_than_443_is_said_in_the_warning_colour() {
     // (the painted dump does not carry a text's colour: the form's dump says which lines warn)
-    let e = vault_with(&[]);
-    let s = format!("{START}{}{OPENED}{}{}", propose_line("https://api.example.com:8443", "stage-azure", "claude-code", 1), dump(&e, "a.json"), painted(&e, "p.json"));
+    let e = proposing_at(&[], &[("https://api.example.com:8443", "staging-api")]); // (a real row)
+    let s = format!("{START}{}{OPENED}{}{}", propose_row(1), dump(&e, "a.json"), painted(&e, "p.json"));
     let (code, out) = run(&e, &s);
     assert_eq!(code, 0, "{out}");
     let p = quick(&e, "a.json")["proposal"].clone();
     assert_eq!(p["over"], json!({"text": "over https, port 8443, under /public/v1", "warning": true}), "{p}");
     assert!(painted_text(&e, "p.json").contains("over https, port 8443"));
-    let e = vault_with(&[]);
+    let e = proposing_at(&[], &[(ORIGIN, "staging-api")]); // (a real row)
     let s = format!("{START}{}{}", propose_default(), dump(&e, "a.json"));
     let (code, out) = run(&e, &s);
     assert_eq!(code, 0, "{out}");
@@ -665,7 +771,7 @@ fn a_port_other_than_443_is_said_in_the_warning_colour() {
 
 #[test]
 fn moving_the_address_to_another_host_drops_the_proposed_headers() {
-    let e = vault_with(&[]);
+    let e = proposing_at(&[], &[(ORIGIN, "staging-api")]); // (a real row)
     let edit = |a: &str| format!("click-at /vault/quick/address/rect\nkey ctrl+a\ntext {a}\nsettle\n");
     let s = format!(
         "{START}{}{}{}{}{}",

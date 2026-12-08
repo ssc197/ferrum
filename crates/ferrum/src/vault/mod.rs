@@ -537,7 +537,6 @@ pub fn install(wb: &mut Workbench) {
     unlock::register(wb);
     forms::register(wb);
     quick::register(wb);
-    propose::register(wb);
     form_view::register(wb);
     instances::register(wb);
     testing::register(wb);

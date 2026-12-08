@@ -109,6 +109,11 @@ enum Act {
     Copy(String),
     /// A notice row's link: one of Ferrum's own commands (`Extra::Link`), run at the row.
     Command(&'static str),
+    /// A key proposal's row, by its id: "Review in Add key…", "Dismiss"
+    /// and "Open again". Behind the cards' input guard; never focused by the row's arrival.
+    ProposalReview(u64),
+    ProposalDismiss(u64),
+    ProposalOpenAgain(u64),
     /// The welcome: an agent's row, its own sign-in command, checking again, the vendor's
     /// install page, back to the list, Manage Workspace Trust.
     Agent(String),
@@ -291,6 +296,10 @@ pub struct ChatView {
     /// content changed, it came back after frames without it). Its allows wait for both
     /// a move still re-arms the input guard.
     card_seen: HashMap<CardId, (bool, bool)>,
+    /// Per key proposal row on screen (its id): when its buttons' input guard started, what it
+    /// looked like then (its state and place) and the frame it was last painted in. A row that
+    /// appears, changes, moves or comes back after frames without it is armed again, as a card.
+    proposal_armed: HashMap<u64, (Duration, PropKey, u64)>,
     /// The transcript's visible rect of the paint under way (what "in view" means).
     card_view: Rect,
     catchup_open: bool,
@@ -341,6 +350,9 @@ struct Painted {
     choice: Option<Value>,
     /// The notice rows with a link as painted: text, label, command, the link's rect.
     notices: Vec<Value>,
+    /// The key proposal rows as painted, by id: state, texts, the host's rows, the buttons'
+    /// rects and whether their input guard is over.
+    proposals: serde_json::Map<String, Value>,
     /// The tool rows as painted: whose account each is (`source`: `ferrum`
     /// from a record, `agent`), what its status column holds and the texts it painted.
     tools: Vec<Value>,
@@ -416,6 +428,7 @@ impl ChatView {
             card_layout: HashMap::new(),
             card_frame: HashMap::new(),
             card_seen: HashMap::new(),
+            proposal_armed: HashMap::new(),
             card_view: Rect::ZERO,
             catchup_open: false,
             last_width: 0.0,
@@ -1721,6 +1734,12 @@ impl SidebarView for ChatView {
                     {
                         return true;
                     }
+                    // a proposal's buttons: only a press made after the row's guard
+                    if let Some(id) = proposal_of(&act)
+                        && !self.proposal_ok(id, at)
+                    {
+                        return true;
+                    }
                     self.activate(wb, cx, act, true);
                 }
                 true
@@ -1957,6 +1976,11 @@ impl SidebarView for ChatView {
                                 {
                                     return true;
                                 }
+                                if let Some(id) = proposal_of(&act)
+                                    && !self.proposal_ok(id, now)
+                                {
+                                    return true;
+                                }
                                 self.activate(wb, cx, act, false);
                             }
                         }
@@ -2176,6 +2200,20 @@ impl ChatView {
 
     fn request_seen(&self, pid: &CardId) -> bool {
         self.card_seen.get(pid).is_none_or(|(h, l)| *h && *l)
+    }
+
+    /// A key proposal row's button pressed (or Enter given) at `at`: only after the row's input
+    /// guard, counted from when the row was last armed on screen (a row never painted: never).
+    fn proposal_ok(&self, id: u64, at: Duration) -> bool {
+        self.proposal_armed.get(&id).is_some_and(|(s, _, _)| at >= *s + crate::modal::INPUT_GUARD)
+    }
+}
+
+/// The key proposal row a button act belongs to.
+fn proposal_of(act: &Act) -> Option<u64> {
+    match act {
+        Act::ProposalReview(id) | Act::ProposalDismiss(id) | Act::ProposalOpenAgain(id) => Some(*id),
+        _ => None,
     }
 }
 
@@ -2398,6 +2436,10 @@ impl ChatView {
             Act::Command(id) => {
                 wb.run_command(cx, id, &Value::Null);
             }
+            // a proposal's row: the user's click (its guard was checked where it was pressed)
+            Act::ProposalReview(id) => crate::vault::propose::review(wb, cx, id),
+            Act::ProposalDismiss(id) => crate::vault::propose::dismiss(wb, id),
+            Act::ProposalOpenAgain(id) => crate::vault::propose::open_again(wb, cx, id),
         }
         wb.agent.chat_dirty = true;
         cx.request_redraw();
@@ -2456,6 +2498,7 @@ impl ChatView {
             "transcript": test.then(|| self.sel_dump()),
             "choice": p.choice,
             "notices": p.notices,
+            "proposals": p.proposals,
             "tools": p.tools,
             "activity": p.activity,
             "catchupBanner": p.catchup_banner.map(rj),
@@ -3267,6 +3310,8 @@ impl ChatView {
         // Heights
         let mut heights = Vec::with_capacity(rows.len());
         let mut laid: HashMap<usize, MdLayout> = HashMap::new();
+        // the key proposal rows laid out (their paint uses the same layout)
+        let mut props: HashMap<usize, PropRow> = HashMap::new();
         let code_pad = m.px(8.0);
         let mut prev_agent = false;
         let mut header_for: HashSet<usize> = HashSet::new();
@@ -3328,7 +3373,15 @@ impl ChatView {
                     Some(c) => card_height(cx, wb, c, cw),
                     None => 0.0,
                 },
-                Row::Extra(Extra::KeyProposal(_)) => 0.0,
+                // a key proposal's row (none for an id `vault::propose` does not hold)
+                Row::Extra(Extra::KeyProposal(id)) => match proposal_row(cx, wb, *id, cw) {
+                    Some(p) => {
+                        let h = p.h;
+                        props.insert(ri, p);
+                        h
+                    }
+                    None => 0.0,
+                },
                 Row::Extra(Extra::Stop { turn, .. }) => {
                     let flags = wb.agent.audits.get(&(sel.clone(), *turn)).map(|a| a.flags.len() + a.notes.len()).unwrap_or(0);
                     m.px(26.0) + flags.min(6) as f32 * m.px(19.0)
@@ -3410,6 +3463,8 @@ impl ChatView {
         // what is kept per card is kept only while it waits (B)
         prune_card_maps(&mut self.card_layout, &mut self.card_frame, |id| wb.agent.cards.get(id).is_some_and(|c| c.answer.is_none()));
         self.card_seen.retain(|id, _| wb.agent.cards.get(id).is_some_and(|c| c.answer.is_none()));
+        // a proposal row's guard is kept while its row exists
+        self.proposal_armed.retain(|id, _| crate::vault::propose::row(wb, *id).is_some());
         let mut newly_shown: Vec<CardId> = Vec::new();
         let mut rearm: Vec<CardId> = Vec::new();
         for (ri, r) in rows.iter().enumerate() {
@@ -3516,7 +3571,11 @@ impl ChatView {
                         let rec = rec.clone();
                         self.paint_tool_row(wb, scene, cx, Rect::new(x, y, cw, h), &rec.key, None, Some(&rec));
                     }
-                    Row::Extra(Extra::KeyProposal(_)) => {}
+                    Row::Extra(Extra::KeyProposal(_)) => {
+                        if let Some(p) = props.get(&ri) {
+                            self.paint_proposal(wb, scene, cx, Rect::new(x, y, cw, h), p, now);
+                        }
+                    }
                     Row::Extra(Extra::Card(pid)) => {
                         if let Some(c) = wb.agent.cards.get(pid).cloned() {
                             if c.shown_at.is_none() && c.answer.is_none() {
@@ -3891,6 +3950,127 @@ impl ChatView {
             "agentColumn": agent_col.map(rj),
         }));
     }
+
+    /// A key proposal's row in the card design of 11: radius 12,
+    /// `ferrum.surface.card`, a neutral 1 px border (no accent fill), padding 14; Ferrum's title,
+    /// labels and sentences, the members after their labels (the host whole, monospace, cut by
+    /// character), and "Review in Add key…" / "Dismiss", both secondary, neither the default.
+    /// After a click it is one line. Its buttons take a press or Enter only after the input guard
+    /// of the cards, counted from when the row was last armed: it appeared, it changed (its state,
+    /// its place), or it came back after frames without it.
+    fn paint_proposal(&mut self, wb: &Workbench, scene: &mut Scene, cx: &mut Cx, r: Rect, p: &PropRow, now: Duration) {
+        let th = &wb.theme;
+        let m = wb.m;
+        let size = prop_size(&m);
+        let card = Rect::new(r.x, r.y + m.px(4.0), r.w, r.h - m.px(8.0));
+        let rad = m.px(12.0);
+        scene.fill_rounded(card, rad, th.surface_card);
+        scene.border(card, 1.0, rad, th.panel_outline);
+        // the input guard: armed again on any change of what or where the row is
+        let key = (p.state_code(), [card.x.round() as i32, card.y.round() as i32, card.w.round() as i32, card.h.round() as i32]);
+        let frame = wb.frame_count;
+        let armed = match self.proposal_armed.get(&p.id) {
+            Some((at, k, f)) if *k == key && f.saturating_add(1) >= frame => *at,
+            _ => now,
+        };
+        self.proposal_armed.insert(p.id, (armed, key, frame));
+        let ready = now >= armed + crate::modal::INPUT_GUARD;
+        let short = matches!(p.lines.first(), Some(PLine::Short { .. }));
+        let pad = if short { m.px(8.0) } else { m.px(14.0) };
+        let x = card.x + pad;
+        let inner = card.w - pad * 2.0;
+        let lw = prop_label_w(&m);
+        let row_h = m.px(18.0);
+        let mut y = card.y + pad;
+        let mut texts: Vec<String> = Vec::new();
+        let mut host_rows: Vec<String> = Vec::new();
+        let mut fields: Vec<Value> = Vec::new();
+        let (mut review, mut dismiss, mut again) = (None, None, None);
+        let rj = |r: Rect| json!([r.x, r.y, r.w, r.h]);
+        for l in &p.lines {
+            let lh = prop_line_h(&m, l);
+            match l {
+                PLine::Title(t) => {
+                    let tl = view_kit::ellipsize(cx, t, crate::workbench::UI_SEMIBOLD, m.ui, inner, th.text_strong);
+                    scene.draw_text_line(&tl, Point::new(x, y), m.px(20.0));
+                    texts.push(t.clone());
+                }
+                PLine::Field { label, rows, mono, warn } => {
+                    if !label.is_empty() {
+                        let ll = shape(cx, label, size, th.desc_fg);
+                        scene.draw_text_line(&ll, Point::new(x, y), row_h);
+                        texts.push(label.to_string());
+                    }
+                    let col = if *warn { th.state_warning } else { th.fg };
+                    for (i, t) in rows.iter().enumerate() {
+                        // whole: the rows were cut to the room, nothing is elided
+                        let vl = cx.text().shape(t, if *mono { FontId::MONO } else { FontId::UI }, size, col);
+                        scene.draw_text_line(&vl, Point::new(x + lw, y + i as f32 * row_h), row_h);
+                        texts.push(t.clone());
+                    }
+                    if *mono {
+                        host_rows.extend(rows.iter().cloned());
+                    }
+                    fields.push(json!({"label": label, "rows": rows, "mono": mono, "warning": warn}));
+                }
+                PLine::Text { rows, warn } => {
+                    let col = if *warn { th.state_warning } else { th.desc_fg };
+                    for (i, t) in rows.iter().enumerate() {
+                        let tl = shape(cx, t, size, col);
+                        scene.draw_text_line(&tl, Point::new(x, y + i as f32 * row_h), row_h);
+                        texts.push(t.clone());
+                    }
+                }
+                PLine::Buttons => {
+                    let bh = m.px(28.0);
+                    let by = y + m.px(8.0);
+                    let w1 = (shape(cx, crate::vault::propose::REVIEW, m.ui, th.fg).width() + m.px(28.0)).min(inner);
+                    let r1 = Rect::new(x, by, w1, bh);
+                    self.button(scene, cx, wb, r1, crate::vault::propose::REVIEW, Act::ProposalReview(p.id), Btn::Secondary, ready);
+                    let w2 = (shape(cx, crate::vault::propose::DISMISS, m.ui, th.fg).width() + m.px(28.0)).min(inner);
+                    let (bx, by2) = if x + w1 + m.px(8.0) + w2 <= x + inner { (x + w1 + m.px(8.0), by) } else { (x, by + bh + m.px(8.0)) };
+                    let r2 = Rect::new(bx, by2, w2, bh);
+                    self.button(scene, cx, wb, r2, crate::vault::propose::DISMISS, Act::ProposalDismiss(p.id), Btn::Secondary, ready);
+                    texts.push(crate::vault::propose::REVIEW.to_string());
+                    texts.push(crate::vault::propose::DISMISS.to_string());
+                    review = Some(r1);
+                    dismiss = Some(r2);
+                }
+                PLine::Short { text, again: link } => {
+                    let tl = shape(cx, text, size, th.desc_fg);
+                    scene.draw_text_line(&tl, Point::new(x, y), m.px(22.0));
+                    texts.push(text.to_string());
+                    if *link {
+                        // the link in the link colour, painted and hit at the same rect
+                        let label = crate::vault::propose::OPEN_AGAIN;
+                        let ll = shape(cx, label, size, th.link_fg);
+                        let lr = Rect::new(x + tl.width() + m.px(12.0), y + m.px(1.0), (ll.width() + m.px(4.0)).min((inner - tl.width() - m.px(12.0)).max(m.px(20.0))), m.px(20.0));
+                        let k = self.push(lr, Act::ProposalOpenAgain(p.id));
+                        if (self.is_hot(k) || self.is_focus(k)) && ready {
+                            scene.fill_rect(Rect::new(lr.x, lr.bottom() - m.px(3.0), ll.width(), 1.0), th.link_fg);
+                        }
+                        if self.is_focus(k) {
+                            scene.border(lr, 1.0, m.px(3.0), th.focus_border);
+                        }
+                        scene.draw_text_line(&ll, Point::new(lr.x, lr.y), lr.h);
+                        texts.push(label.to_string());
+                        again = Some(lr);
+                    }
+                }
+            }
+            y += lh;
+        }
+        let state = match p.state_code() {
+            0 => "waiting",
+            1 => "opened",
+            _ => "dismissed",
+        };
+        self.painted.proposals.insert(
+            p.id.to_string(),
+            json!({"id": p.id, "state": state, "texts": texts, "fields": fields, "hostRows": host_rows, "rect": rj(card), "review": review.map(rj), "dismiss": dismiss.map(rj), "openAgain": again.map(rj), "ready": ready}),
+        );
+    }
+
     /// The permission card: radius 12, `ferrum.surface.card`, 1 px
     /// `ferrum.attention.border` while it waits, padding 14, 12 px between rows: a Brass dot
     /// and the question; what Ferrum checked and what the agent reports; the options in
@@ -4385,6 +4565,193 @@ pub fn card_shown(wb: &Workbench, c: &super::Card) -> (Option<String>, usize) {
 
 pub fn card_diff(c: &super::Card) -> Vec<(String, char)> {
     c.prompt.diff.clone()
+}
+
+// ------------------------------------------------------------ a key proposal's row
+
+/// A line of a key proposal's row. Only Ferrum's texts and labels, and
+/// the proposal's bounded members after their label: no title, reason or sentence of the
+/// agent's, and nothing of the vault (no host fact).
+enum PLine {
+    /// "<agent> proposes a key" (the agent's kind from the connection).
+    Title(String),
+    /// A label of Ferrum's and a member's rows: cut by character to the room, never elided (the
+    /// host in the monospace font); `warn`: the warning colour (a port other than 443).
+    Field { label: &'static str, rows: Vec<String>, mono: bool, warn: bool },
+    /// A sentence of Ferrum's, wrapped by words; `warn`: the warning colour.
+    Text { rows: Vec<String>, warn: bool },
+    /// "Review in Add key…" and "Dismiss", both secondary.
+    Buttons,
+    /// A row after its click, one line: "Opened in Add key" with "Open again", or "Dismissed".
+    Short { text: &'static str, again: bool },
+}
+
+/// A key proposal's row laid out: its lines and height (the same layout paints it).
+/// What a proposal row looked like when its guard was armed: its state and its rounded rect.
+type PropKey = (u8, [i32; 4]);
+
+struct PropRow {
+    id: u64,
+    state: crate::vault::propose::RowState,
+    lines: Vec<PLine>,
+    h: f32,
+}
+
+impl PropRow {
+    fn state_code(&self) -> u8 {
+        use crate::vault::propose::RowState;
+        match self.state {
+            RowState::Waiting => 0,
+            RowState::Opened => 1,
+            RowState::Dismissed => 2,
+        }
+    }
+}
+
+/// The size of a proposal row's texts.
+fn prop_size(m: &crate::workbench::Metrics) -> f32 {
+    m.ui_small + 1.0
+}
+
+/// `text` cut into rows by the measured width of `font`, so no row is wider than `room` (a
+/// row holds at least one character): every character painted, none elided.
+fn char_rows(cx: &mut Cx, text: &str, font: FontId, size: f32, room: f32) -> Vec<String> {
+    let mut rows = Vec::new();
+    let mut row = String::new();
+    for c in text.chars() {
+        let mut next = row.clone();
+        next.push(c);
+        if !row.is_empty() && cx.text().shape(&next, font, size, Color::WHITE).width() > room {
+            rows.push(std::mem::take(&mut row));
+            row.push(c);
+        } else {
+            row = next;
+        }
+    }
+    if !row.is_empty() || rows.is_empty() {
+        rows.push(row);
+    }
+    rows
+}
+
+/// A sentence of Ferrum's wrapped by words to `room`.
+fn word_rows(cx: &mut Cx, text: &str, size: f32, room: f32) -> Vec<String> {
+    let mut rows = Vec::new();
+    let mut row = String::new();
+    for w in text.split(' ') {
+        let next = if row.is_empty() { w.to_string() } else { format!("{row} {w}") };
+        if !row.is_empty() && cx.text().shape(&next, FontId::UI, size, Color::WHITE).width() > room {
+            rows.push(std::mem::replace(&mut row, w.to_string()));
+        } else {
+            row = next;
+        }
+    }
+    if !row.is_empty() {
+        rows.push(row);
+    }
+    rows
+}
+
+/// "Sent as" in Ferrum's words, with the member's name in it.
+fn proposal_sent_as(c: &ferrum_vault::propose::Checked) -> String {
+    use ferrum_vault::model::Auth;
+    match c.auth() {
+        Auth::Basic { username_is_secret: true, .. } => "Basic (key as the user name)".to_string(),
+        Auth::Basic { .. } => format!("Basic (user name {} and key)", c.user_name().unwrap_or("")),
+        Auth::Header { header, prefix: Some(p), .. } if !p.trim().is_empty() => format!("A header: {header}, after the word {}", p.trim()),
+        Auth::Header { header, .. } => format!("A header: {header}"),
+        Auth::Query { param, .. } => format!("A query parameter: {param}"),
+        Auth::Bearer { .. } | Auth::None => "Bearer token".to_string(),
+    }
+}
+
+/// The line under the host: "over https", and the port when it is not 443 (then in the
+/// warning colour), and the path prefix.
+fn proposal_over(c: &ferrum_vault::propose::Checked) -> (String, bool) {
+    let mut over = String::from("over https");
+    if let Some(p) = c.port() {
+        over.push_str(&format!(", port {p}"));
+    }
+    if !c.prefix().is_empty() {
+        over.push_str(&format!(", under {}", c.prefix()));
+    }
+    (over, c.port().is_some())
+}
+
+/// The label column of a proposal's row.
+fn prop_label_w(m: &crate::workbench::Metrics) -> f32 {
+    m.px(76.0)
+}
+
+/// Row `id` of `vault::propose` laid out `cw` wide; None for an id it does not hold (a chat
+/// whose rows went: nothing is painted for it). Every value passes `reveal_text`.
+fn proposal_row(cx: &mut Cx, wb: &Workbench, id: u64, cw: f32) -> Option<PropRow> {
+    use crate::vault::propose::{self as pp, RowState};
+    let r = pp::row(wb, id)?;
+    let m = wb.m;
+    let size = prop_size(&m);
+    let pad = m.px(14.0);
+    let inner = (cw - pad * 2.0).max(m.px(60.0));
+    let room = (inner - prop_label_w(&m)).max(m.px(40.0));
+    let rv = |t: &str| ferrum_agent::policy::reveal_text(t);
+    let mut lines = Vec::new();
+    let mut h = m.px(8.0);
+    match (r.state, r.checked.as_ref()) {
+        (RowState::Waiting, Some(c)) => {
+            lines.push(PLine::Title(pp::with_agent(pp::ROW_TITLE, r.agent)));
+            let name = char_rows(cx, &rv(c.name()), FontId::UI, size, room);
+            lines.push(PLine::Field { label: "Name", rows: name, mono: false, warn: false });
+            let mut host = rv(c.host());
+            if let Some(p) = c.port() {
+                host.push_str(&format!(":{p}"));
+            }
+            lines.push(PLine::Field { label: "Sent to", rows: char_rows(cx, &host, FontId::MONO, size, room), mono: true, warn: false });
+            let (over, port) = proposal_over(c);
+            lines.push(PLine::Field { label: "", rows: char_rows(cx, &rv(&over), FontId::UI, size, room), mono: false, warn: port });
+            lines.push(PLine::Field { label: "Sent as", rows: char_rows(cx, &rv(&proposal_sent_as(c)), FontId::UI, size, room), mono: false, warn: false });
+            for (i, (k, v)) in c.fixed_headers().iter().enumerate() {
+                let t = rv(&format!("{k}: {v}"));
+                lines.push(PLine::Field { label: if i == 0 { "Also sent" } else { "" }, rows: char_rows(cx, &t, FontId::UI, size, room), mono: false, warn: false });
+            }
+            lines.push(PLine::Text { rows: word_rows(cx, pp::ROW_WARNING, size, inner), warn: true });
+            if let Some(t) = pp::more_text(r.more) {
+                lines.push(PLine::Text { rows: word_rows(cx, &t, size, inner), warn: false });
+            }
+            if r.no_door {
+                lines.push(PLine::Text { rows: word_rows(cx, pp::NO_DOOR, size, inner), warn: true });
+            }
+            lines.push(PLine::Buttons);
+            h += pad * 2.0;
+        }
+        (RowState::Opened, _) => {
+            lines.push(PLine::Short { text: pp::OPENED, again: true });
+            if r.no_door {
+                lines.push(PLine::Text { rows: word_rows(cx, pp::NO_DOOR, size, inner), warn: true });
+            }
+            h += m.px(8.0) * 2.0;
+        }
+        // Dismissed, or (never) a waiting row without its facts: one line, no button
+        _ => {
+            lines.push(PLine::Short { text: pp::DISMISSED, again: false });
+            h += m.px(8.0) * 2.0;
+        }
+    }
+    for l in &lines {
+        h += prop_line_h(&m, l);
+    }
+    Some(PropRow { id, state: r.state, lines, h })
+}
+
+/// The height of one line of a proposal's row.
+fn prop_line_h(m: &crate::workbench::Metrics, l: &PLine) -> f32 {
+    let row = m.px(18.0);
+    match l {
+        PLine::Title(_) => m.px(24.0),
+        PLine::Field { rows, .. } => rows.len() as f32 * row + m.px(2.0),
+        PLine::Text { rows, .. } => rows.len() as f32 * row + m.px(4.0),
+        PLine::Buttons => m.px(8.0) + m.px(28.0),
+        PLine::Short { .. } => m.px(22.0),
+    }
 }
 
 /// The height [`ChatView::paint_card`] uses (the same layout, row by row).

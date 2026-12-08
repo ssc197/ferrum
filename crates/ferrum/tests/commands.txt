@@ -458,8 +458,6 @@ vault.test.confirmSettings vault
 vault.test.confirmed vault
 vault.test.dropService vault
 vault.test.needOpen vault
-vault.test.proposalRow vault
-vault.test.propose vault
 vault.test.secretPrompt vault
 vault.test.select vault
 vault.test.toggle vault

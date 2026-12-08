@@ -2058,8 +2058,8 @@ pub fn end_session(wb: &mut Workbench, conn: &str, session: &str) {
     hub(wb).ended.insert(format!("{conn}/{session}"));
     close_session(wb, conn, session);
     drop_records(wb, conn, session);
-    // its proposals' rows go with it, as its records do
-    super::propose::chat_gone(wb, conn, session);
+    // (its proposals' rows stay with the chat, which History can show again: they go only when
+    // the chat is deleted, `propose::chat_gone`)
     // its local address stops working at once
     super::endpoint::chat_ended(wb, conn, session);
 }
