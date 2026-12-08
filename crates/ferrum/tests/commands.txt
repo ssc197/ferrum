@@ -445,8 +445,10 @@ vault.openRequest vault
 vault.refresh vault
 vault.removeKey vault
 vault.removeKeys vault
+vault.removeLeftoverKey vault
 vault.rename vault
 vault.replaceKeys vault
+vault.requirePassphrase vault
 vault.restorePrevious vault
 vault.restoreSettings vault
 vault.setAgentMode vault

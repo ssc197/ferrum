@@ -20,7 +20,8 @@
 //!   template form's model; dump `/vault/form`), `form_view` (its painting),
 //!   `instances` (adding and editing keys), `testing` (test runs), `import` (key files),
 //!   `log` (the call log), `hub` (Claude Code's tool calls; dump `/vault/hub`), `endpoint`
-//!   (the local address, `FERRUM_VAULT_URL`; dump `/vault/endpoint`).
+//!   (the local address, `FERRUM_VAULT_URL`; dump `/vault/endpoint`), `protect` (the passphrase
+//!   switch and the status row; dump `/vault/protect`).
 
 pub mod actions;
 pub mod cards;
@@ -31,6 +32,7 @@ pub mod hub;
 pub mod import;
 pub mod instances;
 pub mod log;
+pub mod protect;
 pub mod quick;
 pub mod sidebar;
 #[cfg(debug_assertions)]
@@ -496,6 +498,10 @@ pub fn decorate_status(wb: &mut Workbench) {
         Some(VaultState::Failed(_)) => ("Vault needs attention", "The vault could not be opened. Click to open the Vault."),
     };
     let mut tip = tip.to_string();
+    // how the vault unlocks, where a store is offered: the status row's sentence
+    if let Some(form) = protect::status(wb) {
+        tip = format!("{tip} {form}");
+    }
     // where the lock state is described: what Lock does not protect, for a vault whose key is
     // in Windows' Credential Manager only
     let snap = wb.agent.custom.vault.snap.as_deref();
@@ -550,6 +556,7 @@ pub fn install(wb: &mut Workbench) {
     sidebar::register(wb);
     actions::register(wb);
     unlock::register(wb);
+    protect::register(wb);
     forms::register(wb);
     quick::register(wb);
     form_view::register(wb);
@@ -874,6 +881,7 @@ pub fn dump(wb: &Workbench) -> Value {
         "endpoint": endpoint::dump(wb),
         "log": log::dump(wb),
         "unlock": unlock::dump(wb),
+        "protect": protect::dump(wb),
         "testSecretLen": c.test_secret_len,
         "keyStore": c.keystore.map(KeyStoreChoice::label),
         "storeOffered": c.store_offered,

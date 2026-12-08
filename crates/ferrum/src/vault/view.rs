@@ -70,16 +70,17 @@ pub const SECTION_MENU: &str = "vault.sectionMenu";
 /// template form's +, Refresh and More.
 const HEADER_ACTS: [(Option<Icon>, &str); 4] = [(None, "vault.addKey"), (Some(Icon::Add), "vault.addTemplate"), (Some(Icon::Refresh), "vault.refresh"), (Some(Icon::Ellipsis), SECTION_MENU)];
 
-/// The "..." button's menu.
-pub fn section_menu() -> Vec<MenuEntry> {
-    vec![
-        MenuEntry::item("Add Key...", "vault.addKey"),
-        MenuEntry::item("Add Template with Projects...", "vault.addTemplate"),
-        MenuEntry::Separator,
-        MenuEntry::item("Clear Log", "vault.clearLog"),
-        MenuEntry::Separator,
-        MenuEntry::item("Refresh", "vault.refresh"),
-    ]
+/// The "..." button's menu: the vault's form entries by its state (`protect::menu_entries`)
+/// between the templates' and the log's.
+pub fn section_menu(wb: &Workbench) -> Vec<MenuEntry> {
+    let mut out = vec![MenuEntry::item("Add Key...", "vault.addKey"), MenuEntry::item("Add Template with Projects...", "vault.addTemplate"), MenuEntry::Separator];
+    let form = super::protect::entries(wb);
+    if !form.is_empty() {
+        out.extend(form);
+        out.push(MenuEntry::Separator);
+    }
+    out.extend([MenuEntry::item("Clear Log", "vault.clearLog"), MenuEntry::Separator, MenuEntry::item("Refresh", "vault.refresh")]);
+    out
 }
 
 /// A key of a selectable row (template, project, environment).
@@ -751,10 +752,12 @@ pub fn paint_row(wb: &Workbench, scene: &mut Scene, cx: &mut Cx, i: usize, rr: R
         CKind::Empty => {
             fit(scene, cx, &r.label, FontId::UI, m.ui_small, th.desc_fg, Point::new(rr.x + m.px(28.0), yy), rr.right() - rr.x - m.px(32.0), row_h);
         }
-        CKind::Banner | CKind::Progress | CKind::Detail | CKind::Link => {
+        CKind::Banner | CKind::Status | CKind::Progress | CKind::Detail | CKind::Link => {
             let col = match r.kind {
                 CKind::Banner => th.state_warning,
                 CKind::Link => th.link_fg,
+                // the status row: the list's own text colour (a status, not a warning)
+                CKind::Status => th.sidebar_fg,
                 _ => th.desc_fg,
             };
             let text = if r.label.is_empty() { r.text.clone() } else if r.text.is_empty() { r.label.clone() } else { format!("{} \u{00b7} {}", r.label, r.text) };
@@ -835,7 +838,10 @@ pub fn paint_row(wb: &Workbench, scene: &mut Scene, cx: &mut Cx, i: usize, rr: R
 /// A left click on a hit of the section (`clicks`: 2 = double click).
 pub fn click(wb: &mut Workbench, cx: &mut Cx, h: &CHit, pos: Point, clicks: u32, selected: &mut Option<String>) {
     match h {
-        CHit::HeaderAct(cmd) if *cmd == SECTION_MENU => wb.open_context_menu(pos, section_menu()),
+        CHit::HeaderAct(cmd) if *cmd == SECTION_MENU => {
+            let m = section_menu(wb);
+            wb.open_context_menu(pos, m)
+        }
         CHit::HeaderAct(cmd) => {
             wb.run_command(cx, cmd, &json!({}));
         }
@@ -1001,7 +1007,10 @@ fn open_menu_at_row(wb: &mut Workbench, i: usize, key: &str) {
 /// the header's menu.
 pub fn right_click(wb: &mut Workbench, h: &CHit, pos: Point, selected: &mut Option<String>) {
     match h {
-        CHit::HeaderAct(_) => wb.open_context_menu(pos, section_menu()),
+        CHit::HeaderAct(_) => {
+            let m = section_menu(wb);
+            wb.open_context_menu(pos, m)
+        }
         CHit::Row(k) | CHit::Twistie(k) | CHit::Act(k, _) | CHit::Switch(k) => {
             *selected = Some(k.clone());
             open_menu(wb, pos, k);

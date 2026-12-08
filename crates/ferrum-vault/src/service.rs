@@ -5293,7 +5293,9 @@ const OLDER_COPY: &str = "The file left by the unfinished change is an older cop
 /// as it was at that switch.
 pub const RECOVERED_FROM_KEPT: &str = "The vault was restored as it was when the passphrase was turned off. Keys saved after that are not in it.";
 /// A passphrase vault this run knew is now a key-store vault this service did not write.
-pub const FORM_CHANGED: &str = "vault.bin was replaced by a vault that does not need your passphrase. If you did not turn the passphrase off in another window, do not use it.";
+/// It names both innocent causes, Start Over in another window first (the only one in a build
+/// without the switch).
+pub const FORM_CHANGED: &str = "vault.bin was replaced by a vault that does not need your passphrase. If you used Start Over or turned the passphrase off in another Ferrum window, this is that vault; if you did neither, do not use it.";
 /// The switch's commands where it is not offered (`ServiceConfig::protection_switch`).
 const NOT_OFFERED: &str = "Changing how the vault is protected is not available on this system.";
 const NO_KEY_STORE: &str = "the vault's key could not be read from the system keyring";

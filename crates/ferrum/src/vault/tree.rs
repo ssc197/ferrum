@@ -14,6 +14,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 pub enum CKind {
     Banner,
     Link,
+    /// The status row (how the vault unlocks): plain text, no link, no accent.
+    Status,
     Progress,
     Template,
     /// A single connection (`model::is_single`): its template and its one instance as ONE row.

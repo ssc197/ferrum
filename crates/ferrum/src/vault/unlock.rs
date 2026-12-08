@@ -38,7 +38,7 @@ type Abort = Box<dyn FnOnce(&mut Workbench)>;
 /// An action waiting for the vault: exactly one of its two halves runs, once. Every copy
 /// (the prompt's accept and cancel, a retry after a wrong passphrase, a reply) shares it.
 #[derive(Clone)]
-struct Job(Rc<RefCell<Option<(Then, Abort)>>>);
+pub(super) struct Job(Rc<RefCell<Option<(Then, Abort)>>>);
 
 impl Job {
     fn new(then: Then, abort: Abort) -> Job {
@@ -147,7 +147,7 @@ pub(super) fn guest(wb: &Workbench) -> bool {
 }
 
 /// The vault part of the last snapshot: its state and kind.
-fn vault(wb: &Workbench) -> Option<(VaultState, Option<KeyKind>)> {
+pub(super) fn vault(wb: &Workbench) -> Option<(VaultState, Option<KeyKind>)> {
     wb.agent.custom.vault.snap.as_ref().map(|s| (s.vault.clone(), s.kind))
 }
 
@@ -218,7 +218,7 @@ pub fn with_vault_or(wb: &mut Workbench, cx: &mut Cx, then: impl FnOnce(&mut Wor
 
 /// Run `f` once a snapshot is here (now, or after a `Load`; a failed one is shown by
 /// [`fail`] and runs nothing).
-fn after_load(wb: &mut Workbench, cx: &mut Cx, f: impl FnOnce(&mut Workbench, &mut Cx) + 'static) {
+pub(super) fn after_load(wb: &mut Workbench, cx: &mut Cx, f: impl FnOnce(&mut Workbench, &mut Cx) + 'static) {
     if vault(wb).is_some() {
         f(wb, cx);
         return;
@@ -270,7 +270,7 @@ fn need(wb: &mut Workbench, cx: &mut Cx, job: Option<Job>) {
 
 /// A secret step: `asking` is set while it is open; Escape (or another quick input in its
 /// place) clears it, shows `on_cancel` and aborts `job`.
-fn prompt(
+pub(super) fn prompt(
     wb: &mut Workbench,
     asking: Asking,
     message: &str,
@@ -306,7 +306,7 @@ fn check_new(s: &str) -> Result<(), String> {
 }
 
 /// Ask for a new passphrase twice; a mismatch says so and asks again from the first.
-fn ask_new_twice(wb: &mut Workbench, on_cancel: Option<&'static str>, job: Option<Job>, done: impl FnOnce(&mut Workbench, SecretValue) + 'static) {
+pub(super) fn ask_new_twice(wb: &mut Workbench, on_cancel: Option<&'static str>, job: Option<Job>, done: impl FnOnce(&mut Workbench, SecretValue) + 'static) {
     let again_job = job.clone();
     prompt(wb, Asking::Set, NEW_PROMPT, Some(check_new), on_cancel, job, move |wb, _, first| {
         let retry_job = again_job.clone();
@@ -484,7 +484,7 @@ fn row(kind: CKind, key: String, label: String, command: Option<(&'static str, V
 pub fn banner(wb: &Workbench) -> Vec<CRow> {
     let mut out = Vec::new();
     for r in banner_whole(wb) {
-        if r.kind != CKind::Banner {
+        if !matches!(r.kind, CKind::Banner | CKind::Status) {
             out.push(r);
             continue;
         }
@@ -506,7 +506,9 @@ fn banner_whole(wb: &Workbench) -> Vec<CRow> {
         return Vec::new();
     }
     let drift = wb.agent.custom.vault.snap.as_deref().map(|s| s.drift.as_slice()).unwrap_or_default();
-    let mut rows = banner_of(vault(wb), wb.agent.custom.vault.elsewhere, drift);
+    // how the vault unlocks, where a store is offered; the old key the store kept
+    let (status, leftover) = (super::protect::status(wb), super::protect::leftover(wb));
+    let mut rows = banner_of(vault(wb), wb.agent.custom.vault.elsewhere, status, leftover, drift);
     // the call log is best effort (calls still go): said while its last write failed
     if let Some(why) = wb.agent.custom.vault.snap.as_deref().and_then(|s| s.log_error.as_deref()) {
         rows.push(row(CKind::Banner, "logerror".into(), log_error_text(why), None));
@@ -540,10 +542,24 @@ fn drift_sentence(drift: &[ferrum_vault::seal::Drift]) -> Option<&'static str> {
     }
 }
 
-/// [`banner_whole`] from the vault's state, whether it was replaced in another window, and the
+/// [`banner_whole`] from the vault's state, whether it was replaced in another window, the
+/// status row's sentence (`status`: how the vault unlocks, first, plain text), the old key's
+/// sentence while the store kept it (`leftover`, with Try Again; an open vault only) and the
 /// drift list. A vault replaced elsewhere is locked here: it says so and offers Unlock, never
 /// Start Over (the new vault is fine; Start Over would replace it again).
-fn banner_of(v: Option<(VaultState, Option<KeyKind>)>, elsewhere: bool, drift: &[ferrum_vault::seal::Drift]) -> Vec<CRow> {
+fn banner_of(v: Option<(VaultState, Option<KeyKind>)>, elsewhere: bool, status: Option<String>, leftover: Option<String>, drift: &[ferrum_vault::seal::Drift]) -> Vec<CRow> {
+    let open = matches!(v, Some((VaultState::Open, _)));
+    let mut rows: Vec<CRow> = status.into_iter().map(|t| row(CKind::Status, "status".into(), t, None)).collect();
+    if let Some(t) = leftover.filter(|_| open) {
+        rows.push(row(CKind::Banner, "leftover".into(), t, None));
+        rows.push(link(super::protect::TRY_AGAIN_LINK, "vault.removeLeftoverKey"));
+    }
+    rows.extend(state_rows(v, elsewhere, drift));
+    rows
+}
+
+/// [`banner_of`]'s rows of the vault's state and of the drift list.
+fn state_rows(v: Option<(VaultState, Option<KeyKind>)>, elsewhere: bool, drift: &[ferrum_vault::seal::Drift]) -> Vec<CRow> {
     match v {
         Some((VaultState::None { setup: Setup::Passphrase { .. } }, _)) => {
             vec![banner_row(NO_KEYRING_BANNER.into()), link(SET_LINK, "vault.setPassphrase")]
@@ -597,19 +613,36 @@ mod tests {
         rows.iter().map(|r| r.label.as_str()).collect()
     }
 
+    /// The status row is first, plain (no link, not a warning), in every state; the old key's row
+    /// and its Try Again follow it for an open vault only.
+    #[test]
+    fn the_status_row_comes_first_and_the_leftover_row_only_when_open() {
+        let st = || Some("Unlocks with your passphrase.".to_string());
+        let left = || Some("its old key could not be removed".to_string());
+        let r = banner_of(Some((VaultState::Locked, Some(KeyKind::Passphrase))), false, st(), left(), &[]);
+        assert_eq!(labels(&r), ["Unlocks with your passphrase.", LOCKED, UNLOCK_LINK], "no leftover row while locked");
+        assert_eq!((r[0].kind, r[0].key.as_str(), r[0].command.is_none()), (CKind::Status, "status", true));
+        let r = banner_of(Some((VaultState::Open, Some(KeyKind::Passphrase))), false, st(), left(), &[d("a: base URL", false)]);
+        assert_eq!(labels(&r), ["Unlocks with your passphrase.", "its old key could not be removed", super::super::protect::TRY_AGAIN_LINK, UNCONFIRMED_ROW, REVIEW_LINK, RESTORE_LINK]);
+        assert_eq!(r[2].key, "link:vault.removeLeftoverKey");
+        assert!(banner_of(Some((VaultState::Open, Some(KeyKind::KeyStore))), false, None, None, &[]).is_empty(), "no store offered: nothing");
+    }
+
     /// A vault replaced by Start Over in another window is unlocked, never started over.
+    /// (`banner_of`'s new arguments, the status and the old key's rows, are
+    /// None in the tests that were here before it.)
     #[test]
     fn a_vault_replaced_elsewhere_offers_unlock_not_start_over() {
         for kind in [Some(KeyKind::Passphrase), Some(KeyKind::KeyStore)] {
-            let r = banner_of(Some((VaultState::Locked, kind)), true, &[]);
+            let r = banner_of(Some((VaultState::Locked, kind)), true, None, None, &[]);
             assert_eq!(labels(&r), [super::super::ELSEWHERE, UNLOCK_LINK], "{kind:?}");
         }
-        let r = banner_of(Some((VaultState::Locked, Some(KeyKind::Passphrase))), false, &[]);
+        let r = banner_of(Some((VaultState::Locked, Some(KeyKind::Passphrase))), false, None, None, &[]);
         assert_eq!(labels(&r), [LOCKED, UNLOCK_LINK]);
-        assert!(banner_of(Some((VaultState::Locked, Some(KeyKind::KeyStore))), false, &[]).is_empty());
+        assert!(banner_of(Some((VaultState::Locked, Some(KeyKind::KeyStore))), false, None, None, &[]).is_empty());
         // a removed vault.bin is a failed vault: Start Over is what makes a new one
         let removed = "vault.bin was removed while Ferrum had it open. Start Over makes a new vault.";
-        let r = banner_of(Some((VaultState::Failed(removed.into()), Some(KeyKind::Passphrase))), true, &[]);
+        let r = banner_of(Some((VaultState::Failed(removed.into()), Some(KeyKind::Passphrase))), true, None, None, &[]);
         assert_eq!(labels(&r), [failed_text(removed).as_str(), OPEN_FOLDER_LINK, START_OVER_LINK]);
     }
 
@@ -629,16 +662,16 @@ mod tests {
     #[test]
     fn the_drift_row_says_which_kind_of_change_and_links_the_review() {
         let open = Some((VaultState::Open, Some(KeyKind::Passphrase)));
-        assert!(banner_of(open.clone(), false, &[]).is_empty());
-        let r = banner_of(open.clone(), false, &[d("a: base URL", false)]);
+        assert!(banner_of(open.clone(), false, None, None, &[]).is_empty());
+        let r = banner_of(open.clone(), false, None, None, &[d("a: base URL", false)]);
         assert_eq!(labels(&r), [UNCONFIRMED_ROW, REVIEW_LINK, RESTORE_LINK]); // (the row's second link)
         assert_eq!((r[0].key.as_str(), r[1].key.as_str()), ("drift", "link:vault.confirmSettings"));
         assert_eq!(r[2].key, "link:vault.restoreSettings"); // (the row's second link)
-        let r = banner_of(open.clone(), false, &[d("a: base URL", false), d("b: base URL", true)]);
+        let r = banner_of(open.clone(), false, None, None, &[d("a: base URL", false), d("b: base URL", true)]);
         assert_eq!(labels(&r), [CHANGED_ROW, REVIEW_LINK, RESTORE_LINK]); // (the row's second link)
-        let r = banner_of(open, false, &[d(ferrum_vault::seal::CONFIRM_ONCE, false), d("b: base URL", true)]);
+        let r = banner_of(open, false, None, None, &[d(ferrum_vault::seal::CONFIRM_ONCE, false), d("b: base URL", true)]);
         assert_eq!(labels(&r), [ferrum_vault::seal::CONFIRM_ONCE_NOW, REVIEW_LINK]);
         // a locked vault has no list, so no row
-        assert!(banner_of(Some((VaultState::Locked, Some(KeyKind::KeyStore))), false, &[d("b", true)]).is_empty());
+        assert!(banner_of(Some((VaultState::Locked, Some(KeyKind::KeyStore))), false, None, None, &[d("b", true)]).is_empty());
     }
 }

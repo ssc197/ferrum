@@ -949,6 +949,8 @@ fn the_palette_has_exactly_the_vault_commands() {
         "Focus Filter",
         "Export Templates (No Keys)...",
         "Forget All Keys...",
+        "Require a Passphrase...",
+        "Remove Old Key from Keyring",
     ]
     .iter()
     .map(|t| format!("Vault: {t}"))

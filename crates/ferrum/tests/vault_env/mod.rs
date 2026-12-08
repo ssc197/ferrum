@@ -261,6 +261,64 @@ pub fn run_without_store(e: &Env, script: &str) -> (i32, String) {
     run_in(e, script, false, true, &[("FERRUM_TEST_KEYSTORE", "none")])
 }
 
+/// A collaboration guest window that runs `guest_script` once it joined a host window of this
+/// workspace. The host runs with [`run_with_store`]'s store and accepts the guest; the guest
+/// window has no store at all (`FERRUM_TEST_KEYSTORE=none`) and a config directory of its own.
+/// Returns the guest's exit code and output, after the host's (which must exit cleanly).
+pub fn run_guest_with_store(e: &Env, guest_script: &str) -> (i32, String) {
+    use std::time::{Duration, Instant};
+    let mut host_settings: Value = serde_json::from_str(&std::fs::read_to_string(e.cfg.join("settings.json")).unwrap_or_default()).unwrap_or_else(|_| json!({}));
+    host_settings["ferrum.collab.userName"] = json!("Sam");
+    settings(e, host_settings);
+    let guest_cfg = e.root.join("guest-cfg");
+    std::fs::create_dir_all(&guest_cfg).unwrap();
+    std::fs::write(guest_cfg.join("settings.json"), json!({"ferrum.collab.userName": "Guest"}).to_string()).unwrap();
+    let link_file = e.root.join("link.txt");
+    let _ = std::fs::remove_file(&link_file);
+    let store = test_keystore_dir(e).to_string_lossy().into_owned();
+    let window = |name: &str, cfg: &std::path::Path, script: String, args: Vec<std::ffi::OsString>, store: &str| {
+        let sp = e.root.join(format!("{name}-script.txt"));
+        std::fs::write(&sp, script).unwrap();
+        let home = e.root.join(format!("{name}-home"));
+        std::fs::create_dir_all(&home).unwrap();
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_ferrum"));
+        cmd.arg("--no-render").arg("--script").arg(&sp).args(args);
+        cmd.env("FERRUM_CONFIG_DIR", cfg)
+            .env("FERRUM_STATE_DIR", cfg.join("state"))
+            .env("FERRUM_LOG", "warn")
+            .env("FERRUM_TEST_COLLAB", "1")
+            .env("HOME", &home)
+            .env("USERPROFILE", &home)
+            .env("FERRUM_TEST_KEYSTORE", store);
+        cmd
+    };
+    let host_script = format!(
+        "settle\ncmd ferrum.collab.start {{\"linkFile\": \"{}\"}}\nwait-for 30000 /collab/pending/0/name == \"Guest\"\ncmd ferrum.collab.accept\nwait-for 30000 /collab/participants >= 2\nwait-for 90000 /collab/participants <= 1\n",
+        link_file.display()
+    );
+    let mut host = window("host", &e.cfg, host_script, vec![e.ws.clone().into_os_string()], &store);
+    std::thread::scope(|s| {
+        let h = s.spawn(move || common::output(&mut host));
+        let deadline = Instant::now() + Duration::from_secs(90);
+        let link = loop {
+            if let Ok(l) = std::fs::read_to_string(&link_file)
+                && l.ends_with('\n')
+            {
+                break l.trim().to_string();
+            }
+            assert!(Instant::now() < deadline && !h.is_finished(), "the host wrote no link");
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let joined = "wait-for 30000 /collab/phase == \"connected\"\nwait-for 30000 /remote/state == \"connected\"\nwait-for 20000 /workspace != null\nsettle\n";
+        let mut guest = window("guest", &guest_cfg, format!("{joined}{guest_script}"), vec!["--join".into(), link.into()], "none");
+        let g = common::output(&mut guest);
+        let h = h.join().expect("the host's runner");
+        let text = |o: &std::process::Output| format!("{}\n{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+        assert_eq!(h.status.code(), Some(0), "the host window: {}", text(&h));
+        (g.status.code().unwrap_or(-1), text(&g))
+    })
+}
+
 /// The current item of [`run_with_store`]'s store (None: no item).
 pub fn store_item(e: &Env) -> Option<Vec<u8>> {
     std::fs::read(test_keystore_dir(e).join("current")).ok()
