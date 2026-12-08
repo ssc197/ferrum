@@ -1615,6 +1615,9 @@ struct State {
     recoverable: bool,
     /// This run turned the passphrase off (its kept file stays for this run).
     turned_off: bool,
+    /// The id and generation of the kept passphrase copy this run's own last "off" wrote: the
+    /// one copy below the floor that recovery takes. None again at Start Over.
+    kept_of_this_run: Option<(Option<String>, u64)>,
     /// The first open from the store in this run happened (it drops a kept file of an earlier run).
     store_opened: bool,
     /// The kept passphrase copy as it was at this run's first load (only that file is an earlier
@@ -1739,6 +1742,7 @@ impl State {
             key_leftover: None,
             recoverable: false,
             turned_off: false,
+            kept_of_this_run: None,
             store_opened: false,
             kept_at_load: None,
             store_failed: false,
@@ -2817,12 +2821,7 @@ impl State {
         // A file without an id is an older copy of this run's vault (ids came later); a file
         // with one, for a window whose vault had none, is that vault after its first sealed-copy
         // write unless it records when it was made (only a create does).
-        let same = self.had_vault
-            && match (id.as_deref(), self.vault_id.as_deref()) {
-                (Some(a), Some(b)) => a == b,
-                (Some(_), None) => created.is_none(),
-                (None, _) => true,
-            };
+        let same = self.same_vault(id.as_deref(), created);
         if same {
             if generation < self.high_gen {
                 return Err(self.fail_use(VaultFileError::Replaced));
@@ -2870,6 +2869,24 @@ impl State {
         self.high_gen = self.high_gen.max(generation);
         self.had_vault = true;
         Ok(())
+    }
+
+    /// [`State::accept`]'s rule for "the same vault as this run's" (an older copy of it is below
+    /// the floor).
+    fn same_vault(&self, id: Option<&str>, created: Option<u64>) -> bool {
+        self.had_vault
+            && match (id, self.vault_id.as_deref()) {
+                (Some(a), Some(b)) => a == b,
+                (Some(_), None) => created.is_none(),
+                (None, _) => true,
+            }
+    }
+
+    /// The copy [`State::accept`] would refuse as older (and changes nothing): the same vault
+    /// below the highest generation this run saw, or another vault made no later than the one
+    /// this window last had.
+    fn below_floor(&self, id: Option<&str>, generation: u64, created: Option<u64>) -> bool {
+        if self.same_vault(id, created) { generation < self.high_gen } else { self.last_created.is_some_and(|last| created.unwrap_or(0) <= last) }
     }
 
     /// Open `vault.bin` from disk and pass it through [`State::accept`]. Every open of the
@@ -3361,7 +3378,16 @@ impl State {
         self.deferred_first()?;
         self.settle_open();
         let (ks, clock, both) = (self.cfg.keystore.clone(), self.cfg.clock.clone(), self.keep_legacy());
-        match self.convert(|v| v.stop_requiring_passphrase(current, &*ks, both, &*clock))? {
+        let r = self.convert(|v| v.stop_requiring_passphrase(current, &*ks, both, &*clock))?;
+        // The kept file is the passphrase vault as the off's mark write left it: the handle's
+        // generation after a Reopen (not updated), one below the key-store file after Done.
+        let now = self.slot.read().unwrap_or_else(|e| e.into_inner()).vault.as_ref().map(|v| (v.id().map(str::to_string), v.generation()));
+        match &r {
+            Ok(Switched::Done(_)) => self.kept_of_this_run = now.map(|(id, g)| (id, g.saturating_sub(1))),
+            Ok(Switched::Reopen) => self.kept_of_this_run = now,
+            Err(_) => {}
+        }
+        match r {
             Ok(Switched::Done(_)) => {
                 self.form = Some(KeyKind::KeyStore);
                 self.form_changed = false;
@@ -3424,12 +3450,13 @@ impl State {
 
     /// `RecoverWithPassphrase` (recovery): only while [`Snapshot::recoverable`],
     /// and only as the user's own command (never an agent's, never on the way to another one).
-    /// The library opens the passphrase pending file, else the kept file, with `pass` (nothing
-    /// moves when neither opens), moves a `vault.bin` that is there aside and puts the opened file
-    /// in its place. The recovered vault is the user's explicit open: its generation floor starts
-    /// at it
-    /// then it is held as an Unlock holds it (the deferred records, the
-    /// form memory) and its mark is settled.
+    /// The library opens the passphrase pending file, else the kept file, with `pass`, skips a
+    /// copy below this run's floor (nothing moves when no copy is left), moves a `vault.bin` that
+    /// is there aside and puts the opened file in its place. The recovered vault is the user's
+    /// explicit open; the floor is lowered only to the kept copy of this run's own "off" (it is
+    /// older than the key-store file this run wrote). Then it is held as an Unlock
+    /// holds it (the deferred records, the form memory) and its mark is settled. A new run has no
+    /// floor in memory: there an older copy put back is taken (the limit).
     fn recover_with_passphrase(&mut self, pass: &SecretValue) -> Result<(), Failure> {
         if !self.recoverable {
             return Err(invalid("no unfinished change of the vault's protection is waiting to be finished"));
@@ -3437,9 +3464,24 @@ impl State {
         let root = self.dir()?.root().to_path_buf();
         self.close_vault();
         let ks = self.cfg.keystore.clone();
-        let r = match VaultFile::recover_with_passphrase(&root, pass, &*ks, &crate::today_utc()) {
+        // The run's replay floor, checked by the library before anything
+        // moves: a copy accept would refuse as older is never taken. The one exception is the
+        // kept copy of this run's own "off", exactly as recorded, and not in a run that already
+        // saw an older copy put back.
+        let own = if self.replaced { None } else { self.kept_of_this_run.clone() };
+        let is_own = |from: vault_file::RecoveredFrom, id: Option<&str>, generation: u64| from == vault_file::RecoveredFrom::Kept && own.as_ref().is_some_and(|(i, g)| i.as_deref() == id && *g == generation);
+        let floor = |from, id: Option<&str>, generation, created| is_own(from, id, generation) || !self.below_floor(id, generation, created);
+        let r = match VaultFile::recover_with_passphrase(&root, pass, &*ks, &crate::today_utc(), &floor) {
             Ok(r) => r,
             Err(VaultFileError::WrongKey) => return Err(fail(FailureCode::WrongPassphrase, "the passphrase does not open the vault")),
+            Err(VaultFileError::Replaced) => {
+                // nothing moved; the run is in the state of an older copy put back (Start Over)
+                self.replaced = true;
+                self.recoverable = false;
+                self.failed = Some(OLDER_COPY.into());
+                self.dirty = true;
+                return Err(fail(FailureCode::VaultFailed, OLDER_COPY));
+            }
             Err(VaultFileError::Refused(m)) => {
                 // the folder changed (a passphrase vault.bin, or one the store opens), or the file
                 // was recovered but not read back: read it as it is now
@@ -3453,10 +3495,15 @@ impl State {
             Err(e) => return Err(fail(FailureCode::VaultFailed, e.to_string())),
         };
         log::info!("vault: recovered by the user's passphrase from the {} file", if r.from == vault_file::RecoveredFrom::Kept { "kept" } else { "pending" });
+        let own_copy = is_own(r.from, r.vault.id(), r.vault.generation());
         self.recoverable = false;
+        // the copy passed the floor (or is this run's own kept copy, never in the replaced state)
         self.replaced = false;
         self.failed = None;
-        self.high_gen = 0;
+        if own_copy {
+            // this run's own "off" wrote it: the floor goes down to it, and only to it
+            self.high_gen = r.vault.generation();
+        }
         self.accept(r.vault.id().map(str::to_string), r.vault.generation(), r.vault.created(), true)?;
         if r.from == vault_file::RecoveredFrom::Kept {
             self.notice(RECOVERED_FROM_KEPT.into());
@@ -3523,6 +3570,7 @@ impl State {
         self.form_changed = false;
         self.key_leftover = None;
         self.recoverable = false;
+        self.kept_of_this_run = None;
         self.kind = None;
         self.failed = None;
         self.setup = Some(setup(&*self.cfg.keystore));
@@ -5226,6 +5274,8 @@ pub const ELSEWHERE: &str = "The vault was replaced by Start Over in another win
 /// `vault.bin` does not open as it is (or is absent) and a passphrase file of an unfinished switch
 /// is beside it: [`Command::RecoverWithPassphrase`] finishes it.
 pub const RECOVER: &str = "A change of the vault's protection did not finish, and the vault does not open as it is. Unlock with your passphrase to finish it.";
+/// Recovery found only copies older than the vault this window had.
+const OLDER_COPY: &str = "The file left by the unfinished change is an older copy of the vault than the one this window had open, or an older vault; it was not used and nothing was moved. Start Over moves the files aside.";
 /// A notice after [`Command::RecoverWithPassphrase`] took the kept file of an "off": the vault is
 /// as it was at that switch.
 pub const RECOVERED_FROM_KEPT: &str = "The vault was restored as it was when the passphrase was turned off. Keys saved after that are not in it.";

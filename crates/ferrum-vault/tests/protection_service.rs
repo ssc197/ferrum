@@ -1845,3 +1845,102 @@ fn the_load_rule_runs_at_every_command() {
     assert_eq!(f.ks.loads(), loads, "no store read");
     assert!(f.ks.raw().as_deref() == Some(&item[..]), "the item is not this vault's: left as it is");
 }
+
+
+/// A copy of vault.bin saved earlier in this run is put
+/// back as the pending file (and, the same, as the kept file) after vault.bin is deleted. The
+/// passphrase opens it, but it is below the floor of this run: refused, the folder byte for byte
+/// as it was, and the vault this run wrote is not rolled back.
+#[test]
+fn recovery_never_takes_a_copy_below_this_runs_floor() {
+    for name in [PENDING_REKEY_FILE, KEPT_PASSPHRASE_FILE] {
+        let mut f = Fx::passphrase();
+        let saved = f.vault_bytes();
+        f.run(set_keys(REF, OTHER_SECRET)).unwrap();
+        std::fs::remove_file(f.root().join(VAULT_FILE)).unwrap();
+        std::fs::write(f.root().join(name), &saved).unwrap();
+        let s = f.snap();
+        assert_eq!(s.vault, VaultState::Failed(RECOVER.into()), "{name}");
+        assert!(s.recoverable);
+        let before = folder(&f);
+        let e = refused(f.run(Command::RecoverWithPassphrase { passphrase: sv(PASS) }));
+        assert_eq!(e.code, FailureCode::VaultFailed, "{name}: {e:?}");
+        assert!(e.message.contains("older copy"), "{name}: {e:?}");
+        assert!(folder(&f) == before, "{name}: nothing moved");
+        assert!(!f.root().join(VAULT_FILE).exists());
+        let s = last(&f);
+        assert!(matches!(s.vault, VaultState::Failed(_)) && !s.recoverable, "{name}: {s:?}");
+        // a second try is refused the same way (the run is in the replaced state)
+        assert_eq!(f.code(Command::RecoverWithPassphrase { passphrase: sv(PASS) }), FailureCode::Invalid);
+        assert!(folder(&f) == before);
+    }
+}
+
+/// An older vault (one an earlier Start Over moved aside) put back as
+/// the pending file beside a vault.bin that does not parse. Refused before anything moves (the
+/// garbled vault.bin is not moved aside, the old file does not become vault.bin).
+#[test]
+fn recovery_never_takes_an_older_vault_of_another_id() {
+    let mut f = Fx::passphrase();
+    let first = f.vault_bytes();
+    f.run(Command::StartOver).unwrap();
+    std::thread::sleep(Duration::from_millis(5));
+    f.run(Command::SetPassphrase { new: sv(PASS) }).unwrap();
+    f.run(save_key(REF, SECRET)).unwrap();
+    std::fs::write(f.root().join(VAULT_FILE), b"not a vault file at all, only text\n").unwrap();
+    std::fs::write(f.root().join(PENDING_REKEY_FILE), &first).unwrap();
+    let s = f.snap();
+    assert_eq!(s.vault, VaultState::Failed(RECOVER.into()), "{s:?}");
+    let before = folder(&f);
+    let e = refused(f.run(Command::RecoverWithPassphrase { passphrase: sv(PASS) }));
+    assert_eq!(e.code, FailureCode::VaultFailed, "{e:?}");
+    assert!(e.message.contains("older copy"), "{e:?}");
+    assert!(folder(&f) == before, "nothing moved");
+}
+
+/// The kept file of this run's own "off" is the one copy below the floor recovery
+/// takes, also when the off's read-back failed (Reopen): exactly that copy (its id and
+/// generation recorded at the off).
+#[test]
+fn recovery_takes_the_kept_copy_of_this_runs_own_off_after_a_reopen() {
+    let mut f = Fx::passphrase();
+    f.switch_hook(|| test_hooks::fail_read_back(3));
+    assert_eq!(f.code(Command::StopRequiringPassphrase { current: sv(PASS) }), FailureCode::Reopen);
+    f.run(set_keys(REF, OTHER_SECRET)).unwrap();
+    f.ks.delete().unwrap();
+    f.run(Command::Lock).unwrap();
+    assert_eq!(refused(f.run(Command::Unlock { passphrase: sv("") })).message, RECOVER);
+    f.run(Command::RecoverWithPassphrase { passphrase: sv(PASS) }).unwrap();
+    assert_eq!(state(&last(&f)), (VaultState::Open, Some(KeyKind::Passphrase)));
+    intact(&f.open_pass(PASS));
+}
+
+/// It has no floor in memory (the documented limit:
+/// after a restart Ferrum cannot tell an older copy). What still holds there: the passphrase is
+/// needed, nothing moves when it is wrong, a passphrase vault.bin is never replaced. What does
+/// not: an older copy of the vault, put back as the pending file beside a removed vault.bin, is
+/// taken (as that copy put back as vault.bin itself would be opened by the passphrase).
+#[test]
+fn a_new_run_has_no_floor_for_recovery() {
+    let mut f = Fx::passphrase();
+    let saved = f.vault_bytes();
+    f.run(set_keys(REF, OTHER_SECRET)).unwrap();
+    let newer = f.vault_bytes();
+    // A passphrase vault.bin is never replaced, in a new run either.
+    std::fs::write(f.root().join(PENDING_REKEY_FILE), &saved).unwrap();
+    f.restart();
+    assert_eq!(state(&last(&f)), (VaultState::Locked, Some(KeyKind::Passphrase)));
+    assert_eq!(f.code(Command::RecoverWithPassphrase { passphrase: sv(PASS) }), FailureCode::Invalid);
+    assert!(f.vault_bytes() == newer);
+    // vault.bin removed: a wrong passphrase moves nothing.
+    std::fs::remove_file(f.root().join(VAULT_FILE)).unwrap();
+    f.restart();
+    assert_eq!(last(&f).vault, VaultState::Failed(RECOVER.into()));
+    let before = folder(&f);
+    assert_eq!(f.code(Command::RecoverWithPassphrase { passphrase: sv(WRONG) }), FailureCode::WrongPassphrase);
+    assert!(folder(&f) == before);
+    // The limit: the older copy is taken.
+    f.run(Command::RecoverWithPassphrase { passphrase: sv(PASS) }).unwrap();
+    assert!(f.vault_bytes() == saved, "the older copy is vault.bin now");
+    intact(&f.open_pass(PASS));
+}

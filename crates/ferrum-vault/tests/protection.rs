@@ -1811,7 +1811,7 @@ fn off_a_commit_error_with_the_new_file_in_place_deletes_nothing() {
 const TODAY: &str = "2026-12-06";
 
 fn recover(dir: &Path, ks: &dyn KeyStore) -> Result<VaultFile, VaultFileError> {
-    VaultFile::recover_with_passphrase(dir, &pass(), ks, TODAY).map(|r| r.vault) // Recovery now says which copy it took
+    VaultFile::recover_with_passphrase(dir, &pass(), ks, TODAY, &|_, _, _, _| true).map(|r| r.vault) // Recovery now says which copy it took // (the new floor parameter; no floor here)
 }
 
 /// Every file of `dir` with its bytes.
@@ -1907,7 +1907,7 @@ fn recovery_with_a_wrong_passphrase_moves_nothing() {
     let d = tempfile::tempdir().unwrap();
     let (ks, _) = on_lost_commit(d.path());
     let before = snapshot(d.path());
-    assert!(matches!(VaultFile::recover_with_passphrase(d.path(), &sv(PASS2), &ks, TODAY).map(|r| r.vault), Err(VaultFileError::WrongKey))); // Recovery now says which copy it took
+    assert!(matches!(VaultFile::recover_with_passphrase(d.path(), &sv(PASS2), &ks, TODAY, &|_, _, _, _| true).map(|r| r.vault), Err(VaultFileError::WrongKey))); // Recovery now says which copy it took // (the new floor parameter; no floor here)
     assert!(snapshot(d.path()) == before, "every file byte-equal");
 }
 
@@ -2444,7 +2444,7 @@ fn settle_with_too_many_vault_files_to_check_keeps_the_item() {
 fn recovery_says_which_copy_it_took() {
     let d = tempfile::tempdir().unwrap();
     let (ks, _) = on_lost_commit(d.path());
-    let r = VaultFile::recover_with_passphrase(d.path(), &pass(), &ks, TODAY).unwrap();
+    let r = VaultFile::recover_with_passphrase(d.path(), &pass(), &ks, TODAY, &|_, _, _, _| true).unwrap(); // (the new floor parameter; no floor here)
     assert_eq!(r.from, RecoveredFrom::Pending);
     assert_eq!(r.generation, r.vault.generation());
     assert_eq!(r.moved_aside.as_deref(), Some(d.path().join("vault.bin.damaged-2026-12-06").as_path()));
@@ -2454,7 +2454,7 @@ fn recovery_says_which_copy_it_took() {
     off(&mut v, &ks).unwrap();
     drop(v);
     ks.delete().unwrap();
-    let r = VaultFile::recover_with_passphrase(e.path(), &pass(), &ks, TODAY).unwrap();
+    let r = VaultFile::recover_with_passphrase(e.path(), &pass(), &ks, TODAY, &|_, _, _, _| true).unwrap(); // (the new floor parameter; no floor here)
     assert_eq!(r.from, RecoveredFrom::Kept);
 }
 

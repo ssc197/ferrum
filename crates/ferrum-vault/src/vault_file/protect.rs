@@ -182,6 +182,10 @@ pub enum RecoveredFrom {
     Kept,
 }
 
+/// The caller's replay floor for [`VaultFile::recover_with_passphrase`]: given which file a copy
+/// is, its id, generation and creation time, false for a copy that must not be taken.
+pub type RecoveryFloor<'a> = dyn Fn(RecoveredFrom, Option<&str>, u64, Option<u64>) -> bool + 'a;
+
 /// What [`VaultFile::recover_with_passphrase`] did, for the user's text: the copy taken, its
 /// generation, and where the `vault.bin` it replaced went (keys saved after the copy stay there).
 #[derive(Debug)]
@@ -580,13 +584,18 @@ impl VaultFile {
     /// read it back. `WrongKey` when neither opens: nothing moved. A kind-2 `vault.bin`, or
     /// one the store opens: `Refused`.
     ///
+    /// `floor` (the caller's replay floor): asked for each copy the
+    /// passphrase opens, with which file it is, its id, generation and creation time; a copy it
+    /// answers false for is never taken (an older copy of the vault, or an older vault, put
+    /// back). When copies opened but every one was below the floor: `Replaced`, nothing moved.
+    ///
     /// A file is taken only for what it is: a passphrase header (never a key-store file,
     /// whatever its name), key derivation settings no heavier than a new vault's (checked
     /// before deriving), and a decryption with the key derived from `pass`. Nothing is
     /// settled here: the recovered file's mark is settled by the user's next Unlock, which
     /// never deletes an item that opens another vault's file in the folder. Blocks
     /// (Argon2): the vault service thread only.
-    pub fn recover_with_passphrase(dir: &Path, pass: &SecretValue, ks: &dyn KeyStore, today: &str) -> Result<Recovered, VaultFileError> {
+    pub fn recover_with_passphrase(dir: &Path, pass: &SecretValue, ks: &dyn KeyStore, today: &str, floor: &RecoveryFloor) -> Result<Recovered, VaultFileError> {
         let held = WriteLock::take(dir)?;
         let vault = dir.join(VAULT_FILE);
         match header_at(&vault) {
@@ -616,6 +625,7 @@ impl VaultFile {
             }
         }
         let mut best: Option<(&str, Key, Header, Plain)> = None;
+        let mut below = false;
         for name in [PENDING_REKEY_FILE, KEPT_PASSPHRASE_FILE] {
             let Ok((bytes, _)) = read_file(&dir.join(name)) else { continue };
             let Ok((header, hlen)) = Header::parse(&bytes) else { continue };
@@ -627,11 +637,17 @@ impl VaultFile {
             }
             let key = derive(pass, &salt, p)?;
             let Ok(plain) = unseal(&key, &bytes, hlen) else { continue };
+            let from = if name == KEPT_PASSPHRASE_FILE { RecoveredFrom::Kept } else { RecoveredFrom::Pending };
+            if !floor(from, plain.id.as_deref(), plain.generation, plain.created) {
+                log::warn!("vault: {name} opens with the passphrase but is older than the vault this run had; it is not taken");
+                below = true;
+                continue;
+            }
             if best.as_ref().is_none_or(|b| plain.generation > b.3.generation) {
                 best = Some((name, key, header, plain));
             }
         }
-        let Some((name, key, header, plain)) = best else { return Err(VaultFileError::WrongKey) };
+        let Some((name, key, header, plain)) = best else { return Err(if below { VaultFileError::Replaced } else { VaultFileError::WrongKey }) };
         let moved_aside = if std::fs::symlink_metadata(&vault).is_ok() { move_aside(dir, &[VAULT_FILE], today, &held)?.pop() } else { None };
         ferrum_platform::fsx::replace_durable(&dir.join(name), &vault)?;
         let stamp = read_back(dir, &key, &header, &plain).map_err(|_| VaultFileError::Refused("the vault was recovered but could not be read back: unlock it again".into()))?;

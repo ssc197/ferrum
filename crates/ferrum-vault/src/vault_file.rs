@@ -70,7 +70,7 @@ use crate::secret::{Bound, SecretId, SecretSource, SecretValue, check_secret_val
 
 mod protect;
 
-pub use protect::{KEPT_PASSPHRASE_FILE, Leftover, Recovered, RecoveredFrom, Switched, Unfinished};
+pub use protect::{KEPT_PASSPHRASE_FILE, Leftover, Recovered, RecoveredFrom, RecoveryFloor, Switched, Unfinished};
 pub(crate) use protect::store_key_item_for;
 #[cfg(feature = "test-hooks")]
 pub use protect::test_hooks;

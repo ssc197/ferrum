@@ -1182,7 +1182,7 @@ fn quick_add_beside_a_turning_on_that_stopped_halfway_is_never_lost() {
     assert!(f.root().join("vault.bin.rekey").exists(), "the pending file is there");
     assert!(matches!(f.quick(Some("/w")), Ok(Outcome::Done)));
     let after = std::fs::read(f.root().join("vault.bin")).unwrap();
-    assert!(VaultFile::recover_with_passphrase(&f.root(), &sv(PASS), &*ks, "2026-12-07").is_err(), "recovery is refused beside a vault the store opens");
+    assert!(VaultFile::recover_with_passphrase(&f.root(), &sv(PASS), &*ks, "2026-12-07", &|_, _, _, _| true).is_err(), "recovery is refused beside a vault the store opens");
     assert_eq!(std::fs::read(f.root().join("vault.bin")).unwrap(), after, "vault.bin untouched");
     let v = VaultFile::open(&f.root(), Unlock::KeyStore(&*ks)).unwrap();
     assert_eq!(quick_key(&v, "token").as_deref(), Some(KEY));
