@@ -1944,3 +1944,86 @@ fn a_new_run_has_no_floor_for_recovery() {
     assert!(f.vault_bytes() == saved, "the older copy is vault.bin now");
     intact(&f.open_pass(PASS));
 }
+
+
+/// "Off" in this run, its genuine kept file saved by someone. Returns the saved bytes.
+fn off_and_save_kept(f: &mut Fx) -> Vec<u8> {
+    f.run(Command::StopRequiringPassphrase { current: sv(PASS) }).unwrap();
+    std::fs::read(f.root().join(KEPT_PASSPHRASE_FILE)).unwrap()
+}
+
+/// vault.bin deleted and `kept` put back as the kept file: recovery must refuse it, the folder
+/// byte for byte as it was.
+fn replay_is_refused(f: &mut Fx, kept: &[u8], why: &str) {
+    std::fs::remove_file(f.root().join(VAULT_FILE)).unwrap();
+    std::fs::write(f.root().join(KEPT_PASSPHRASE_FILE), kept).unwrap();
+    let s = f.snap();
+    assert_eq!(s.vault, VaultState::Failed(RECOVER.into()), "{why}: {s:?}");
+    let before = folder(f);
+    let e = refused(f.run(Command::RecoverWithPassphrase { passphrase: sv(PASS) }));
+    assert_eq!(e.code, FailureCode::VaultFailed, "{why}: {e:?}");
+    assert!(e.message.contains("older copy"), "{why}: {e:?}");
+    assert!(folder(f) == before, "{why}: nothing moved");
+}
+
+/// The kept copy of this run's "off" was recovered (the
+/// store key lost), the vault was written since; the saved kept copy put back is below the floor.
+#[test]
+fn the_own_kept_copy_is_taken_once() {
+    let mut f = Fx::passphrase();
+    let kept = off_and_save_kept(&mut f);
+    f.ks.delete().unwrap();
+    f.run(Command::Lock).unwrap();
+    assert_eq!(refused(f.run(Command::Unlock { passphrase: sv("") })).message, RECOVER);
+    f.run(Command::RecoverWithPassphrase { passphrase: sv(PASS) }).unwrap();
+    f.run(set_keys(REF, OTHER_SECRET)).unwrap();
+    replay_is_refused(&mut f, &kept, "after its recovery");
+}
+
+/// The passphrase turned on again in this run (with the same passphrase), the vault
+/// written since: the saved kept copy of the earlier "off" is below the floor.
+#[test]
+fn the_own_kept_copy_expires_when_the_passphrase_is_on_again() {
+    let mut f = Fx::passphrase();
+    let kept = off_and_save_kept(&mut f);
+    f.run(Command::RequirePassphrase { new: sv(PASS) }).unwrap();
+    f.run(set_keys(REF, OTHER_SECRET)).unwrap();
+    replay_is_refused(&mut f, &kept, "on again here");
+}
+
+/// Another window turned the passphrase on again and wrote; this run only saw the
+/// passphrase file (it never held it): the saved kept copy of its own "off" is below the floor.
+#[test]
+fn the_own_kept_copy_expires_when_another_window_turns_it_on_again() {
+    let mut f = Fx::passphrase();
+    let kept = off_and_save_kept(&mut f);
+    let mut b = f.second();
+    b.run(Command::RequirePassphrase { new: sv(PASS) }).unwrap();
+    // this run sees the passphrase file
+    assert_eq!(state(&f.snap()), (VaultState::Locked, Some(KeyKind::Passphrase)));
+    b.run(Command::Unlock { passphrase: sv(PASS) }).unwrap();
+    b.run(set_keys(REF, OTHER_SECRET)).unwrap();
+    replay_is_refused(&mut f, &kept, "on again elsewhere");
+}
+
+/// A run that already saw an older copy put back loses the exception, even
+/// for the genuine kept file of its own "off".
+#[test]
+fn a_run_that_saw_an_older_copy_put_back_loses_the_own_kept_exception() {
+    let mut f = Fx::passphrase();
+    f.run(Command::StopRequiringPassphrase { current: sv(PASS) }).unwrap();
+    let older = f.vault_bytes();
+    f.run(set_keys(REF, OTHER_SECRET)).unwrap();
+    std::thread::sleep(Duration::from_millis(20));
+    std::fs::write(f.root().join(VAULT_FILE), &older).unwrap();
+    let s = f.snap();
+    assert!(matches!(&s.vault, VaultState::Failed(m) if m.contains("older copy")), "{s:?}");
+    // vault.bin goes; the genuine kept file of this run's off is beside it
+    std::fs::remove_file(f.root().join(VAULT_FILE)).unwrap();
+    let s = f.snap();
+    assert_eq!(s.vault, VaultState::Failed(RECOVER.into()), "{s:?}");
+    let before = folder(&f);
+    let e = refused(f.run(Command::RecoverWithPassphrase { passphrase: sv(PASS) }));
+    assert!(e.message.contains("older copy"), "{e:?}");
+    assert!(folder(&f) == before, "nothing moved");
+}

@@ -1616,7 +1616,10 @@ struct State {
     /// This run turned the passphrase off (its kept file stays for this run).
     turned_off: bool,
     /// The id and generation of the kept passphrase copy this run's own last "off" wrote: the
-    /// one copy below the floor that recovery takes. None again at Start Over.
+    /// one copy below the floor that recovery takes, only while the vault is
+    /// still that off's key-store descendant. None again once recovery took it,
+    /// once this run holds or sees a passphrase vault (the vault moved on in that form), after
+    /// this run's own Require a Passphrase, and at Start Over.
     kept_of_this_run: Option<(Option<String>, u64)>,
     /// The first open from the store in this run happened (it drops a kept file of an earlier run).
     store_opened: bool,
@@ -2725,6 +2728,8 @@ impl State {
                     Some(KeyKind::Passphrase) => {
                         self.form = Some(KeyKind::Passphrase);
                         self.form_changed = false;
+                        // turned on again (here or elsewhere): an earlier off's kept copy is old now
+                        self.kept_of_this_run = None;
                     }
                     _ => {}
                 }
@@ -3035,6 +3040,10 @@ impl State {
         self.kind = Some(v.kind());
         // the form this run last accepted (an open or a creation of this run's)
         self.form = Some(v.kind());
+        if v.kind() == KeyKind::Passphrase {
+            // the vault goes on in the passphrase form: an earlier off's kept copy is old now
+            self.kept_of_this_run = None;
+        }
         self.form_changed = false;
         // a new open: nothing settled yet
         self.key_leftover = None;
@@ -3343,6 +3352,7 @@ impl State {
             Ok(Switched::Done(left)) => {
                 self.form = Some(KeyKind::Passphrase);
                 self.form_changed = false;
+                self.kept_of_this_run = None;
                 self.key_leftover = match left {
                     vault_file::Leftover::Kept(why) => Some(why),
                     _ => None,
@@ -3352,6 +3362,7 @@ impl State {
             }
             Ok(Switched::Reopen) => {
                 self.form = Some(KeyKind::Passphrase);
+                self.kept_of_this_run = None;
                 self.switched(true);
                 Err(fail(FailureCode::Reopen, REOPEN_ON))
             }
@@ -3496,6 +3507,8 @@ impl State {
         };
         log::info!("vault: recovered by the user's passphrase from the {} file", if r.from == vault_file::RecoveredFrom::Kept { "kept" } else { "pending" });
         let own_copy = is_own(r.from, r.vault.id(), r.vault.generation());
+        // taken once: a saved copy of it put back later is below the floor like any other
+        self.kept_of_this_run = None;
         self.recoverable = false;
         // the copy passed the floor (or is this run's own kept copy, never in the replaced state)
         self.replaced = false;
