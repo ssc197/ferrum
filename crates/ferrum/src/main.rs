@@ -252,6 +252,14 @@ fn main() {
         maximized: win.maximized,
         dark_decorations: Some(dark),
         // The full mark; 64 px is what X11 and Windows scale from.
+        // Windows taskbar / Alt-Tab: the exe's own multi-size icon (ordinal 1 in ferrum.rc),
+        // else a 256 px rasterization (debug builds without rc.exe).
+        icon_resource: Some(1),
+        taskbar_icon: if cfg!(windows) {
+            Some((256, 256, ferrum::brand::rasterize(ferrum::brand::Mark::Full, 256)))
+        } else {
+            None
+        },
         icon: Some((64, 64, ferrum::brand::rasterize(ferrum::brand::Mark::Full, 64))),
         ..Default::default()
     };

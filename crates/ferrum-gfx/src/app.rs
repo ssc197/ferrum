@@ -60,6 +60,14 @@ pub struct WindowConfig {
     /// falls back to a light frame around a dark editor). Update it later with
     /// [`Cx::set_window_theme`].
     pub dark_decorations: Option<bool>,
+    /// Windows only: ordinal of the icon resource embedded in the executable (`1 ICON` in the
+    /// `.rc`). It becomes the big window icon (taskbar, Alt-Tab), loaded at the 256 px entry so
+    /// every DPI scales from a crisp image. `None`, or a missing resource, uses `taskbar_icon`.
+    pub icon_resource: Option<u16>,
+    /// Windows only: big (taskbar, Alt-Tab) icon as `(width, height, RGBA)`, used when
+    /// `icon_resource` is `None` or fails to load (debug builds without rc.exe); falls back to
+    /// `icon` when also `None`. Ignored on other platforms.
+    pub taskbar_icon: Option<(u32, u32, Vec<u8>)>,
     /// Window icon as `(width, height, straight-alpha RGBA)`: X11 shows it in the title bar
     /// and task switcher (`_NET_WM_ICON`), Windows in the title bar, taskbar and Alt-Tab.
     /// Wayland ignores it and takes the desktop file's icon through `app_id`.
@@ -80,6 +88,8 @@ impl Default for WindowConfig {
             text: TextConfig::default(),
             backend: Backend::Auto,
             dark_decorations: None,
+            icon_resource: None,
+            taskbar_icon: None,
             icon: None,
         }
     }
@@ -806,6 +816,15 @@ impl<A: AppHandler> Runner<A> {
             match winit::window::Icon::from_rgba(rgba.clone(), *w, *h) {
                 Ok(icon) => attrs = attrs.with_window_icon(Some(icon)),
                 Err(e) => log::warn!("window icon: {e}"),
+            }
+        }
+        #[cfg(windows)]
+        {
+            use winit::platform::windows::WindowAttributesExtWindows;
+            // winit's window icon is only ICON_SMALL (title bar); the taskbar and Alt-Tab show
+            // ICON_BIG, which must be set separately or the button has no icon.
+            if let Some(icon) = big_icon(c) {
+                attrs = attrs.with_taskbar_icon(Some(icon));
             }
         }
         #[cfg(all(unix, not(target_os = "macos")))]
@@ -1619,5 +1638,26 @@ mod present_tests {
         let mut owed = 1;
         assert_eq!(present_plan(false, &mut owed, false), PresentPlan::Full);
         assert_eq!(present_plan(false, &mut owed, false), PresentPlan::Partial);
+    }
+}
+
+/// The Windows big (taskbar, Alt-Tab) icon: the executable's icon resource at 256 px, else the
+/// RGBA `taskbar_icon`, else the small `icon`. Failures are logged, never fatal.
+#[cfg(windows)]
+fn big_icon(c: &WindowConfig) -> Option<winit::window::Icon> {
+    use winit::platform::windows::IconExtWindows;
+    if let Some(ord) = c.icon_resource {
+        match winit::window::Icon::from_resource(ord, Some(winit::dpi::PhysicalSize::new(256, 256))) {
+            Ok(i) => return Some(i),
+            Err(e) => log::warn!("taskbar icon resource {ord}: {e}"),
+        }
+    }
+    let (w, h, rgba) = c.taskbar_icon.as_ref().or(c.icon.as_ref())?;
+    match winit::window::Icon::from_rgba(rgba.clone(), *w, *h) {
+        Ok(i) => Some(i),
+        Err(e) => {
+            log::warn!("taskbar icon: {e}");
+            None
+        }
     }
 }
