@@ -234,6 +234,9 @@ impl Workbench {
             if let Some((r, full)) = self.toasts.elided_button_at(area, &self.m, pos) {
                 return Some(Target::new(r, full, Place::Above));
             }
+            if let Some(r) = self.toasts.close_at(area, &self.m, pos) {
+                return Some(Target::new(r, "Clear Notification", Place::Below));
+            }
         }
         // Status bar: above the item, like VS Code.
         if l.status.contains(pos) {
@@ -335,6 +338,26 @@ impl Workbench {
                 return Some(Target::new(*r, format!("{n} line{} folded", if n == 1 { "" } else { "s" }), Place::Below));
             }
         }
+        // The find widget's buttons.
+        for g in &self.groups {
+            if let Some(v) = g.active_view()
+                && let Some((r, t)) = v.find.tooltip_at(pos)
+            {
+                return Some(Target::new(r, t, Place::Below));
+            }
+        }
+        // Agent Mode's side pane (its header buttons) and the sign-in sheet's close button.
+        if self.mode == crate::agent_mode::WindowMode::Agent
+            && let Some((r, t)) = crate::agent_mode::pane::tooltip_at(self, pos)
+        {
+            return Some(Target::new(r, t, Place::Below));
+        }
+        // Agent Mode's Projects page.
+        if self.mode == crate::agent_mode::WindowMode::Agent
+            && let Some((r, t)) = crate::agent_mode::projects::tooltip_at(self, pos)
+        {
+            return Some(Target::new(r, t, Place::Below));
+        }
         // Editor groups: tabs, their close buttons, the toolbar.
         for g in &self.groups {
             match g.hit(pos) {
@@ -359,6 +382,16 @@ impl Workbench {
                 }
                 _ => {}
             }
+        }
+        // A pane tab's own buttons (the Settings editor's gear).
+        if let Some(gi) = self.groups.iter().position(|g| g.rect.contains(pos) && !g.strip.contains(pos) && g.active_tab().is_some_and(|t| t.pane_kind().is_some())) {
+            let ti = self.groups[gi].active;
+            return crate::workbench::pane::with_pane(self, gi, ti, |p, wb| p.tooltip_at(wb, pos)).flatten();
+        }
+        // The bottom panel's view: its own buttons (the terminal's New and Kill).
+        if l.panel.contains(pos) && self.panel.visible {
+            let pi = self.panel.active;
+            return crate::workbench::views::with_panel(self, pi, |v, wb| v.tooltip_at(wb, pos)).flatten();
         }
         // Side bar: the view's own items, and the title row's "more actions" button.
         if l.sidebar.contains(pos) {

@@ -1430,6 +1430,7 @@ impl Workbench {
                     "searching": v.find.progress().is_some(),
                     "progress": v.find.progress().map(|(a, b)| json!([a, b])),
                     "replaceVisible": v.find.replace_visible,
+                    "tips": v.find.tips().iter().map(|(r, t)| json!({"tip": t, "rect": [r.x, r.y, r.w, r.h]})).collect::<Vec<_>>(),
                 },
             })
         });

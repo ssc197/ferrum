@@ -47,6 +47,25 @@ const OVERLAP: usize = 64 << 10;
 /// chunk it finished.
 static WAKER: std::sync::OnceLock<crate::workbench::Waker> = std::sync::OnceLock::new();
 
+impl FindHit {
+    /// VS Code's tooltip of a find widget button (with its key); `None`: not a button.
+    /// Exhaustive: a new hit must say whether it is an icon-only button.
+    pub fn tip(self) -> Option<&'static str> {
+        Some(match self {
+            FindHit::ToggleReplace => "Toggle Replace",
+            FindHit::Case => "Match Case (Alt+C)",
+            FindHit::Word => "Match Whole Word (Alt+W)",
+            FindHit::Regex => "Use Regular Expression (Alt+R)",
+            FindHit::Prev => "Previous Match (Shift+Enter)",
+            FindHit::Next => "Next Match (Enter)",
+            FindHit::Close => "Close (Escape)",
+            FindHit::ReplaceOne => "Replace (Enter)",
+            FindHit::ReplaceAll => "Replace All (Ctrl+Alt+Enter)",
+            FindHit::FindInput | FindHit::ReplaceInput | FindHit::Body => return None,
+        })
+    }
+}
+
 pub fn set_waker(w: crate::workbench::Waker) {
     let _ = WAKER.set(w);
 }
@@ -347,6 +366,20 @@ impl FindWidget {
             Some(i) => format!("{} of {}", i + 1, total),
             None => format!("? of {total}"),
         }
+    }
+
+    /// The tooltip of the button under `p`: its rect and text.
+    pub fn tooltip_at(&self, p: Point) -> Option<(Rect, &'static str)> {
+        if !self.visible || !self.rect.contains(p) {
+            return None;
+        }
+        let (r, h) = self.hits.hit_rect(p)?;
+        Some((r, h.tip()?))
+    }
+
+    /// Every button as last painted, with its tooltip (dump-state).
+    pub fn tips(&self) -> Vec<(Rect, &'static str)> {
+        self.hits.entries().iter().filter_map(|(r, h)| Some((*r, h.tip()?))).collect()
     }
 
     pub fn hit(&self, p: Point) -> Option<FindHit> {

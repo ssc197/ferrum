@@ -237,6 +237,17 @@ pub(crate) enum UiHit {
     KillActive,
 }
 
+impl UiHit {
+    /// The tooltip of an icon-only button (`None`: a tab). Exhaustive.
+    fn tip(self) -> Option<(&'static str, &'static str)> {
+        match self {
+            UiHit::New => Some(("New Terminal", "workbench.action.terminal.new")),
+            UiHit::Kill(_) | UiHit::KillActive => Some(("Kill Terminal", "workbench.action.terminal.kill")),
+            UiHit::Tab(_) => None,
+        }
+    }
+}
+
 /// Geometry of the last paint, used for input.
 #[derive(Clone, Default)]
 pub(crate) struct Geo {
@@ -934,6 +945,12 @@ impl PanelView for TerminalView {
         self.touch();
     }
 
+    fn tooltip_at(&mut self, wb: &Workbench, pos: Point) -> Option<crate::tooltip::Target> {
+        let (r, h) = self.geo.hits.iter().find(|(r, h)| r.contains(pos) && !matches!(h, UiHit::Tab(_)))?;
+        let (title, cmd) = h.tip()?;
+        Some(crate::tooltip::Target::new(*r, wb.tip_with_key(title, cmd), crate::tooltip::Place::Below))
+    }
+
     fn context_keys(&self, focused: bool, keys: &mut ContextKeys) {
         keys.set("terminalFindFocus", focused && self.find.open && self.find.input.is_focused());
         keys.set("terminalProcessSupported", true);
@@ -978,6 +995,8 @@ impl PanelView for TerminalView {
             // The tab list's rows and their kill buttons as last painted (`click-at`).
             "listRows": self.geo.hits.iter().filter(|(_, h)| matches!(h, UiHit::Tab(_))).map(|(r, _)| json!([r.x, r.y, r.w, r.h])).collect::<Vec<_>>(),
             "killButtons": self.geo.hits.iter().filter(|(_, h)| matches!(h, UiHit::Kill(_))).map(|(r, _)| json!([r.x, r.y, r.w, r.h])).collect::<Vec<_>>(),
+            // every icon-only button as last painted, with its tooltip
+            "tips": self.geo.hits.iter().filter_map(|(r, h)| Some(json!({"tip": h.tip()?.0, "rect": [r.x, r.y, r.w, r.h]}))).collect::<Vec<_>>(),
             "find": json!({
                 "open": self.find.open,
                 "query": self.find.input.text(),

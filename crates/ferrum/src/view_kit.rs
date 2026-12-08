@@ -14,6 +14,9 @@ pub enum Glyph {
     Minus,
     Discard,
     OpenFile,
+    /// Codicon `copy`: two sheets, the back one offset up and to the left (only its
+    /// uncovered edges are drawn). Chat's copy buttons.
+    Copy,
     Check,
     ClearAll,
 }
@@ -44,6 +47,15 @@ pub fn draw_glyph(scene: &mut Scene, g: Glyph, r: Rect, c: Color) {
             scene.line(p(-0.12, -0.12), p(0.12, -0.12), lw, c);
             scene.line(p(-0.12, 0.04), p(0.12, 0.04), lw, c);
             scene.line(p(-0.12, 0.2), p(0.04, 0.2), lw, c);
+        }
+        Glyph::Copy => {
+            // the front sheet, down and to the right; the back sheet's edges around it
+            scene.border(Rect::new(cx - 0.14 * s, cy - 0.14 * s, 0.5 * s, 0.5 * s), lw, 1.0, c);
+            let (x0, y0, x1, y1) = (-0.36, -0.36, 0.14, 0.14);
+            scene.line(p(x0, y0), p(x1, y0), lw, c);
+            scene.line(p(x1, y0), p(x1, -0.14), lw, c);
+            scene.line(p(x0, y0), p(x0, y1), lw, c);
+            scene.line(p(x0, y1), p(-0.14, y1), lw, c);
         }
         Glyph::Check => {
             scene.line(p(-0.34, 0.02), p(-0.1, 0.26), lw * 1.2, c);
@@ -860,5 +872,41 @@ impl TextArea {
             }
         }
         scene.pop_clip();
+    }
+}
+
+#[cfg(test)]
+mod copy_glyph_tests {
+    use super::*;
+    use ferrum_gfx::{Painted, Size};
+
+    fn painted(g: Glyph, scale: f32) -> Vec<Painted> {
+        let mut sc = Scene::new(Size::new(64.0, 64.0), scale);
+        draw_glyph(&mut sc, g, Rect::new(8.0, 8.0, 16.0 * scale, 16.0 * scale), Color::WHITE);
+        sc.inspect()
+    }
+
+    /// The chat's copy button is the copy picture (two sheets), not the page with text lines
+    /// it used to share with Open File.
+    #[test]
+    fn the_copy_picture_is_two_overlapping_sheets_and_not_the_open_file_page() {
+        for scale in [1.0, 2.0] {
+            let copy = painted(Glyph::Copy, scale);
+            let open = painted(Glyph::OpenFile, scale);
+            assert_ne!(format!("{copy:?}"), format!("{open:?}"), "scale {scale}: Copy paints what Open File paints");
+            let rects: Vec<Rect> = copy.iter().filter_map(|p| if let Painted::Rect { rect, .. } = p { Some(*rect) } else { None }).collect();
+            let lines: Vec<(Point, Point)> = copy.iter().filter_map(|p| if let Painted::Line { p0, p1, .. } = p { Some((*p0, *p1)) } else { None }).collect();
+            assert_eq!(rects.len(), 1, "the front sheet: {copy:?}");
+            assert_eq!(lines.len(), 4, "the back sheet's four uncovered edges: {copy:?}");
+            let front = rects[0];
+            // the back sheet reaches up and to the left of the front one, and they overlap
+            let min_x = lines.iter().flat_map(|l| [l.0.x, l.1.x]).fold(f32::MAX, f32::min);
+            let min_y = lines.iter().flat_map(|l| [l.0.y, l.1.y]).fold(f32::MAX, f32::min);
+            let max_x = lines.iter().flat_map(|l| [l.0.x, l.1.x]).fold(f32::MIN, f32::max);
+            assert!(min_x < front.x && min_y < front.y, "back sheet up-left of the front: {front:?} {min_x} {min_y}");
+            assert!(max_x > front.x && max_x < front.right(), "the sheets overlap: {front:?} {max_x}");
+            // OpenFile has three text lines inside one page: no four edges around a front sheet
+            assert_eq!(open.iter().filter(|p| matches!(p, Painted::Line { .. })).count(), 3);
+        }
     }
 }

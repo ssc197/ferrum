@@ -45,6 +45,20 @@ impl Act {
     }
 }
 
+impl Act {
+    /// The tooltip of a row's icon button.
+    fn title(self) -> &'static str {
+        match self {
+            Act::Test => "Test Server",
+            Act::Open => "Open Configuration",
+            Act::Edit => "Edit...",
+            Act::Restart => "Restart Server",
+            Act::Update => "Update",
+            Act::More => "More Actions...",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Field {
     Filter,
@@ -83,6 +97,36 @@ enum Hit {
     R(u16),
     /// The Vault link row (opens the Vault view).
     VaultLink,
+}
+
+impl Hit {
+    /// The tooltip of an icon-only button (`None`: the hit has its own text, or is a row or a
+    /// field). Exhaustive: a new hit must say whether it is an icon button. The Routines
+    /// sections' buttons are `R` hits, named by `crate::routines::view::tip_of`.
+    fn tip_text(self, rhits: &[crate::routines::view::RHit]) -> Option<String> {
+        Some(match self {
+            Hit::HeaderAdd(sec) => CustomView::header_add(sec)?.1.to_string(),
+            Hit::RowAct(_, a) => a.title().to_string(),
+            Hit::MoreActions => "More Actions...".to_string(),
+            Hit::VarRemove(_) => "Remove".to_string(),
+            Hit::VarReveal(_) => "Show or Hide the Value".to_string(),
+            Hit::R(i) => crate::routines::view::tip_of(rhits.get(i as usize)?)?,
+            Hit::Field(_)
+            | Hit::ShowPick
+            | Hit::Trust
+            | Hit::Header(_)
+            | Hit::Row(_)
+            | Hit::Toggle(_)
+            | Hit::ProjectSwitch
+            | Hit::InstructionsSwitch
+            | Hit::SkillsSwitch
+            | Hit::FormAgent
+            | Hit::FormTest
+            | Hit::FormSave
+            | Hit::FormCancel
+            | Hit::VaultLink => return None,
+        })
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -553,14 +597,28 @@ impl SidebarView for CustomView {
         // answers repaint through `customize::on_wake`
         false
     }
+    fn tooltip_at(&mut self, wb: &Workbench, pos: Point) -> Option<crate::tooltip::Target> {
+        let (r, h) = self.hits.iter().rev().find(|(r, h)| r.contains(pos) && (!matches!(h, Hit::Row(_) | Hit::RowAct(..) | Hit::HeaderAdd(_) | Hit::R(_)) || self.list_rect.contains(pos)))?;
+        let t = h.tip_text(&self.rhits)?;
+        // the key of a header "+" is its command's (the sections' commands carry none today)
+        let t = match h {
+            Hit::HeaderAdd(sec) => Self::header_add(*sec).map_or(t.clone(), |(c, _)| wb.tip_with_key(&t, c)),
+            Hit::RowAct(_, a) if !a.command().is_empty() => wb.tip_with_key(&t, a.command()),
+            _ => t,
+        };
+        Some(crate::tooltip::Target::new(*r, t, crate::tooltip::Place::Below))
+    }
+
     fn dump_state(&self) -> Value {
+        // every icon-only button as last painted, with its tooltip
+        let tips: Vec<Value> = self.hits.iter().filter_map(|(r, h)| Some(json!({"tip": h.tip_text(&self.rhits)?, "rect": [r.x, r.y, r.w, r.h]}))).collect();
         // the Routines sections' hits of the last paint (header actions show on hover)
         let rhits: Vec<Value> = self.hits.iter().filter_map(|(r, h)| match h {
             Hit::R(i) => self.rhits.get(*i as usize).map(|x| json!({"hit": format!("{x:?}"), "rect": [r.x, r.y, r.w, r.h]})),
             _ => None,
         }).collect();
         let lr = self.list_rect;
-        json!({ "selected": self.selected, "focus": self.focus.map(|f| format!("{f:?}")), "collapsed": self.collapsed.iter().map(|s| s.id()).collect::<Vec<_>>(), "rows": self.rows_len, "routineHits": rhits, "listRect": [lr.x, lr.y, lr.w, lr.h] })
+        json!({ "selected": self.selected, "focus": self.focus.map(|f| format!("{f:?}")), "collapsed": self.collapsed.iter().map(|s| s.id()).collect::<Vec<_>>(), "rows": self.rows_len, "routineHits": rhits, "tips": tips, "listRect": [lr.x, lr.y, lr.w, lr.h] })
     }
 
     fn paint(&mut self, wb: &mut Workbench, scene: &mut Scene, cx: &mut Cx, rect: Rect, focused: bool) {

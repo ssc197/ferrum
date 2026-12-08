@@ -85,6 +85,31 @@ impl Btn {
     }
 }
 
+impl Btn {
+    /// The tooltip of an icon-only header button (`None`: a button with its own text).
+    /// Exhaustive: a new button must say whether it is icon-only.
+    fn tip(self) -> Option<&'static str> {
+        match self {
+            Btn::OpenInEditor => Some("Open in editor"),
+            Btn::Close => Some("Close"),
+            Btn::Back | Btn::Continue | Btn::Edit | Btn::Save | Btn::Discard => None,
+        }
+    }
+}
+
+/// The tooltip of the pane's icon buttons and the sign-in sheet's cross under `pos`.
+pub fn tooltip_at(wb: &Workbench, pos: Point) -> Option<(Rect, &'static str)> {
+    let p = &wb.am.pane;
+    if p.sheet.is_some() && p.sheet_close.contains(pos) {
+        return Some((p.sheet_close, "Close"));
+    }
+    if p.kind.is_none() || !wb.layout.pane.contains(pos) {
+        return None;
+    }
+    let (r, b) = p.btns.iter().find(|(r, _)| r.contains(pos))?;
+    Some((*r, b.tip()?))
+}
+
 /// The running sign-in shown in the task sheet.
 #[derive(Clone, Debug)]
 pub struct Sheet {

@@ -163,6 +163,12 @@ pub fn label_elided(button: Rect, label_w: f32, m: &Metrics) -> bool {
 impl Notifications {
     /// The full label of the toast button at `pos` when the button shows it elided
     /// (its tooltip); the button's rect with it.
+    /// The close button of the toast at `pos` (its tooltip: "Clear Notification").
+    pub fn close_at(&self, area: Rect, m: &Metrics, pos: Point) -> Option<Rect> {
+        let b = self.layout(area, m).into_iter().find(|b| b.rect.contains(pos))?;
+        b.close.contains(pos).then_some(b.close)
+    }
+
     pub fn elided_button_at(&self, area: Rect, m: &Metrics, pos: Point) -> Option<(Rect, String)> {
         let b = self.layout(area, m).into_iter().find(|b| b.rect.contains(pos))?;
         let t = self.list.iter().find(|t| t.id == b.id)?;
