@@ -90,7 +90,7 @@ impl Btn {
     /// Exhaustive: a new button must say whether it is icon-only.
     fn tip(self) -> Option<&'static str> {
         match self {
-            Btn::OpenInEditor => Some("Open in editor"),
+            Btn::OpenInEditor => Some("Open in Editor"),
             Btn::Close => Some("Close"),
             Btn::Back | Btn::Continue | Btn::Edit | Btn::Save | Btn::Discard => None,
         }
@@ -100,7 +100,7 @@ impl Btn {
 /// The tooltip of the pane's icon buttons and the sign-in sheet's cross under `pos`.
 pub fn tooltip_at(wb: &Workbench, pos: Point) -> Option<(Rect, &'static str)> {
     let p = &wb.am.pane;
-    if p.sheet.is_some() && p.sheet_close.contains(pos) {
+    if p.sheet.is_some() && wb.layout.panel.contains(pos) && p.sheet_close.contains(pos) {
         return Some((p.sheet_close, "Close"));
     }
     if p.kind.is_none() || !wb.layout.pane.contains(pos) {

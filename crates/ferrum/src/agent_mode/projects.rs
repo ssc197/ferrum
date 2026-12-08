@@ -291,7 +291,7 @@ pub fn tooltip_at(wb: &Workbench, pos: Point) -> Option<(Rect, String)> {
     let (_, plus, more) = pg.lines.get(i)?;
     match h {
         Hit::NewChat => Some((*plus, format!("New chat in {}", pg.rows.get(i)?.name))),
-        Hit::More => Some((*more, "More actions".to_string())),
+        Hit::More => Some((*more, "More Actions...".to_string())),
         Hit::Row => None,
     }
 }

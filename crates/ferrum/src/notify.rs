@@ -161,22 +161,21 @@ pub fn label_elided(button: Rect, label_w: f32, m: &Metrics) -> bool {
 }
 
 impl Notifications {
-    /// The full label of the toast button at `pos` when the button shows it elided
-    /// (its tooltip); the button's rect with it.
-    /// The close button of the toast at `pos` (its tooltip: "Clear Notification").
-    pub fn close_at(&self, area: Rect, m: &Metrics, pos: Point) -> Option<Rect> {
+    /// The tooltip of the toast's button at `pos` (one layout for both): the full label of
+    /// an action button that shows it elided, or "Clear Notification" on the close button;
+    /// the button's rect with it, and whether it is the close cross.
+    pub fn button_tip_at(&self, area: Rect, m: &Metrics, pos: Point) -> Option<(Rect, String, bool)> {
         let b = self.layout(area, m).into_iter().find(|b| b.rect.contains(pos))?;
-        b.close.contains(pos).then_some(b.close)
-    }
-
-    pub fn elided_button_at(&self, area: Rect, m: &Metrics, pos: Point) -> Option<(Rect, String)> {
-        let b = self.layout(area, m).into_iter().find(|b| b.rect.contains(pos))?;
+        if b.close.contains(pos) {
+            return Some((b.close, "Clear Notification".to_string(), true));
+        }
         let t = self.list.iter().find(|t| t.id == b.id)?;
         let (r, i) = b.buttons.iter().find(|(r, _)| r.contains(pos))?;
         let lw = t.wrap.as_ref()?.button_w.get(*i).copied()?;
-        label_elided(*r, lw, m).then(|| (*r, t.actions[*i].label.clone()))
+        label_elided(*r, lw, m).then(|| (*r, t.actions[*i].label.clone(), false))
     }
 }
+
 /// Most sticky toasts kept out of view (the oldest go first).
 const HIDDEN_MAX: usize = 200;
 

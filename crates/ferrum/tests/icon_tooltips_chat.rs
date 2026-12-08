@@ -68,3 +68,87 @@ fn the_copy_button_of_a_code_block_says_copy() {
     let st = go(&e, &format!("{hover}move-to /agent/view/acts/{i}/rect\nwait 700\n"));
     assert_eq!(st["tooltip"]["shown"], "Copy", "{}", st["tooltip"]);
 }
+
+// ---------------------------------------------------------------- state-dependent buttons
+// (the fake ACP agent: a turn that waits on a permission card, so the chat is busy)
+
+fn submit(text: &str) -> String {
+    format!("cmd workbench.action.chat.submit {{\"text\": \"{text}\"}}\n")
+}
+
+fn card_turn(used: u64) -> Value {
+    json!([[
+        {"text": "I'll tighten a.txt."},
+        {"usage": {"used": used, "size": 200000}},
+        {"tool": {"id": "t1", "kind": "edit", "title": "Edit a.txt", "status": "pending", "locations": [{"path": "$ROOT/a.txt", "line": 2}],
+            "content": [{"type": "diff", "path": "$ROOT/a.txt", "oldText": "one\ntwo\n", "newText": "one\n2\n"}]}},
+        {"permission": {"tool_id": "t1", "tool_call": {"kind": "edit", "title": "Edit a.txt"}, "then_write_disk": {"path": "$ROOT/a.txt", "content": "one\n2\n"}}},
+        {"tool_update": {"id": "t1", "status": "completed"}},
+        {"text": "Done."}
+    ], [{"text": "second done"}]])
+}
+
+/// Runs `script` in a fake-ACP chat with `a.txt` in the folder; returns the final dump.
+fn acp_go(turns: Value, script: &str) -> Value {
+    let e = env(true, "claude", turns);
+    std::fs::write(e.ws.join("a.txt"), "one\ntwo\nthree\n").unwrap();
+    let s = format!("{script}{}", dump(&e, "end.json"));
+    let (code, out) = run(&e, &s, &[&p(&e.ws)]);
+    assert_eq!(code, 0, "{out}");
+    state(&e, "end.json")
+}
+
+/// The index of the act whose label starts with `starts` and contains `has` (when painted).
+fn act_where(st: &Value, starts: &str, has: &str) -> Option<usize> {
+    st["agent"]["view"]["acts"].as_array()?.iter().position(|a| a["act"].as_str().is_some_and(|l| l.starts_with(starts) && l.contains(has)))
+}
+
+/// `setup`, then the pointer arrives from elsewhere on the act whose label starts with
+/// `starts` and contains `has`, rests 700 ms: the tooltip text shown.
+fn hover_acp(turns: &Value, setup: &str, starts: &str, has: &str) -> Option<String> {
+    let st = acp_go(turns.clone(), setup);
+    let i = act_where(&st, starts, has).unwrap_or_else(|| panic!("no act {starts} {has}: {}", st["agent"]["view"]["acts"]));
+    let st = acp_go(turns.clone(), &format!("{setup}move 640 300\nwait 50\nmove-to /agent/view/acts/{i}/rect\nwait 700\n"));
+    assert_eq!(st["tooltip"]["armed"], false, "{starts} {has}: the timer fired");
+    st["tooltip"]["shown"].as_str().map(str::to_string)
+}
+
+fn queued_setup() -> String {
+    format!("{OPEN}{}wait-for 15000 /agent/cards >= 1\n{}wait-for 5000 /agent/send/queued >= 1\nsettle\n", submit("go"), submit("Also update the docs"))
+}
+
+/// The queued message's Edit, Send Now and Remove buttons say so where they are painted
+/// (the middle one follows the painted action: Send Now while the agent works).
+#[test]
+fn the_queued_messages_buttons_show_their_tooltips() {
+    let turns = card_turn(1000);
+    for (has, want) in [("Edit", "Edit"), ("SendNow", "Send Now"), ("Remove", "Remove")] {
+        assert_eq!(hover_acp(&turns, &queued_setup(), "Queue(", has).as_deref(), Some(want), "{has}");
+    }
+}
+
+/// The gauge's popup Close button (a popup over the composer) says Close.
+#[test]
+fn the_gauge_popups_close_button_says_close() {
+    let turns = card_turn(76000);
+    let setup = format!("{OPEN}{}wait-for 15000 /agent/cards >= 1\nsettle\nclick-at /agent/view/acts/GAUGE/rect\nsettle\n", submit("go"));
+    // the gauge act's index comes from a first dump
+    let st = acp_go(turns.clone(), &format!("{OPEN}{}wait-for 15000 /agent/cards >= 1\nsettle\n", submit("go")));
+    let g = act_where(&st, "Gauge", "").expect("the gauge act");
+    let setup = setup.replace("GAUGE", &g.to_string());
+    assert_eq!(hover_acp(&turns, &setup, "GaugeClose", "").as_deref(), Some("Close"));
+}
+
+/// The catch-up banner's Dismiss (an act over the banner's own toggle act): the tooltip
+/// uses the topmost act, as clicks do.
+#[test]
+fn the_catch_up_banners_dismiss_says_dismiss() {
+    let turns = json!([[
+        {"tool": {"id": "r1", "kind": "read", "title": "Read a.txt", "status": "completed", "locations": [{"path": "$ROOT/a.txt"}]}},
+        {"write_disk": {"path": "$ROOT/c.txt", "content": "changed\n"}},
+        {"sleep_ms": 900},
+        {"text": "done"}
+    ]]);
+    let setup = format!("settle\n{OPEN}{}blur\n{}wait 300\nfocus\nwait 100\nsettle\n", submit("go"), turn_done(0));
+    assert_eq!(hover_acp(&turns, &setup, "CatchupDismiss", "").as_deref(), Some("Dismiss"));
+}

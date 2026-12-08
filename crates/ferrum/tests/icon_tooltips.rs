@@ -268,6 +268,89 @@ fn the_find_widgets_buttons_show_their_tooltips() {
     );
 }
 
+/// The find widget's key text is the keymap's: after a rebind the
+/// tooltip names the new key.
+#[test]
+fn the_find_widgets_tooltip_follows_a_rebind() {
+    let e = env();
+    std::fs::write(e.cfg.join("keybindings.json"), r#"[{"key": "ctrl+alt+m", "command": "toggleFindCaseSensitive"}]"#).unwrap();
+    let file = e.ws.join("src/main.rs");
+    hover_each(&e, "settle\ncmd actions.find\nsettle\n", "/active/find/tips", std::slice::from_ref(&file), &[("Match Case (Ctrl+Alt+M)", "Match Case (Ctrl+Alt+M)"), ("Match Whole Word (Alt+W)", "Match Whole Word (Alt+W)")]);
+}
+
+/// The find widget keeps its last painted rect when the group is not
+/// painted (Agent Mode): the old spot of "Match Case" shows no tooltip there.
+#[test]
+fn a_stale_find_widget_gives_no_tooltip_in_agent_mode() {
+    let e = env();
+    let file = e.ws.join("src/main.rs");
+    let setup = "settle\ncmd actions.find\nsettle\n";
+    let r = run(&e, &format!("{setup}dump base"), std::slice::from_ref(&file));
+    assert_eq!(r.code, 0, "{}", tail(&r.err));
+    let found = tips(&r.states["base"], "/active/find/tips");
+    let i = found.iter().position(|t| t.starts_with("Match Case")).expect("Match Case");
+    let script = format!("{setup}cmd ferrum.mode.agent\nsettle\nmove 900 600\nwait 50\nmove-to /active/find/tips/{i}/rect\nwait 700\ndump on");
+    let r = run(&e, &script, std::slice::from_ref(&file));
+    assert_eq!(r.code, 0, "{}", tail(&r.err));
+    assert_eq!(r.states["on"]["mode"], "agent");
+    assert!(shown(&r, "on").is_none(), "a tooltip over a find widget that is not on screen: {}", r.states["on"]["tooltip"]);
+}
+
+/// The Explorer's header keeps its rects too: Agent Mode paints the nav where the side bar
+/// was, and no Explorer tooltip shows there.
+#[test]
+fn a_stale_explorer_header_gives_no_tooltip_in_agent_mode() {
+    let e = env();
+    let setup = "settle\ncmd workbench.view.explorer\nsettle\n";
+    let r = run(&e, &format!("{setup}dump base"), &[]);
+    assert_eq!(r.code, 0, "{}", tail(&r.err));
+    let script = format!("{setup}cmd ferrum.mode.agent\nsettle\nmove 900 600\nwait 50\nmove-to /sidebarViews/0/state/headerActions/0/rect\nwait 700\ndump on");
+    let r = run(&e, &script, &[]);
+    assert_eq!(r.code, 0, "{}", tail(&r.err));
+    assert!(shown(&r, "on").is_none(), "{}", r.states["on"]["tooltip"]);
+}
+
+/// The Replace and Replace All buttons of the find widget (shown once Replace is open).
+#[test]
+fn the_find_widgets_replace_buttons_show_their_tooltips() {
+    let e = env();
+    let file = e.ws.join("src/main.rs");
+    hover_each(&e, "settle\ncmd editor.action.startFindReplaceAction\nsettle\n", "/active/find/tips", std::slice::from_ref(&file), &[("Replace (Enter)", "Replace (Enter)"), ("Replace All (Ctrl+Alt+Enter)", "Replace All (Ctrl+Alt+Enter)")]);
+}
+
+/// A search result's Replace and Replace All (shown on the selected row while Replace is
+/// open) and a Customize button and a Routines button.
+#[test]
+fn the_search_rows_buttons_show_their_tooltips() {
+    let e = env();
+    let go = |downs: usize| format!("settle\nkey ctrl+shift+h\ntype fn\nwait-for 15000 {SEARCH}/results >= 2\nkey tab\ntype x\n{}settle\n", "key down\n".repeat(downs));
+    // the first row is the file's (Replace All), the next its matches' (Replace)
+    hover_each_after(&e, &go(1), &format!("{SEARCH}/tips"), &[("Replace All", "Replace All (Ctrl+Alt+Enter)"), ("Dismiss", "Dismiss")]);
+    hover_each_after(&e, &go(2), &format!("{SEARCH}/tips"), &[("Replace", "Replace")]);
+}
+
+/// The index of the sidebar view `id` in the dump.
+fn view_ptr(e: &Env, setup: &str, id: &str) -> String {
+    let r = run(e, &format!("{setup}dump base"), &[]);
+    assert_eq!(r.code, 0, "{}", tail(&r.err));
+    let i = r.states["base"]["sidebarViews"].as_array().unwrap().iter().position(|v| v["id"] == id).unwrap_or_else(|| panic!("no view {id}"));
+    format!("/sidebarViews/{i}/state")
+}
+
+#[test]
+fn a_customize_button_and_a_routines_button_show_their_tooltips() {
+    let e = env();
+    let setup = "settle\ncmd workbench.view.agentCustomizations\nsettle\nwait 300\n";
+    let ptr = view_ptr(&e, setup, "workbench.view.agentCustomizations");
+    hover_each(&e, setup, &format!("{ptr}/tips"), &[], &[("More Actions...", "More Actions...")]);
+    // the Routines header's buttons show while the pointer rests on the header
+    let r = run(&e, &format!("{setup}dump base"), &[]);
+    let hits = r.states["base"].pointer(&format!("{ptr}/routineHits")).and_then(Value::as_array).cloned().unwrap();
+    let h = hits.iter().position(|x| x["hit"] == "Header(Routines)").expect("the Routines header");
+    let on = format!("{setup}move 900 600\nwait 50\nmove-to {ptr}/routineHits/{h}/rect\nwait 100\nsettle\n");
+    hover_each_after(&e, &on, &format!("{ptr}/tips"), &[("New Routine...", "New Routine...")]);
+}
+
 // ------------------------------------------------------------------ notifications
 
 #[test]

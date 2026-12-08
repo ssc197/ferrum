@@ -212,7 +212,6 @@ impl Hit {
             Hit::Refresh => Some("git.refresh"),
             Hit::WtRefresh => Some("git.worktrees.refresh"),
             Hit::WtClean => Some("git.worktrees.cleanSafe"),
-            Hit::WtMore => Some("git.worktrees.prune"),
             Hit::WtRowAction(_, a) => Some(a.command()),
             _ => None,
         }

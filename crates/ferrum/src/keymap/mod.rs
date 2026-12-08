@@ -182,6 +182,19 @@ impl Keymap {
         }
     }
 
+    /// Like `label_for`, but the default binding whose `when` mentions `ctx` comes before the
+    /// command's first one (the key that works in a field: Enter in the find box, not F3).
+    /// A user binding still wins.
+    pub fn label_in(&self, command: &str, ctx: &str) -> Option<String> {
+        if self.bindings.iter().any(|b| b.user && b.command == command) {
+            return self.label_for(command);
+        }
+        match self.bindings.iter().find(|b| b.command == command && b.when_src.contains(ctx)) {
+            Some(b) => Some(format_label(&b.keys)),
+            None => self.label_for(command),
+        }
+    }
+
     /// Display label of the effective binding for `command` (e.g. `Ctrl+Shift+P`).
     pub fn label_for(&self, command: &str) -> Option<String> {
         // Prefer user bindings, then the platform's own default, then the first default

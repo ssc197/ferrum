@@ -48,21 +48,32 @@ const OVERLAP: usize = 64 << 10;
 static WAKER: std::sync::OnceLock<crate::workbench::Waker> = std::sync::OnceLock::new();
 
 impl FindHit {
-    /// VS Code's tooltip of a find widget button (with its key); `None`: not a button.
-    /// Exhaustive: a new hit must say whether it is an icon-only button.
-    pub fn tip(self) -> Option<&'static str> {
+    /// VS Code's tooltip title of a find widget button and the command whose key it names
+    /// (`None`: not a button). Exhaustive: a new hit must say whether it is an icon-only
+    /// button. The key is the keymap's (`Workbench::find_tip`), so a rebind shows.
+    pub fn tip(self) -> Option<(&'static str, &'static str)> {
         Some(match self {
-            FindHit::ToggleReplace => "Toggle Replace",
-            FindHit::Case => "Match Case (Alt+C)",
-            FindHit::Word => "Match Whole Word (Alt+W)",
-            FindHit::Regex => "Use Regular Expression (Alt+R)",
-            FindHit::Prev => "Previous Match (Shift+Enter)",
-            FindHit::Next => "Next Match (Enter)",
-            FindHit::Close => "Close (Escape)",
-            FindHit::ReplaceOne => "Replace (Enter)",
-            FindHit::ReplaceAll => "Replace All (Ctrl+Alt+Enter)",
+            FindHit::ToggleReplace => ("Toggle Replace", "editor.action.toggleFindReplace"),
+            FindHit::Case => ("Match Case", "toggleFindCaseSensitive"),
+            FindHit::Word => ("Match Whole Word", "toggleFindWholeWord"),
+            FindHit::Regex => ("Use Regular Expression", "toggleFindRegex"),
+            FindHit::Prev => ("Previous Match", "editor.action.previousMatchFindAction"),
+            FindHit::Next => ("Next Match", "editor.action.nextMatchFindAction"),
+            FindHit::Close => ("Close", "closeFindWidget"),
+            FindHit::ReplaceOne => ("Replace", "editor.action.replaceOne"),
+            FindHit::ReplaceAll => ("Replace All", "editor.action.replaceAll"),
             FindHit::FindInput | FindHit::ReplaceInput | FindHit::Body => return None,
         })
+    }
+
+    /// The `when` fragment of the binding the widget names in its tooltip (VS Code shows
+    /// the key that works in the field: Enter, not F3).
+    pub fn tip_context(self) -> &'static str {
+        match self {
+            FindHit::Prev | FindHit::Next => "findInputFocussed",
+            FindHit::ReplaceOne => "replaceInputFocussed",
+            _ => "",
+        }
     }
 }
 
@@ -369,17 +380,21 @@ impl FindWidget {
     }
 
     /// The tooltip of the button under `p`: its rect and text.
-    pub fn tooltip_at(&self, p: Point) -> Option<(Rect, &'static str)> {
+    pub fn tooltip_at(&self, p: Point) -> Option<(Rect, FindHit)> {
         if !self.visible || !self.rect.contains(p) {
             return None;
         }
         let (r, h) = self.hits.hit_rect(p)?;
-        Some((r, h.tip()?))
+        h.tip()?;
+        Some((r, h))
     }
 
     /// Every button as last painted, with its tooltip (dump-state).
-    pub fn tips(&self) -> Vec<(Rect, &'static str)> {
-        self.hits.entries().iter().filter_map(|(r, h)| Some((*r, h.tip()?))).collect()
+    pub fn tips(&self) -> Vec<(Rect, FindHit)> {
+        if !self.visible {
+            return Vec::new();
+        }
+        self.hits.entries().iter().filter_map(|(r, h)| h.tip().map(|_| (*r, *h))).collect()
     }
 
     pub fn hit(&self, p: Point) -> Option<FindHit> {

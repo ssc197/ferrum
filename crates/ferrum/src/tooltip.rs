@@ -225,17 +225,28 @@ impl Workbench {
         }
     }
 
+    /// A find widget button's tooltip: VS Code's title and the key the keymap has for it.
+    pub fn find_tip(&self, h: crate::editor::find::FindHit) -> Option<String> {
+        let (title, cmd) = h.tip()?;
+        let label = match h.tip_context() {
+            "" => self.keymap.label_for(cmd),
+            ctx => self.keymap.label_in(cmd, ctx),
+        };
+        Some(match label {
+            Some(k) => format!("{title} ({k})"),
+            None => title.to_string(),
+        })
+    }
+
     /// The tooltip of the item under `pos`, if it has one.
     fn tooltip_target(&mut self, pos: Point) -> Option<Target> {
         let l = self.layout.clone();
         // A toast floats above everything: a button whose label is elided shows it whole.
         if !self.toasts.list.is_empty() {
             let area = self.toast_area();
-            if let Some((r, full)) = self.toasts.elided_button_at(area, &self.m, pos) {
-                return Some(Target::new(r, full, Place::Above));
-            }
-            if let Some(r) = self.toasts.close_at(area, &self.m, pos) {
-                return Some(Target::new(r, "Clear Notification", Place::Below));
+            if let Some((r, text, close)) = self.toasts.button_tip_at(area, &self.m, pos) {
+                // an elided label shows above its button, the close cross's tooltip below it
+                return Some(Target::new(r, text, if close { Place::Below } else { Place::Above }));
             }
         }
         // Status bar: above the item, like VS Code.
@@ -338,12 +349,14 @@ impl Workbench {
                 return Some(Target::new(*r, format!("{n} line{} folded", if n == 1 { "" } else { "s" }), Place::Below));
             }
         }
-        // The find widget's buttons.
+        // The find widget's buttons: only in a group that is on screen (Agent Mode and a
+        // maximized panel give the groups a zero rect while the widget keeps its last one).
         for g in &self.groups {
-            if let Some(v) = g.active_view()
-                && let Some((r, t)) = v.find.tooltip_at(pos)
+            if g.rect.contains(pos)
+                && let Some(v) = g.active_view()
+                && let Some((r, h)) = v.find.tooltip_at(pos)
             {
-                return Some(Target::new(r, t, Place::Below));
+                return Some(Target::new(r, self.find_tip(h)?, Place::Below));
             }
         }
         // Agent Mode's side pane (its header buttons) and the sign-in sheet's close button.
@@ -354,6 +367,7 @@ impl Workbench {
         }
         // Agent Mode's Projects page.
         if self.mode == crate::agent_mode::WindowMode::Agent
+            && l.aux.contains(pos)
             && let Some((r, t)) = crate::agent_mode::projects::tooltip_at(self, pos)
         {
             return Some(Target::new(r, t, Place::Below));
@@ -399,11 +413,19 @@ impl Workbench {
             if more.contains(pos) {
                 return Some(Target::new(more, "Views and More Actions...", Place::Below));
             }
+            // (Agent Mode paints its nav here: the side bar view's rects are stale)
+            if self.mode == crate::agent_mode::WindowMode::Agent {
+                return None;
+            }
             let ai = self.sidebar.active;
             return crate::workbench::views::with_sidebar(self, ai, |v, wb| v.tooltip_at(wb, pos)).flatten();
         }
         // Secondary Side Bar: the view's own items (the chat's title actions).
         if l.aux.contains(pos) {
+            // (Agent Mode: a page or the side pane in the centre leaves the chat unpainted, its rects stale)
+            if self.mode == crate::agent_mode::WindowMode::Agent && (crate::agent_mode::pages::on_page(self) || crate::agent_mode::pane::replaces_centre(self)) {
+                return None;
+            }
             let ai = self.aux.active;
             return crate::workbench::views::with_aux(self, ai, |v, wb| v.tooltip_at(wb, pos)).flatten();
         }

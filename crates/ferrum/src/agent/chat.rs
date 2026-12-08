@@ -2244,7 +2244,8 @@ impl SidebarView for ChatView {
         if let Some((r, t)) = self.queued_tips.iter().find(|(r, _)| r.contains(pos)) {
             return Some(crate::tooltip::Target::new(*r, t.clone(), crate::tooltip::Place::Above));
         }
-        let (r, a) = self.acts.iter().enumerate().find(|(i, (r, _))| r.contains(pos) && !self.covered(*i, pos)).map(|(_, x)| x)?;
+        // the topmost act, as a click finds it (the catch-up banner's Dismiss lies over the banner's own act)
+        let (r, a) = &self.acts[self.act_at(pos)?];
         let t = self.act_tip(wb, a)?;
         Some(crate::tooltip::Target::new(*r, t, crate::tooltip::Place::Below))
     }
