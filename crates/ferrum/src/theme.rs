@@ -668,9 +668,10 @@ pub const CONTRAST_PAIRS: &[(&str, &str, f32)] = &[
     // the Vault section's state marks: mark contrast
     ("ferrum.state.success", "sideBar.background", 3.0),
     ("ferrum.state.warning", "sideBar.background", 3.0),
-    // the agent marks: Claude Code's spark
-    // (participant 4) and Codex's hexagon (`terminal.ansiGreen`) on the side bar and every
-    // row state, and the row showing through the hexagon's cut-out `>_`; a custom or terminal
+    // the agent marks (`mark::paint`): Claude Code's tile
+    // (participant 4, its `C` cut out in the side bar's colour) and Codex's hexagon
+    // (`terminal.ansiGreen`) on the side bar and every row state, and the row showing
+    // through the hexagon's cut-out `>_`; a custom or terminal
     // agent's outline, chevron and glyph, on the side bar and on a selected, inactive or
     // hovered row
     ("ferrum.collab.participant4", "sideBar.background", 3.0),
