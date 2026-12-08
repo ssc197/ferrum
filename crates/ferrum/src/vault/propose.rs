@@ -36,6 +36,12 @@ use std::collections::{BTreeMap, BTreeSet};
 pub const MAX_SHOWN_PER_TURN: u8 = 3;
 /// From the 11th proposal call of a turn the answer is [`RATE_LIMITED`].
 pub const MAX_CALLS_PER_TURN: u8 = 10;
+/// The user's switch for key proposals (title "Agents may propose
+/// keys"). A **user** setting: read from the user's settings only ([`proposals_on`]); a workspace
+/// or project file never sets it, and the Workspace scope does not list it.
+pub const PROPOSE_SETTING: &str = "ferrum.vault.agentsProposeKeys";
+/// On unless the user turned it off.
+pub const PROPOSE_DEFAULT: bool = true;
 /// The answer to the turn's 11th proposal call and every later one.
 pub const RATE_LIMITED: &str = vpropose::RATE_LIMITED;
 
@@ -138,6 +144,14 @@ pub fn with_agent(text: &str, agent: Proposer) -> String {
     text.replace("{agent}", agent.label().unwrap_or("An agent"))
 }
 
+/// Whether the user lets agents propose keys: [`PROPOSE_SETTING`] in the user's settings only
+/// (a workspace layer is never read, so nothing an agent can write turns it on or off); anything
+/// but a plain `false` leaves it on.
+fn proposals_on(wb: &Workbench) -> bool {
+    debug_assert!(crate::trust::USER_ONLY_KEYS.iter().any(|p| PROPOSE_SETTING.starts_with(p)));
+    ferrum_workspace::settings::lookup(wb.settings.user_layer(), PROPOSE_SETTING).and_then(|v| v.as_bool()).unwrap_or(PROPOSE_DEFAULT)
+}
+
 /// [`ONE_MORE`] or [`MORE`] for `more` (None for 0).
 pub fn more_text(more: u32) -> Option<String> {
     match more {
@@ -153,7 +167,9 @@ pub fn more_text(more: u32) -> Option<String> {
 /// with its fixed sentence, counted, and leaves no row and no record (the chat gets the key
 /// notice once, only when the refusal is a key's). A taken one is answered `TAKEN` first, then
 /// shown as a row unless the chat has one waiting, the turn showed three, or a proposal of the
-/// turn was dismissed (then counted on the waiting row, or counted only). `local`: it came
+/// turn was dismissed (then counted on the waiting row, or counted only). With the user's switch
+/// off ([`PROPOSE_SETTING`]) every call after the count and its limit is refused `TurnedOff`: no
+/// row, no notice. `local`: it came
 /// through the local address (its answer goes there through the same path). Reads no snapshot,
 /// starts no service, sends no `Command`.
 #[allow(clippy::too_many_arguments)]
@@ -170,6 +186,15 @@ pub(super) fn taken(wb: &mut Workbench, conn: &str, req: McpReqId, session: &str
         super::hub::answer_proposal(wb, conn, req, vhub::tool_error(rpc_id, r.code(), r.sentence()));
         return;
     }
+    // the user's switch, after the turn's count and its limit and before
+    // anything else: the proposal is refused whole, with no row, no notice and no key notice
+    if !proposals_on(wb) {
+        st(wb).refused += 1;
+        let r = Refused::TurnedOff;
+        super::hub::answer_proposal(wb, conn, req, vhub::tool_error(rpc_id, r.code(), r.sentence()));
+        return;
+    }
+    let s = st(wb);
     let checked = match p {
         Err(r) => {
             s.refused += 1;

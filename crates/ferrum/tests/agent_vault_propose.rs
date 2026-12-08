@@ -800,3 +800,77 @@ fn the_propose_sentence_is_in_the_note_only_without_the_hubs_tools() {
     let note = starts[0]["developerInstructions"].as_str().unwrap_or_default();
     assert_eq!(note, format!("{}\n\n{sentence}", ferrum::vault::endpoint::NOTE), "{note}");
 }
+
+// ---- the user setting "Agents may propose keys" ----
+
+/// Set `key` in the user's settings file of `e` (a temp config directory).
+fn user_setting(e: &agent_env::Env, key: &str, value: Value) {
+    let path = e.cfg.join("settings.json");
+    let mut v: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    v[key] = value;
+    std::fs::write(path, v.to_string()).unwrap();
+}
+
+/// Write the folder's `.vscode/settings.json` (a file an agent in the folder could write).
+fn workspace_setting(e: &agent_env::Env, key: &str, value: Value) {
+    std::fs::create_dir_all(e.ws.join(".vscode")).unwrap();
+    std::fs::write(e.ws.join(".vscode/settings.json"), json!({ key: value }).to_string()).unwrap();
+}
+
+#[test]
+fn with_the_setting_off_a_proposal_is_refused_counted_and_makes_no_row() {
+    // ten good proposals, a key-shaped one among them (no notice either), then the 11th
+    let mut steps: Vec<Value> = (41..=49).map(|id| propose(proposal("stage-azure"), id)).collect();
+    steps.push(propose(json!({"name": "staging-api", "address": "https://api.example.com/v1", "sent_as": "bearer", "token": "sk-zq7canary-Q2xV9pLmN4tR8sWkY1zB6cH3dF7gJ0aE5"}), 50));
+    steps.push(propose(proposal("stage-azure"), 51));
+    steps.push(json!({"text": "done"}));
+    let e = claude(json!([steps]));
+    user_setting(&e, p::PROPOSE_SETTING, json!(false));
+    let (code, out) = run(&e, &one_turn(&e));
+    assert_eq!(code, 0, "{out}");
+    for id in 41..=50 {
+        assert_refused(&e, id, Refused::TurnedOff);
+    }
+    // counted: the 11th is the limit's answer, not the setting's
+    assert_refused(&e, 51, Refused::RateLimited);
+    assert_eq!((Refused::TurnedOff.code(), Refused::TurnedOff.sentence()), ("denied", "the user turned key proposals off in Ferrum; nothing was shown"));
+    let a = state(&e, "a.json");
+    let pr = propose_of(&a);
+    assert_eq!((pr["taken"].clone(), pr["shown"].clone(), pr["refused"].clone(), pr["rateLimited"].clone()), (json!(0), json!(0), json!(10), json!(1)), "{pr}");
+    assert!(rows(&a).is_empty(), "no row");
+    assert_eq!(extras_but_stops(&a), Vec::<String>::new(), "no row and no notice in the chat");
+    assert_eq!(held_key_rows(&a), 0);
+    no_record(&e, &a);
+}
+
+#[test]
+fn the_setting_is_on_by_default() {
+    const { assert!(p::PROPOSE_DEFAULT) };
+    assert_eq!(p::PROPOSE_SETTING, "ferrum.vault.agentsProposeKeys");
+    let e = claude(json!([[propose(proposal("stage-azure"), 41), {"text": "done"}]]));
+    let (code, out) = run(&e, &one_turn(&e));
+    assert_eq!(code, 0, "{out}");
+    assert_taken(&e, 41);
+    assert_eq!(rows(&state(&e, "a.json")).len(), 1);
+}
+
+#[test]
+fn a_workspace_or_project_file_cannot_turn_proposals_on_or_off() {
+    // the user turned it off; the folder's file says on: still off
+    let e = claude(json!([[propose(proposal("stage-azure"), 41), {"text": "done"}]]));
+    user_setting(&e, p::PROPOSE_SETTING, json!(false));
+    workspace_setting(&e, p::PROPOSE_SETTING, json!(true));
+    let (code, out) = run(&e, &one_turn(&e));
+    assert_eq!(code, 0, "{out}");
+    assert_refused(&e, 41, Refused::TurnedOff);
+    assert!(rows(&state(&e, "a.json")).is_empty());
+    // the user left it on; the folder's file says off: still on
+    let e = claude(json!([[propose(proposal("stage-azure"), 41), {"text": "done"}]]));
+    workspace_setting(&e, p::PROPOSE_SETTING, json!(false));
+    let (code, out) = run(&e, &one_turn(&e));
+    assert_eq!(code, 0, "{out}");
+    assert_taken(&e, 41);
+    assert_eq!(rows(&state(&e, "a.json")).len(), 1);
+    // the key is user-only for the trust code too
+    assert!(ferrum::trust::USER_ONLY_KEYS.iter().any(|k| p::PROPOSE_SETTING.starts_with(k)));
+}
