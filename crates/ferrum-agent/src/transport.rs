@@ -152,6 +152,20 @@ pub fn sanitized_path() -> Option<OsString> {
     sanitize_path_list(&p)
 }
 
+/// Why an agent process is not started when nothing of its `PATH` is left after
+/// [`ferrum_platform::cli::sanitize_path`] (every entry relative, empty or inside the folder):
+/// it never gets an empty `PATH`, which glibc, shells and libuv read as "the current directory"
+/// The same sentence for an ACP agent and a terminal agent.
+pub const NO_PATH_TEXT: &str = "The agent was not started: none of the folders in Ferrum's PATH can be given to it (each is relative, empty or inside the opened folder). Start Ferrum with a PATH that lists the system's program folders.";
+
+/// The `PATH` an agent process started in `cwd` gets: Ferrum's own without relative, empty or
+/// in-folder entries ([`workspace_of`]), the rule of [`spawn_local`]. `None`: Ferrum has no
+/// `PATH`, or nothing of it is left; the agent is then not started ([`NO_PATH_TEXT`]). A
+/// terminal agent's start uses it too.
+pub fn sanitized_path_in(cwd: &Path) -> Option<OsString> {
+    ferrum_platform::cli::sanitize_path(&std::env::var_os("PATH")?, &workspace_of(cwd))
+}
+
 /// [`sanitized_path`] of a given list.
 pub fn sanitize_path_list(p: &std::ffi::OsStr) -> Option<OsString> {
     ferrum_platform::cli::sanitize_path(p, &[])
@@ -188,6 +202,10 @@ pub fn spawn_local(spec: &SpawnSpec) -> Result<Transport> {
         &workspace_of(&spec.cwd),
         Some(path.as_deref().unwrap_or_default()),
     );
+    // nothing of the PATH left: not started, never with an empty (or no) PATH
+    if inv.path.is_none() {
+        return Err(anyhow!(NO_PATH_TEXT));
+    }
     let set: Vec<(OsString, OsString)> = spec.env.set.iter().filter(|(k, _)| k != "PATH" && !crate::launchguard::is_vault_url_var(k)).cloned().collect();
     let mut cmd = match &reaper {
         Some(r) => inv.command_via(r, &[std::ffi::OsStr::new(REAPER_ARG)], !spec.env.inherit, set),
@@ -688,4 +706,32 @@ pub fn reaper_main(args: &[OsString]) -> ! {
 #[cfg(not(target_os = "linux"))]
 pub fn reaper_main(_args: &[OsString]) -> ! {
     std::process::exit(2)
+}
+
+#[cfg(all(test, unix))]
+mod path_tests {
+    use super::*;
+
+    /// An ACP agent whose `PATH` has nothing left (every entry relative,
+    /// empty or inside its folder) is not started; it never gets `PATH=`.
+    #[test]
+    fn an_agent_with_nothing_left_of_its_path_is_not_started() {
+        let d = tempfile::tempdir().unwrap();
+        let ws = std::fs::canonicalize(d.path()).unwrap();
+        let spec = |path: String| SpawnSpec {
+            program: PathBuf::from("/bin/true"),
+            args: Vec::new(),
+            env: EnvSpec { inherit: false, set: vec![("PATH".into(), path.into())], remove: Vec::new() },
+            cwd: ws.clone(),
+            target: SpawnTarget::Local,
+            reaper: None,
+            chosen_modes: Vec::new(),
+        };
+        for path in ["rel:.:".to_string(), format!("{}:sub", ws.join("bin").display())] {
+            match spawn_local(&spec(path.clone())) {
+                Ok(_) => panic!("started with the PATH {path}"),
+                Err(e) => assert_eq!(e.to_string(), NO_PATH_TEXT, "{path}"),
+            }
+        }
+    }
 }

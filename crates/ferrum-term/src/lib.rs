@@ -83,8 +83,11 @@ pub struct TerminalConfig {
     /// binary that sets this flag must call [`ptywatch_main_if_requested`] first thing in
     /// `main`) blocks reading a pipe only the spawning process writes; at end of file it
     /// signals the group through a pidfd of the child (no pid reuse race), then exits. A
-    /// normal close tells it to stand down first, so closing is unchanged (hangup, then
-    /// kill; members left in the group after the child exited stay, as today).
+    /// normal close tells it to stand down first and closes as before (hangup, then kill),
+    /// and then, on Linux 6.9 and later, kills what is left of the child's group 500 ms after
+    /// the hangup through the child's own pidfd (also members that ignore hangup after the
+    /// child itself exited on it; never by number, so a recycled id is never signalled).
+    /// Before 6.9 such members stay after a normal close.
     ///
     /// What it guarantees: a program that ignores hangup still dies with Ferrum. It is NOT a
     /// barrier against a program that wants to survive: running as the user, it can leave
@@ -1025,6 +1028,7 @@ fn finish_shutdown(
     thread: JoinHandle<()>,
     deadline: Option<Instant>,
 ) -> bool {
+    let start = Instant::now();
     let left = |want: Duration| match deadline {
         Some(d) => want.min(d.saturating_duration_since(Instant::now())),
         None => want,
@@ -1032,6 +1036,18 @@ fn finish_shutdown(
     if !shared.exited.load(Ordering::Acquire) && !wait_exited(shared, left(Duration::from_millis(500))) {
         child.kill();
         wait_exited(shared, left(Duration::from_millis(1000)));
+    }
+    // `die_with_parent` (Linux 6.9+): members of the child's group that ignored the hangup
+    // (a tool under `nohup`) while the child itself exited on it get SIGKILL once the grace
+    // is over, through the child's pidfd, never by number. Waits
+    // only while something is left, within the grace and the deadline.
+    if child.group_left().is_some() {
+        let grace = start + Duration::from_millis(500);
+        let end = deadline.map_or(grace, |d| d.min(grace));
+        while child.group_left() == Some(true) && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        child.kill_group_left();
     }
     if deadline.is_some() && !shared.exited.load(Ordering::Acquire) {
         return false;

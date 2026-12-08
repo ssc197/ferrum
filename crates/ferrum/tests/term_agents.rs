@@ -837,6 +837,38 @@ fn a_relative_path_entry_is_not_in_the_childs_path() {
     assert_eq!(env_value(&env_text, "PATH"), Some(format!("{}:/usr/bin:/bin", e.bin.display())), "{env_text}");
 }
 
+/// An absolute `PATH` entry inside the opened folder (direnv's
+/// `PATH_add bin`, `node_modules/.bin`) is left out, as for an ACP agent
+/// (`transport::workspace_of`): a bare `node` the agent runs is never the repository's.
+#[test]
+fn an_entry_inside_the_folder_is_not_in_the_childs_path() {
+    let e = env();
+    let envf = e.dir.path().join("env");
+    let def = agent_def(&e, "fake", "Fake CLI", &format!("env-to {}\nread-key\n", envf.display()), &[], serde_json::json!({}));
+    write_agents(&e, serde_json::json!([def]), serde_json::json!({}));
+    let path = format!("{}:{}:/usr/bin:{}:/bin", e.bin.display(), e.ws.join("node_modules/.bin").display(), e.ws.display());
+    run_args(&e, &first_start_of(0, "fake", "Fake CLI", 0), &[], &[("PATH", &path)]);
+    let env_text = wait_file(&envf).unwrap();
+    assert_eq!(env_value(&env_text, "PATH"), Some(format!("{}:/usr/bin:/bin", e.bin.display())), "{env_text}");
+}
+
+/// A `PATH` with nothing left (every entry relative, empty or inside
+/// the folder) refuses the start with the ACP agents' sentence, before any question; the child
+/// never gets `PATH=` (the current directory for glibc and shells).
+#[test]
+fn a_path_with_nothing_left_refuses_the_start() {
+    let e = env();
+    let mark = e.dir.path().join("mark");
+    std::fs::write(&e.fake_script, format!("mark {}\nread-key\n", mark.display())).unwrap();
+    let path = format!("rel:.::{}", e.ws.join("bin").display());
+    let script = format!("{}{}wait-for 20000 /agent/terminal/chats/0/state == \"ended\"\nsettle\n", resolved(0), pick("term:fake"));
+    let st = run_args(&e, &script, &[], &[("PATH", &path)]);
+    assert_eq!(chat(&st, 0)["error"], ferrum::agent::termchat::NO_PATH_TEXT, "{}", chat(&st, 0));
+    assert_eq!(st["agent"]["terminal"]["counts"]["spawns"], 0);
+    assert!(st["modal"].is_null(), "no question first: {}", st["modal"]);
+    assert!(!mark.exists(), "nothing ran");
+}
+
 #[test]
 fn nothing_is_started_through_a_shell() {
     let e = env();

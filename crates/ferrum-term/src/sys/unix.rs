@@ -52,8 +52,10 @@ pub(crate) fn pty_options(
 /// What the pty thread's owner needs to stop the shell.
 pub(crate) struct ChildControl {
     pid: u32,
-    /// `die_with_parent`: the watcher that kills the group when this process dies. Dropped
-    _watch: Option<ParentWatch>,
+    /// `die_with_parent`: the watcher that kills the group when this process dies, and the
+    /// pty thread reaped the child (or killed it). (Read only on Linux; elsewhere it is `None`.)
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    watch: Option<ParentWatch>,
 }
 
 impl ChildControl {
@@ -77,7 +79,7 @@ impl ChildControl {
         } else {
             None
         };
-        Ok(ChildControl { pid, _watch: watch })
+        Ok(ChildControl { pid, watch })
     }
     pub(crate) fn pid(&self) -> u32 {
         self.pid
@@ -90,6 +92,26 @@ impl ChildControl {
     /// SIGKILL to the process group.
     pub(crate) fn kill(&self) {
         self.signal(libc::SIGKILL);
+    }
+    /// `die_with_parent` on Linux 6.9 and later: is anything left in the child's process group,
+    /// also after the child itself exited and was reaped (`Some(true)`: yes, `Some(false)`:
+    /// the group is empty)? `None`: no such route (no `die_with_parent`, another system, a
+    /// kernel before 6.9), so nothing may be signalled once the child is reaped.
+    pub(crate) fn group_left(&self) -> Option<bool> {
+        #[cfg(target_os = "linux")]
+        return self.watch.as_ref().and_then(|w| w.group_signal(0));
+        #[cfg(not(target_os = "linux"))]
+        None
+    }
+    /// SIGKILL to what is left of the child's process group through the child's pidfd
+    /// ([`ChildControl::group_left`]; a no-op without that route or with an empty group).
+    /// Safe after the child was reaped: the kernel names the group by the pid object the
+    /// pidfd holds, never by its number, so a recycled pid or group id is never signalled.
+    pub(crate) fn kill_group_left(&self) {
+        #[cfg(target_os = "linux")]
+        if let Some(w) = &self.watch {
+            w.group_signal(libc::SIGKILL);
+        }
     }
     fn signal(&self, sig: libc::c_int) {
         // SAFETY: plain signal syscall on a pid we own and have not yet reaped.
@@ -133,6 +155,10 @@ impl ChildControl {
 #[cfg(target_os = "linux")]
 struct ParentWatch {
     stand_down: std::os::fd::OwnedFd,
+    /// The terminal child's own pidfd (opened while it was ours and unreaped, so it names
+    /// exactly that process): the group it leads is signalled through it after a close
+    /// ([`ChildControl::kill_group_left`]).
+    child: std::os::fd::OwnedFd,
     /// The watcher (our child until [`Drop`] reaps it).
     pid: libc::pid_t,
     pidfd: std::os::fd::OwnedFd,
@@ -188,7 +214,7 @@ impl ParentWatch {
             // SAFETY: a fresh fd from the kernel.
             Ok(unsafe { OwnedFd::from_raw_fd(n) })
         };
-        let (read, child_pidfd) = (high(&read)?, high(&child_pidfd)?);
+        let (read, watch_pidfd) = (high(&read)?, high(&child_pidfd)?);
         let pid_arg = std::ffi::CString::new(child.to_string()).expect("digits");
         let arg0 = c"ferrum-ptywatch";
         let hook = std::ffi::CString::new(crate::PTYWATCH_ARG).expect("no NUL");
@@ -206,7 +232,7 @@ impl ParentWatch {
             libc::sigfillset(&mut all);
             let mut rc = libc::posix_spawn_file_actions_adddup2(&mut fa, read.as_raw_fd(), WATCH_READ_FD);
             if rc == 0 {
-                rc = libc::posix_spawn_file_actions_adddup2(&mut fa, child_pidfd.as_raw_fd(), WATCH_PIDFD);
+                rc = libc::posix_spawn_file_actions_adddup2(&mut fa, watch_pidfd.as_raw_fd(), WATCH_PIDFD);
             }
             if rc == 0 {
                 rc = libc::posix_spawnattr_setsigmask(&mut at, &all);
@@ -236,7 +262,21 @@ impl ParentWatch {
                 anyhow::bail!("die_with_parent: pidfd_open: {e}");
             }
         };
-        Ok(Some(ParentWatch { stand_down: write, pid, pidfd }))
+        Ok(Some(ParentWatch { stand_down: write, child: child_pidfd, pid, pidfd }))
+    }
+
+    /// `sig` to the terminal child's process group through the child's pidfd
+    /// (`PIDFD_SIGNAL_PROCESS_GROUP`, Linux 6.9): `Some(true)` sent, `Some(false)` the group is
+    /// empty, `None` the kernel has no group flag (or refused).
+    fn group_signal(&self, sig: libc::c_int) -> Option<bool> {
+        use std::os::fd::AsRawFd;
+        // SAFETY: plain syscall on a pidfd we own; the group is the kernel's pid object of it.
+        let rc = unsafe { libc::syscall(libc::SYS_pidfd_send_signal, self.child.as_raw_fd(), sig, std::ptr::null::<libc::siginfo_t>(), PIDFD_SIGNAL_PROCESS_GROUP) };
+        match rc {
+            0 => Some(true),
+            _ if std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) => Some(false),
+            _ => None,
+        }
     }
 }
 

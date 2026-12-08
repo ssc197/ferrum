@@ -544,3 +544,58 @@ fn the_env_exec_step_removes_inherited_names_and_keeps_the_rest() {
         assert_eq!(s.status.code(), Some(2), "{args:?}");
     }
 }
+
+/// SIGKILL through `fd` on drop (a no-op when that process exited).
+struct KillOnDrop(OwnedFd);
+
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        send(&self.0, libc::SIGKILL, 0);
+    }
+}
+
+/// A `die_with_parent` terminal (a terminal agent's) whose child exits
+/// on the hangup while a member of its process group ignores it (a tool started under `nohup`):
+/// closing the terminal (`close`) still ends the member once the grace is over, through the
+/// child's pidfd (the group named by the kernel's pid object, never by a number).
+fn a_member_that_ignores_hangup_is_ended_by(close: impl FnOnce(Terminal)) {
+    let t = Terminal::spawn(
+        TerminalConfig {
+            shell: Some("/bin/sh".into()),
+            args: vec!["-c".into(), "(trap '' HUP; exec sleep 1000) & echo READY $!; while :; do sleep 1; done".into()],
+            die_with_parent: true,
+            ..Default::default()
+        },
+        Arc::new(|| {}),
+    )
+    .unwrap();
+    let leader = t.pid() as i32;
+    let _w = watcher(leader);
+    let mut buf = RenderBuf::new();
+    let end = Instant::now() + DEADLINE;
+    let member_pid = loop {
+        t.snapshot(&mut buf);
+        if let Some(p) = (0..buf.rows).find_map(|r| buf.row_text(r).trim_end().strip_prefix("READY ").and_then(|p| p.trim().parse::<i32>().ok())) {
+            break p;
+        }
+        assert!(Instant::now() < end, "the script never printed READY");
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    let member = KillOnDrop(pidfd(member_pid, leader));
+    let leader_fd = KillOnDrop(pidfd(leader, std::process::id() as i32));
+    close(t);
+    assert!(exited_within(&leader_fd.0, DEADLINE), "the child itself ended on the hangup");
+    assert!(exited_within(&member.0, DEADLINE), "a member of the group that ignores hangup outlived the closed terminal");
+}
+
+#[test]
+fn a_stop_ends_a_group_member_that_ignores_hangup_after_the_child_exited() {
+    a_member_that_ignores_hangup_is_ended_by(drop);
+}
+
+#[test]
+fn a_quit_ends_a_group_member_that_ignores_hangup_after_the_child_exited() {
+    a_member_that_ignores_hangup_is_ended_by(|t| {
+        t.shutdown_blocking(Duration::from_secs(5));
+    });
+}

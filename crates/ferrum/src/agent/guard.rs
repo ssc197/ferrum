@@ -100,6 +100,28 @@ impl ProjectGate {
         self.queued = None;
     }
 
+    /// The live connection that waited behind a terminal agent's start ([`resume_waiting`]),
+    /// to be driven through the gate now; `live`: is that connection still running? Taken only
+    /// when it can be driven: not while the gate is busy or an inline request waits (it stays
+    /// for the next resume; `poll_gate` does not drive it then either); a connection that ended
+    /// is forgotten.
+    fn take_waiting_live(&mut self, inline_pending: bool, live: impl Fn(&str) -> bool) -> Option<String> {
+        if self.busy() || inline_pending {
+            return None;
+        }
+        let id = self.waiting_live.take()?;
+        live(&id).then_some(id)
+    }
+
+    /// Agent `id`'s own pass through the gate ([`allow_next`]): a wait of that connection is
+    /// over, so a later terminal start does not drive it again (an extra scan, an extra
+    /// `accept_for`, a question its bridge never asked).
+    fn gate_passed(&mut self, id: &str) {
+        if self.waiting_live.as_deref() == Some(id) {
+            self.waiting_live = None;
+        }
+    }
+
     /// A terminal agent's start that ended (failed, cancelled, withdrawn, back to its first-run
     /// dialog): ITS once-only pass, its unused scan and its scan job are forgotten, so the next
     /// start scans afresh. Not [`Self::forget_attempt`]: what belongs to
@@ -744,10 +766,9 @@ fn resume_waiting(wb: &mut Workbench) {
     {
         super::resume(wb, text, blocks);
     }
-    if !wb.agent.project.busy()
-        && let Some(id) = wb.agent.project.waiting_live.take()
-        && wb.agent.conns.get(&id).is_some_and(|c| c.exited.is_none())
-        && !wb.agent.inline.pending
+    let inline_pending = wb.agent.inline.pending;
+    let conns = &wb.agent.conns;
+    if let Some(id) = wb.agent.project.take_waiting_live(inline_pending, |id| conns.get(id).is_some_and(|c| c.exited.is_none()))
         && let Ok(key) = project_gate(wb, &id)
     {
         allow_next(wb, &id, key, false);
@@ -1051,6 +1072,7 @@ pub fn regate(wb: &mut Workbench, id: &str, queued: Option<(String, Vec<Value>)>
 /// `for_message`: a message (or inline request) waits for this decision: an unremembered
 /// decision may then be used once (by the start, and by the check before that message).
 fn allow_next(wb: &mut Workbench, id: &str, key: Option<[u8; 32]>, for_message: bool) {
+    wb.agent.project.gate_passed(id);
     if wb.agent.conns.get(id).is_some_and(|c| c.exited.is_none()) {
         // the profile the decision's scan used (`project_gate` scanned with it): every check
         // of the connection compares with the same inputs from now on
@@ -1753,6 +1775,36 @@ mod tests {
         assert_eq!(g.pass_once.as_ref().map(|p| p.0.as_str()), Some("claude-code"));
         assert_eq!(g.cfg.as_ref().map(|c| c.0.as_str()), Some("term:b"));
         assert_eq!(g.job.as_ref().map(|j| j.0.as_str()), Some("codex"));
+    }
+
+    /// The live connection that waited is taken only when it can be
+    /// driven now: never while an inline request waits (it stays for the next resume) or the
+    /// gate is busy; a connection that ended is forgotten.
+    #[test]
+    fn the_waiting_live_connection_is_taken_only_when_it_can_be_driven() {
+        let waiting = || ProjectGate { waiting_live: Some("acp".into()), ..Default::default() };
+        let mut g = waiting();
+        assert_eq!(g.take_waiting_live(true, |_| true), None);
+        assert_eq!(g.waiting_live.as_deref(), Some("acp"), "kept while an inline request waits");
+        assert_eq!(g.take_waiting_live(false, |_| true).as_deref(), Some("acp"));
+        assert!(g.waiting_live.is_none());
+        let mut g = ProjectGate { asking: true, ..waiting() };
+        assert_eq!(g.take_waiting_live(false, |_| true), None);
+        assert_eq!(g.waiting_live.as_deref(), Some("acp"), "kept while the gate is busy");
+        let mut g = waiting();
+        assert_eq!(g.take_waiting_live(false, |id| id != "acp"), None);
+        assert!(g.waiting_live.is_none(), "an ended connection is forgotten");
+    }
+
+    /// The connection's own pass through the gate (`allow_next`) clears
+    /// its wait, so a later terminal start does not drive it again; another agent's pass does not.
+    #[test]
+    fn a_pass_of_the_waiting_connection_clears_its_wait() {
+        let mut g = ProjectGate { waiting_live: Some("acp".into()), ..Default::default() };
+        g.gate_passed("term:a");
+        assert_eq!(g.waiting_live.as_deref(), Some("acp"));
+        g.gate_passed("acp");
+        assert!(g.waiting_live.is_none());
     }
 
     /// With "Load this project's skills" on, the line

@@ -207,7 +207,9 @@ pub fn neutral_dir() -> PathBuf {
 
 /// `p` without empty / relative entries and without entries inside `roots` (or their
 /// canonical forms): such an entry would make a bare name the child runs resolve to the
-/// repository's program. `None` when nothing is left or the list cannot be joined.
+/// repository's program. `None` when nothing is left or the list cannot be joined: never an
+/// empty list, which glibc, shells and libuv read as "the current directory"
+/// `ferrum_agent::transport::NO_PATH_TEXT`).
 pub fn sanitize_path(p: &OsStr, roots: &[PathBuf]) -> Option<OsString> {
     let mut all: Vec<PathBuf> = roots.iter().filter(|r| !r.as_os_str().is_empty()).cloned().collect();
     all.extend(roots.iter().filter_map(|r| std::fs::canonicalize(r).ok()));
@@ -216,7 +218,7 @@ pub fn sanitize_path(p: &OsStr, roots: &[PathBuf]) -> Option<OsString> {
         all.iter().any(|r| e.starts_with(r) || real.as_ref().is_some_and(|x| x.starts_with(r)))
     };
     let keep: Vec<PathBuf> = std::env::split_paths(p).filter(|e| !e.as_os_str().is_empty() && e.is_absolute() && !inside(e)).collect();
-    std::env::join_paths(keep).ok()
+    std::env::join_paths(keep).ok().filter(|j| !j.is_empty())
 }
 
 /// One invocation: exactly what is executed.
@@ -339,6 +341,21 @@ mod tests {
         // a binary: no interpreter
         exe(&bin.join("tool"), "\x7fELF");
         assert_eq!(Program::resolve_with("tool", &[], &resolve).unwrap(), Program { exec: bin.join("tool"), pre: vec![] });
+    }
+
+    /// Nothing left after the sanitizing is `None` (no `PATH` at all),
+    /// never `Some("")`, which glibc, shells and libuv read as the current directory.
+    #[test]
+    fn a_path_with_nothing_left_is_none_never_empty() {
+        let ws = PathBuf::from("/w");
+        assert_eq!(sanitize_path(OsStr::new("rel:.::"), &[]), None);
+        assert_eq!(sanitize_path(OsStr::new(""), &[]), None);
+        assert_eq!(sanitize_path(OsStr::new("/w/bin:/w/node_modules/.bin:sub"), std::slice::from_ref(&ws)), None);
+        assert_eq!(sanitize_path(OsStr::new("/w/bin:/usr/bin"), std::slice::from_ref(&ws)), Some(OsString::from("/usr/bin")));
+        let inv = invocation(&Program { exec: "/usr/bin/env".into(), pre: vec![] }, &[] as &[&str], Cwd::Neutral, &[], Some(OsStr::new(".:rel")));
+        assert_eq!(inv.path, None);
+        let envs: Vec<_> = inv.command().get_envs().map(|(k, v)| (k.to_os_string(), v.map(OsStr::to_os_string))).collect();
+        assert!(envs.contains(&(OsString::from("PATH"), None)), "PATH removed, never set empty: {envs:?}");
     }
 
     /// `env` options before the interpreter's name — with an argument

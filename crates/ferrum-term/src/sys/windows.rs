@@ -105,6 +105,12 @@ impl ChildControl {
     pub(crate) fn hangup(&self, sender: &LoopSender) {
         sender.send(Msg::Shutdown);
     }
+    /// Nothing to do after a close: the Job Object ends the whole tree (see the Unix one).
+    pub(crate) fn group_left(&self) -> Option<bool> {
+        None
+    }
+    /// See [`ChildControl::group_left`]: a no-op here.
+    pub(crate) fn kill_group_left(&self) {}
     /// Terminate the shell and everything it started (the job). Without a job (creation
     /// failed) the console close still ends attached processes.
     pub(crate) fn kill(&self) {

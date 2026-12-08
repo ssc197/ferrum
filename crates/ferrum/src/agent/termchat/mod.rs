@@ -91,6 +91,9 @@ pub const NO_WATCHER_TEXT: &str = "This system cannot make sure a terminal agent
 /// Windows: Ferrum's own environment holds a `FERRUM_` name, which a terminal agent must not
 /// get, and the Windows start cannot leave an inherited name out yet: nothing starts
 pub const WINDOWS_ENV_TEXT: &str = "Ferrum was started with settings in its environment whose names start with FERRUM_. A terminal agent must not get them, and on Windows Ferrum cannot leave them out yet, so it was not started. Start Ferrum without them to use terminal agents.";
+/// Nothing of Ferrum's `PATH` can be given to the child: the ACP
+/// agents' sentence.
+pub const NO_PATH_TEXT: &str = ferrum_agent::transport::NO_PATH_TEXT;
 /// The program's path or an argument is not valid Unicode (a terminal starts with text only).
 pub const NOT_UNICODE_TEXT: &str = "The program's path or one of its arguments is not valid Unicode, so Ferrum cannot start it.";
 /// The folder's check did not finish within its cap (`guard::TIMED_OUT_ERROR`, in a terminal
@@ -633,6 +636,11 @@ fn refusal(wb: &Workbench) -> Option<String> {
     if super::hostfs::root_display(wb).is_none() {
         return Some(NO_FOLDER_TEXT.into());
     }
+    // Windows: known before the first question, so the user is not asked twice and then
+    // refused; `spawn` asks again right before the start
+    if let Some(why) = windows_env_refusal(cfg!(windows), std::env::vars_os().map(|(k, _)| k)) {
+        return Some(why.into());
+    }
     if super::hostfs::folder_is_remote(wb) {
         // Nothing is resolved or started there yet
         return Some(match wb.host.conn() {
@@ -698,9 +706,10 @@ pub fn start(wb: &mut Workbench, cx: &mut Cx, chat: &str, resume: bool) {
     let command = def.command.clone();
     let spawned = std::thread::Builder::new().name("ferrum-agent-term-start".into()).spawn(move || {
         let program = registry::launch_terminal(&command, &roots, &registry::resolve_terminal);
-        // the child's PATH (here: `sanitize_path` looks at the file system); a PATH that cannot
-        // be sanitized is given empty, never as it is
-        let path = ferrum_agent::transport::sanitized_path().or_else(|| std::env::var_os("PATH").map(|_| OsString::new()));
+        // the child's PATH (here: `sanitize_path` looks at the file system): an ACP agent's rule,
+        // without relative, empty or in-folder entries; `None` (nothing left)
+        // refuses the start, never an empty PATH
+        let path = roots.first().and_then(|r| ferrum_agent::transport::sanitized_path_in(r));
         let _ = tx.send((program, path));
         waker();
     });
@@ -756,6 +765,10 @@ fn resolved(wb: &mut Workbench, cx: &mut Cx, chat: &str, r: Result<Program, Reso
         Ok(p) => p,
         Err(ResolveError::NotFound(why)) | Err(ResolveError::Refused(why)) => return fail(wb, chat, &why),
     };
+    // nothing of Ferrum's PATH can be given to the child: refused before any question
+    if wb.agent.term.chats.iter().find(|c| c.id == chat).is_some_and(|c| c.child_path.is_none()) {
+        return fail(wb, chat, NO_PATH_TEXT);
+    }
     let Some(def) = agent(wb, &agent_id).cloned() else { return fail(wb, chat, GONE_TEXT) };
     let host = host_key(wb);
     wb.agent.term.last_resolved.insert(agent_id.clone(), program.clone());
@@ -847,17 +860,17 @@ pub(crate) fn spawn(wb: &mut Workbench, cx: &mut Cx, chat: &str) {
         wb.agent.term.counts.restarts_from_change += 1;
         return fail(wb, chat, WITHDRAWN_TEXT);
     }
-    let path = c.child_path.clone();
+    let Some(path) = c.child_path.clone() else { return fail(wb, chat, NO_PATH_TEXT) };
     if running(wb) >= MAX_RUNNING {
         wb.agent.term.counts.refused_limit += 1;
         return fail(wb, chat, LIMIT_TEXT);
     }
     let Some(cwd) = super::hostfs::root_display(wb) else { return fail(wb, chat, NO_FOLDER_TEXT) };
     // Windows: an inherited FERRUM_ name cannot be left out there yet, so none may exist
-    if cfg!(windows) && inherits_a_removed_name(std::env::vars_os().map(|(k, _)| k)) {
-        return fail(wb, chat, WINDOWS_ENV_TEXT);
+    if let Some(why) = windows_env_refusal(cfg!(windows), std::env::vars_os().map(|(k, _)| k)) {
+        return fail(wb, chat, why);
     }
-    let cfg = match child_config(&a, cwd, path, crate::terminal::read_settings(wb).scrollback) {
+    let cfg = match child_config(&a, cwd, Some(path), crate::terminal::read_settings(wb).scrollback) {
         Ok(cfg) => cfg,
         Err(why) => return fail(wb, chat, &why),
     };
@@ -892,6 +905,13 @@ fn env_remove() -> Vec<String> {
         true => Vec::new(),
         false => terminal_agent::INHERITED_ENV_REMOVED.iter().map(|n| n.to_string()).collect(),
     }
+}
+
+/// The Windows refusal of a start: `names` (Ferrum's own environment) holds a name the child
+/// must not inherit, which the Windows start cannot leave out ([`WINDOWS_ENV_TEXT`]); `None`
+/// on other systems (`windows` false) and without such a name.
+fn windows_env_refusal(windows: bool, names: impl Iterator<Item = OsString>) -> Option<&'static str> {
+    (windows && inherits_a_removed_name(names)).then_some(WINDOWS_ENV_TEXT)
 }
 
 /// Does any of `names` (Ferrum's own environment) match `terminal_agent::removed_from_inherited`?
@@ -1230,6 +1250,17 @@ mod tests {
         for n in ["FERRUM_VAULT_URL", "ferrum_vault_url", "Ferrum_Log"] {
             assert!(inherits_a_removed_name(names(&["PATH", n])), "{n}");
         }
+    }
+
+    /// The Windows refusal, asked by `refusal()` before the first-run
+    /// dialog and the folder's question (and again by `spawn`): only on Windows, only for a
+    /// FERRUM_ name in any case.
+    #[test]
+    fn the_windows_refusal_is_only_for_a_ferrum_name_on_windows() {
+        let names = |v: &[&str]| v.iter().map(OsString::from).collect::<Vec<_>>().into_iter();
+        assert_eq!(windows_env_refusal(true, names(&["PATH", "Ferrum_Log"])), Some(WINDOWS_ENV_TEXT));
+        assert_eq!(windows_env_refusal(true, names(&["PATH", "FERRUMX"])), None);
+        assert_eq!(windows_env_refusal(false, names(&["FERRUM_LOG"])), None);
     }
 
     /// A start that failed shows a sentence, never the raw text of the watcher's refusal.
