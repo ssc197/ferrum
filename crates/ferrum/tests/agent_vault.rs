@@ -352,6 +352,8 @@ fn a_fetch_at_the_trace_log_level_logs_no_key() {
     // cuts every long form of the key; the hex groups of all lines joined in order undo the cut
     let hex: String = out.split_whitespace().filter(|w| (w.len() == 2 || w.len() == 4) && w.bytes().all(|b| b.is_ascii_hexdigit())).collect();
     assert_eq!(found(hex.as_bytes(), &needles(1, auth.as_deref())), None, "the log holds a hex dump of the key");
+    // the encoding-independent check (the hex join above can be broken by interleaved lines):
+    // no line of the HTTP library at all
     assert!(!out.contains("ureq"), "a library logged below warn");
 }
 
