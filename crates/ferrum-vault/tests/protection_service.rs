@@ -1399,10 +1399,449 @@ fn start_over_moves_an_unreadable_pending_file_aside() {
     std::fs::write(&pending, f.vault_bytes()).unwrap();
     std::fs::remove_file(f.root().join(VAULT_FILE)).unwrap();
     std::fs::set_permissions(&pending, std::fs::Permissions::from_mode(0o000)).unwrap();
-    if std::fs::read(&pending).is_ok() {
-        return; // run as root: every file reads; nothing to show here
-    }
+    assert!(std::fs::read(&pending).is_err(), "the precondition: the pending file must not read; this test cannot show anything as root, run it as a normal user");
     f.run(Command::StartOver).unwrap();
     assert!(!pending.exists(), "moved aside");
     assert_eq!(files(&f.root()).iter().filter(|n| n.starts_with("vault.bin.rekey.damaged-")).count(), 1, "{:?}", files(&f.root()));
+}
+
+// ------------------------------------------------- recovery, the load rule, Start Over
+
+/// The built state of a lost commit of "on": vault.bin the old key-store
+/// file, the passphrase pending file beside it, the store empty; then a new run's Load. Returns
+/// (the old file, the pending file).
+fn lost_on(f: &mut Fx) -> (Vec<u8>, Vec<u8>) {
+    let old = f.vault_bytes();
+    f.run(Command::RequirePassphrase { new: sv(PASS) }).unwrap();
+    let pending = f.vault_bytes();
+    std::fs::write(f.root().join(PENDING_REKEY_FILE), &pending).unwrap();
+    std::fs::write(f.root().join(VAULT_FILE), &old).unwrap();
+    assert!(f.ks.raw().is_none());
+    f.restart();
+    (old, pending)
+}
+
+/// Every file of the vault folder with its bytes.
+fn folder(f: &Fx) -> Vec<(String, Vec<u8>)> {
+    files(&f.root()).into_iter().filter(|n| n != "vault.lock").map(|n| (n.clone(), std::fs::read(f.root().join(&n)).unwrap_or_default())).collect()
+}
+
+fn aside(f: &Fx, prefix: &str) -> Vec<Vec<u8>> {
+    files(&f.root()).into_iter().filter(|n| n.starts_with(prefix)).map(|n| std::fs::read(f.root().join(n)).unwrap()).collect()
+}
+
+fn last(f: &Fx) -> Arc<Snapshot> {
+    f.last.clone().expect("a snapshot")
+}
+
+#[test]
+fn a_lost_commit_of_on_is_recoverable_and_recovered() {
+    let mut f = Fx::key_store();
+    let (old, _) = lost_on(&mut f);
+    let s = last(&f);
+    assert_eq!(state(&s), (VaultState::Locked, Some(KeyKind::KeyStore)), "the load opens nothing");
+    assert!(!s.recoverable, "not known before the store was asked");
+    // The user's first command asks the store, which holds no key for it.
+    let e = refused(f.run(set_keys(REF, OTHER_SECRET)));
+    assert_eq!((e.code, e.message.as_str()), (FailureCode::VaultFailed, RECOVER));
+    let s = last(&f);
+    assert_eq!(s.vault, VaultState::Failed(RECOVER.into()));
+    assert!(s.recoverable);
+    f.run(Command::RecoverWithPassphrase { passphrase: sv(PASS) }).unwrap();
+    let s = last(&f);
+    assert_eq!(state(&s), (VaultState::Open, Some(KeyKind::Passphrase)));
+    assert!(!s.recoverable && !s.form_changed, "{s:?}");
+    assert_eq!(f.probe(), Some(KeyKind::Passphrase));
+    intact(&f.open_pass(PASS));
+    assert!(!f.root().join(PENDING_REKEY_FILE).exists());
+    assert!(aside(&f, "vault.bin.damaged-") == vec![old], "the old file is moved aside, byte for byte");
+    // It is this run's passphrase vault now: a save goes into it, Lock asks for the passphrase.
+    f.run(set_keys(REF, OTHER_SECRET)).unwrap();
+    assert!(secret_of(&f.open_pass(PASS), REF).as_deref() == Some(OTHER_SECRET));
+    f.run(Command::Lock).unwrap();
+    assert_eq!(f.code(set_keys(REF, SECRET)), FailureCode::VaultLocked);
+    assert!(f.ks.raw().is_none(), "no key item made");
+}
+
+/// Mutation ("an absent vault.bin is not set up"). Quick keys: QuickAdd's create path refuses
+/// there too.
+#[test]
+fn an_absent_vault_bin_beside_a_pending_file_is_never_not_set_up() {
+    let mut f = Fx::key_store();
+    f.run(Command::RequirePassphrase { new: sv(PASS) }).unwrap();
+    let pending = f.vault_bytes();
+    std::fs::write(f.root().join(PENDING_REKEY_FILE), &pending).unwrap();
+    std::fs::remove_file(f.root().join(VAULT_FILE)).unwrap();
+    // This run (which knew the passphrase form), then a new run (which knows nothing).
+    for restart in [false, true] {
+        if restart {
+            f.restart();
+        }
+        let s = f.snap();
+        assert_eq!(s.vault, VaultState::Failed(RECOVER.into()), "restart {restart}: {s:?}");
+        assert!(s.recoverable);
+        for c in [set_keys(REF, OTHER_SECRET), save_key(REF, OTHER_SECRET), quick(&f.server.origin(), "new-key", OTHER_SECRET), Command::SetPassphrase { new: sv(PASS2) }] {
+            let e = refused(f.run(c));
+            assert_eq!((e.code, e.message.as_str()), (FailureCode::VaultFailed, RECOVER), "restart {restart}");
+        }
+        assert!(!f.root().join(VAULT_FILE).exists(), "no vault made");
+        assert!(f.ks.raw().is_none(), "the store was never written");
+        assert!(std::fs::read(f.root().join(PENDING_REKEY_FILE)).unwrap() == pending, "the pending file as it was");
+    }
+    f.run(Command::RecoverWithPassphrase { passphrase: sv(PASS) }).unwrap();
+    assert_eq!(state(&last(&f)), (VaultState::Open, Some(KeyKind::Passphrase)));
+    intact(&f.open_pass(PASS));
+}
+
+/// The store's write of "off" lost: the kept file is the passphrase vault as at the switch. In the
+/// same run that turned it off (the run's generation floor is the key-store file's, higher than
+/// the kept copy's: the user's recovery is not refused for it).
+#[test]
+fn a_lost_store_write_of_off_is_recovered_from_the_kept_file() {
+    let mut f = Fx::passphrase();
+    f.run(Command::StopRequiringPassphrase { current: sv(PASS) }).unwrap();
+    // A key saved after the switch is not in the kept copy.
+    f.run(set_keys(REF, OTHER_SECRET)).unwrap();
+    let after = f.vault_bytes();
+    f.ks.delete().unwrap();
+    f.run(Command::Lock).unwrap();
+    let e = refused(f.run(Command::Unlock { passphrase: sv("") }));
+    assert_eq!((e.code, e.message.as_str()), (FailureCode::VaultFailed, RECOVER));
+    assert!(last(&f).recoverable);
+    f.run(Command::RecoverWithPassphrase { passphrase: sv(PASS) }).unwrap();
+    let s = last(&f);
+    assert_eq!(state(&s), (VaultState::Open, Some(KeyKind::Passphrase)), "{s:?}");
+    assert!(s.notices.iter().any(|n| n == RECOVERED_FROM_KEPT), "{:?}", s.notices);
+    intact(&f.open_pass(PASS));
+    assert!(!f.root().join(KEPT_PASSPHRASE_FILE).exists());
+    assert!(aside(&f, "vault.bin.damaged-") == vec![after], "the key-store file, with the later key, is kept aside");
+    // A new run asks for the passphrase.
+    f.restart();
+    assert_eq!(state(&f.snap()), (VaultState::Locked, Some(KeyKind::Passphrase)));
+    f.run(Command::Unlock { passphrase: sv(PASS) }).unwrap();
+    assert_eq!(state(&last(&f)), (VaultState::Open, Some(KeyKind::Passphrase)));
+}
+
+#[test]
+fn recovery_with_a_wrong_passphrase_is_wrong_passphrase_and_moves_nothing() {
+    let mut f = Fx::key_store();
+    lost_on(&mut f);
+    assert_eq!(f.code(set_keys(REF, OTHER_SECRET)), FailureCode::VaultFailed);
+    let before = folder(&f);
+    let e = refused(f.run(Command::RecoverWithPassphrase { passphrase: sv(WRONG) }));
+    assert_eq!(e.code, FailureCode::WrongPassphrase, "{e:?}");
+    assert!(folder(&f) == before, "nothing moved, nothing written");
+    let s = last(&f);
+    assert_eq!(s.vault, VaultState::Failed(RECOVER.into()));
+    assert!(s.recoverable, "still waiting for the passphrase");
+    f.run(Command::RecoverWithPassphrase { passphrase: sv(PASS) }).unwrap();
+    intact(&f.open_pass(PASS));
+}
+
+/// Mutation (recovery without its own command's check).
+#[test]
+fn recovery_is_refused_when_nothing_is_recoverable() {
+    // An open passphrase vault.
+    let mut f = Fx::passphrase();
+    assert_eq!(f.code(Command::RecoverWithPassphrase { passphrase: sv(PASS) }), FailureCode::Invalid);
+    // Locked, with a kept file beside it: the vault opens as it is.
+    f.run(Command::Lock).unwrap();
+    std::fs::write(f.root().join(KEPT_PASSPHRASE_FILE), f.vault_bytes()).unwrap();
+    let before = folder(&f);
+    assert_eq!(f.code(Command::RecoverWithPassphrase { passphrase: sv(PASS) }), FailureCode::Invalid);
+    assert!(folder(&f) == before);
+    assert_eq!(state(&f.snap()), (VaultState::Locked, Some(KeyKind::Passphrase)));
+    drop(f);
+    // A lost commit of "on" that the user's store open has not met yet: nothing is known to
+    // be wrong, nothing is recovered.
+    let mut f = Fx::key_store();
+    lost_on(&mut f);
+    let (before, loads) = (folder(&f), f.ks.loads());
+    assert_eq!(f.code(Command::RecoverWithPassphrase { passphrase: sv(PASS) }), FailureCode::Invalid);
+    assert!(folder(&f) == before, "nothing moved");
+    assert_eq!(f.ks.loads(), loads, "no store read");
+}
+
+/// Mutation (recovery on the way to another command). The service twin of the existing
+/// `nothing_recovers_on_an_agents_or_the_endpoints_call`, with vault.bin gone beside the pending
+/// file of "on" and an agent's call the first command to see it (the state is known from the
+/// headers alone).
+#[test]
+fn an_agents_call_never_recovers() {
+    let mut f = Fx::key_store();
+    f.run(Command::RequirePassphrase { new: sv(PASS) }).unwrap();
+    std::fs::write(f.root().join(PENDING_REKEY_FILE), f.vault_bytes()).unwrap();
+    f.restart();
+    assert_eq!(state(&last(&f)), (VaultState::Locked, Some(KeyKind::Passphrase)));
+    std::fs::remove_file(f.root().join(VAULT_FILE)).unwrap();
+    let (before, loads) = (folder(&f), f.ks.loads());
+    let mut first = true;
+    for c in [list(), local(Method::Get, "/v1/items", None), local(Method::Post, "/v1/items", Some("{}"))] {
+        assert_eq!(hub_error(f.run(c)).0, "vault_locked");
+        if std::mem::take(&mut first) {
+            let s = last(&f);
+            assert_eq!(s.vault, VaultState::Failed(RECOVER.into()), "the agent's call saw it");
+            assert!(s.recoverable, "it waits for the user");
+        }
+    }
+    assert_eq!(f.ks.loads(), loads, "no store read");
+    assert!(folder(&f) == before, "nothing moved");
+    // The present vault.bin (the store not asked yet): the same.
+    drop(f);
+    let mut f = Fx::key_store();
+    let (old, _) = lost_on(&mut f);
+    let (before, loads) = (folder(&f), f.ks.loads());
+    for c in [list(), local(Method::Get, "/v1/items", None)] {
+        std::thread::sleep(Duration::from_millis(20));
+        std::fs::write(f.root().join(VAULT_FILE), &old).unwrap();
+        assert_eq!(hub_error(f.run(c)).0, "vault_locked");
+    }
+    assert_eq!(f.ks.loads(), loads, "no store read");
+    assert!(folder(&f) == before, "nothing moved");
+    assert!(!last(&f).recoverable, "only the user's store open finds it");
+}
+
+/// Mutation ("the load rule only on the user's command"): a crashed "off" (Stop::OffStored:
+/// vault.bin still the passphrase vault, a verified key-store pending file beside it, its key K2
+/// in the store). A new run's Load, and another window's agent's call as its first command after
+/// the crash, remove the pending file with no store read; K2 goes at the user's Unlock.
+#[test]
+fn any_load_removes_a_pending_file_beside_a_passphrase_vault() {
+    for agent in [false, true] {
+        let mut a = Fx::passphrase();
+        let mut b = a.second();
+        a.switch_hook(|| test_hooks::stop_at(Some(test_hooks::Stop::OffStored)));
+        assert_eq!(refused(a.run(Command::StopRequiringPassphrase { current: sv(PASS) })).message, STOPPED);
+        let pending = a.root().join(PENDING_REKEY_FILE);
+        assert!(pending.exists(), "the crash left the pending file");
+        assert_eq!(a.probe(), Some(KeyKind::Passphrase));
+        let k2 = a.ks.raw().expect("K2 stored");
+        let loads = a.ks.loads();
+        if agent {
+            assert_eq!(hub_error(b.run(list())).0, "vault_locked");
+            assert_eq!(state(&last(&b)), (VaultState::Locked, Some(KeyKind::Passphrase)));
+        } else {
+            a.restart();
+            assert_eq!(state(&last(&a)), (VaultState::Locked, Some(KeyKind::Passphrase)));
+        }
+        assert!(!pending.exists(), "agent {agent}: the pending file is gone");
+        assert_eq!(a.ks.loads(), loads, "agent {agent}: no store read");
+        assert!(a.ks.raw().as_deref() == Some(&k2[..]), "K2 waits for the user");
+        let w = if agent { &mut b } else { &mut a };
+        w.run(Command::Unlock { passphrase: sv(PASS) }).unwrap();
+        assert_eq!(state(&last(w)), (VaultState::Open, Some(KeyKind::Passphrase)));
+        assert!(w.ks.raw().is_none(), "the unlock's settle removed K2");
+        intact(&w.open_pass(PASS));
+    }
+}
+
+/// Pinned, not changed: a first vault made by SetPassphrase is a passphrase vault even where the
+/// store answers.
+#[test]
+fn set_passphrase_makes_a_passphrase_vault_even_when_a_store_answers() {
+    let mut f = Fx::with_store(true);
+    assert!(matches!(last(&f).vault, VaultState::None { setup: ferrum_vault::keystore::Setup::KeyStore }), "{:?}", last(&f).vault);
+    f.run(Command::SetPassphrase { new: sv(PASS) }).unwrap();
+    assert_eq!(state(&last(&f)), (VaultState::Open, Some(KeyKind::Passphrase)));
+    assert_eq!(f.probe(), Some(KeyKind::Passphrase));
+    assert!(f.ks.raw().is_none(), "no store item");
+    f.content();
+    intact(&f.open_pass(PASS));
+    assert!(f.ks.raw().is_none());
+}
+
+/// Mutation ("create by the default after the move"). Quick keys: the next key goes into the new
+/// passphrase vault. Vault in Agent Mode is off after it, as after Start Over.
+#[test]
+fn start_over_with_a_passphrase_never_leaves_a_key_store_vault() {
+    let mut f = Fx::passphrase();
+    f.run(Command::SetAgentMode { on: true }).unwrap();
+    assert_eq!(f.snap().agent_mode, Some(true));
+    let old = f.vault_bytes();
+    f.run(Command::StartOverWithPassphrase { new: sv(PASS2) }).unwrap();
+    let s = last(&f);
+    assert_eq!(state(&s), (VaultState::Open, Some(KeyKind::Passphrase)));
+    assert!(!s.form_changed && !s.recoverable);
+    assert_eq!(f.probe(), Some(KeyKind::Passphrase));
+    assert!(f.ks.raw().is_none(), "no store item");
+    assert!(secret_of(&f.open_pass(PASS2), REF).is_none(), "a new, empty vault");
+    assert!(aside(&f, "vault.bin.damaged-") == vec![old]);
+    assert!(s.connections.instances.iter().all(|i| i.fields_set.is_empty()) && !s.connections.agent_mode, "{:?}", s.connections);
+    f.run(quick(&f.server.origin(), "next-key", OTHER_SECRET)).unwrap();
+    assert!(secret_of(&f.open_pass(PASS2), "next-key/default").as_deref() == Some(OTHER_SECRET));
+    assert!(f.ks.raw().is_none());
+    f.restart();
+    assert_eq!(state(&last(&f)), (VaultState::Locked, Some(KeyKind::Passphrase)));
+}
+
+/// Mutation ("header only"): this run knew the passphrase form, the file is gone (and then a
+/// key-store vault is in its place): accepted.
+#[test]
+fn start_over_with_a_passphrase_is_accepted_for_a_vault_removed_while_open() {
+    let mut f = Fx::passphrase();
+    std::fs::remove_file(f.root().join(VAULT_FILE)).unwrap();
+    let s = f.snap();
+    assert!(matches!(&s.vault, VaultState::Failed(m) if m.contains("removed")), "{s:?}");
+    f.run(Command::StartOverWithPassphrase { new: sv(PASS2) }).unwrap();
+    assert_eq!(state(&last(&f)), (VaultState::Open, Some(KeyKind::Passphrase)));
+    assert!(secret_of(&f.open_pass(PASS2), REF).is_none());
+    drop(f);
+    // Removed, then a key-store vault put in its place (FORM_CHANGED).
+    let mut f = Fx::passphrase();
+    std::fs::remove_file(f.root().join(VAULT_FILE)).unwrap();
+    let _ = f.snap();
+    let planted_dir = f.d.path().join("planted");
+    let item = plant_key_store_vault(&planted_dir);
+    let planted = std::fs::read(planted_dir.join(VAULT_FILE)).unwrap();
+    std::fs::write(f.root().join(VAULT_FILE), &planted).unwrap();
+    f.ks.store(&item).unwrap();
+    assert!(f.snap().form_changed);
+    f.run(Command::StartOverWithPassphrase { new: sv(PASS2) }).unwrap();
+    let s = last(&f);
+    assert_eq!(state(&s), (VaultState::Open, Some(KeyKind::Passphrase)));
+    assert!(!s.form_changed);
+    assert!(aside(&f, "vault.bin.damaged-") == vec![planted], "the planted file is moved aside, never deleted");
+    assert!(f.ks.raw().as_deref() == Some(&item[..]), "its item is not touched");
+}
+
+#[test]
+fn start_over_with_a_passphrase_is_accepted_for_an_unreadable_header() {
+    let mut f = Fx::key_store();
+    let garbage = b"not a vault file at all, only text\n".to_vec();
+    std::fs::write(f.root().join(VAULT_FILE), &garbage).unwrap();
+    assert!(matches!(f.snap().vault, VaultState::Failed(_)));
+    f.run(Command::StartOverWithPassphrase { new: sv(PASS2) }).unwrap();
+    assert_eq!(state(&last(&f)), (VaultState::Open, Some(KeyKind::Passphrase)));
+    assert_eq!(f.probe(), Some(KeyKind::Passphrase));
+    assert!(aside(&f, "vault.bin.damaged-") == vec![garbage]);
+}
+
+/// Mutation ("accept it for a key-store vault").
+#[test]
+fn start_over_with_a_passphrase_is_refused_for_a_key_store_vault() {
+    let mut f = Fx::key_store();
+    let (bytes, item) = (f.vault_bytes(), f.ks.raw());
+    let check = |f: &mut Fx| {
+        let e = refused(f.run(Command::StartOverWithPassphrase { new: sv(PASS2) }));
+        assert_eq!(e.code, FailureCode::Invalid, "{e:?}");
+        assert!(f.vault_bytes() == bytes && f.ks.raw() == item, "nothing moved, nothing written");
+        assert!(aside(f, "vault.bin.damaged-").is_empty());
+    };
+    check(&mut f);
+    assert_eq!(state(&last(&f)), (VaultState::Open, Some(KeyKind::KeyStore)));
+    f.run(Command::Lock).unwrap();
+    check(&mut f);
+    // A new run, which knows the form from the header alone.
+    f.restart();
+    check(&mut f);
+    assert_eq!(state(&f.snap()), (VaultState::Locked, Some(KeyKind::KeyStore)));
+}
+
+#[test]
+fn start_over_with_a_weak_passphrase_moves_nothing() {
+    let mut f = Fx::passphrase();
+    let before = folder(&f);
+    for weak in ["zq7can", "zq7canary\nwith a line break", ""] {
+        let e = refused(f.run(Command::StartOverWithPassphrase { new: sv(weak) }));
+        assert_eq!(e.code, FailureCode::Invalid);
+        assert!(e.message.starts_with("the passphrase is "), "{e:?}");
+    }
+    assert!(folder(&f) == before);
+    assert_eq!(state(&f.snap()), (VaultState::Open, Some(KeyKind::Passphrase)));
+}
+
+/// Start Over never deletes a pending or kept file, through either command.
+#[test]
+fn start_over_keeps_the_pending_and_the_kept_file_through_the_service() {
+    for with_passphrase in [false, true] {
+        let mut f = Fx::passphrase();
+        let copy = f.vault_bytes();
+        std::fs::write(f.root().join(PENDING_REKEY_FILE), &copy).unwrap();
+        std::fs::write(f.root().join(KEPT_PASSPHRASE_FILE), &copy).unwrap();
+        let _ = f.snap();
+        let c = if with_passphrase { Command::StartOverWithPassphrase { new: sv(PASS2) } } else { Command::StartOver };
+        f.run(c).unwrap();
+        assert!(!f.root().join(PENDING_REKEY_FILE).exists() && !f.root().join(KEPT_PASSPHRASE_FILE).exists());
+        assert!(aside(&f, "vault.bin.rekey.damaged-") == vec![copy.clone()], "{:?}", files(&f.root()));
+        assert!(aside(&f, "vault.bin.passphrase-kept.damaged-") == vec![copy.clone()], "{:?}", files(&f.root()));
+        assert!(aside(&f, "vault.bin.damaged-") == vec![copy.clone()]);
+        if with_passphrase {
+            assert_eq!(state(&last(&f)), (VaultState::Open, Some(KeyKind::Passphrase)));
+        } else {
+            assert!(matches!(last(&f).vault, VaultState::None { .. }));
+        }
+    }
+}
+
+/// Plain Start Over is as before (the next vault is the store's), and the run forgets the
+/// passphrase form: a key-store vault made after it is no "replaced" vault.
+#[test]
+fn plain_start_over_is_unchanged_and_resets_the_memory() {
+    let mut f = Fx::passphrase();
+    f.run(Command::StartOver).unwrap();
+    let s = last(&f);
+    assert!(matches!(s.vault, VaultState::None { setup: ferrum_vault::keystore::Setup::KeyStore }), "{s:?}");
+    assert!(!s.form_changed && !s.recoverable);
+    // Another window makes the next vault, by the store.
+    let planted_dir = f.d.path().join("planted");
+    let item = plant_key_store_vault(&planted_dir);
+    std::fs::write(f.root().join(VAULT_FILE), std::fs::read(planted_dir.join(VAULT_FILE)).unwrap()).unwrap();
+    f.ks.store(&item).unwrap();
+    f.run(set_keys(REF, OTHER_SECRET)).unwrap_or_else(|e| panic!("{e:?}"));
+    let s = last(&f);
+    assert_eq!(state(&s), (VaultState::Open, Some(KeyKind::KeyStore)));
+    assert!(!s.form_changed);
+    drop(f);
+    // And this run's own next vault: by the store.
+    let mut f = Fx::passphrase();
+    f.run(Command::StartOver).unwrap();
+    f.run(quick(&f.server.origin(), "next-key", OTHER_SECRET)).unwrap();
+    assert_eq!(f.probe(), Some(KeyKind::KeyStore));
+    assert!(f.ks.raw().is_some());
+    assert_eq!(state(&last(&f)), (VaultState::Open, Some(KeyKind::KeyStore)));
+}
+
+/// A run that loaded beside an older kept file keeps a fresh
+/// one another window's "off" wrote meanwhile (only the file that was there at its load goes).
+#[test]
+fn a_run_that_loaded_beside_an_older_kept_file_keeps_a_fresh_one() {
+    let mut a = Fx::passphrase();
+    a.run(Command::StopRequiringPassphrase { current: sv(PASS) }).unwrap();
+    let kept = a.root().join(KEPT_PASSPHRASE_FILE);
+    let older = std::fs::read(&kept).unwrap();
+    let mut b = a.second();
+    std::thread::sleep(Duration::from_millis(20));
+    a.run(Command::RequirePassphrase { new: sv(PASS2) }).unwrap();
+    a.run(Command::StopRequiringPassphrase { current: sv(PASS2) }).unwrap();
+    let fresh = std::fs::read(&kept).expect("a fresh kept file");
+    assert!(fresh != older);
+    // B's first store open.
+    b.run(set_keys(REF, OTHER_SECRET)).unwrap();
+    assert_eq!(state(&last(&b)), (VaultState::Open, Some(KeyKind::KeyStore)));
+    assert!(std::fs::read(&kept).ok() == Some(fresh), "not B's to drop");
+    // A later run's first store open drops it, as before.
+    b.restart();
+    b.run(set_keys(REF, SECRET)).unwrap();
+    assert!(!kept.exists());
+}
+
+/// The load rule at every command, not only when vault.bin changed: a key-store pending file put
+/// beside an unchanged passphrase vault (with its key in the store) is gone after the next
+/// command, an agent's included, with no store read.
+#[test]
+fn the_load_rule_runs_at_every_command() {
+    let mut f = Fx::passphrase();
+    let planted_dir = f.d.path().join("planted");
+    let item = plant_key_store_vault(&planted_dir);
+    f.ks.store(&item).unwrap();
+    let pending = f.root().join(PENDING_REKEY_FILE);
+    let loads = f.ks.loads();
+    std::fs::write(&pending, std::fs::read(planted_dir.join(VAULT_FILE)).unwrap()).unwrap();
+    let _ = f.run(list());
+    assert!(!pending.exists(), "an agent's call");
+    std::fs::write(&pending, std::fs::read(planted_dir.join(VAULT_FILE)).unwrap()).unwrap();
+    f.run(set_keys(REF, OTHER_SECRET)).unwrap();
+    assert!(!pending.exists(), "the user's command");
+    assert_eq!(f.ks.loads(), loads, "no store read");
+    assert!(f.ks.raw().as_deref() == Some(&item[..]), "the item is not this vault's: left as it is");
 }
