@@ -106,7 +106,7 @@ pub fn default_settings() -> Value {
         "git.rebaseWhenSync": false,
         "git.autofetch": false,
         "git.autofetchPeriod": 180,
-        "git.agentWorktrees.sizeReminder": 20,
+        "git.agentWorktrees.sizeReminder": 15,
         "git.showActionButton": { "commit": true, "publish": true, "sync": true },
         "editor.fontFamily": "'JetBrains Mono', monospace",
         "editor.fontWeight": "normal",
@@ -1073,6 +1073,11 @@ mod tests {
     }
 
     /// The Forge defaults.
+    #[test]
+    fn the_agent_worktrees_size_limit_defaults_to_15_gb() {
+        assert_eq!(default_settings()["git.agentWorktrees.sizeReminder"], 15);
+    }
+
     #[test]
     fn forge_defaults() {
         let d = default_settings();

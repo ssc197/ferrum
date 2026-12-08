@@ -911,7 +911,7 @@ commands take a path argument. Every action re-classifies the row on the worker 
 row that changed since the user saw it. The section paints with the usual primitives (no GPU,
 no Ember / Rust fill in the side bar; `the_section_paints_rows_and_marks` checks the dump-painted fills).
 Status bar: `scm.worktrees.reminder` (`Agent worktrees 34 GB`) when the agent worktrees pass
-`git.agentWorktrees.sizeReminder` (GB, default 20, 0 = off); click runs `git.worktrees.show`.
+`git.agentWorktrees.sizeReminder` (GB, default 15, 0 = off; passing it also sends one notification per crossing with a Review worktrees button); click runs `git.worktrees.show`.
 Tests: `tests/scm_worktrees.rs`; the ignored `measure_twenty_worktrees` and
 `worktrees_screenshots` are run by hand.
 `dump-state` `/scm/worktrees`: `rows` (path, badge, creator, sizes, caches, note), `busy`,
