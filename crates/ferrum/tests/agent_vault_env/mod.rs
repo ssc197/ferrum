@@ -71,6 +71,7 @@ pub fn seed_vault_with(cfg: &Path, seed: &Seed) {
         config_dir: cfg.to_path_buf(),
         keystore: Arc::new(MemoryKeyStore::unavailable("no keyring in the tests")),
         clock: Arc::new(SystemClock::new()),
+        wall: std::sync::Arc::new(std::time::SystemTime::now), // (the new ServiceConfig member wall)
         kdf: KdfParams { m_kib: 64, t: 1, p: 1 },
         protection_switch: false, // (the new ServiceConfig member; no switch here)
         os_roots: false,

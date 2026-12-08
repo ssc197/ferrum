@@ -524,3 +524,41 @@ fn the_bridges_handshake_equals_the_hubs() {
         assert_eq!(bridge, Some(hub), "{m}");
     }
 }
+
+// ------------------------------------------------------------------ Lock When Idle
+
+/// Mutation's second form ("armed on every routed hub call"): ten `list_connections` of the
+/// agent go through the hub while Lock When Idle is set: the app's deadline stays as armed (the
+/// same value, the same delay, one arming); its firing then locks.
+#[test]
+fn a_stream_of_agent_calls_does_not_move_the_apps_deadline() {
+    let srv = server();
+    let calls: Vec<Value> = (0..10).map(|i| call("list_connections", json!({}), 41 + i)).collect();
+    let e = claude_and_vault(json!([calls]), &srv.origin());
+    let s = format!(
+        "{}cmd vault.test.confirmed {}\nwait-for 15000 /vault/idleLock/arms == 1\nsettle\n{}{OPEN_CLAUDE}{SUBMIT}{}{}fire-timer 11\nwait-for 15000 /vault/file/state == \"locked\"\nsettle\n{}",
+        unlock_lines(),
+        json!({"command": "vault.lockWhenIdle", "args": {"minutes": 5}}),
+        dump(&e, "before.json"),
+        turn_done(0),
+        dump(&e, "a.json"),
+        dump(&e, "locked.json")
+    );
+    let (code, out) = run_vault(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    for i in 0..10 {
+        ok_answer(&e, 41 + i);
+    }
+    let (b, a) = (state(&e, "before.json"), state(&e, "a.json"));
+    assert!(hub_of(&a)["sent"].as_u64().unwrap_or(0) >= 10, "the calls went through the hub: {}", hub_of(&a));
+    let idle = &b["vault"]["idleLock"];
+    assert!(idle["at"].as_u64().is_some() && idle["arms"] == 1, "{idle}");
+    let delay = idle["delayMs"].as_u64().unwrap();
+    assert!(delay <= 300_000 && delay > 280_000, "{idle}");
+    assert_eq!(&a["vault"]["idleLock"], idle, "the agent's calls moved nothing");
+    assert!(a["timers"].as_array().is_some_and(|t| t.contains(&json!(11))));
+    let l = state(&e, "locked.json");
+    assert_eq!(l["vault"]["file"]["state"], "locked");
+    assert!(!l["timers"].as_array().is_some_and(|t| t.contains(&json!(11))), "fired once");
+    no_canary(&e, &out, None);
+}

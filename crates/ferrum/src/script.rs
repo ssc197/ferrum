@@ -19,6 +19,7 @@
 //! `wait-delta <ms> <json-pointer> <n>` (until a counter has grown by `n` since the step began),
 //! `ctrlclick x y`, `ctrlmove x y`, `drop <paths>`, `advance <ms>` (move the virtual clock: dialogs ignore
 //! all input for `modal::INPUT_GUARD` after they appear, measured on that clock),
+//! `fire-timer <id>` (fire that workbench timer now, as a due one fires; fails when it is not armed),
 //! `dialog pick <path>... | pick-noconfirm <path>... | cancel | unavailable` (answer the fake
 //! system file dialog: scripted runs never open a real one).
 
@@ -740,6 +741,18 @@ impl Runner {
                 // runs on it; real time spent in `wait` / `settle` does not count).
                 let ms: u64 = rest.parse().context("advance <ms>")?;
                 self.wb.clock.advance(Duration::from_millis(ms));
+            }
+            "fire-timer" => {
+                // fire-timer <id>: an armed one-shot timer fires now, exactly as a due one does
+                // (taken off the list, then its event); one not armed is an error.
+                let id: u64 = rest.trim().parse().context("fire-timer <id>")?;
+                if !self.wb.timers.list.iter().any(|t| t.1 == id) {
+                    bail!("fire-timer {id}: the timer is not armed");
+                }
+                self.wb.timers.list.retain(|t| t.1 != id);
+                let cx = self.h.cx();
+                self.wb.handle_event(Event::Timer(id), cx);
+                self.count_redraw();
             }
             "wait" => {
                 let ms: u64 = rest.parse().context("wait <ms>")?;

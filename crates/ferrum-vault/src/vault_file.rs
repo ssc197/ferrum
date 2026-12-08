@@ -33,12 +33,13 @@
 //!   vault. A crash between the last two steps is finished by the next [`VaultFile::open`]: the
 //!   store's key no longer opens `vault.bin` but opens the pending file, which then replaces
 //!   it.
-//! * The plaintext may also hold `store_leftover`
-//! and
-//!   members this build does not know, which every write, rekey and conversion writes back
-//!   unchanged and never interprets (a later build's, so they survive this build's writes).
-//!   Neither is written when empty, so an older build reads the file as before; one that
-//!   writes it drops both. Residual, stated: an unknown member's value passes through
+//! * The plaintext may also hold `store_leftover` (the leftover mark: fingerprints of old store
+//!   items this vault is responsible for deleting, [`Leftover`]),
+//!   `auto_lock_minutes` (Lock When Idle, [`VaultFile::auto_lock_minutes`]) and members this
+//!   build does not know (written back unchanged and never interpreted: a later build's, so
+//!   they survive this build's writes); every write, rekey and conversion keeps all of them.
+//!   None is written when empty, so an older build reads the file as before; one that writes
+//!   it drops them. Residual, stated: an unknown member's value passes through
 //!   `serde_json::Value`, which is not wiped, so a later build puts no secret material in a
 //!   new top-level member; and a number outside the exact range of i64, u64 or f64 is not
 //!   kept byte for byte (a later build keeps such values in strings). Stale temporary files of a write are removed
@@ -255,6 +256,12 @@ struct Plain {
     /// is responsible for deleting, at most [`protect::MAX_MARKS`]. Absent when empty.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     store_leftover: Vec<String>,
+    /// Lock When Idle: the minutes without a use of the user's after which the
+    /// service locks a passphrase vault; None: never (the default). Kept by every write, rekey,
+    /// conversion and recovery; read nowhere else (no settings key, no plain file). Absent when
+    /// None.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    auto_lock_minutes: Option<u32>,
     /// The copy of the security model; None: written before the sealed copy existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     sealed: Option<Sealed>,
@@ -267,7 +274,7 @@ struct Plain {
 
 /// `Plain`'s own member names: never a key of `Plain::other` (a name twice in the file makes
 /// it open by no means).
-const KNOWN_MEMBERS: [&str; 6] = ["generation", "id", "created", "store_leftover", "sealed", "secrets"];
+const KNOWN_MEMBERS: [&str; 7] = ["generation", "id", "created", "store_leftover", "auto_lock_minutes", "sealed", "secrets"];
 
 /// A byte buffer that is wiped on drop and wipes its old allocation whenever it grows.
 struct ZBuf(Vec<u8>);
@@ -1054,6 +1061,25 @@ impl VaultFile {
     /// recorded it (the oldest).
     pub fn created(&self) -> Option<u64> {
         self.plain.created
+    }
+
+    /// Lock When Idle as this vault holds it (minutes; None: never). The service uses it for a
+    /// passphrase vault only.
+    pub fn auto_lock_minutes(&self) -> Option<u32> {
+        self.plain.auto_lock_minutes
+    }
+
+    /// Set Lock When Idle: one write under the lock, after reading back what another window wrote
+    /// (none when the file holds this value already). The caller checks the value and the form.
+    pub fn set_auto_lock_minutes(&mut self, minutes: Option<u32>) -> Result<(), VaultFileError> {
+        let _lock = WriteLock::take(&self.dir)?;
+        self.reload_if_changed()?;
+        if self.plain.auto_lock_minutes == minutes {
+            return Ok(());
+        }
+        let mut next = self.plain.clone();
+        next.auto_lock_minutes = minutes;
+        self.write_next(next)
     }
 
     /// Replace the copy: written like [`VaultFile::apply`] (a new generation, the same AEAD).

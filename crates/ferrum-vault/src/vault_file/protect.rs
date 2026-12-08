@@ -330,21 +330,21 @@ macro_rules! stop_point {
 }
 
 /// Are the two plaintexts the same in everything a conversion must keep: id, generation,
-/// `created`, every entry (value, previous value, date), the sealed copy, the mark and the
-/// members this build does not know?
+/// `created`, every entry (value, previous value, date), the sealed copy, the mark, Lock When
+/// Idle and the members this build does not know?
 ///
 /// Both structs are taken apart whole (no `..`): a member added later does not compile here
 /// until it is compared.
 fn same_plain(a: &Plain, b: &Plain) -> bool {
-    let Plain { generation, id, created, store_leftover, sealed, other, secrets } = a;
-    let Plain { generation: generation_b, id: id_b, created: created_b, store_leftover: store_leftover_b, sealed: sealed_b, other: other_b, secrets: secrets_b } = b;
+    let Plain { generation, id, created, store_leftover, auto_lock_minutes, sealed, other, secrets } = a;
+    let Plain { generation: generation_b, id: id_b, created: created_b, store_leftover: store_leftover_b, auto_lock_minutes: auto_lock_minutes_b, sealed: sealed_b, other: other_b, secrets: secrets_b } = b;
     let entries = secrets.len() == secrets_b.len()
         && secrets.iter().zip(secrets_b).all(|((ka, ea), (kb, eb))| {
             let Entry { v, prev, changed } = ea;
             let Entry { v: v_b, prev: prev_b, changed: changed_b } = eb;
             ka == kb && v.expose() == v_b.expose() && prev.as_ref().map(|p| p.expose()) == prev_b.as_ref().map(|p| p.expose()) && changed == changed_b
         });
-    entries && generation == generation_b && id == id_b && created == created_b && sealed == sealed_b && store_leftover == store_leftover_b && other == other_b
+    entries && generation == generation_b && id == id_b && created == created_b && sealed == sealed_b && store_leftover == store_leftover_b && auto_lock_minutes == auto_lock_minutes_b && other == other_b
 }
 
 /// Step 2: read `pending` from disk; refuse unless its header is `written` (the one this

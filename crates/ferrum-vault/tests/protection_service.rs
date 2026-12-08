@@ -13,10 +13,10 @@ mod opened;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use ferrum_vault::endpoint::http::Method;
 use ferrum_vault::endpoint::translate;
@@ -199,6 +199,8 @@ struct Fx {
     s: Service,
     rx: Receiver<Event>,
     wakes: Arc<AtomicUsize>,
+    /// The service's wall clock: the real one moved by this many milliseconds.
+    wall: Arc<AtomicI64>,
     last: Option<Arc<Snapshot>>,
     /// Every event, answer and error seen, as text (the leak check reads them).
     said: Vec<String>,
@@ -213,15 +215,22 @@ impl Fx {
         std::fs::create_dir_all(&cfg).unwrap();
         let server = Arc::new(FakeServer::start(Script::default()).unwrap());
         let wakes = Arc::new(AtomicUsize::new(0));
-        let (s, rx) = Fx::service(&cfg, &store, switch, &wakes);
-        let mut f = Fx { _g: Some(g), d, cfg, ks, store, switch, server, s, rx, wakes, last: None, said: Vec::new() };
+        let wall = Arc::new(AtomicI64::new(0));
+        let (s, rx) = Fx::service(&cfg, &store, switch, &wakes, &wall);
+        let mut f = Fx { _g: Some(g), d, cfg, ks, store, switch, server, s, rx, wakes, wall, last: None, said: Vec::new() };
         f.run(Command::Load).unwrap();
         f
     }
 
-    fn service(cfg: &Path, store: &Arc<dyn KeyStore>, switch: bool, wakes: &Arc<AtomicUsize>) -> (Service, Receiver<Event>) {
+    fn service(cfg: &Path, store: &Arc<dyn KeyStore>, switch: bool, wakes: &Arc<AtomicUsize>, wall: &Arc<AtomicI64>) -> (Service, Receiver<Event>) {
         let w = wakes.clone();
-        let config = ServiceConfig { config_dir: cfg.to_path_buf(), keystore: store.clone(), clock: Arc::new(SystemClock::new()), kdf: KDF, protection_switch: switch, os_roots: false, version: "test".into() };
+        let moved = wall.clone();
+        let wall: Arc<dyn Fn() -> SystemTime + Send + Sync> = Arc::new(move || {
+            let by = moved.load(Ordering::SeqCst);
+            let now = SystemTime::now();
+            if by >= 0 { now + Duration::from_millis(by as u64) } else { now - Duration::from_millis(by.unsigned_abs()) }
+        });
+        let config = ServiceConfig { config_dir: cfg.to_path_buf(), keystore: store.clone(), clock: Arc::new(SystemClock::new()), wall, kdf: KDF, protection_switch: switch, os_roots: false, version: "test".into() }; // (the new ServiceConfig member wall, settable here)
         Service::start(config, Arc::new(move || {
             w.fetch_add(1, Ordering::SeqCst);
         }))
@@ -260,15 +269,15 @@ impl Fx {
     /// Another window on the same folder and store (a second service), after its `Load`.
     fn second(&self) -> Fx {
         let wakes = Arc::new(AtomicUsize::new(0));
-        let (s, rx) = Fx::service(&self.cfg, &self.store, self.switch, &wakes);
-        let mut f = Fx { _g: None, d: self.d.clone(), cfg: self.cfg.clone(), ks: self.ks.clone(), store: self.store.clone(), switch: self.switch, server: self.server.clone(), s, rx, wakes, last: None, said: Vec::new() };
+        let (s, rx) = Fx::service(&self.cfg, &self.store, self.switch, &wakes, &self.wall);
+        let mut f = Fx { _g: None, d: self.d.clone(), cfg: self.cfg.clone(), ks: self.ks.clone(), store: self.store.clone(), switch: self.switch, server: self.server.clone(), s, rx, wakes, wall: self.wall.clone(), last: None, said: Vec::new() };
         f.run(Command::Load).unwrap();
         f
     }
 
     /// This window ends; a new one starts on the same folder and store (a restart).
     fn restart(&mut self) {
-        let (s, rx) = Fx::service(&self.cfg, &self.store, self.switch, &self.wakes);
+        let (s, rx) = Fx::service(&self.cfg, &self.store, self.switch, &self.wakes, &self.wall);
         self.s = s;
         self.rx = rx;
         self.last = None;
@@ -800,8 +809,9 @@ fn the_unavailable_store_of_a_scripted_release_run_refuses_both() {
     plant_key_store_vault(&root);
     let none = Arc::new(MemoryKeyStore::unavailable("a scripted run of a release build does not use the OS key store"));
     let store: Arc<dyn KeyStore> = none.clone();
-    let (s, rx) = Fx::service(&cfg, &store, true, &wakes);
-    let mut f = Fx { _g: None, d: Arc::new(tempfile::tempdir().unwrap()), cfg: cfg.clone(), ks: none.clone(), store: store.clone(), switch: true, server: Arc::new(FakeServer::start(Script::default()).unwrap()), s, rx, wakes: wakes.clone(), last: None, said: Vec::new() };
+    let wall = Arc::new(AtomicI64::new(0)); // (the fixture's wall clock)
+    let (s, rx) = Fx::service(&cfg, &store, true, &wakes, &wall); // (the wall clock)
+    let mut f = Fx { _g: None, d: Arc::new(tempfile::tempdir().unwrap()), cfg: cfg.clone(), ks: none.clone(), store: store.clone(), switch: true, server: Arc::new(FakeServer::start(Script::default()).unwrap()), s, rx, wakes: wakes.clone(), wall: wall.clone(), last: None, said: Vec::new() }; // (the wall clock)
     f.run(Command::Load).unwrap();
     let bytes = f.vault_bytes();
     let e = refused(f.run(Command::RequirePassphrase { new: sv(PASS) }));
@@ -816,8 +826,8 @@ fn the_unavailable_store_of_a_scripted_release_run_refuses_both() {
     let mut v = VaultFile::create(&root, NewKey::Passphrase(&sv(PASS), KDF)).unwrap();
     v.apply(vec![Change::Set { id: SecretId::conn(&reference(REF), "token"), value: sv(SECRET), keep_previous: false, changed: "2026-12-07".into() }]).unwrap();
     drop(v);
-    let (s, rx) = Fx::service(&cfg, &store, true, &wakes);
-    let mut f = Fx { _g: None, d: Arc::new(tempfile::tempdir().unwrap()), cfg: cfg.clone(), ks: none.clone(), store: store.clone(), switch: true, server: Arc::new(FakeServer::start(Script::default()).unwrap()), s, rx, wakes, last: None, said: Vec::new() };
+    let (s, rx) = Fx::service(&cfg, &store, true, &wakes, &wall); // (the wall clock)
+    let mut f = Fx { _g: None, d: Arc::new(tempfile::tempdir().unwrap()), cfg: cfg.clone(), ks: none.clone(), store: store.clone(), switch: true, server: Arc::new(FakeServer::start(Script::default()).unwrap()), s, rx, wakes, wall, last: None, said: Vec::new() }; // (the wall clock)
     f.run(Command::Load).unwrap();
     let bytes = f.vault_bytes();
     let e = refused(f.run(Command::StopRequiringPassphrase { current: sv(PASS) }));
@@ -2026,4 +2036,276 @@ fn a_run_that_saw_an_older_copy_put_back_loses_the_own_kept_exception() {
     let e = refused(f.run(Command::RecoverWithPassphrase { passphrase: sv(PASS) }));
     assert!(e.message.contains("older copy"), "{e:?}");
     assert!(folder(&f) == before, "nothing moved");
+}
+
+// ------------------------------------------------------------------------- Lock When Idle
+
+/// A minute of the settable wall clock, in milliseconds.
+const MINUTE: i64 = 60_000;
+
+impl Fx {
+    /// Move the service's wall clock by `ms` (back when negative).
+    fn advance(&self, ms: i64) {
+        self.wall.fetch_add(ms, Ordering::SeqCst);
+    }
+
+    fn auto_lock(&mut self, minutes: Option<u32>) {
+        self.run(Command::SetAutoLock { minutes }).unwrap();
+    }
+
+    /// The deadline the newest snapshot gives (a `Load`, which is never a use).
+    fn deadline(&mut self) -> Option<SystemTime> {
+        self.snap().idle_lock_at
+    }
+}
+
+/// A request through the local endpoint that waits for its card: the `HubCall`'s id.
+fn card_of(f: &mut Fx, n: u32) -> u64 {
+    match hub_reply(f.run(local(Method::Post, "/v1/items", Some(&format!("{{\"n\":{n}}}"))))) {
+        HubReply::NeedsCard(c) => c.call,
+        other => panic!("expected a card, got {other:?}"),
+    }
+}
+
+fn later_by(a: SystemTime, b: SystemTime) -> Duration {
+    b.duration_since(a).unwrap_or_else(|_| panic!("the deadline moved back"))
+}
+
+/// Mutation ("dropped by the switch"): the value is a member of vault.bin's plaintext, kept by a
+/// change of passphrase, by "off" (a key-store vault never locks by it, and the file still holds
+/// it), by "on" and by recovery from the kept file.
+#[test]
+fn auto_lock_is_kept_in_the_vault_and_survives_a_change_of_passphrase_both_switches_and_recovery() {
+    let mut f = Fx::passphrase();
+    f.auto_lock(Some(15));
+    let s = f.snap();
+    assert_eq!(s.auto_lock, Some(15));
+    assert!(s.idle_lock_at.is_some(), "{s:?}");
+    assert_eq!(f.open_pass(PASS).auto_lock_minutes(), Some(15), "in vault.bin");
+    f.run(Command::ChangePassphrase { old: sv(PASS), new: sv(PASS2) }).unwrap();
+    assert_eq!(f.snap().auto_lock, Some(15), "a change of passphrase");
+    assert_eq!(f.open_pass(PASS2).auto_lock_minutes(), Some(15));
+    f.run(Command::StopRequiringPassphrase { current: sv(PASS2) }).unwrap();
+    let s = f.snap();
+    assert_eq!((s.auto_lock, s.idle_lock_at), (None, None), "a key-store vault never locks by it: {s:?}");
+    assert_eq!(f.open_store().auto_lock_minutes(), Some(15), "off: still in the file");
+    f.run(Command::RequirePassphrase { new: sv(PASS) }).unwrap();
+    assert_eq!(f.snap().auto_lock, Some(15), "on");
+    assert_eq!(f.open_pass(PASS).auto_lock_minutes(), Some(15));
+    // recovery from the kept file of an "off" whose store write was lost
+    f.run(Command::StopRequiringPassphrase { current: sv(PASS) }).unwrap();
+    f.ks.delete().unwrap();
+    f.run(Command::Lock).unwrap();
+    assert_eq!(f.code(Command::Unlock { passphrase: sv("") }), FailureCode::VaultFailed);
+    f.run(Command::RecoverWithPassphrase { passphrase: sv(PASS) }).unwrap();
+    let s = last(&f);
+    assert_eq!(state(&s), (VaultState::Open, Some(KeyKind::Passphrase)), "{s:?}");
+    assert_eq!(s.auto_lock, Some(15), "recovery");
+    assert!(s.idle_lock_at.is_some(), "the recovery is the user's: the time runs from it");
+    assert_eq!(f.open_pass(PASS).auto_lock_minutes(), Some(15));
+}
+
+/// Mutation ("allowed for a key-store vault").
+#[test]
+fn auto_lock_is_refused_for_a_key_store_vault_a_locked_vault_and_odd_values() {
+    let mut f = Fx::key_store();
+    let bytes = f.vault_bytes();
+    let e = refused(f.run(Command::SetAutoLock { minutes: Some(5) }));
+    assert_eq!((e.code, e.message.as_str()), (FailureCode::Invalid, AUTO_LOCK_NEEDS_PASSPHRASE));
+    assert!(f.vault_bytes() == bytes, "nothing written");
+    assert_eq!(f.open_store().auto_lock_minutes(), None);
+    let s = f.snap();
+    assert_eq!((s.auto_lock, s.idle_lock_at), (None, None));
+    drop(f);
+    let mut f = Fx::passphrase();
+    let bytes = f.vault_bytes();
+    for m in [0, 1, 4, 10, 30, 59, 61, 120, u32::MAX] {
+        assert_eq!(f.code(Command::SetAutoLock { minutes: Some(m) }), FailureCode::Invalid, "{m} minutes");
+    }
+    assert!(f.vault_bytes() == bytes, "nothing written");
+    assert_eq!(f.snap().auto_lock, None);
+    f.run(Command::Lock).unwrap();
+    for m in [None, Some(5)] {
+        let e = refused(f.run(Command::SetAutoLock { minutes: m }));
+        assert_eq!(e.code, FailureCode::VaultLocked, "{m:?}: {e:?}");
+    }
+    assert!(f.vault_bytes() == bytes, "nothing written while locked");
+    f.run(Command::Unlock { passphrase: sv(PASS) }).unwrap();
+    for m in [Some(5), Some(15), Some(60), None] {
+        f.auto_lock(m);
+        assert_eq!(f.open_pass(PASS).auto_lock_minutes(), m);
+    }
+}
+
+/// Mutation ("the timer is the only check"): the service checks the wall clock before a use.
+#[test]
+fn a_use_after_the_limit_locks_first() {
+    let mut f = Fx::passphrase();
+    f.auto_lock(Some(15));
+    f.advance(14 * MINUTE);
+    f.run(set_keys(REF, OTHER_SECRET)).unwrap();
+    f.advance(16 * MINUTE);
+    let e = refused(f.run(set_keys(REF, SECRET)));
+    assert_eq!(e.code, FailureCode::VaultLocked, "{e:?}");
+    let s = last(&f);
+    assert_eq!(state(&s), (VaultState::Locked, Some(KeyKind::Passphrase)));
+    assert_eq!(s.idle_lock_at, None);
+    assert!(secret_of(&f.open_pass(PASS), REF).as_deref() == Some(OTHER_SECRET), "nothing written after the limit");
+    // the user's Unlock starts it again
+    f.run(Command::Unlock { passphrase: sv(PASS) }).unwrap();
+    assert!(f.deadline().is_some());
+}
+
+/// Mutation ("hub calls count as use"): an agent's calls every 4 minutes never move the deadline
+/// of 5 minutes; the call at minute 8 meets a locked vault.
+#[test]
+fn an_agents_calls_do_not_keep_the_vault_unlocked() {
+    let mut f = Fx::passphrase();
+    f.auto_lock(Some(5));
+    let at = f.deadline().expect("a deadline");
+    for minute in [4, 8, 12, 16, 20] {
+        f.advance(4 * MINUTE);
+        let r = f.run(list());
+        if minute < 8 {
+            assert!(matches!(hub_reply(r), HubReply::Result(_)), "minute {minute}: answered");
+            assert_eq!(f.deadline(), Some(at), "minute {minute}: never moved by an agent");
+        } else {
+            let (code, _) = hub_error(r);
+            assert_eq!(code, "vault_locked", "minute {minute}");
+            assert_eq!(state(&f.snap()), (VaultState::Locked, Some(KeyKind::Passphrase)), "minute {minute}");
+        }
+    }
+    assert_eq!(f.snap().idle_lock_at, None);
+}
+
+/// An agent's call (an endpoint request too) after the deadline meets a locked vault: the service
+/// locks first, reads no store and sends nothing.
+#[test]
+fn an_agents_call_after_the_deadline_locks_first() {
+    let mut f = Fx::passphrase();
+    f.auto_lock(Some(5));
+    f.advance(5 * MINUTE + 1000);
+    let loads = f.ks.loads();
+    let (code, message) = hub_error(f.run(local(Method::Get, "/v1/items", None)));
+    assert_eq!((code.as_str(), endpoint_answer(&code, &message).0), ("vault_locked", 423), "{message}");
+    assert_eq!(state(&last(&f)), (VaultState::Locked, Some(KeyKind::Passphrase)));
+    let (code, _) = hub_error(f.run(list()));
+    assert_eq!(code, "vault_locked");
+    assert_eq!(f.ks.loads(), loads, "no store read");
+    assert!(f.server.requests().is_empty(), "nothing was sent");
+}
+
+/// Mutation ("HubCancel is a use"): the user's click on a card (Deny, Allow Once) moves the
+/// deadline; the app's own cancel of a card, a closed chat and a decision naming no held card
+/// do not.
+#[test]
+fn the_users_click_on_a_card_is_a_use_and_an_app_made_decision_is_not() {
+    let mut f = Fx::passphrase();
+    f.auto_lock(Some(15));
+    let t0 = f.deadline().expect("a deadline");
+    f.advance(MINUTE);
+    let c1 = card_of(&mut f, 1);
+    assert_eq!(f.deadline(), Some(t0), "the agent's call");
+    f.advance(MINUTE);
+    f.run(Command::HubCancel { call: c1 }).unwrap();
+    assert_eq!(f.deadline(), Some(t0), "the app's cancel of a card");
+    let _c2 = card_of(&mut f, 2);
+    f.advance(MINUTE);
+    f.run(Command::HubChatClosed { chat: "chat-1".into() }).unwrap();
+    assert_eq!(f.deadline(), Some(t0), "a closed chat");
+    f.advance(MINUTE);
+    let _ = f.run(Command::HubDecide { call: 999_999, decision: CardDecision::Deny });
+    assert_eq!(f.deadline(), Some(t0), "a decision naming no held card");
+    let c3 = card_of(&mut f, 3);
+    f.advance(MINUTE);
+    let _ = f.run(Command::HubDecide { call: c3, decision: CardDecision::Deny });
+    let t1 = f.deadline().expect("a deadline");
+    assert!(later_by(t0, t1) >= Duration::from_secs(5 * 60), "Deny is the user's click");
+    let c4 = card_of(&mut f, 4);
+    f.advance(MINUTE);
+    let _ = f.run(Command::HubDecide { call: c4, decision: CardDecision::AllowOnce });
+    let t2 = f.deadline().expect("a deadline");
+    assert!(later_by(t1, t2) >= Duration::from_secs(60), "Allow Once is the user's click");
+}
+
+/// Neither a `Load` (the app's Refresh), nor another window's write, nor a snapshot moves the
+/// deadline; another window's new value applies from this window's last use.
+#[test]
+fn a_refresh_or_another_windows_write_is_not_a_use() {
+    let mut f = Fx::passphrase();
+    f.auto_lock(Some(15));
+    let t0 = f.deadline().expect("a deadline");
+    let mut g = f.second();
+    g.run(Command::Unlock { passphrase: sv(PASS) }).unwrap();
+    for _ in 0..3 {
+        f.advance(MINUTE);
+        f.run(Command::Load).unwrap();
+        g.run(set_keys(REF, OTHER_SECRET)).unwrap();
+        f.run(Command::ReadLog { template: NAME.into(), project: None, environment: None, last: 5 }).unwrap();
+        assert_eq!(f.deadline(), Some(t0), "this window did nothing");
+    }
+    g.run(Command::SetAutoLock { minutes: Some(60) }).unwrap();
+    let t = f.deadline().expect("a deadline");
+    assert_eq!(later_by(t0, t), Duration::from_secs(45 * 60), "60 minutes from this window's last use");
+    drop(g);
+    assert_eq!(state(&f.snap()), (VaultState::Open, Some(KeyKind::Passphrase)));
+}
+
+#[test]
+fn a_use_inside_the_limit_moves_the_deadline() {
+    let mut f = Fx::passphrase();
+    f.auto_lock(Some(15));
+    let t0 = f.deadline().expect("a deadline");
+    f.advance(10 * MINUTE);
+    f.run(set_keys(REF, OTHER_SECRET)).unwrap();
+    // the use's own snapshot carries the new deadline
+    let t1 = last(&f).idle_lock_at.expect("a deadline");
+    let moved = later_by(t0, t1);
+    assert!(moved >= Duration::from_secs(600) && moved < Duration::from_secs(630), "{moved:?}");
+    f.advance(10 * MINUTE);
+    f.run(set_keys(REF, SECRET)).unwrap();
+    assert_eq!(state(&last(&f)), (VaultState::Open, Some(KeyKind::Passphrase)), "20 minutes since the first, 10 since the last use");
+}
+
+/// A wall clock earlier than the last use (set back, or a resume that misread it) locks.
+#[test]
+fn a_clock_that_went_back_locks() {
+    let mut f = Fx::passphrase();
+    f.auto_lock(Some(15));
+    f.advance(-MINUTE);
+    assert_eq!(f.code(set_keys(REF, OTHER_SECRET)), FailureCode::VaultLocked);
+    assert_eq!(state(&last(&f)), (VaultState::Locked, Some(KeyKind::Passphrase)));
+    assert!(secret_of(&f.open_pass(PASS), REF).as_deref() == Some(SECRET));
+}
+
+/// Mutation ("the value from settings"): Never (the default) never locks, whatever a plain file
+/// says.
+#[test]
+fn never_never_locks() {
+    let mut f = Fx::passphrase();
+    std::fs::write(f.cfg.join("settings.json"), "{\"vault.lockWhenIdle\": 5}").unwrap();
+    f.restart();
+    f.run(Command::Unlock { passphrase: sv(PASS) }).unwrap();
+    let s = f.snap();
+    assert_eq!((s.auto_lock, s.idle_lock_at), (None, None), "{s:?}");
+    f.advance(3 * 60 * MINUTE);
+    f.run(set_keys(REF, OTHER_SECRET)).unwrap();
+    f.auto_lock(Some(5));
+    f.auto_lock(None);
+    assert_eq!(f.deadline(), None);
+    f.advance(24 * 60 * MINUTE);
+    f.run(set_keys(REF, SECRET)).unwrap();
+    assert_eq!(state(&last(&f)), (VaultState::Open, Some(KeyKind::Passphrase)));
+}
+
+/// The service arms nothing: with a time set it sends no event and calls no waker while idle,
+/// also past the deadline (it locks at the next command, never by itself).
+#[test]
+fn the_service_arms_nothing() {
+    let mut f = Fx::passphrase();
+    f.auto_lock(Some(5));
+    let _ = f.snap();
+    f.quiet(1000);
+    f.advance(10 * MINUTE);
+    f.quiet(300);
 }

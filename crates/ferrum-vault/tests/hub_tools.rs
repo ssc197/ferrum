@@ -128,7 +128,7 @@ fn err(r: HubReply) -> (String, String) {
 }
 
 fn config(cfg: &Path, ks: Arc<dyn KeyStore>) -> ServiceConfig {
-    ServiceConfig { config_dir: cfg.to_path_buf(), keystore: ks, clock: Arc::new(SystemClock::new()), kdf: KDF, protection_switch: false, os_roots: false, version: "test".into() }
+    ServiceConfig { config_dir: cfg.to_path_buf(), keystore: ks, clock: Arc::new(SystemClock::new()), wall: Arc::new(std::time::SystemTime::now), kdf: KDF, protection_switch: false, os_roots: false, version: "test".into() } // (the new ServiceConfig member; no switch here) (the new ServiceConfig member wall)
 }
 
 /// A service on a temp config directory.

@@ -2,7 +2,9 @@
 //! vault unlocks, Require a Passphrase..., Stop Requiring a Passphrase..., Try Again for an old
 //! key the store kept, Use This Vault... for a passphrase vault replaced by one that needs none,
 //! Unlock with Passphrase... for a change of protection that did not finish, and the texts of
-//! Start Over's form; dumped as `/vault/protect`.
+//! Start Over's form; dumped as `/vault/protect`. Lock When Idle... for an open passphrase
+//! vault: a menu at the view's "..." button (Never, 5 minutes, 15 minutes, 1 hour), the current
+//! one checked; the service keeps the time and the deadline, the app arms one timer from it.
 //!
 //! * Optional, never forced: nothing here runs unless the user picks the command (the palette, or
 //!   the Vault view's "..." menu). A key-store vault gets no banner, notice or toast about the
@@ -30,6 +32,10 @@ use ferrum_vault::service::{Command, FailureCode, VaultState};
 use ferrum_vault::vault_file::KeyKind;
 use serde_json::{Value, json};
 
+/// The palette and menu title of `vault.lockWhenIdle`.
+pub const LOCK_IDLE_TITLE: &str = "Lock When Idle...";
+/// Lock When Idle's choices, in its menu's order.
+const IDLE_CHOICES: [(&str, Option<u32>); 4] = [("Never", None), ("5 minutes", Some(5)), ("15 minutes", Some(15)), ("1 hour", Some(60))];
 /// The palette and menu title of `vault.requirePassphrase`.
 pub const REQUIRE_TITLE: &str = "Require a Passphrase...";
 /// The palette title of `vault.removeLeftoverKey`.
@@ -272,7 +278,7 @@ pub fn form_status(state: &VaultState, kind: Option<KeyKind>, store_offered: boo
 /// The "..." menu's entries of the vault's form, by state: Require a
 /// Passphrase... for a key-store vault or no vault where a store is offered; Stop Requiring a
 /// Passphrase... (where a store is offered) and Change Passphrase... for a passphrase vault; Lock
-/// for an open vault.
+/// When Idle... for an open passphrase vault; Lock for an open vault.
 pub fn menu_entries(state: &VaultState, kind: Option<KeyKind>, store_offered: bool) -> Vec<MenuEntry> {
     let mut out = Vec::new();
     // (no store answered at setup: the no-keyring banner offers Set Passphrase... instead)
@@ -286,6 +292,9 @@ pub fn menu_entries(state: &VaultState, kind: Option<KeyKind>, store_offered: bo
     }
     if !failed && kind == Some(KeyKind::Passphrase) {
         out.push(MenuEntry::item("Change Passphrase...", "vault.changePassphrase"));
+    }
+    if matches!(state, VaultState::Open) && kind == Some(KeyKind::Passphrase) {
+        out.push(MenuEntry::item(LOCK_IDLE_TITLE, "vault.lockWhenIdle"));
     }
     if matches!(state, VaultState::Open) {
         out.push(MenuEntry::item("Lock", "vault.lock"));
@@ -353,6 +362,11 @@ fn recover_listed(wb: &Workbench) -> bool {
     !guest(wb) && unlock::flags(wb).recoverable
 }
 
+/// The palette lists Lock When Idle... exactly where the menu offers it.
+fn lock_idle_listed(wb: &Workbench) -> bool {
+    entries(wb).iter().any(|e| matches!(e, MenuEntry::Item { command, .. } if command == "vault.lockWhenIdle"))
+}
+
 /// A command's body (run only outside a guest window; it reads no argument).
 type Action = fn(&mut Workbench, &mut Cx);
 
@@ -387,6 +401,87 @@ pub fn register(wb: &mut Workbench) {
             .palette_when(listed),
         );
     }
+    // (its own registration: a choice of its menu comes back as its argument)
+    wb.commands.register(Cmd::new("vault.lockWhenIdle", LOCK_IDLE_TITLE, lock_when_idle).category("Vault").palette_when(lock_idle_listed));
+}
+
+/// Lock When Idle...: in a guest window refused; a choice of the menu this window opened (its
+/// token, taken once: no other argument chooses a value); on the test-only path (`vault.test.
+/// confirmed`) `minutes` sent as it is, so the service's own refusals are reachable; otherwise
+/// the vault opened first, then the menu at the "..." button.
+fn lock_when_idle(wb: &mut Workbench, cx: &mut Cx, a: &Value) {
+    if guest(wb) {
+        return wb.notify(Level::Info, unlock::GUEST);
+    }
+    if let Some(token) = a.get("menu").and_then(Value::as_u64) {
+        let ours = st(wb).idle_menu.take() == Some(token);
+        let choice = a.get("i").and_then(Value::as_u64).and_then(|i| IDLE_CHOICES.get(usize::try_from(i).ok()?));
+        if let (true, Some((_, minutes))) = (ours, choice) {
+            set_auto_lock(wb, *minutes);
+        }
+        return;
+    }
+    if let Some(m) = a.get("minutes").filter(|_| st(wb).test_confirmed) {
+        // (a value the service does not offer stays one: it refuses it)
+        let minutes = m.as_u64().map(|n| u32::try_from(n).unwrap_or(u32::MAX));
+        return set_auto_lock(wb, minutes);
+    }
+    unlock::after_load(wb, cx, |wb, cx| {
+        let Some((state, kind)) = vault(wb) else { return };
+        match (&state, kind) {
+            (VaultState::Failed(why), _) => {
+                let t = unlock::failed_sentence(wb, why);
+                wb.notify(Level::Error, &t)
+            }
+            (_, Some(KeyKind::Passphrase)) => unlock::with_vault_or(wb, cx, |wb, _| open_idle_menu(wb), |_| {}),
+            _ => wb.notify(Level::Info, ferrum_vault::service::AUTO_LOCK_NEEDS_PASSPHRASE),
+        }
+    });
+}
+
+/// The Lock When Idle menu at the view's "..." button (or where the pointer is), the current
+/// choice checked; each entry carries this menu's fresh token.
+fn open_idle_menu(wb: &mut Workbench) {
+    let Some(current) = wb.agent.custom.vault.snap.as_deref().filter(|s| matches!(s.vault, VaultState::Open) && s.kind == Some(KeyKind::Passphrase)).map(|s| s.auto_lock) else { return };
+    let token = {
+        use std::hash::{BuildHasher, Hasher};
+        let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+        h.write_u64(wb.agent.custom.vault.idle_arms);
+        h.finish()
+    };
+    st(wb).idle_menu = Some(token);
+    let entries = IDLE_CHOICES.iter().enumerate().map(|(i, (label, _))| MenuEntry::with_args(label, "vault.lockWhenIdle", json!({"menu": token, "i": i}))).collect();
+    let more = wb.agent.custom.vault.tree.painted_acts.iter().find(|a| a.0 == super::view::SECTION_MENU).map(|a| a.2);
+    let at = match more {
+        Some(r) => ferrum_gfx::Point::new(r.x, r.bottom() + wb.m.px(4.0)),
+        None => wb.pointer.unwrap_or(ferrum_gfx::Point::new(wb.m.px(40.0), wb.m.px(40.0))),
+    };
+    wb.open_context_menu(at, entries);
+    if let Some(menu) = wb.context_menu.as_mut() {
+        menu.checked = IDLE_CHOICES.iter().position(|c| c.1 == current).into_iter().collect();
+    }
+}
+
+/// The checked entry of the Lock When Idle menu while it is open (`/vault/idleLock/checked`).
+pub(super) fn idle_menu_checked(wb: &Workbench) -> Option<String> {
+    let token = wb.agent.custom.vault.idle_menu?;
+    let m = wb.context_menu.as_ref()?;
+    let ours = m.entries.iter().any(|e| matches!(e, MenuEntry::Item { command, args, .. } if command == "vault.lockWhenIdle" && args.get("menu").and_then(Value::as_u64) == Some(token)));
+    let i = *m.checked.first()?;
+    match m.entries.get(i) {
+        Some(MenuEntry::Item { label, .. }) if ours => Some(label.clone()),
+        _ => None,
+    }
+}
+
+/// `SetAutoLock`: the service refuses what it does not allow (a locked or key-store vault, an odd
+/// value); its answer's failure is shown.
+fn set_auto_lock(wb: &mut Workbench, minutes: Option<u32>) {
+    send(wb, Command::SetAutoLock { minutes }, |wb, _, r| {
+        if let Err(f) = r {
+            fail(wb, &f);
+        }
+    });
 }
 
 /// Require a Passphrase...: a key-store vault, or no vault, where a store is offered.
@@ -656,9 +751,11 @@ mod tests {
         assert_eq!(labels(&menu_entries(&VaultState::Open, Some(KeyKind::KeyStore), false)), ["Lock"]);
         // Stop Requiring a Passphrase... for a passphrase vault where a store is offered
         assert_eq!(labels(&menu_entries(&VaultState::Locked, Some(KeyKind::Passphrase), true)), [STOP_TITLE, "Change Passphrase..."]);
-        assert_eq!(labels(&menu_entries(&VaultState::Open, Some(KeyKind::Passphrase), true)), [STOP_TITLE, "Change Passphrase...", "Lock"]);
+        // Lock When Idle... for an open passphrase vault
+        assert_eq!(labels(&menu_entries(&VaultState::Open, Some(KeyKind::Passphrase), true)), [STOP_TITLE, "Change Passphrase...", LOCK_IDLE_TITLE, "Lock"]);
         assert!(labels(&menu_entries(&VaultState::Failed(ferrum_vault::service::FORM_CHANGED.into()), Some(KeyKind::KeyStore), true)).is_empty());
-        assert_eq!(labels(&menu_entries(&VaultState::Open, Some(KeyKind::Passphrase), false)), ["Change Passphrase...", "Lock"]);
+        // Lock When Idle... for an open passphrase vault, store offered or not
+        assert_eq!(labels(&menu_entries(&VaultState::Open, Some(KeyKind::Passphrase), false)), ["Change Passphrase...", LOCK_IDLE_TITLE, "Lock"]);
         assert!(labels(&menu_entries(&VaultState::Failed("x".into()), Some(KeyKind::KeyStore), true)).is_empty());
         // no store answered at setup: the no-keyring banner offers Set Passphrase...
         assert!(labels(&menu_entries(&VaultState::None { setup: Setup::Passphrase { why: "no keyring".into() } }, None, true)).is_empty());

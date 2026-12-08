@@ -398,8 +398,9 @@ fn the_menu_offers_require_a_passphrase_for_a_key_store_vault_only() {
     let pp = state(&e, "pp-open.json");
     // A passphrase vault where a store is offered also gets Stop
     // Requiring a Passphrase..., first,
-    assert_eq!(pp["vault"]["protect"]["offered"], json!([p::STOP_TITLE, "Change Passphrase...", "Lock"]));
-    assert_eq!(pp["contextMenu"], json!(["Add Key...", "Add Template with Projects...", p::STOP_TITLE, "Change Passphrase...", "Lock", "Clear Log", "Refresh"]));
+    // and Lock When Idle... for the open passphrase vault, before Lock
+    assert_eq!(pp["vault"]["protect"]["offered"], json!([p::STOP_TITLE, "Change Passphrase...", p::LOCK_IDLE_TITLE, "Lock"]));
+    assert_eq!(pp["contextMenu"], json!(["Add Key...", "Add Template with Projects...", p::STOP_TITLE, "Change Passphrase...", p::LOCK_IDLE_TITLE, "Lock", "Clear Log", "Refresh"]));
 
     // no store offered: never Require, for a passphrase vault and for no vault
     let (code, out) = run_without_store(&e, &format!("{REFRESH}{}", dump(&e, "nostore.json")));
@@ -750,7 +751,8 @@ fn a_guest_window_has_none_of_the_commands() {
     seed_key_store_vault(&e);
     let (item, bin) = (store_item(&e), vault_bin(&e));
     // (Stop Requiring, Use This Vault, Unlock with Passphrase)
-    let ids = ["vault.requirePassphrase", "vault.removeLeftoverKey", "vault.stopRequiringPassphrase", "vault.useKeyStoreVault", "vault.recoverWithPassphrase"];
+    // and Lock When Idle...
+    let ids = ["vault.requirePassphrase", "vault.removeLeftoverKey", "vault.stopRequiringPassphrase", "vault.useKeyStoreVault", "vault.recoverWithPassphrase", "vault.lockWhenIdle"];
     let mut script = String::new();
     for (i, id) in ids.iter().enumerate() {
         script += &format!("cmd notifications.clearAll\nsettle\n{}settle\nwait 300\n{}", cmd(id, json!({"confirmed": true})), dump(&e, &format!("g{i}.json")));
@@ -1563,4 +1565,227 @@ fn recovery_of_an_older_copy_is_refused_as_the_service_says() {
     assert_eq!(std::fs::read(&pending).unwrap(), older, "the older copy stays where it was");
     assert!(!vault_dir(&e).join("vault.bin").exists());
     assert!(!names(&e).iter().any(|n| n.contains("damaged")), "nothing moved: {:?}", names(&e));
+}
+
+// --- Lock When Idle ------------------------------------------------------------------
+
+/// The workbench timer of the idle deadline (`workbench::TIMER_VAULT_IDLE_LOCK`).
+const IDLE_TIMER: u64 = 11;
+
+/// The passphrase vault of [`seed_passphrase_key`] with Lock When Idle at `minutes`, written into
+/// vault.bin with the library (the value is the file's, nothing else's).
+fn seed_idle(e: &Env, minutes: Option<u32>) {
+    seed_passphrase_key(e);
+    let mut v = VaultFile::open(&vault_dir(e), Unlock::Passphrase(&SecretValue::from_str_copy(PASSPHRASE))).expect("the passphrase vault");
+    v.set_auto_lock_minutes(minutes).expect("Lock When Idle in vault.bin");
+}
+
+/// The value vault.bin holds now.
+fn idle_in_file(e: &Env) -> Option<u32> {
+    VaultFile::open(&vault_dir(e), Unlock::Passphrase(&SecretValue::from_str_copy(PASSPHRASE))).expect("the passphrase vault").auto_lock_minutes()
+}
+
+/// The Unlock command answered with [`PASSPHRASE`]; waits until the vault is open.
+fn unlock_pp() -> String {
+    format!("cmd vault.unlock\n{}text {PASSPHRASE}\nkey enter\nwait-for 15000 /vault/file/state == \"open\"\nsettle\n", asking("unlock"))
+}
+
+/// `/vault/idleLock` of the dump `name`.
+fn idle(e: &Env, name: &str) -> Value {
+    state(e, name)["vault"]["idleLock"].clone()
+}
+
+/// The workbench timers armed in the dump `name`.
+fn timers(e: &Env, name: &str) -> Vec<u64> {
+    state(e, name)["timers"].as_array().map(|a| a.iter().filter_map(Value::as_u64).collect()).unwrap_or_default()
+}
+
+/// The arming of a fresh deadline `minutes` from now: within the limit and no more than a few
+/// seconds short of it (the time the run took since the use).
+fn armed_for(i: &Value, minutes: u64) {
+    let delay = i["delayMs"].as_u64().unwrap_or_else(|| panic!("no delay: {i}"));
+    let limit = minutes * 60_000;
+    assert!(delay <= limit && delay > limit - 20_000, "a delay of {delay} ms for {minutes} minutes: {i}");
+    assert!(i["at"].as_u64().is_some(), "{i}");
+}
+
+/// Mutation ("armed for every vault"): no timer for a key-store vault (even one whose file holds
+/// a value), for a passphrase vault without a time, or while locked; one for an open passphrase
+/// vault with a time set, cancelled by Lock.
+#[test]
+fn the_deadline_is_armed_only_for_an_open_passphrase_vault_with_a_time_set() {
+    // a key-store vault whose plaintext holds 5 minutes (written by the library: the service never
+    // takes it for a key-store vault)
+    let e = env();
+    seed_one_key(&e);
+    {
+        let ks = ferrum::vault::test_store::FileKeyStore::new(&test_keystore_dir(&e));
+        let mut v = VaultFile::open(&vault_dir(&e), Unlock::KeyStore(&ks)).expect("the key-store vault");
+        v.set_auto_lock_minutes(Some(5)).expect("written");
+    }
+    // (a key-store vault opens at its first write: Add Key)
+    let (code, out) = run_with_store(&e, &format!("{REFRESH}{}wait-for 15000 /vault/file/state == \"open\"\nsettle\n{}", add_key("stage-azure"), dump(&e, "ks.json")));
+    assert_eq!(code, 0, "{out}");
+    let i = idle(&e, "ks.json");
+    assert_eq!((i["at"].clone(), i["arms"].clone()), (Value::Null, json!(0)), "a key-store vault: {i}");
+    assert!(!timers(&e, "ks.json").contains(&IDLE_TIMER));
+
+    // a passphrase vault without a time
+    let e = env();
+    seed_idle(&e, None);
+    let (code, out) = run_with_store(&e, &format!("{REFRESH}{}{}", unlock_pp(), dump(&e, "never.json")));
+    assert_eq!(code, 0, "{out}");
+    let i = idle(&e, "never.json");
+    assert_eq!((i["at"].clone(), i["arms"].clone()), (Value::Null, json!(0)), "Never: {i}");
+    assert!(!timers(&e, "never.json").contains(&IDLE_TIMER));
+
+    // 5 minutes: locked (nothing), open (armed), locked again (cancelled)
+    let e = env();
+    seed_idle(&e, Some(5));
+    let s = format!(
+        "{REFRESH}{}{}{}cmd vault.lock\nwait-for 15000 /vault/file/state == \"locked\"\nsettle\n{}",
+        dump(&e, "locked.json"),
+        unlock_pp(),
+        dump(&e, "open.json"),
+        dump(&e, "relocked.json")
+    );
+    let (code, out) = run_with_store(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    let i = idle(&e, "locked.json");
+    assert_eq!((i["at"].clone(), i["arms"].clone()), (Value::Null, json!(0)), "locked: {i}");
+    assert!(!timers(&e, "locked.json").contains(&IDLE_TIMER));
+    let i = idle(&e, "open.json");
+    armed_for(&i, 5);
+    assert_eq!(i["arms"], 1, "{i}");
+    assert!(timers(&e, "open.json").contains(&IDLE_TIMER));
+    let i = idle(&e, "relocked.json");
+    assert_eq!((i["at"].clone(), i["arms"].clone()), (Value::Null, json!(1)), "Lock: {i}");
+    assert!(!timers(&e, "relocked.json").contains(&IDLE_TIMER), "Lock cancels it");
+}
+
+/// Mutation ("armed again after firing"): the deadline fires once, the vault locks, and the
+/// timer is not armed again (a second firing is refused by the runner).
+#[test]
+fn the_deadline_fires_once_and_locks() {
+    let e = env();
+    seed_idle(&e, Some(5));
+    let s = format!(
+        "{REFRESH}{}{}fire-timer {IDLE_TIMER}\nwait-for 15000 /vault/file/state == \"locked\"\nsettle\n{}fire-timer {IDLE_TIMER}\n",
+        unlock_pp(),
+        dump(&e, "a.json"),
+        dump(&e, "b.json")
+    );
+    let (code, out) = run_with_store(&e, &s);
+    assert_ne!(code, 0, "the second firing must fail: the timer is not armed: {out}");
+    assert!(out.contains(&format!("fire-timer {IDLE_TIMER}: the timer is not armed")), "{out}");
+    assert!(timers(&e, "a.json").contains(&IDLE_TIMER));
+    let b = state(&e, "b.json");
+    assert_eq!(b["vault"]["file"]["state"], "locked");
+    assert!(!timers(&e, "b.json").contains(&IDLE_TIMER), "the timer is no longer listed");
+    assert_eq!(b["vault"]["idleLock"]["at"], Value::Null);
+    assert_eq!(b["vault"]["idleLock"]["arms"], 1, "armed once");
+    assert_eq!(idle_in_file(&e), Some(5), "the value stays in vault.bin");
+}
+
+/// Mutation ("armed on every snapshot"): ten Refreshes, each a snapshot with the same deadline
+/// (the workbench clock moved between them), arm nothing: the same value, the same delay, one arming.
+#[test]
+fn a_snapshot_with_the_same_deadline_arms_nothing() {
+    let e = env();
+    seed_idle(&e, Some(5));
+    let refresh = "advance 1000\ncmd vault.refresh\nwait-for 15000 /vault/loaded == true\nsettle\n".repeat(10);
+    let s = format!("{REFRESH}{}{}{refresh}{}", unlock_pp(), dump(&e, "a.json"), dump(&e, "b.json"));
+    let (code, out) = run_with_store(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    let (a, b) = (state(&e, "a.json"), state(&e, "b.json"));
+    assert!(b["vault"]["rev"].as_u64() > a["vault"]["rev"].as_u64(), "the refreshes brought snapshots: {} {}", a["vault"]["rev"], b["vault"]["rev"]);
+    let (ia, ib) = (&a["vault"]["idleLock"], &b["vault"]["idleLock"]);
+    armed_for(ia, 5);
+    assert_eq!(ia, ib, "the same deadline, the same arming");
+    assert_eq!(ib["arms"], 1);
+    assert!(timers(&e, "b.json").contains(&IDLE_TIMER));
+}
+
+/// The user's own command (here Lock When Idle itself, a use) moves the deadline: armed again for
+/// the later time.
+#[test]
+fn the_users_own_action_moves_the_deadline() {
+    let e = env();
+    seed_idle(&e, Some(15));
+    let s = format!(
+        "{REFRESH}{}{}wait 300\n{}wait-for 15000 /vault/idleLock/arms == 2\nsettle\n{}",
+        unlock_pp(),
+        dump(&e, "a.json"),
+        cmd("vault.test.confirmed", json!({"command": "vault.lockWhenIdle", "args": {"minutes": 15}})),
+        dump(&e, "b.json")
+    );
+    let (code, out) = run_with_store(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    let (ia, ib) = (idle(&e, "a.json"), idle(&e, "b.json"));
+    armed_for(&ia, 15);
+    armed_for(&ib, 15);
+    let (ta, tb) = (ia["at"].as_u64().unwrap(), ib["at"].as_u64().unwrap());
+    assert!(tb >= ta + 250, "moved by the use: {ta} -> {tb}");
+    assert!(timers(&e, "b.json").contains(&IDLE_TIMER));
+}
+
+/// Turning it off needs the open vault: the service refuses a locked one (the test path sends the
+/// command as it is); the command itself asks for the passphrase first, then opens its menu at the
+/// view's "..." button, the current choice checked, and Never turns it off.
+#[test]
+fn turning_it_off_needs_the_open_vault() {
+    let e = env();
+    seed_idle(&e, Some(5));
+    let s = format!(
+        "{SHOWN}{PAINTED}{}cmd vault.lock\nwait-for 15000 /vault/file/state == \"locked\"\nsettle\n{}wait-for 15000 /vault/error != null\nsettle\n{}cmd vault.lockWhenIdle\n{}{}text {PASSPHRASE}\nkey enter\nwait-for 15000 /vault/file/state == \"open\"\nwait-for 5000 /contextMenu != null\nsettle\n{}key down\nkey enter\nwait-for 15000 /vault/idleLock/at == null\nsettle\n{}",
+        unlock_pp(),
+        cmd("vault.test.confirmed", json!({"command": "vault.lockWhenIdle", "args": {"minutes": null}})),
+        dump(&e, "refused.json"),
+        dump(&e, "asked.json"),
+        asking("unlock"),
+        dump(&e, "menu.json"),
+        dump(&e, "off.json")
+    );
+    let (code, out) = run_with_store(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    let r = state(&e, "refused.json");
+    assert_eq!(r["vault"]["file"]["state"], "locked");
+    assert!(r["contextMenu"].is_null(), "no menu for a locked vault");
+    let a = state(&e, "asked.json");
+    assert!(a["contextMenu"].is_null(), "the passphrase first: {}", a["contextMenu"]);
+    let m = state(&e, "menu.json");
+    assert_eq!(m["contextMenu"], json!(["Never", "5 minutes", "15 minutes", "1 hour"]));
+    assert_eq!(m["vault"]["idleLock"]["checked"], "5 minutes", "{}", m["vault"]["idleLock"]);
+    let more = m["vault"]["tree"]["actions"].as_array().and_then(|a| a.iter().find(|x| x["id"] == "vault.sectionMenu")).cloned().expect("the ... button");
+    let (bx, by, bh) = (more["rect"][0].as_f64().unwrap(), more["rect"][1].as_f64().unwrap(), more["rect"][3].as_f64().unwrap());
+    let menu = &m["popupMenu"]["rect"];
+    assert!((menu[0].as_f64().unwrap() - bx).abs() < 1.0 && menu[1].as_f64().unwrap() >= by + bh, "opened at the control: {menu} under {more}");
+    let o = state(&e, "off.json");
+    assert_eq!(o["vault"]["idleLock"]["at"], Value::Null);
+    assert!(!timers(&e, "off.json").contains(&IDLE_TIMER), "Never cancels it");
+    assert_eq!(idle_in_file(&e), None, "Never is in vault.bin");
+    for name in ["refused.json", "asked.json", "menu.json", "off.json"] {
+        let t = std::fs::read_to_string(e.root.join(name)).unwrap();
+        assert!(!t.contains(CANARY), "{name}");
+    }
+    assert!(!out.contains(CANARY));
+}
+
+/// An idle window with Lock When Idle set: the one timer is armed and nothing wakes before it
+/// (the agent_energy check: no wake, no redraw, no event, no other timer in 3 s).
+#[test]
+fn an_idle_window_with_lock_when_idle_set_costs_no_wake_before_the_deadline() {
+    let e = env();
+    seed_idle(&e, Some(5));
+    let s = format!("{SHOWN}{PAINTED}{}settle\nwait 500\nblur\nwait 300\n{}wait 3000\n{}", unlock_pp(), dump(&e, "a.json"), dump(&e, "b.json"));
+    let (code, out) = run_with_store(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    let (a, b) = (state(&e, "a.json"), state(&e, "b.json"));
+    assert_eq!(a["vault"]["file"]["state"], "open");
+    assert_eq!(a["wakes"], b["wakes"], "the idle window woke");
+    assert_eq!(a["redraws"], b["redraws"]);
+    assert_eq!(a["vault"]["events"], b["vault"]["events"]);
+    assert_eq!(timers(&e, "a.json"), vec![IDLE_TIMER], "the one timer");
+    assert_eq!(a["timers"], b["timers"]);
+    assert_eq!(a["vault"]["idleLock"], b["vault"]["idleLock"]);
 }

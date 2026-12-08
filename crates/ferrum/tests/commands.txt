@@ -433,6 +433,7 @@ vault.form.save vault
 vault.form.set vault
 vault.importKeys vault
 vault.lock vault
+vault.lockWhenIdle vault
 vault.moveFileToTrash vault
 vault.open vault
 vault.openApi.chooseFile vault

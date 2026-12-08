@@ -141,6 +141,17 @@ pub struct VaultUi {
     /// change runs and the command asks nothing meanwhile. Cleared by its answer (also the one a
     /// stopped service gives every command in flight).
     pub switching: bool,
+    /// Lock When Idle: the service's deadline (`Snapshot::idle_lock_at`) the one-shot
+    /// `TIMER_VAULT_IDLE_LOCK` was last armed for (None: not armed). A snapshot acts only when its
+    /// deadline differs from this one; nothing else arms the timer.
+    pub idle_armed: Option<std::time::SystemTime>,
+    /// The delay requested at that arming, in ms (`/vault/idleLock/delayMs`).
+    pub idle_delay_ms: Option<u64>,
+    /// How often the timer was armed in this window (`/vault/idleLock/arms`).
+    pub idle_arms: u64,
+    /// The token of the Lock When Idle menu open now: only its own entries choose a value
+    /// (`protect::lock_when_idle`), each once.
+    pub idle_menu: Option<u64>,
     /// Vault is being switched off and its open prompts are being closed: their cancel hooks say
     /// nothing (the user asked for no prompt to be cancelled).
     pub closing: bool,
@@ -251,6 +262,7 @@ fn config(test_mode: bool, headless: bool) -> (ServiceConfig, KeyStoreChoice) {
         config_dir: ferrum_workspace::settings::config_dir(),
         keystore,
         clock: Arc::new(SystemClock::new()),
+        wall: Arc::new(std::time::SystemTime::now), // Lock When Idle measures on the wall clock
         kdf: KdfParams::DEFAULT,
         protection_switch: store_offered(fake, cfg!(windows), ferrum_vault::keystore::HAS_BACKEND, choice == KeyStoreChoice::Os),
         os_roots: true,
@@ -374,7 +386,9 @@ pub fn on_wake(wb: &mut Workbench, cx: &mut Cx) -> bool {
                 if s.agent_mode.is_some() {
                     c.agent_mode_seen = s.agent_mode;
                 }
+                let deadline = s.idle_lock_at;
                 c.snap = Some(s);
+                idle_deadline(wb, cx, deadline);
                 // locked (or closed): the cards waiting for the user end, truthfully
                 if closed {
                     hub::vault_closed(wb);
@@ -581,6 +595,8 @@ pub fn stop_service(wb: &mut Workbench, cx: &mut Cx) {
     let c = st(wb);
     let svc = c.svc.take();
     let waiting = stop(c);
+    wb.timers.cancel(cx, crate::workbench::TIMER_VAULT_IDLE_LOCK);
+    let c = st(wb);
     c.stop_shown = true;
     c.started = false;
     c.save_tests = 0;
@@ -769,6 +785,7 @@ fn stopped() -> Failure {
 fn service_ended(wb: &mut Workbench, cx: &mut Cx) {
     let allowed = hub::agent_mode_allowed(wb);
     let waiting = stop(st(wb));
+    wb.timers.cancel(cx, crate::workbench::TIMER_VAULT_IDLE_LOCK);
     fail(wb, &stopped());
     for then in waiting {
         then(wb, cx, Err(stopped()));
@@ -779,6 +796,47 @@ fn service_ended(wb: &mut Workbench, cx: &mut Cx) {
     if allowed {
         hub::agent_mode_changed(wb);
     }
+}
+
+/// Lock When Idle in the app: a snapshot's deadline, compared with the one last armed for. Only a
+/// change acts: a new time arms the one-shot timer for the rest of it, None cancels it. A
+/// stream of snapshots (or of agents' calls) with the same deadline arms nothing.
+fn idle_deadline(wb: &mut Workbench, cx: &mut Cx, deadline: Option<std::time::SystemTime>) {
+    let c = st(wb);
+    if c.idle_armed == deadline {
+        return;
+    }
+    c.idle_armed = deadline;
+    match deadline {
+        Some(t) => {
+            // (a deadline already past: at once; the service locks before anything reaches it)
+            let after = t.duration_since(std::time::SystemTime::now()).unwrap_or_default();
+            c.idle_delay_ms = Some(u64::try_from(after.as_millis()).unwrap_or(u64::MAX));
+            c.idle_arms += 1;
+            wb.timers.request(cx, after, crate::workbench::TIMER_VAULT_IDLE_LOCK);
+        }
+        None => {
+            c.idle_delay_ms = None;
+            wb.timers.cancel(cx, crate::workbench::TIMER_VAULT_IDLE_LOCK);
+        }
+    }
+}
+
+/// The idle deadline's timer fired: Lock (the service locks it at its next command anyway; this
+/// is what makes it happen while nobody uses the window). Never arms it again: the snapshot of the
+/// locked vault has no deadline, and the next one the service gives arms it.
+pub fn idle_lock_fired(wb: &mut Workbench, _cx: &mut Cx) {
+    let c = st(wb);
+    c.idle_armed = None;
+    c.idle_delay_ms = None;
+    if c.svc.is_none() {
+        return;
+    }
+    send(wb, Command::Lock, |wb, _, r| {
+        if let Err(f) = r {
+            fail(wb, &f);
+        }
+    });
 }
 
 /// Forget a service whose thread ended; returns the callbacks of the commands in flight, in
@@ -793,6 +851,10 @@ fn stop(c: &mut VaultUi) -> Vec<Pending> {
     c.agent_mode_seen = None;
     c.loaded = false;
     c.stop_shown = false;
+    // no deadline without a service (the timer is cancelled by the callers, which hold the timers)
+    c.idle_armed = None;
+    c.idle_delay_ms = None;
+    c.idle_menu = None;
     let mut waiting: Vec<(u64, Pending)> = c.pending.drain().collect();
     waiting.sort_by_key(|(id, _)| *id);
     waiting.into_iter().map(|(_, p)| p).collect()
@@ -886,6 +948,14 @@ pub fn dump(wb: &Workbench) -> Value {
         "log": log::dump(wb),
         "unlock": unlock::dump(wb),
         "protect": protect::dump(wb),
+        // the deadline last armed for (ms since the Unix epoch), the delay asked then, how often,
+        // and the checked entry of the Lock When Idle menu while it is open; no secret
+        "idleLock": json!({
+            "at": c.idle_armed.and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX)),
+            "delayMs": c.idle_delay_ms,
+            "arms": c.idle_arms,
+            "checked": protect::idle_menu_checked(wb),
+        }),
         "testSecretLen": c.test_secret_len,
         "keyStore": c.keystore.map(KeyStoreChoice::label),
         "storeOffered": c.store_offered,
@@ -1012,7 +1082,7 @@ mod tests {
     #[test]
     fn the_dump_shows_the_services_notices() {
         let said = "The vault was replaced by Start Over in another window. Unlock to use the new vault.";
-        let s = Snapshot { rev: 1, connections: Default::default(), folders: Default::default(), covered: Default::default(), vault: VaultState::Locked, kind: None, elsewhere: false, form_changed: false, key_leftover: None, recoverable: false, previous: Default::default(), drift: Vec::new(), agent_mode: None, log_error: None, dir: None, notices: vec![said.into()] }; // The new Snapshot field // //
+        let s = Snapshot { rev: 1, connections: Default::default(), folders: Default::default(), covered: Default::default(), vault: VaultState::Locked, kind: None, elsewhere: false, form_changed: false, key_leftover: None, recoverable: false, idle_lock_at: None, auto_lock: None, previous: Default::default(), drift: Vec::new(), agent_mode: None, log_error: None, dir: None, notices: vec![said.into()] }; // the new Snapshot field (and agent_mode) // (the new Snapshot member covered) // (the new Snapshot members form_changed and key_leftover) (recoverable) (idle_lock_at and auto_lock)
         let f = file_json(Some(&s));
         assert_eq!(f["state"], "locked");
         assert_eq!(f["notices"], json!([said]));
@@ -1024,7 +1094,7 @@ mod tests {
     /// alone never sets it.
     #[test]
     fn the_elsewhere_state_lasts_until_the_vault_opens() {
-        let snap = |elsewhere: bool, vault: VaultState, notices: Vec<String>| Snapshot { rev: 1, connections: Default::default(), folders: Default::default(), covered: Default::default(), vault, kind: None, elsewhere, form_changed: false, key_leftover: None, recoverable: false, previous: Default::default(), drift: Vec::new(), agent_mode: None, log_error: None, dir: None, notices }; // The new Snapshot field // //
+        let snap = |elsewhere: bool, vault: VaultState, notices: Vec<String>| Snapshot { rev: 1, connections: Default::default(), folders: Default::default(), covered: Default::default(), vault, kind: None, elsewhere, form_changed: false, key_leftover: None, recoverable: false, idle_lock_at: None, auto_lock: None, previous: Default::default(), drift: Vec::new(), agent_mode: None, log_error: None, dir: None, notices }; // the new Snapshot field (and agent_mode) // (the new Snapshot member covered) // (the new Snapshot members form_changed and key_leftover) (recoverable) (idle_lock_at and auto_lock)
         let n = vec![ELSEWHERE.to_string()];
         assert!(elsewhere_of(&snap(true, VaultState::Locked, n.clone())));
         assert!(elsewhere_of(&snap(true, VaultState::Locked, Vec::new())), "it stays while locked");
@@ -1046,7 +1116,7 @@ mod tests {
 
     #[test]
     fn a_stopped_service_forgets_its_snapshot() {
-        let mut c = VaultUi { snap: Some(Arc::new(Snapshot { rev: 1, connections: Default::default(), folders: Default::default(), covered: Default::default(), vault: VaultState::Open, kind: None, elsewhere: false, form_changed: false, key_leftover: None, recoverable: false, previous: Default::default(), drift: Vec::new(), agent_mode: None, log_error: None, dir: None, notices: Vec::new() })), ..Default::default() }; // The new Snapshot field // //
+        let mut c = VaultUi { snap: Some(Arc::new(Snapshot { rev: 1, connections: Default::default(), folders: Default::default(), covered: Default::default(), vault: VaultState::Open, kind: None, elsewhere: false, form_changed: false, key_leftover: None, recoverable: false, idle_lock_at: None, auto_lock: None, previous: Default::default(), drift: Vec::new(), agent_mode: None, log_error: None, dir: None, notices: Vec::new() })), ..Default::default() }; // the new Snapshot field (and agent_mode) // (the new Snapshot member covered) // (the new Snapshot members form_changed and key_leftover) (recoverable) (idle_lock_at and auto_lock)
         let _ = stop(&mut c);
         assert!(c.snap.is_none());
     }

@@ -53,6 +53,10 @@ pub struct ServiceConfig {
     /// The store of the vault key (account [`key_account`]).
     pub keystore: Arc<dyn KeyStore>,
     pub clock: Arc<dyn Clock>,
+    /// The wall clock (`SystemTime::now` in the app; tests give a settable one): Lock When Idle's
+    /// deadline is measured on it, so a machine that slept past the deadline locks at its first
+    /// use.
+    pub wall: Arc<dyn Fn() -> SystemTime + Send + Sync>,
     /// The cost of a new passphrase's key derivation.
     pub kdf: KdfParams,
     /// The passphrase switch is offered here: false where it is not (macOS
@@ -118,6 +122,13 @@ pub struct Snapshot {
     /// The vault does not open as it is (or is absent) and a passphrase file of an unfinished
     /// switch is beside it ([`RECOVER`]): [`Command::RecoverWithPassphrase`] may finish it
     pub recoverable: bool,
+    /// Lock When Idle: when the open passphrase vault locks if the user does nothing more (the wall
+    /// clock); None while locked, for a key-store vault, or "never". Only the user's own commands
+    /// and card clicks move it; the app arms one one-shot timer from it, only when it changes.
+    pub idle_lock_at: Option<std::time::SystemTime>,
+    /// Lock When Idle of the open passphrase vault, in minutes (None: never, locked, or a
+    /// key-store vault).
+    pub auto_lock: Option<u32>,
     /// References (as text) that have a previous value to restore. Empty while the vault is not open.
     pub previous: BTreeSet<String>,
     /// Every difference between the files and the sealed copy (`seal::drift`), for the
@@ -164,6 +175,8 @@ pub enum Command {
     StopRequiringPassphrase { current: SecretValue },
     /// Try again to delete the old key's store item (the Vault view's Try Again).
     RemoveLeftoverKey,
+    /// Lock When Idle for a passphrase vault: None = never; Some(5 | 15 | 60). Needs the open vault.
+    SetAutoLock { minutes: Option<u32> },
     /// The user confirmed the dialog for a passphrase vault that became a key-store vault outside this service.
     AcceptKeyStoreVault,
     /// Move `vault.bin` aside as `vault.bin.damaged-<date>`; every field becomes "not set".
@@ -1150,6 +1163,67 @@ fn of_agent(c: &Command) -> bool {
     matches!(c, Command::HubCall(_) | Command::HubDecide { .. } | Command::HubCancel { .. } | Command::HubChatClosed { .. })
 }
 
+/// Lock When Idle: the user's commands that need the open vault (they read or
+/// write it, or open it). Run while it is open, each is a use and moves the deadline. Every
+/// command is named (no catch-all): a new one is classified when it is added. Never a use: a load
+/// (Refresh), Lock, the commands that read no key (logs, exports, an import's preview, a cancel),
+/// the agents' (their card answers apart: see `State::handle`).
+fn needs_the_open_vault(c: &Command) -> bool {
+    match c {
+        Command::SetPassphrase { .. }
+        | Command::Unlock { .. }
+        | Command::RecoverWithPassphrase { .. }
+        | Command::ChangePassphrase { .. }
+        | Command::RequirePassphrase { .. }
+        | Command::StopRequiringPassphrase { .. }
+        | Command::RemoveLeftoverKey
+        | Command::SetAutoLock { .. }
+        | Command::StartOverWithPassphrase { .. }
+        | Command::SaveTemplate { .. }
+        | Command::DeleteTemplate { .. }
+        | Command::AttachOpenApi { .. }
+        | Command::RemoveOpenApi { .. }
+        | Command::SaveInstance { .. }
+        | Command::QuickAdd { .. }
+        | Command::SetKeys { .. }
+        | Command::RemoveKeys { .. }
+        | Command::DeleteInstance { .. }
+        | Command::RemoveKeysOf { .. }
+        | Command::DeleteInstances { .. }
+        | Command::Test { .. }
+        | Command::ResolvePending { .. }
+        | Command::ImportApply { .. }
+        | Command::RestorePrevious { .. }
+        | Command::ForgetPrevious { .. }
+        | Command::SetFolder { .. }
+        | Command::SetAgentMode { .. }
+        | Command::ConfirmSettings { .. }
+        | Command::RestoreSettings { .. }
+        | Command::RenameTemplate { .. }
+        | Command::DuplicateTemplate { .. }
+        | Command::RenameProject { .. }
+        | Command::ForgetAllKeys => true,
+        Command::Load
+        | Command::Lock
+        | Command::AcceptKeyStoreVault
+        | Command::StartOver
+        | Command::CancelTests { .. }
+        | Command::ImportParse { .. }
+        | Command::ImportRemap { .. }
+        | Command::ImportDiscard { .. }
+        | Command::ReadLog { .. }
+        | Command::ClearLog { .. }
+        | Command::ExportTemplates { .. }
+        | Command::HubCall(_)
+        | Command::HubDecide { .. }
+        | Command::HubCancel { .. }
+        | Command::HubChatClosed { .. }
+        | Command::Shutdown => false,
+        #[cfg(feature = "test-hooks")]
+        Command::TestSkipChangedCheck { .. } => false,
+    }
+}
+
 #[derive(Debug)]
 pub enum Event {
     Snapshot(Arc<Snapshot>),
@@ -1613,6 +1687,11 @@ struct State {
     /// [`Snapshot::recoverable`]: `vault.bin` is absent (or does not parse) beside a passphrase
     /// file of an unfinished switch, or the user's store open of it failed there ([`RECOVER`]).
     recoverable: bool,
+    /// Lock When Idle: the wall time of the user's last use of the open vault
+    /// (a command of the user's that needed it, or a click on a card the service holds); None while
+    /// locked. Never moved by an agent's call, an app-made decision, a load, a reload or a
+    /// snapshot.
+    last_user_use: Option<SystemTime>,
     /// This run turned the passphrase off (its kept file stays for this run).
     turned_off: bool,
     /// The id and generation of the kept passphrase copy this run's own last "off" wrote: the
@@ -1744,6 +1823,7 @@ impl State {
             form_changed: false,
             key_leftover: None,
             recoverable: false,
+            last_user_use: None,
             turned_off: false,
             kept_of_this_run: None,
             store_opened: false,
@@ -1762,6 +1842,17 @@ impl State {
     fn handle(&mut self, id: u64, c: Command) {
         let before = (self.vault_state(), self.kind);
         self.agent_call = of_agent(&c);
+        // Lock When Idle: past the deadline (or a wall clock set back), the vault locks before the
+        // command, an agent's included, reaches it; again after the reload below, in case another
+        // window lowered the time
+        self.lock_if_idle();
+        let deadline = self.idle_lock_at();
+        // a use: the user's own command that needs the open vault, or the user's click on a card
+        // the service holds (an app-made decision, `HubCancel`, never is)
+        let user_use = match &c {
+            Command::HubDecide { call, .. } => self.cards.contains_key(call),
+            c => !of_agent(c) && needs_the_open_vault(c),
+        };
         self.follow_a_move();
         if !matches!(c, Command::Load) {
             if self.loaded {
@@ -1771,12 +1862,19 @@ impl State {
                 let _ = self.load();
             }
         }
+        self.lock_if_idle();
         // Vault in Agent Mode off by now (another window, an outside edit, a reload): the calls
         // of Agent Mode windows end before the command runs, and again after it.
         self.end_agent_mode_calls();
         // None: the command finishes later (a test run, a Save and Test).
         let result = self.run(id, c);
         self.end_agent_mode_calls();
+        if user_use && self.is_open() {
+            self.last_user_use = Some((self.cfg.wall)());
+        }
+        if self.idle_lock_at() != deadline {
+            self.dirty = true;
+        }
         if self.kind.is_none() && self.setup.is_none() && !self.agent_call {
             self.setup = Some(setup(&*self.cfg.keystore));
         }
@@ -1818,23 +1916,14 @@ impl State {
             Command::Unlock { passphrase } => done(self.unlock(&passphrase)),
             Command::RecoverWithPassphrase { passphrase } => done(self.recover_with_passphrase(&passphrase)),
             Command::Lock => {
-                // Tests would read an empty vault; pending values go with the key.
-                self.cancel_runs();
-                self.cancel_fetches();
-                // 10.5: the service lets go of every waiting card; unlocking brings none back
-                self.cards.clear();
-                self.switched_cards.clear();
-                self.cancel_attach(None, FailureCode::VaultLocked, ATTACH_LOCKED);
-                self.wipe_pending();
-                self.drop_import();
-                self.close_vault();
-                self.remembered.clear();
+                self.lock();
                 done(Ok(()))
             }
             Command::ChangePassphrase { old, new } => done(self.change_passphrase(&old, &new)),
             Command::RequirePassphrase { new } => done(self.require_passphrase(&new)),
             Command::StopRequiringPassphrase { current } => done(self.stop_requiring_passphrase(&current)),
             Command::RemoveLeftoverKey => done(self.remove_leftover_key()),
+            Command::SetAutoLock { minutes } => done(self.set_auto_lock(minutes)),
             Command::AcceptKeyStoreVault => done(self.accept_key_store_vault()),
             Command::StartOver => done(self.start_over()),
             Command::StartOverWithPassphrase { new } => done(self.start_over_with_passphrase(&new)),
@@ -1922,6 +2011,72 @@ impl State {
             Command::ForgetAllKeys => done(self.forget_all_keys()),
             Command::Shutdown => done(Ok(())),
         }
+    }
+
+    /// Lock (the command, and Lock When Idle): tests would read an empty vault; pending values go
+    /// with the key.
+    fn lock(&mut self) {
+        self.cancel_runs();
+        self.cancel_fetches();
+        // 10.5: the service lets go of every waiting card; unlocking brings none back
+        // (not only through the app's HubCancel).
+        self.cards.clear();
+        self.switched_cards.clear();
+        self.cancel_attach(None, FailureCode::VaultLocked, ATTACH_LOCKED);
+        self.wipe_pending();
+        self.drop_import();
+        self.close_vault();
+        self.remembered.clear();
+        self.last_user_use = None;
+    }
+
+    /// Lock When Idle of the open vault: its minutes when it is a passphrase vault with a time set.
+    fn auto_lock(&self) -> Option<u32> {
+        let g = self.slot.read().unwrap_or_else(|e| e.into_inner());
+        g.vault.as_ref().filter(|v| v.kind() == KeyKind::Passphrase).and_then(VaultFile::auto_lock_minutes)
+    }
+
+    /// [`Snapshot::idle_lock_at`]: the last use plus the time set.
+    fn idle_lock_at(&self) -> Option<SystemTime> {
+        let minutes = self.auto_lock()?;
+        self.last_user_use?.checked_add(Duration::from_secs(u64::from(minutes) * 60))
+    }
+
+    /// Lock When Idle: an open passphrase vault with a time set locks, as Lock
+    /// does, when the wall clock is past the last use plus the time, or earlier than the last use
+    /// (set back). A vault open with a time but no use known locks too (fail closed). Runs before
+    /// every command and hub call; the service arms nothing (the app's one-shot timer sends Lock).
+    fn lock_if_idle(&mut self) {
+        let Some(minutes) = self.auto_lock() else { return };
+        let now = (self.cfg.wall)();
+        let idle = match self.last_user_use {
+            None => true,
+            Some(last) => now.duration_since(last).map_or(true, |d| d > Duration::from_secs(u64::from(minutes) * 60)),
+        };
+        if idle {
+            log::info!("vault: locked after {minutes} minutes without a use (Lock When Idle)");
+            self.lock();
+            self.dirty = true;
+        }
+    }
+
+    /// `SetAutoLock`: a passphrase vault, open, and one of the offered values; one vault write.
+    fn set_auto_lock(&mut self, minutes: Option<u32>) -> Result<(), Failure> {
+        if let Some(why) = &self.failed {
+            return Err(fail(FailureCode::VaultFailed, why.clone()));
+        }
+        match self.kind {
+            None => return Err(fail(FailureCode::NoVault, "the vault is not set up yet")),
+            Some(KeyKind::KeyStore) => return Err(invalid(AUTO_LOCK_NEEDS_PASSPHRASE)),
+            Some(KeyKind::Passphrase) => {}
+        }
+        if !matches!(minutes, None | Some(5 | 15 | 60)) {
+            return Err(invalid(AUTO_LOCK_VALUES));
+        }
+        if !self.is_open() {
+            return Err(fail(FailureCode::VaultLocked, LOCKED));
+        }
+        self.with_vault(|v| v.set_auto_lock_minutes(minutes))
     }
 
     /// The thread ends: stop the tests, wipe pending values and the open vault.
@@ -2359,6 +2514,8 @@ impl State {
             form_changed: self.form_changed,
             key_leftover: if self.is_open() { self.key_leftover.clone() } else { None },
             recoverable: self.recoverable,
+            idle_lock_at: self.idle_lock_at(),
+            auto_lock: self.auto_lock(),
             previous,
             drift,
             agent_mode,
@@ -5296,6 +5453,10 @@ pub const RECOVERED_FROM_KEPT: &str = "The vault was restored as it was when the
 /// It names both innocent causes, Start Over in another window first (the only one in a build
 /// without the switch).
 pub const FORM_CHANGED: &str = "vault.bin was replaced by a vault that does not need your passphrase. If you used Start Over or turned the passphrase off in another Ferrum window, this is that vault; if you did neither, do not use it.";
+/// `SetAutoLock` on a key-store vault (Lock When Idle is the passphrase vault's).
+pub const AUTO_LOCK_NEEDS_PASSPHRASE: &str = "Lock When Idle needs a passphrase vault.";
+/// `SetAutoLock` with a value it does not offer.
+const AUTO_LOCK_VALUES: &str = "Lock When Idle is never, 5, 15 or 60 minutes.";
 /// The switch's commands where it is not offered (`ServiceConfig::protection_switch`).
 const NOT_OFFERED: &str = "Changing how the vault is protected is not available on this system.";
 const NO_KEY_STORE: &str = "the vault's key could not be read from the system keyring";
@@ -6748,6 +6909,7 @@ mod tests {
             config_dir: d.path().join("config"),
             keystore: Arc::new(MemoryKeyStore::new()),
             clock: Arc::new(crate::engine::SystemClock::new()),
+            wall: Arc::new(SystemTime::now), // (the new ServiceConfig member wall)
             kdf: KdfParams { m_kib: 64, t: 1, p: 1 },
             protection_switch: false, // (the new ServiceConfig member; no switch here)
             os_roots: false,
