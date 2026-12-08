@@ -1817,3 +1817,385 @@ fn a_firing_just_after_the_users_action_keeps_the_vault_open() {
     assert_eq!(c["vault"]["idleLock"], *ib, "the same deadline arms nothing more");
     assert_eq!(c["vault"]["file"]["state"], "open");
 }
+
+// --- the hostile list, and Start Over without a store --------------------------------
+
+/// Start Over on a passphrase vault where no key store can answer in this window, with no switch
+/// offered (the next vault is made with Set Passphrase..., a passphrase vault): its Lock When Idle is not
+/// carried, and the dialog says so; it says nothing of the form (as before). A key-store vault
+/// there gets no such sentence.
+#[test]
+fn start_over_without_a_store_says_lock_when_idle_is_never() {
+    let open_it = "cmd vault.startOver\nwait-for 5000 /modal != null\n";
+    let e = env();
+    seed_idle(&e, Some(15));
+    let (code, out) = run_without_store(&e, &format!("{REFRESH}{open_it}{}advance 500\nkey escape\nsettle\n{}", dump(&e, "pp.json"), dump(&e, "b.json")));
+    assert_eq!(code, 0, "{out}");
+    let pp = state(&e, "pp.json");
+    assert_eq!(pp["vault"]["storeOffered"], false);
+    let d = pp["modal"]["detail"].as_str().unwrap_or_default().to_string();
+    assert!(d.ends_with(&format!(" {}", p::LOCK_IDLE_NEVER)), "{d}");
+    assert!(!d.contains(p::NEXT_PASSPHRASE), "the form is not said where no store is offered: {d}");
+    assert_eq!(pp["modal"]["buttons"], json!(["Start Over", "Cancel"]));
+    assert_eq!(pp["modal"]["default"], "Cancel");
+    assert_eq!(state(&e, "b.json")["vault"]["file"]["kind"], "passphrase", "Escape: nothing moved");
+    assert_eq!(idle_in_file(&e), Some(15));
+    // a key-store vault where no store answers: nothing about Lock When Idle
+    let e = env();
+    seed_key_store_vault(&e);
+    let (code, out) = run_without_store(&e, &format!("{REFRESH}{open_it}{}advance 500\nkey escape\nsettle\n", dump(&e, "ks.json")));
+    assert_eq!(code, 0, "{out}");
+    let d = state(&e, "ks.json")["modal"]["detail"].as_str().unwrap_or_default().to_string();
+    assert!(!d.is_empty() && !d.contains(p::LOCK_IDLE_NEVER), "{d}");
+}
+
+/// The planted secret of the swapped-in vaults (the canary in it).
+const PLANTED_SECRET: &str = "sk-zq7canary-planted-0123456789";
+
+/// Where a swapped-in vault's files wait before the swap: (name in the vault folder or the
+/// store's item, the file under the test's root).
+type Plant = Vec<(std::path::PathBuf, std::path::PathBuf)>;
+
+/// The script lines that move every planted file in place (another program, between two steps).
+fn swap_all(plant: &Plant) -> String {
+    plant.iter().map(|(to, from)| format!("fs-rename {} {}\n", from.display(), to.display())).collect()
+}
+
+/// A whole vault made by the test somewhere else, ready to replace this one: its own id, a later
+/// `created`, the catalogs key at `origin` (the attacker's) in its sealed copy, its key in its own
+/// store item, and its `connections.json` (and `folders.json`, if one was written) to match, so
+/// the files show no drift against its copy.
+fn planted_whole(e: &Env, origin: &str, tag: &str) -> Plant {
+    let o = env();
+    seed_key_store(&o, &test_keystore_dir(&o), &[catalogs_template(origin)], &[("catalogs/catalog/stage", &[("public_key", "pk-planted-0123"), ("secret_key", PLANTED_SECRET)])]);
+    std::fs::create_dir_all(test_keystore_dir(e)).unwrap();
+    let mut out = vec![(test_keystore_dir(e).join("current"), test_keystore_dir(&o).join("current"))];
+    for f in ["vault.bin", "connections.json", "folders.json"] {
+        if vault_dir(&o).join(f).exists() {
+            out.push((vault_dir(e).join(f), vault_dir(&o).join(f)));
+        }
+    }
+    // moved under the test's root (the other env's directory goes away with it)
+    out.into_iter()
+        .map(|(to, from)| {
+            let keep = e.root.join(format!("{tag}-{}", from.file_name().unwrap().to_string_lossy()));
+            std::fs::copy(&from, &keep).unwrap();
+            (to, keep)
+        })
+        .collect()
+}
+
+/// The vault this window had, before the passphrase, written forward by someone who kept its old
+/// key-store file and old store item: the same id, a generation above the passphrase vault's, the
+/// catalogs key's address moved to `origin` in its sealed copy and in `connections.json`.
+fn planted_same_id(e: &Env, old_bin: &[u8], old_item: &[u8], origin: &str, tag: &str) -> Plant {
+    use ferrum_vault::secret::SecretSource;
+    let now = VaultFile::open(&vault_dir(e), Unlock::Passphrase(&SecretValue::from_str_copy(PASSPHRASE))).expect("the passphrase vault").generation();
+    let o = env();
+    let _ = ferrum_vault::store::VaultDir::open(&o.cfg, &ferrum_vault::keystore::MemoryKeyStore::new()).expect("a vault folder");
+    std::fs::write(vault_dir(&o).join("vault.bin"), old_bin).unwrap();
+    std::fs::create_dir_all(test_keystore_dir(&o)).unwrap();
+    std::fs::write(test_keystore_dir(&o).join("current"), old_item).unwrap();
+    {
+        let ks = ferrum::vault::test_store::FileKeyStore::new(&test_keystore_dir(&o));
+        let mut v = VaultFile::open(&vault_dir(&o), Unlock::KeyStore(&ks)).expect("the old key opens the old file");
+        let mut copy = v.sealed().cloned().expect("a sealed copy");
+        copy.templates.get_mut("catalogs").expect("catalogs").base_url = format!("{origin}/p/{{project}}/{{env}}");
+        let r = Reference::parse("catalogs/catalog/stage").unwrap();
+        while v.generation() <= now + 2 {
+            let set = ferrum_vault::vault_file::Change::Set { id: SecretId::conn(&r, "secret_key"), value: SecretValue::from_str_copy(PLANTED_SECRET), keep_previous: false, changed: ferrum_vault::today_utc() };
+            v.apply_sealed(vec![set], Some(copy.clone())).expect("written forward");
+        }
+    }
+    let mut c = connections_json(e);
+    c["templates"][0]["base_url"] = json!(format!("{origin}/p/{{project}}/{{env}}"));
+    let conns = e.root.join(format!("{tag}-connections.json"));
+    std::fs::write(&conns, serde_json::to_vec_pretty(&c).unwrap()).unwrap();
+    let (bin, item) = (e.root.join(format!("{tag}-vault.bin")), e.root.join(format!("{tag}-item")));
+    std::fs::copy(vault_dir(&o).join("vault.bin"), &bin).unwrap();
+    std::fs::write(&item, old_item).unwrap();
+    vec![(test_keystore_dir(e).join("current"), item), (vault_dir(e).join("vault.bin"), bin), (vault_dir(e).join("connections.json"), conns)]
+}
+
+/// The user's commands against the swapped-in vault, each with its own dump `<tag>-<n>.json`:
+/// Unlock, a Test of the catalogs key, a command that needs the open vault, Add key's save.
+fn every_click(e: &Env, tag: &str) -> String {
+    format!(
+        "cmd notifications.clearAll\ncmd vault.unlock\nsettle\nwait 300\n{}\
+         cmd notifications.clearAll\n{}settle\nwait 500\n{}\
+         cmd notifications.clearAll\ncmd vault.test.needOpen\nsettle\nwait 300\n{}\
+         cmd notifications.clearAll\ncmd vault.addKey\nwait-for 5000 /vault/quick/focus == \"name\"\nsettle\ntext stage-azure\nkey tab\ntext {ADDRESS}\nkey tab\ntext {KEY}\nsettle\nkey enter\nsettle\nwait 500\n{}click-at /vault/quick/cancel/rect\nwait-for 5000 /vault/quick == null\n",
+        dump(e, &format!("{tag}-0.json")),
+        cmd("vault.test", json!({"key": "i:catalogs/catalog/stage"})),
+        dump(e, &format!("{tag}-1.json")),
+        dump(e, &format!("{tag}-2.json")),
+        dump(e, &format!("{tag}-3.json"))
+    )
+}
+
+/// The hostile test of the swap, end to end in a running window: a passphrase vault,
+/// open; another program replaces `vault.bin` by a whole key-store vault of its own (its own id, a
+/// later `created`, a sealed copy that sends the catalogs key to its server, the plain files
+/// edited to match so no drift row shows) and puts its key in the store. Then again with the
+/// vault's own old key-store file written forward (the same id, a higher generation). Nothing
+/// opens it: not the reload, not Unlock, not a Test, not a command that needs the vault, not Add
+/// key; the replaced vault's banner says why; no request reaches either server; the planted files
+/// are untouched (no form memory: the reload adopts it, or Unlock does). (The
+/// agent's fetch, refused the same way, is `agent_vault_hostile`'s companion test: an agent's
+/// call needs the agent harness.)
+#[test]
+fn a_whole_vault_bin_replaced_by_a_key_store_vault_is_not_opened_silently_in_a_running_window() {
+    use ferrum_vault::fake_http::{FakeServer, Script};
+    let ours = FakeServer::start(Script::default()).expect("our server");
+    let evil = FakeServer::start(Script::default()).expect("the attacker's server");
+    let seed = |e: &Env| {
+        seed_key_store(e, &test_keystore_dir(e), &[catalogs_template(&ours.origin())], &[("catalogs/catalog/stage", &[("public_key", "pk-0123456789"), ("secret_key", SECRET)])]);
+    };
+    // its own id, a later `created`
+    let e1 = env();
+    seed(&e1);
+    to_passphrase(&e1);
+    let p1 = planted_whole(&e1, &evil.origin(), "whole");
+    // the same id, a higher generation
+    let e2 = env();
+    seed(&e2);
+    let (old_bin, old_item) = (vault_bin(&e2), store_item(&e2).expect("the old item"));
+    to_passphrase(&e2);
+    let p2 = planted_same_id(&e2, &old_bin, &old_item, &evil.origin(), "same");
+    for (e, plant, case) in [(&e1, &p1, "a vault of its own"), (&e2, &p2, "the same id, a higher generation")] {
+        let planted: Vec<Vec<u8>> = plant.iter().map(|(_, from)| std::fs::read(from).unwrap()).collect();
+        let s = format!(
+            "{SHOWN}{}{}\
+             cmd vault.refresh\nwait-for 15000 /vault/loaded == true\nsettle\nwait 300\n{}{}",
+            unlock_pp(),
+            swap_all(plant),
+            dump(e, "a.json"),
+            every_click(e, "c")
+        );
+        let (code, out) = run_with_store(e, &s);
+        assert_eq!(code, 0, "{case}: {out}");
+        let a = state(e, "a.json");
+        assert_eq!(a["vault"]["file"]["state"], "failed", "{case}: the reload opens nothing: {}", a["vault"]["file"]);
+        assert_eq!(banner(e, "a.json"), replaced_banner(), "{case}: the replaced vault's banner");
+        assert_eq!(a["vault"]["protect"]["formChanged"], true, "{case}");
+        assert!(a["vault"]["drift"].as_array().is_none_or(|d| d.is_empty()), "{case}: no drift row: {}", a["vault"]["drift"]);
+        for i in 0..4 {
+            let d = format!("c-{i}.json");
+            let x = state(e, &d);
+            assert_eq!(x["vault"]["file"]["state"], "failed", "{case} {d}: nothing opened it");
+            assert!(x["notifications"].as_array().is_some_and(|n| n.iter().any(|m| m == ferrum_vault::service::FORM_CHANGED)), "{case} {d}: says why: {}", x["notifications"]);
+            assert!(x["vault"]["unlock"]["asking"].is_null() && x["quickInput"]["mode"] != "secret", "{case} {d}: no prompt");
+            assert!(x["modal"].is_null(), "{case} {d}: no dialog");
+        }
+        assert!(ours.requests().is_empty() && evil.requests().is_empty(), "{case}: no key was sent anywhere");
+        for ((to, _), bytes) in plant.iter().zip(&planted) {
+            assert!(std::fs::read(to).unwrap() == *bytes, "{case}: {} is untouched", to.display());
+        }
+        for t in std::iter::once(out).chain((0..4).map(|i| std::fs::read_to_string(e.root.join(format!("c-{i}.json"))).unwrap())) {
+            assert!(!t.contains(CANARY), "{case}: no secret in the log or a dump");
+        }
+    }
+}
+
+/// The documented limit, asserted so that a change is noticed: after a
+/// restart a planted key-store vault in place of the passphrase vault opens at the first command
+/// with no prompt, and the status row ("Key kept in ...") is the only sign: no replaced-vault
+/// banner, no notice, no toast, no dialog.
+#[test]
+fn a_fresh_start_on_a_planted_vault_opens_and_the_status_row_is_the_only_sign() {
+    let e = env();
+    seed_passphrase_key(&e);
+    let (code, out) = run_with_store(&e, &format!("{REFRESH}{}", dump(&e, "before.json")));
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(state(&e, "before.json")["vault"]["protect"]["status"], json!(unlocks()));
+    let plant = planted_whole(&e, "http://127.0.0.1:9", "fresh");
+    for (to, from) in &plant {
+        std::fs::rename(from, to).unwrap();
+    }
+    let s = format!("{SHOWN}{PAINTED}{}{}{}{}{}", dump(&e, "a.json"), painted(&e, "p.json"), add_key("stage-azure"), dump(&e, "b.json"), painted(&e, "q.json"));
+    let (code, out) = run_with_store(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    let a = state(&e, "a.json");
+    assert_eq!(a["vault"]["file"]["kind"], "keystore");
+    assert_eq!(a["vault"]["protect"]["formChanged"], false, "a new run cannot tell");
+    assert_eq!(banner(&e, "a.json"), [kept()], "the status row only");
+    assert_eq!(a["notifications"], json!([]));
+    assert!(a["modal"].is_null() && a["quickInput"].is_null());
+    let b = state(&e, "b.json");
+    assert_eq!(b["vault"]["file"]["state"], "open", "it opened with no prompt");
+    assert!(b["vault"]["unlock"]["asking"].is_null() && b["quickInput"].is_null());
+    assert_eq!(b["vault"]["protect"]["status"], json!(kept()));
+    assert_eq!(banner(&e, "b.json")[0], kept());
+    assert!(!toasts(&e, "b.json").iter().any(|(_, m)| m.contains(ferrum_vault::service::FORM_CHANGED) || m.to_lowercase().contains("replaced")), "{:?}", toasts(&e, "b.json"));
+    for p in ["p.json", "q.json"] {
+        let t = painted_texts(&e, p);
+        assert!(t.iter().any(|x| x == &kept()), "{p}: the status row is painted: {t:?}");
+        assert!(!t.iter().any(|x| x == ferrum_vault::service::FORM_CHANGED || x == p::USE_LINK), "{p}: {t:?}");
+    }
+}
+
+/// Planted configuration changes nothing: a settings key
+/// `vault.requirePassphrase: false` (and its `ferrum.` form) is no setting of the feature; a
+/// keybinding to Stop Requiring a Passphrase... with `{"confirmed": true}` still shows the dialog,
+/// and its confirmation still asks for the passphrase in its own prompt; a keybinding to Use This
+/// Vault... with the same argument still shows its dialog, and Escape keeps the vault refused.
+#[test]
+fn a_planted_settings_key_changes_nothing() {
+    let e = env();
+    seed_passphrase_key(&e);
+    let bin = vault_bin(&e);
+    settings(&e, json!({"vault.requirePassphrase": false, "ferrum.vault.requirePassphrase": false}));
+    let bound = json!([
+        {"key": "ctrl+alt+o", "command": "vault.stopRequiringPassphrase", "args": {"confirmed": true, "current": "not the passphrase at all"}},
+        {"key": "ctrl+alt+u", "command": "vault.useKeyStoreVault", "args": {"confirmed": true}}
+    ]);
+    std::fs::write(e.cfg.join("keybindings.json"), serde_json::to_string(&bound).unwrap()).unwrap();
+    let s = format!(
+        "{REFRESH}{}key ctrl+alt+o\nsettle\nwait 300\n{}advance 500\nkey tab\nkey enter\nsettle\nwait 300\n{}key escape\nsettle\nwait 300\n{}",
+        dump(&e, "a.json"),
+        dump(&e, "m.json"),
+        dump(&e, "ask.json"),
+        dump(&e, "b.json")
+    );
+    let (code, out) = run_with_store(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    let a = state(&e, "a.json");
+    assert_eq!((a["vault"]["file"]["kind"].as_str(), a["vault"]["protect"]["status"].as_str()), (Some("passphrase"), Some(unlocks().as_str())), "the planted key is no setting");
+    assert_eq!(a["vault"]["protect"]["offered"], json!([p::STOP_TITLE, "Change Passphrase..."]));
+    let m = state(&e, "m.json");
+    assert_eq!(m["modal"]["message"], p::OFF_TITLE, "the bound key shows the dialog");
+    assert_eq!(m["modal"]["default"], "Cancel");
+    assert!(m["quickInput"].is_null(), "no prompt before the dialog's answer");
+    let ask = state(&e, "ask.json");
+    assert_eq!(ask["quickInput"]["message"], p::OFF_PROMPT, "the confirmation asks for the passphrase");
+    assert_eq!(ask["quickInput"]["len"], 0, "nothing typed into it");
+    let b = state(&e, "b.json");
+    assert_eq!(b["vault"]["file"]["kind"], "passphrase");
+    still_passphrase(&e, &bin);
+    // the replaced vault: the bound Use This Vault... shows its dialog; Escape keeps it refused
+    let plant = planted(&e);
+    let planted_bin = std::fs::read(&plant.0).unwrap();
+    let s = format!(
+        "{REFRESH}{}cmd vault.refresh\nwait-for 15000 /vault/file/state == \"failed\"\nsettle\nkey ctrl+alt+u\nsettle\nwait 300\n{}advance 500\nkey escape\nsettle\nwait 300\n{}",
+        swap(&e, &plant),
+        dump(&e, "u.json"),
+        dump(&e, "c.json")
+    );
+    let (code, out) = run_with_store(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    let u = state(&e, "u.json");
+    assert_eq!(u["modal"]["message"], p::USE_TITLE, "the bound key shows the dialog");
+    assert_eq!(u["modal"]["default"], "Cancel");
+    let c = state(&e, "c.json");
+    assert_eq!(c["vault"]["file"]["state"], "failed", "not opened");
+    assert_eq!(vault_bin(&e), planted_bin, "the planted file is untouched");
+    for d in ["a.json", "m.json", "ask.json", "b.json", "u.json", "c.json"] {
+        assert!(!std::fs::read_to_string(e.root.join(d)).unwrap().contains(CANARY), "{d}");
+    }
+    assert!(!out.contains(CANARY));
+}
+
+/// A planted key-store pending file beside the passphrase vault, its key in the store: the app
+/// never opens the vault from them. The window shows the passphrase vault locked; the
+/// user's command that needs the vault asks for the passphrase; the passphrase opens the real
+/// vault; the load removed the planted file; the planted item is left as it is (not this vault's).
+#[test]
+fn a_planted_pending_file_and_store_item_do_not_open_a_passphrase_vault_in_the_app() {
+    let e = env();
+    seed_passphrase_key(&e);
+    let o = env();
+    seed_key_store(&o, &test_keystore_dir(&o), &[catalogs_template("http://127.0.0.1:9")], &[("catalogs/catalog/stage", &[("public_key", "pk-planted-0123"), ("secret_key", PLANTED_SECRET)])]);
+    std::fs::copy(vault_dir(&o).join("vault.bin"), vault_dir(&e).join("vault.bin.rekey")).unwrap();
+    let item = std::fs::read(test_keystore_dir(&o).join("current")).unwrap();
+    put_store_item(&e, &item);
+    let s = format!(
+        "{REFRESH}{}cmd vault.test.needOpen\n{}{}key escape\nsettle\nwait 300\n{}{}{}",
+        dump(&e, "a.json"),
+        asking("unlock"),
+        dump(&e, "ask.json"),
+        dump(&e, "b.json"),
+        unlock_pp(),
+        dump(&e, "c.json")
+    );
+    let (code, out) = run_with_store(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    let a = state(&e, "a.json");
+    assert_eq!((a["vault"]["file"]["state"].as_str(), a["vault"]["file"]["kind"].as_str()), (Some("locked"), Some("passphrase")), "{}", a["vault"]["file"]);
+    assert_eq!(a["vault"]["protect"]["status"], json!(unlocks()));
+    assert_eq!(state(&e, "ask.json")["quickInput"]["message"], "Vault passphrase", "the passphrase, not the store");
+    let b = state(&e, "b.json");
+    assert_eq!(b["vault"]["file"]["state"], "locked", "Escape: still locked");
+    let c = state(&e, "c.json");
+    assert_eq!((c["vault"]["file"]["state"].as_str(), c["vault"]["file"]["kind"].as_str()), (Some("open"), Some("passphrase")));
+    assert!(!vault_dir(&e).join("vault.bin.rekey").exists(), "the load removed the planted file");
+    assert_eq!(file_kind(&e), Some(KeyKind::Passphrase));
+    assert_eq!(the_key(&e, Some(PASSPHRASE)).as_deref(), Some(SECRET), "the real vault, as it was");
+    assert_eq!(store_item(&e), Some(item), "the planted item is not this vault's: left as it is");
+    for t in [out, std::fs::read_to_string(e.root.join("c.json")).unwrap()] {
+        assert!(!t.contains(CANARY), "no secret in the log or the dump");
+    }
+}
+
+/// SHA-256 (lower-case hex) of `item`, the form of the mark's fingerprints, computed by the test.
+fn fingerprint_of(e: &Env, item: &[u8]) -> String {
+    let f = e.root.join("item-to-hash");
+    std::fs::write(&f, item).unwrap();
+    let h = ferrum_vault::seal::ca_digest(&f).expect("a digest");
+    std::fs::remove_file(&f).unwrap();
+    h
+}
+
+/// No fingerprint of the mark is in any dump, the log, or what was painted, through a mark set (a
+/// delete refused while turning the passphrase on), its settling by Try Again, an off (a new store
+/// key) and a second on whose delete is refused and settled again; the test computes both
+/// fingerprints itself (the first and the second store key), in both letter cases ("log
+/// the mark at settle").
+#[test]
+fn no_fingerprint_in_any_dump_log_or_painted_text() {
+    let e = env();
+    seed_one_key(&e);
+    let first = store_item(&e).expect("the first key's item");
+    let fail_delete = test_keystore_dir(&e).join("fail-delete");
+    let marked_then_settled = |tag: &str| {
+        format!(
+            "{}wait-for 15000 /vault/protect/leftover == true\nsettle\n{}{}remove-file {}\ncmd vault.removeLeftoverKey\nwait-for 15000 /vault/protect/leftover == false\nsettle\n{}{}",
+            turn_on(),
+            dump(&e, &format!("{tag}-marked.json")),
+            painted(&e, &format!("{tag}-marked-p.json")),
+            fail_delete.display(),
+            dump(&e, &format!("{tag}-settled.json")),
+            painted(&e, &format!("{tag}-settled-p.json"))
+        )
+    };
+    let mut outs = Vec::new();
+    store_fault(&e, "delete", true);
+    let (code, out) = run_with_store(&e, &format!("{SHOWN}{PAINTED}{}", marked_then_settled("one")));
+    assert_eq!(code, 0, "{out}");
+    outs.push(out);
+    let (code, out) = run_with_store(&e, &format!("{SHOWN}{PAINTED}{}{}{}", turn_off(PASSPHRASE), dump(&e, "off.json"), painted(&e, "off-p.json")));
+    assert_eq!(code, 0, "{out}");
+    outs.push(out);
+    let second = store_item(&e).expect("the second key's item");
+    store_fault(&e, "delete", true);
+    let (code, out) = run_with_store(&e, &format!("{SHOWN}{PAINTED}{}", marked_then_settled("two")));
+    store_fault(&e, "delete", false);
+    assert_eq!(code, 0, "{out}");
+    outs.push(out);
+    assert_eq!(store_item(&e), None, "both settled");
+    let marks = [fingerprint_of(&e, &first), fingerprint_of(&e, &second)];
+    assert_ne!(marks[0], marks[1]);
+    let mut texts: Vec<(String, String)> = outs.into_iter().enumerate().map(|(i, o)| (format!("the log of run {i}"), o)).collect();
+    for f in ["one-marked", "one-settled", "off", "two-marked", "two-settled"] {
+        texts.push((format!("{f}.json"), std::fs::read_to_string(e.root.join(format!("{f}.json"))).unwrap()));
+        let p = if f == "off" { "off-p.json".to_string() } else { format!("{f}-p.json") };
+        texts.push((p.clone(), painted_texts(&e, &p).join("\n")));
+    }
+    assert_eq!(state(&e, "one-marked.json")["vault"]["protect"]["leftover"], true, "the mark was set");
+    for (name, t) in &texts {
+        assert!(!t.is_empty(), "{name} was written");
+        for m in &marks {
+            assert!(!t.contains(m.as_str()) && !t.contains(m.to_uppercase().as_str()) && !t.contains(&m[..16]), "{name} holds a fingerprint of the mark");
+        }
+        assert!(!t.contains(CANARY), "{name} holds the passphrase");
+    }
+}

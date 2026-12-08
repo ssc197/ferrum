@@ -2540,3 +2540,215 @@ fn the_agent_mode_sealed_members_survive_every_switch_recovery_and_rekey() {
     std::fs::copy(&moved, f.path().join(VAULT_FILE)).unwrap();
     full_copy_kept(&open_pass(f.path()).unwrap(), "Start Over (the file moved aside)");
 }
+
+// ---------------------------------------------------------------------------------------
+// the hostile list
+
+/// A passphrase vault whose header is made
+/// to say the store's form is opened by no store value, not even the key the passphrase derives
+/// from that header's salt (what a converter without the passphrase cannot have, given here to
+/// show the header is the cipher's associated data); nothing is written, nothing deleted, and
+/// the passphrase no longer opens the changed file either (fail closed). Both shapes: the kind
+/// byte alone flipped, and the header rewritten as a key-store header over the same nonce and
+/// ciphertext. Mutation "the header is not associated data" (seal and unseal with an
+/// empty AAD): the rewritten file opens with the derived key.
+#[test]
+fn a_header_with_the_kind_byte_flipped_fails_closed() {
+    use base64::Engine as _;
+    let d = tempfile::tempdir().unwrap();
+    let w = was(&pass_vault(d.path()));
+    let bytes = vault_bytes(d.path());
+    assert_eq!((&bytes[..4], bytes[5]), (&b"FRVT"[..], 2), "a passphrase header");
+    // the key the passphrase derives from the header's salt and parameters (4 + 1 + 1 + 16 + 12)
+    let u = |i: usize| u32::from_le_bytes([bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3]]);
+    let params = argon2::Params::new(u(22), u(26), u(30), Some(32)).unwrap();
+    let mut key = Zeroizing::new([0u8; 32]);
+    argon2::Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, params).hash_password_into(PASS.as_bytes(), &bytes[6..22], &mut key[..]).unwrap();
+    let derived = base64::engine::general_purpose::STANDARD.encode(&key[..]).into_bytes();
+    let mut flipped = bytes.clone();
+    flipped[5] = 1;
+    let rewritten = [&bytes[..5], &[1u8][..], &bytes[34..]].concat();
+    for (name, file) in [("the byte flipped", flipped), ("the header rewritten", rewritten)] {
+        std::fs::write(d.path().join(VAULT_FILE), &file).unwrap();
+        assert_eq!(VaultFile::probe(d.path()).unwrap(), Some(KeyKind::KeyStore), "{name}: the header says the store's form");
+        let before = files(d.path());
+        for value in [&derived[..], ITEM_A, FOREIGN] {
+            let ks = MemoryKeyStore::new();
+            ks.store(value).unwrap();
+            let r = open_store(d.path(), &ks);
+            assert!(r.is_err(), "{name}: a store value opened the changed file");
+            assert!(vault_bytes(d.path()) == file, "{name}: nothing written");
+            assert!(holds(&ks, value), "{name}: nothing deleted");
+            assert_eq!(files(d.path()), before, "{name}: no file made or moved");
+        }
+        assert!(open_pass(d.path()).is_err(), "{name}: the passphrase does not open a file that says the store's form");
+        assert!(VaultFile::recover_with_passphrase(d.path(), &pass(), &MemoryKeyStore::new(), TODAY, &|_, _, _, _| true).is_err(), "{name}: nothing to recover from");
+        assert!(vault_bytes(d.path()) == file, "{name}: recovery wrote nothing");
+    }
+    // the header put back: the passphrase opens the vault as it was
+    std::fs::write(d.path().join(VAULT_FILE), &bytes).unwrap();
+    intact(&open_pass(d.path()).unwrap(), &w);
+}
+
+/// A store that fails the first call of one kind (`load`, `store` or `delete`), then works.
+struct FailsOnce<'a> {
+    inner: &'a MemoryKeyStore,
+    which: &'static str,
+    fired: AtomicBool,
+}
+
+impl FailsOnce<'_> {
+    fn fails(&self, call: &str) -> Result<(), KeyStoreError> {
+        if call == self.which && !self.fired.swap(true, Ordering::SeqCst) {
+            return Err(KeyStoreError::Failed(format!("the {call} failed once (test)")));
+        }
+        Ok(())
+    }
+}
+
+impl KeyStore for FailsOnce<'_> {
+    fn load(&self) -> Result<Option<Zeroizing<Vec<u8>>>, KeyStoreError> {
+        self.fails("load")?;
+        self.inner.load()
+    }
+    fn store(&self, value: &[u8]) -> Result<(), KeyStoreError> {
+        self.fails("store")?;
+        self.inner.store(value)
+    }
+    fn delete(&self) -> Result<bool, KeyStoreError> {
+        self.fails("delete")?;
+        self.inner.delete()
+    }
+}
+
+/// What a new start does for the user: the form the header says, opened by its means (a
+/// passphrase vault then settles its mark); a vault that does not open, or is not there, beside a
+/// passphrase file of an unfinished change: the recovery link with the passphrase.
+fn restart(dir: &Path, ks: &dyn KeyStore) -> Result<VaultFile, VaultFileError> {
+    let unfinished = || VaultFile::unfinished(dir).map(|u| u.pending_passphrase || u.kept).unwrap_or(false);
+    match VaultFile::probe(dir)? {
+        Some(KeyKind::KeyStore) => match open_store(dir, ks) {
+            Err(_) if unfinished() => recover(dir, ks),
+            r => r,
+        },
+        Some(KeyKind::Passphrase) => {
+            let mut v = open_pass(dir)?;
+            v.settle_leftover(ks)?;
+            Ok(v)
+        }
+        None => recover(dir, ks),
+    }
+}
+
+/// Every state a crash (each stop point) or a lost write leaves, then a restart whose first store
+/// read, store write or store delete fails once (and, on Unix, one whose folder takes no write):
+/// whatever that restart did, afterwards exactly one means opens the vault, or neither and the
+/// recovery link does, and the vault is intact.
+#[test]
+fn every_stop_point_then_every_fault_at_the_restart() {
+    type Made = (tempfile::TempDir, MemoryKeyStore, Was);
+    let stop_on = |stop: Stop| -> Made {
+        let d = tempfile::tempdir().unwrap();
+        let ks = MemoryKeyStore::new();
+        let mut v = store_vault(d.path(), &ks);
+        let w = was(&v);
+        test_hooks::stop_at(Some(stop));
+        stopped(on(&mut v, &ks));
+        (d, ks, w)
+    };
+    let stop_off = |stop: Stop| -> Made {
+        let d = tempfile::tempdir().unwrap();
+        let ks = MemoryKeyStore::new();
+        let mut v = pass_vault(d.path());
+        let w = was(&v);
+        test_hooks::stop_at(Some(stop));
+        stopped(off(&mut v, &ks));
+        (d, ks, w)
+    };
+    let mut states: Vec<(String, Box<dyn Fn() -> Made>)> = Vec::new();
+    for s in [Stop::OnPending, Stop::OnVerified, Stop::OnCommitted, Stop::OnReadBack, Stop::OnDeleted] {
+        states.push((format!("{s:?}"), Box::new(move || stop_on(s))));
+    }
+    for s in [Stop::OffMarked, Stop::OffKept, Stop::OffPending, Stop::OffStored, Stop::OffVerified, Stop::OffCommitted] {
+        states.push((format!("{s:?}"), Box::new(move || stop_off(s))));
+    }
+    // the four lost-write states of the switch
+    states.push((
+        "on: the commit lost".into(),
+        Box::new(|| {
+            let d = tempfile::tempdir().unwrap();
+            let (ks, w) = on_lost_commit(d.path());
+            (d, ks, w)
+        }),
+    ));
+    states.push((
+        "on: vault.bin lost inside the replace".into(),
+        Box::new(|| {
+            let d = tempfile::tempdir().unwrap();
+            let (ks, w) = on_lost_commit(d.path());
+            std::fs::remove_file(d.path().join(VAULT_FILE)).unwrap();
+            (d, ks, w)
+        }),
+    ));
+    states.push((
+        "off: the store write lost".into(),
+        Box::new(|| {
+            let d = tempfile::tempdir().unwrap();
+            let ks = MemoryKeyStore::new();
+            let mut v = pass_vault(d.path());
+            let w = was(&v);
+            off(&mut v, &ks).unwrap();
+            drop(v);
+            ks.delete().unwrap();
+            (d, ks, w)
+        }),
+    ));
+    states.push(("off: the commit lost".into(), Box::new(move || stop_off(Stop::OffVerified))));
+    let mut faults = vec!["load", "store", "delete"];
+    if cfg!(unix) {
+        faults.push("folder");
+    }
+    for (name, make) in &states {
+        for fault in &faults {
+            let case = format!("{name}, the restart's {fault} failing once");
+            let (d, ks, w) = make();
+            let dir = d.path();
+            let first = if *fault == "folder" {
+                read_only(dir, true);
+                let r = restart(dir, &ks);
+                read_only(dir, false);
+                r
+            } else {
+                restart(dir, &FailsOnce { inner: &ks, which: fault, fired: AtomicBool::new(false) })
+            };
+            if let Ok(v) = &first {
+                intact(v, &w);
+            }
+            drop(first);
+            // afterwards: exactly one means, or the recovery link; intact
+            let by_store = open_store(dir, &ks);
+            let by_pass = open_pass(dir);
+            match (by_store, by_pass) {
+                (Ok(_), Ok(_)) => panic!("{case}: both means open the vault"),
+                (Ok(v), Err(_)) | (Err(_), Ok(v)) => intact(&v, &w),
+                (Err(_), Err(_)) => {
+                    let u = VaultFile::unfinished(dir).unwrap();
+                    assert!(u.pending_passphrase || u.kept, "{case}: neither means opens it and there is nothing to recover: {:?}", files(dir));
+                    let v = recover(dir, &ks).unwrap_or_else(|e| panic!("{case}: the recovery link: {e}"));
+                    intact(&v, &w);
+                }
+            }
+        }
+    }
+}
+
+/// The vault folder takes no new file (`on`) or does again (Unix permissions).
+fn read_only(dir: &Path, on: bool) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(if on { 0o500 } else { 0o700 })).unwrap();
+    }
+    #[cfg(not(unix))]
+    let _ = (dir, on);
+}

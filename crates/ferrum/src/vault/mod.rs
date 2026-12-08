@@ -137,6 +137,11 @@ pub struct VaultUi {
     /// The passphrase switch is offered in this window ([`store_offered`]; the service's
     /// `protection_switch`, the dump's `/vault/storeOffered`). Set when the service starts.
     pub store_offered: bool,
+    /// No key store can answer in this window's run (a scripted release run, a build without
+    /// the OS store, a test run with none): the next vault after Start Over is made with Set
+    /// Passphrase..., so Start Over can say what the old passphrase vault's Lock When Idle
+    /// becomes. Set when the service starts.
+    pub no_store: bool,
     /// Require a Passphrase... was sent and has not answered (`protect`): the status row says the
     /// change runs and the command asks nothing meanwhile. Cleared by its answer (also the one a
     /// stopped service gives every command in flight).
@@ -240,23 +245,25 @@ pub fn keystore_choice(test_mode: bool, headless: bool, debug: bool) -> KeyStore
 /// per-directory account when `FERRUM_CONFIG_DIR` overrides it, hashed from the variable's
 /// bytes as given so development builds never touch the real vault's key. The item the builds
 /// before the rename kept under `Ferrum Connections` is moved to it when it opens the vault
-fn config(test_mode: bool, headless: bool) -> (ServiceConfig, KeyStoreChoice) {
+/// Also: no key store can answer in this run ([`VaultUi::no_store`]).
+fn config(test_mode: bool, headless: bool) -> (ServiceConfig, KeyStoreChoice, bool) {
     let overridden = std::env::var_os("FERRUM_CONFIG_DIR").map(PathBuf::from);
     let choice = keystore_choice(test_mode, headless, cfg!(debug_assertions));
     // `fake`: the store is a test file store (the switch is offered)
-    let (keystore, fake): (Arc<dyn ferrum_vault::keystore::KeyStore>, bool) = match choice {
-        KeyStoreChoice::Os => (Arc::new(MigratingKeyStore::os(&key_account(overridden.as_deref()))), false),
+    // `none`: no store can answer in this run (the OS store of a build without one included)
+    let (keystore, fake, none): (Arc<dyn ferrum_vault::keystore::KeyStore>, bool, bool) = match choice {
+        KeyStoreChoice::Os => (Arc::new(MigratingKeyStore::os(&key_account(overridden.as_deref()))), false, !ferrum_vault::keystore::HAS_BACKEND),
         // A release build driven by a script never reads the OS key store (a
         // key-store vault stays closed; a passphrase vault needs its passphrase as always)
-        KeyStoreChoice::Unavailable => (Arc::new(ferrum_vault::keystore::MemoryKeyStore::unavailable("a scripted run of a release build does not use the OS key store")), false),
+        KeyStoreChoice::Unavailable => (Arc::new(ferrum_vault::keystore::MemoryKeyStore::unavailable("a scripted run of a release build does not use the OS key store")), false, true),
         #[cfg(debug_assertions)]
         KeyStoreChoice::Test => match test_store::choose_dir(std::env::var_os(test_store::VAR).as_deref(), overridden.as_deref(), cfg!(windows)) {
-            Ok(dir) => (Arc::new(test_store::FileKeyStore::new(&dir)), true),
-            Err(why) => (Arc::new(ferrum_vault::keystore::MemoryKeyStore::unavailable(why)), false),
+            Ok(dir) => (Arc::new(test_store::FileKeyStore::new(&dir)), true, false),
+            Err(why) => (Arc::new(ferrum_vault::keystore::MemoryKeyStore::unavailable(why)), false, true),
         },
         // (a release build never chooses it, and has no test store: fail closed)
         #[cfg(not(debug_assertions))]
-        KeyStoreChoice::Test => (Arc::new(ferrum_vault::keystore::MemoryKeyStore::unavailable("no key store")), false),
+        KeyStoreChoice::Test => (Arc::new(ferrum_vault::keystore::MemoryKeyStore::unavailable("no key store")), false, true),
     };
     let config = ServiceConfig {
         config_dir: ferrum_workspace::settings::config_dir(),
@@ -268,7 +275,7 @@ fn config(test_mode: bool, headless: bool) -> (ServiceConfig, KeyStoreChoice) {
         os_roots: true,
         version: env!("CARGO_PKG_VERSION").into(),
     };
-    (config, choice)
+    (config, choice, none)
 }
 
 /// The OS key store may be used: not in a scripted run (`--script`), in any build.
@@ -302,12 +309,13 @@ pub fn ensure_started(wb: &mut Workbench) {
     if crate::features::refused(wb, crate::features::Feature::Vault, "vault_service") {
         return;
     }
-    let (config, keystore) = config(wb.commands.test_mode, wb.headless);
+    let (config, keystore, no_store) = config(wb.commands.test_mode, wb.headless);
     let offered = config.protection_switch;
     let (svc, rx) = Service::start(config, wb.waker.clone());
     let c = st(wb);
     c.keystore = Some(keystore);
     c.store_offered = offered;
+    c.no_store = no_store;
     c.svc = Some(svc);
     c.rx = Some(rx);
     c.svc_epoch += 1;

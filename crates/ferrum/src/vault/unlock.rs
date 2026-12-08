@@ -495,6 +495,13 @@ fn start_over(wb: &mut Workbench, _cx: &mut Cx) {
         detail.push(' ');
         detail.push_str(&extra);
     }
+    // No store can answer in this run: the next vault is made with Set Passphrase..., a
+    // passphrase vault that starts at Never, and the old one's Lock When Idle is not carried
+    // Where a store may answer the next form is not known here.
+    if next == NextForm::Unchanged && kind == Some(KeyKind::Passphrase) && st(wb).no_store {
+        detail.push(' ');
+        detail.push_str(protect::LOCK_IDLE_NEVER);
+    }
     let unknown = next == NextForm::Unknown;
     let buttons: &[&str] = if unknown { &[protect::START_OVER_WITH, "Start Over", "Cancel"] } else { &["Start Over", "Cancel"] };
     let m = Modal::new("Start over with an empty vault?", &detail, buttons, buttons.len() - 1, move |wb, _, i| match (next, i) {
