@@ -4,7 +4,8 @@
 //! alone. The two built-in agents show the vendors'
 //! own logos (`Shape::Logo`), as the vendors supply them (`assets/marks/`, rasterised by
 //! `scripts/marks-logos.py`): Claude Code's unaltered, Codex's without the white tile of the
-//! supplied file (the cloud itself unchanged); both only scaled, never tinted or faded here.
+//! supplied file (cropped to the cloud, its antialiased edge re-derived without the white);
+//! both only scaled here, never tinted or faded.
 //! Ferrum's own drawings are their fallback ([`drawn_shape`]): Claude Code a brass rounded
 //! tile with the letter `C` cut out, Codex a green hexagon with a generic `>_` cut out. The
 //! fallback is painted when the user turns `ferrum.agent.vendorLogos` off, in a

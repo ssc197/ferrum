@@ -381,8 +381,9 @@ if not grammars:
     w(BAR + "\n")
     w("\nclaude.svg: the Claude Code logo, a trademark of its owner (Anthropic). Shown unaltered, only scaled.\n"
       "codex-color.png: the Codex logo, a trademark of its owner (OpenAI). Shown with the white background\n"
-      "tile of the supplied file removed; the cloud itself\n"
-      "is unchanged and only scaled.\n"
+      "tile of the supplied file removed, cropped to the cloud\n"
+      "and centred in a square; the cloud's antialiased edge is re-derived without the white, and the rest\n"
+      "of the cloud is the file's own, only scaled.\n"
       "Both files are the vendors' own logo files. They are shown only to identify the two\n"
       "built-in agents, Claude Code and Codex; no endorsement of Ferrum by either company is implied. The\n"
       "setting ferrum.agent.vendorLogos (false) replaces them with Ferrum's own drawn marks.\n")

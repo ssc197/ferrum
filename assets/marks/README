@@ -10,8 +10,10 @@ built-in agents; no endorsement of Ferrum by either company is implied.
 How they are shown:
 * The Claude Code logo is unaltered: rasterised from its path data and only scaled, its
   aspect kept.
-* The Codex logo is the supplied file with its opaque white background tile removed; the
-  cloud itself (its colours, its gradient, its white ">_") is unchanged and only scaled.
+* The Codex logo is the supplied file with its opaque white background tile removed, then
+  cropped to the cloud and centred in a square. The cloud's antialiased edge (pixels blended
+  with the tile's white) is re-derived without the white; the rest of the cloud (its colours,
+  its gradient, its white ">_") is the file's own, only scaled.
 * Neither is recoloured, tinted, faded, cropped into or redrawn. Ferrum's own drawn marks
   (crates/ferrum/src/mark.rs) are used instead when the user setting ferrum.agent.vendorLogos
   is false, in a high-contrast theme, and if the images fail to load.
