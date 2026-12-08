@@ -2827,8 +2827,23 @@ Raising the Linux limits (as root; lasts until reboot, put the same lines in\n\
         terms.extend(crate::agent::termchat::take_terminals(self));
         let mgr = crate::lsp::take_manager(self);
         let agents = crate::agent::begin_shutdown(self);
+        // the chat index's last writes (a terminal chat's title on quit) reach the disk within the bound
+        let history = crate::agent::history::quit_flush(self);
         let (tx, rx) = crossbeam_channel::unbounded::<()>();
         let mut pending = 0usize;
+        if let Some(done) = history {
+            let tx = tx.clone();
+            if std::thread::Builder::new()
+                .name("ferrum-quit-history".into())
+                .spawn(move || {
+                    let _ = done.recv();
+                    let _ = tx.send(());
+                })
+                .is_ok()
+            {
+                pending += 1;
+            }
+        }
         for t in terms {
             let tx = tx.clone();
             if std::thread::Builder::new()

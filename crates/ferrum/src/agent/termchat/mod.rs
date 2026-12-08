@@ -27,6 +27,15 @@
 //!   process group die with Ferrum (`die_with_parent`). [`stop`], [`stop_all`] (a folder switch,
 //!   trust, Agents off, the feature off) and the quit ([`take_terminals`]) end it: hangup, then
 //!   kill after 500 ms. Its exit is noticed on the wake its own pty thread sends (no timer).
+//! * **History**: a chat that started has an entry in Ferrum's
+//!   index ([`index_touch`]: the agent's id and name, the default title "<name> · <date and
+//!   time>"). The only thing of the program's that is stored is its title, through
+//!   `terminal_agent::title_text` (at most 120 characters), written when it exits, when the user
+//!   leaves the chat and on quit ([`persist_title`]); never its screen or a notification. A
+//!   past chat (after a restart, or one this window no longer has) opens as its page
+//!   ([`open_past`], [`reopen`]): an `Ended` chat that starts nothing until Start Again or
+//!   Continue, which go through the dialog and the gate. With the feature off (Agents on) the
+//!   page stays, without its buttons.
 //! * Terminal agents are not `AgentEntry`s: no ACP connection, probe or runtime exists for
 //!   them, and they are not offered where a chat is handed off, for inline chat or for
 //!   routines.
@@ -101,6 +110,8 @@ pub const NOT_UNICODE_TEXT: &str = "The program's path or one of its arguments i
 /// The folder's check did not finish within its cap (`guard::TIMED_OUT_ERROR`, in a terminal
 /// agent's words).
 pub const GATE_TIMED_OUT_TEXT: &str = "Ferrum could not check this folder's agent configuration in time; nothing was started. Start it again to retry.";
+/// A past chat's page, under its first line.
+pub const PAST_TEXT: &str = "This terminal chat ended when Ferrum closed. Its screen was not kept.";
 /// The prefix of every toast key of the terminal chats (`agent::stop_all` dismisses them); a
 /// chat's own toasts are keyed [`toast_prefix`].
 pub const TOAST_PREFIX: &str = "agent.terminal.";
@@ -158,7 +169,14 @@ pub struct TermChat {
     /// The program's title (OSC 0 / 2) through `terminal_agent::title_text` only; `None`: the
     /// default title.
     pub title: Option<String>,
+    /// The index key of the folder the chat's entry is in (`None` before the start).
+    pub folder_key: Option<String>,
+    /// The title last written to the index ([`persist_title`] writes only a change).
+    pub persisted_title: Option<String>,
     pub started_ms: i64,
+    /// A past chat: the first line of its page ("<name> (terminal agent) · <date and
+    /// time> · <folder>"). Cleared when it runs again.
+    pub past: Option<String>,
     /// What the program last said about itself (`signals`): the row's state slot.
     pub attention: Option<signals::Attention>,
     /// The newest notification's text, from `terminal_agent::notice_text` (the row's notice).
@@ -322,7 +340,10 @@ pub fn reload(wb: &mut Workbench, from_file_event: bool) {
         let counts = std::mem::take(&mut wb.agent.term.counts);
         let skipped = std::mem::take(&mut wb.agent.term.skipped_custom);
         let busy = wb.agent.term.busy.clone();
-        wb.agent.term = TermChats { counts, skipped_custom: skipped, busy, ..Default::default() };
+        // a past chat's page stays (listed, not startable): no program belongs to it
+        let past: Vec<TermChat> = std::mem::take(&mut wb.agent.term.chats).into_iter().filter(|c| c.past.is_some() && c.surface.is_none()).collect();
+        let shown = wb.agent.term.shown.clone().filter(|s| past.iter().any(|c| c.id == *s));
+        wb.agent.term = TermChats { counts, skipped_custom: skipped, busy, chats: past, current: shown.clone(), shown, ..Default::default() };
         wb.toasts.dismiss_key(CHANGED_OUTSIDE);
         return;
     }
@@ -607,6 +628,8 @@ pub fn dump(wb: &Workbench) -> Value {
             "cols": c.surface.as_ref().map(|s| s.dims.0),
             "rows": c.surface.as_ref().map(|s| s.dims.1),
             "resolving": c.job.is_some(),
+            // A past chat's page (nothing runs)
+            "past": c.past.is_some(),
             // The program's signals, every text through `title_text` / `notice_text`
             "title": c.title,
             "attention": c.attention.map(signals::Attention::name),
@@ -662,7 +685,10 @@ pub fn new_chat(wb: &mut Workbench, cx: &mut Cx, agent_id: &str) {
         approved: None,
         surface: None,
         title: None,
+        folder_key: None,
+        persisted_title: None,
         started_ms: 0,
+        past: None,
         attention: None,
         notice: None,
         toasted: false,
@@ -675,7 +701,7 @@ pub fn new_chat(wb: &mut Workbench, cx: &mut Cx, agent_id: &str) {
     });
     wb.agent.term.current = Some(id.clone());
     // the new chat is the one on screen: its body is the terminal
-    wb.agent.term.shown = Some(id.clone());
+    set_shown(wb, &id);
     super::history_tab::close(wb);
     wb.agent.chat_dirty = true;
     start(wb, cx, &id, false);
@@ -958,8 +984,12 @@ pub(crate) fn spawn(wb: &mut Workbench, cx: &mut Cx, chat: &str) {
                 c.attention = None;
                 c.notice = None;
                 c.toasted = false;
+                //  a past chat runs again: its page goes
+                c.past = None;
             }
             wb.agent.term.counts.spawns += 1;
+            //  the chat's entry in the index (once per start)
+            index_touch(wb, chat);
             review::started(wb, chat);
         }
         Err(e) => fail(wb, chat, &spawn_error(&name, &e)),
@@ -1072,6 +1102,8 @@ pub fn stop(wb: &mut Workbench, chat: &str, why: &str) {
                 }
             }
             wb.agent.term.counts.stops += 1;
+            // the program's title reaches the index on its end
+            persist_title(wb, chat);
             review::ended(wb, chat);
         }
         State::Exited(_) | State::Lost(_) | State::Ended => {}
@@ -1120,6 +1152,11 @@ fn end_all(wb: &mut Workbench, why: &str, resume: bool) {
 /// Quit: the terminals of the running chats, for the shutdown threads (hangup, kill, joined
 /// within the quit's bound). The chats are `Exited`.
 pub fn take_terminals(wb: &mut Workbench) -> Vec<HostTerminal> {
+    // the programs' titles reach the index on quit (the quit waits for the writer)
+    let ids: Vec<String> = wb.agent.term.chats.iter().map(|c| c.id.clone()).collect();
+    for id in &ids {
+        persist_title(wb, id);
+    }
     let mut out = Vec::new();
     for c in wb.agent.term.chats.iter_mut() {
         if let Some(s) = c.surface.take() {
@@ -1173,6 +1210,11 @@ fn surfaces_on_wake(wb: &mut Workbench) -> bool {
     for (id, ev) in signalled {
         signals::apply(wb, &id, ev);
     }
+    // the program's title reaches the index on its exit (the signals of the same
+    // wake, its last title among them, first)
+    for id in &ended {
+        persist_title(wb, id);
+    }
     // the notice of a refused OSC 52 write: once per chat (a window can run several programs, and
     // each one that tries is told on; never what it sent)
     for id in &blocked {
@@ -1192,7 +1234,13 @@ fn surfaces_on_wake(wb: &mut Workbench) -> bool {
 /// question: [`super::chat_visible`].)
 fn shown_id(wb: &Workbench) -> Option<&str> {
     if !on(wb) {
-        return None;
+        // a past chat's page stays while Agents is on (the
+        // feature Terminal agents off): listed, opened, not startable. With Agents off nothing.
+        let id = wb.agent.term.shown.as_deref()?;
+        let agents = wb.features.on(crate::features::Feature::Agents) && wb.agent.settings.enabled;
+        if !agents || !wb.agent.term.chats.iter().any(|c| c.id == id && c.past.is_some()) {
+            return None;
+        }
     }
     if wb.agent.history.tab.is_some() && !crate::agent_mode::is_agent(wb) {
         return None;
@@ -1213,8 +1261,19 @@ pub fn shown(wb: &Workbench) -> Option<&TermChat> {
 /// Another chat opens (a new ACP chat, a past one): no terminal chat is the body any more. The
 /// program keeps running, hidden.
 pub fn unshow(wb: &mut Workbench) {
-    if wb.agent.term.shown.take().is_some() {
+    if let Some(id) = wb.agent.term.shown.take() {
+        // the user leaves the chat: its program's title reaches the index
+        persist_title(wb, &id);
         wb.agent.chat_dirty = true;
+    }
+}
+
+/// Chat `chat` is the body now; the one it replaces has its title written.
+fn set_shown(wb: &mut Workbench, chat: &str) {
+    if let Some(old) = wb.agent.term.shown.replace(chat.to_string())
+        && old != chat
+    {
+        persist_title(wb, &old);
     }
 }
 
@@ -1323,7 +1382,7 @@ pub fn state_text(wb: &Workbench, id: &str) -> Option<&'static str> {
 /// view shows that chat; its waiting episode's toast is over.
 pub(crate) fn show_chat(wb: &mut Workbench, cx: &mut Cx, args: &Value) {
     let Some(chat) = chat_arg(wb, args) else { return };
-    wb.agent.term.shown = Some(chat.clone());
+    set_shown(wb, &chat);
     wb.agent.term.current = Some(chat.clone());
     super::history_tab::close(wb);
     super::open_chat(wb, cx);
@@ -1460,6 +1519,189 @@ pub fn withdraw_all(wb: &mut Workbench, resume: bool) {
     if any {
         wb.agent.chat_dirty = true;
     }
+}
+
+// ---------------------------------------------------------------- History
+
+/// The printed name of terminal agent `agent_id` for a chat whose index entry stored `stored`
+/// (the agent's name when the chat ran): that name, else the configured one, else the id; always
+/// "<name> (terminal agent)", revealed (the stored name is untrusted text).
+pub fn printed_name(wb: &Workbench, agent_id: &str, stored: Option<&str>) -> String {
+    let bare = agent_id.strip_prefix(terminal_agent::ID_PREFIX).unwrap_or(agent_id);
+    match (stored.map(str::trim).filter(|n| !n.is_empty()), agent(wb, agent_id)) {
+        (Some(n), _) => format!("{} (terminal agent)", ferrum_agent::policy::reveal(n)),
+        (None, Some(a)) => a.printed(),
+        (None, None) => format!("{} (terminal agent)", ferrum_agent::policy::reveal(bare)),
+    }
+}
+
+/// Is terminal chat `id`'s program running (or starting) in this window?
+pub fn is_running(wb: &Workbench, id: &str) -> bool {
+    wb.agent.term.chats.iter().any(|c| c.id == id && matches!(c.state, State::Starting | State::Running))
+}
+
+/// (agent, id) of the terminal chat whose body is on screen (the History tab's current row).
+pub fn shown_ids(wb: &Workbench) -> Option<(String, String)> {
+    let id = wb.agent.term.shown.as_deref()?;
+    let c = wb.agent.term.chats.iter().find(|c| c.id == id)?;
+    (on(wb) || c.past.is_some()).then(|| (c.agent.clone(), c.id.clone()))
+}
+
+/// The titles the programs of this window's terminal chats set (through `title_text`): a row of
+/// a chat that was not renamed shows its program's title of now, before it is written to the
+/// index on exit ("the row follows").
+pub fn live_titles(wb: &Workbench) -> Vec<(String, String, String)> {
+    wb.agent.term.chats.iter().filter_map(|c| c.title.clone().map(|t| (c.agent.clone(), c.id.clone(), t))).collect()
+}
+
+/// At the start of chat `chat` (its process runs): its entry in the index with the agent's id
+/// and name; the title is the program's (through `title_text`) or the default "<name> · <date
+/// and time>", never anything else; it is the folder's open chat when it is on screen. One write.
+pub fn index_touch(wb: &mut Workbench, chat: &str) {
+    let Some((key, _)) = super::history::folder(wb) else { return };
+    let Some(c) = wb.agent.term.chats.iter().find(|c| c.id == chat) else { return };
+    let Some(name) = c.approved.as_ref().map(|a| a.agent.name.clone()) else { return };
+    let (agent_id, started, live) = (c.agent.clone(), c.started_ms, c.title.clone());
+    let title = match &live {
+        Some(t) => t.clone(),
+        None => format!("{} \u{b7} {}", ferrum_agent::policy::reveal(&name), super::history::local_time_text(wb, started)),
+    };
+    let now = ferrum_agent::util::now_ms() as i64;
+    let ix = super::history::index(wb);
+    ix.touch_named(&key, &agent_id, Some(&name), chat, &title, now);
+    // a terminal chat has no messages Ferrum counts
+    if let Some(e) = ix.entries.iter_mut().find(|e| e.folder == key && e.agent == agent_id && e.id == chat) {
+        e.messages = None;
+    }
+    if wb.agent.term.shown.as_deref() == Some(chat) {
+        super::history::note_shown(wb, &key, &agent_id, chat);
+    }
+    if let Some(c) = chat_mut(wb, chat) {
+        c.folder_key = Some(key);
+        c.persisted_title = live;
+    }
+    super::history::save(wb);
+}
+
+/// The program's title (through `title_text`) reaches chat `chat`'s index entry: when it
+/// exits, when the user leaves the chat and on quit; written only when it changed since the
+/// last write (`Index::set_title`: the user's rename is not touched).
+pub fn persist_title(wb: &mut Workbench, chat: &str) {
+    let Some(c) = wb.agent.term.chats.iter().find(|c| c.id == chat) else { return };
+    let (Some(key), Some(title)) = (c.folder_key.clone(), c.title.clone()) else { return };
+    if c.persisted_title.as_deref() == Some(title.as_str()) {
+        return;
+    }
+    let agent_id = c.agent.clone();
+    let now = ferrum_agent::util::now_ms() as i64;
+    super::history::index(wb).set_title(&key, &agent_id, chat, &title, now);
+    if let Some(c) = chat_mut(wb, chat) {
+        c.persisted_title = Some(title);
+    }
+    super::history::save(wb);
+}
+
+/// A past chat of this window's folder (index entry `agent_id` / `id`): an `Ended` chat with its
+/// page and no program. Its name is the one stored with the chat.
+fn past_chat(wb: &mut Workbench, agent_id: &str, id: &str) -> Option<TermChat> {
+    let (key, folder) = super::history::folder(wb)?;
+    let entry = super::history::index(wb).entries.iter().find(|e| e.folder == key && e.agent == agent_id && e.id == id).cloned();
+    let name = printed_name(wb, agent_id, entry.as_ref().and_then(|e| e.agent_name.as_deref()));
+    let when = super::history::local_time_text(wb, entry.as_ref().map_or(0, |e| if e.created_ms > 0 { e.created_ms } else { e.updated_ms }));
+    let mut head = vec![name.clone()];
+    if !when.is_empty() {
+        head.push(when);
+    }
+    head.push(ferrum_agent::policy::reveal(&folder));
+    Some(TermChat {
+        id: id.to_string(),
+        agent: agent_id.to_string(),
+        name,
+        state: State::Ended,
+        resumed: false,
+        approved: None,
+        surface: None,
+        title: None,
+        folder_key: Some(key),
+        persisted_title: None,
+        started_ms: 0,
+        past: Some(head.join(" \u{b7} ")),
+        attention: None,
+        notice: None,
+        toasted: false,
+        stopped: None,
+        osc52_told: false,
+        focus_told: None,
+        error: None,
+        child_path: None,
+        job: None,
+    })
+}
+
+/// History, Show Chats..., Agent Mode's list: open terminal chat `s`. This window's chat is shown
+/// again; another one opens as its past page (with the feature off, without
+/// Start Again and Continue). It is the folder's open chat. Nothing is resolved or started.
+pub fn open_past(wb: &mut Workbench, cx: &mut Cx, s: &ferrum_agent::history::Summary) {
+    if !wb.agent.term.chats.iter().any(|c| c.id == s.id && c.agent == s.agent) {
+        let Some(c) = past_chat(wb, &s.agent, &s.id) else { return };
+        wb.agent.term.chats.push(c);
+    }
+    set_shown(wb, &s.id);
+    wb.agent.term.current = Some(s.id.clone());
+    super::history_tab::close(wb);
+    super::open_chat(wb, cx);
+    signals::seen(wb, &s.id);
+    note_open(wb, &s.agent, &s.id);
+    wb.agent.chat_dirty = true;
+    cx.request_redraw();
+}
+
+/// The reopen after a restart (`history::maybe_reopen`): the folder's open chat was terminal chat
+/// `id`; it is shown as its past page. Nothing is started, nothing is written, and a chat the user
+/// has opened since stays.
+pub fn reopen(wb: &mut Workbench, agent_id: &str, id: &str) {
+    if wb.agent.term.shown.is_some() || wb.agent.history.restored.is_some() || wb.agent.conns.values().any(|c| c.session.is_some()) {
+        return;
+    }
+    if !wb.agent.term.chats.iter().any(|c| c.id == id) {
+        let Some(c) = past_chat(wb, agent_id, id) else { return };
+        wb.agent.term.chats.push(c);
+    }
+    wb.agent.term.shown = Some(id.to_string());
+    wb.agent.term.current = Some(id.to_string());
+    wb.agent.chat_dirty = true;
+}
+
+/// Chat `agent_id` / `id` is the folder's open chat (written only when that changed).
+fn note_open(wb: &mut Workbench, agent_id: &str, id: &str) {
+    let Some((key, _)) = super::history::folder(wb) else { return };
+    let agent_mode = crate::agent_mode::is_agent(wb);
+    let ix = super::history::index(wb);
+    let same = ix.open.get(&key).is_some_and(|(a, i)| a == agent_id && i == id) && (!agent_mode || ix.last.as_ref().is_some_and(|(f, a, i)| *f == key && a == agent_id && i == id));
+    if !same {
+        super::history::note_shown(wb, &key, agent_id, id);
+        super::history::save(wb);
+    }
+}
+
+/// Chat `chat` is deleted: a start waiting for an answer is withdrawn, a running program stopped
+/// (hangup, then kill), its toasts and its count dismissed, and the chat removed from the window.
+pub fn forget(wb: &mut Workbench, chat: &str) {
+    let Some(state) = wb.agent.term.chats.iter().find(|c| c.id == chat).map(|c| c.state.clone()) else { return };
+    if matches!(state, State::Confirming | State::Gating) {
+        fail(wb, chat, WITHDRAWN_TEXT);
+    }
+    stop(wb, chat, STOPPED_TEXT);
+    signals::dismiss(wb, chat);
+    let t = &mut wb.agent.term;
+    t.chats.retain(|c| c.id != chat);
+    if t.shown.as_deref() == Some(chat) {
+        t.shown = None;
+    }
+    if t.current.as_deref() == Some(chat) {
+        t.current = None;
+    }
+    wb.agent.chat_dirty = true;
 }
 
 #[cfg(test)]

@@ -618,7 +618,8 @@ fn a_terminal_start_while_another_agents_question_is_up_ends_with_a_sentence() {
             pick("term:fake")
         ),
     );
-    let c = chats(&st);
+    // the first run's chat is the folder's open chat, reopened as a past chat; the starts of this run are the others
+    let c: Vec<&Value> = chats(&st).iter().filter(|c| c["past"] != true).collect();
     assert_eq!(c[0]["error"], "Another agent is waiting for your answer about this folder. Answer it first, then start this one again.", "{}", c[0]);
     assert_eq!(c[1]["state"], "gating", "the second start reached the folder's own question");
     nothing_started(&st);

@@ -1216,6 +1216,10 @@ impl SidebarView for ChatView {
             return;
         }
 
+        // the folder's open chat is a terminal chat: its past page, before the welcome
+        if super::termchat::shown(wb).is_none() && wb.agent.current().is_none() {
+            super::history::maybe_reopen_terminal(wb);
+        }
         // ---- a terminal chat: the body is the program's terminal; no composer, gauge, mode,
         // model, attach, queue or run control is painted and none of their acts is registered
         if super::termchat::shown(wb).is_some() {

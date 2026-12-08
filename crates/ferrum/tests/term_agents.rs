@@ -1363,3 +1363,381 @@ fn a_live_connection_that_asked_again_behind_a_terminal_question_is_driven_once(
     assert_eq!(gate_count(&fin, "dialogs"), gate_count(&second, "dialogs"), "the connection was asked again");
     assert_eq!(st["agent"]["terminal"]["counts"]["spawns"], 0);
 }
+
+// ------------------------------------------------------------------ History, a past chat, rename, pin, delete, restart
+
+/// The fake's first steps for a test that sends it keys: raw mode, then the marker [`WAIT_READY`]
+/// waits for.
+const READY: &str = "raw\nprint fake-ready\\n\n";
+/// The marker of [`READY`] is on the chat's screen.
+const WAIT_READY: &str = "wait-for 20000 /chat/terminal/screen contains \"fake-ready\"\nsettle\n";
+/// The History tab of the chat view (its header's third tab).
+const HISTORY_TAB: &str = "click-at /chat/header/tabs/2/rect\nsettle\n";
+/// The chat view shows a past chat's page (the reopen after a restart).
+const PAST_UP: &str = "cmd workbench.action.chat.open\nwait-for 20000 /agent/terminal/chats/0/past == true\nsettle\n";
+
+/// The chat view open, then the first start of the default fake (chat 0 running).
+fn open_start() -> String {
+    format!("cmd workbench.action.chat.open\n{}", first_start_of(0, "fake", "Fake CLI", 0))
+}
+
+/// The chat index of world `e` (`<state>/chat-history.json`), as its writer left it.
+fn index_of(e: &Env) -> serde_json::Value {
+    serde_json::from_str(&std::fs::read_to_string(e.state.join("chat-history.json")).expect("the chat index")).expect("the index is JSON")
+}
+
+/// The index entry of chat `id`.
+fn entry_of(ix: &serde_json::Value, id: &str) -> Option<serde_json::Value> {
+    ix["entries"].as_array()?.iter().find(|x| x["id"] == id).cloned()
+}
+
+/// Chat 0's id (`t-` and 16 hex digits).
+fn chat_id(st: &serde_json::Value) -> String {
+    let id = chat(st, 0)["id"].as_str().expect("chat 0").to_string();
+    assert!(id.starts_with("t-") && id.len() == 18, "{id}");
+    id
+}
+
+fn read_json(p: &Path) -> serde_json::Value {
+    serde_json::from_str(&std::fs::read_to_string(p).unwrap()).unwrap()
+}
+
+/// The folder's index key: the workspace's path.
+fn ws_key(e: &Env) -> String {
+    e.ws.to_string_lossy().into_owned()
+}
+
+/// The rows of the History tab (`/chat/historyTab/rows`).
+fn tab_rows(st: &serde_json::Value) -> Vec<serde_json::Value> {
+    st["chat"]["historyTab"]["rows"].as_array().unwrap_or_else(|| panic!("no History tab: {}", st["chat"]["historyTab"])).clone()
+}
+
+/// Every file under `dir`, recursively.
+fn files_under(dir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut todo = vec![dir.to_path_buf()];
+    while let Some(d) = todo.pop() {
+        for x in std::fs::read_dir(&d).into_iter().flatten().flatten() {
+            let p = x.path();
+            if p.is_dir() { todo.push(p) } else { out.push(p) }
+        }
+    }
+    out
+}
+
+/// "<name> · 5 Dec 2026, 14:32": the default title's date and time.
+fn is_date_time(s: &str) -> bool {
+    let Some((date, time)) = s.split_once(", ") else { return false };
+    let d: Vec<&str> = date.split(' ').collect();
+    d.len() == 3 && d[0].parse::<u32>().is_ok() && d[1].len() == 3 && d[2].len() == 4 && time.len() == 5 && time.as_bytes()[2] == b':'
+}
+
+#[test]
+fn a_terminal_chat_is_in_the_index_with_its_agent_and_name() {
+    let e = env();
+    let st = run(&e, &open_start());
+    let id = chat_id(&st);
+    let ix = index_of(&e);
+    let en = entry_of(&ix, &id).unwrap_or_else(|| panic!("no entry for {id}: {ix}"));
+    assert_eq!(en["agent"], "term:fake");
+    assert_eq!(en["agentName"], "Fake CLI");
+    assert_eq!(en["folder"], ws_key(&e));
+    // the default title: "<name> · <date and time>"
+    let title = en["title"].as_str().unwrap();
+    let when = title.strip_prefix("Fake CLI \u{b7} ").unwrap_or_else(|| panic!("{title}"));
+    assert!(is_date_time(when), "{title}");
+    assert_eq!(en["messages"], serde_json::Value::Null, "a terminal chat has no messages Ferrum counts");
+    // the folder's open chat
+    assert_eq!(ix["open"][ws_key(&e)], serde_json::json!(["term:fake", id]));
+    assert!(st["agent"]["history"]["writes"].as_u64().is_some_and(|n| n >= 1), "{}", st["agent"]["history"]);
+}
+
+#[test]
+fn the_index_holds_no_screen_text_no_notification_and_no_long_title() {
+    let e = env();
+    let long = format!("\u{202e}{}zq7canary-tail", "t".repeat(485));
+    assert_eq!(long.chars().count(), 500);
+    std::fs::write(&e.fake_script, format!("{READY}print zq7canary-screen\\n\nread-key\nosc 9;zq7canary-note\ntitle {long}\nread-key\nexit 0\n")).unwrap();
+    let st = run(
+        &e,
+        &format!(
+            "{}{WAIT_READY}chat-term-send x\nwait-for 20000 /agent/terminal/chats/0/title != null\nsettle\nchat-term-send y\nwait-for 20000 /agent/terminal/chats/0/state == \"exited\"\nsettle\n",
+            open_start()
+        ),
+    );
+    let id = chat_id(&st);
+    // the stored title is the first 120 characters of the revealed title
+    let en = entry_of(&index_of(&e), &id).expect("the entry");
+    assert_eq!(en["title"], format!("\\u{{202e}}{}", "t".repeat(112)), "{en}");
+    // no file of the state or configuration folder holds the screen, the notification or the tail
+    let files: Vec<PathBuf> = files_under(&e.state).into_iter().chain(files_under(&e.cfg)).collect();
+    assert!(files.iter().any(|f| f.ends_with("chat-history.json")), "{files:?}");
+    for f in files {
+        let bytes = std::fs::read(&f).unwrap_or_default();
+        for word in ["zq7canary-screen", "zq7canary-note", "zq7canary-tail"] {
+            assert!(!bytes.windows(word.len()).any(|w| w == word.as_bytes()), "{} holds {word}", f.display());
+        }
+    }
+}
+
+#[test]
+fn the_programs_title_reaches_the_index_on_exit_not_on_every_change() {
+    let e = env();
+    let titles: String = (0..50).map(|i| format!("title s{i}\n")).collect();
+    std::fs::write(&e.fake_script, format!("{READY}read-key\n{titles}read-key\nexit 0\n")).unwrap();
+    let d = e.dir.path();
+    let (mid, titled) = (d.join("mid.json"), d.join("titled.json"));
+    let st = run(
+        &e,
+        &format!(
+            "{}{WAIT_READY}dump-state {}\nchat-term-send x\nwait-for 20000 /agent/terminal/chats/0/title == \"s49\"\nsettle\ndump-state {}\nchat-term-send y\nwait-for 20000 /agent/terminal/chats/0/state == \"exited\"\nsettle\n",
+            open_start(),
+            mid.display(),
+            titled.display()
+        ),
+    );
+    let writes = |v: &serde_json::Value| v["agent"]["history"]["writes"].as_u64().expect("/agent/history/writes");
+    let (w0, w1, w2) = (writes(&read_json(&mid)), writes(&read_json(&titled)), writes(&st));
+    assert_eq!(w1, w0, "a title change wrote the index");
+    assert!(w2 > w0 && w2 - w0 <= 2, "{w0} -> {w2}: the exit writes the title, once");
+    assert_eq!(entry_of(&index_of(&e), &chat_id(&st)).expect("the entry")["title"], "s49");
+}
+
+#[test]
+fn a_rename_wins_over_the_programs_title() {
+    let e = env();
+    std::fs::write(&e.fake_script, format!("{READY}read-key\ntitle prog-1\nread-key\ntitle prog-2\nread-key\nexit 0\n")).unwrap();
+    let st = run(
+        &e,
+        &format!(
+            "{}{WAIT_READY}chat-term-send a\nwait-for 20000 /agent/terminal/chats/0/title == \"prog-1\"\nsettle\n\
+             cmd agent.test.history {{\"do\": \"rename\", \"agent\": \"term:fake\", \"of\": \"terminal\", \"title\": \"My own name\"}}\nsettle\n\
+             chat-term-send b\nwait-for 20000 /agent/terminal/chats/0/title == \"prog-2\"\nsettle\n\
+             chat-term-send c\nwait-for 20000 /agent/terminal/chats/0/state == \"exited\"\nsettle\n{HISTORY_TAB}",
+            open_start()
+        ),
+    );
+    let en = entry_of(&index_of(&e), &chat_id(&st)).expect("the entry");
+    assert_eq!(en["renamed"], "My own name", "{en}");
+    assert_eq!(en["title"], "prog-2", "the program's title is kept under the rename: {en}");
+    let rows = tab_rows(&st);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["title"], "My own name", "{rows:?}");
+}
+
+#[test]
+fn after_a_restart_the_chat_is_listed_and_nothing_runs() {
+    let e = env();
+    let d = e.dir.path();
+    let (pidf, markf) = (d.join("pid"), d.join("mark"));
+    std::fs::write(&e.fake_script, format!("pid-to {}\ntitle restart-title\nread-key\n", pidf.display())).unwrap();
+    let first = run(&e, &format!("{}wait-for 20000 /agent/terminal/chats/0/title == \"restart-title\"\nsettle\n", open_start()));
+    let id = chat_id(&first);
+    assert!(pid_gone(pid_of(&pidf), DEADLINE), "the quit ended the program");
+    // the title the program set reached the index on quit
+    assert_eq!(entry_of(&index_of(&e), &id).expect("the entry")["title"], "restart-title");
+    // the second run: any start would leave the mark
+    std::fs::write(&e.fake_script, format!("mark {}\nread-key\n", markf.display())).unwrap();
+    let page = d.join("page.json");
+    let st = run(&e, &format!("{PAST_UP}dump-state {}\n{HISTORY_TAB}", page.display()));
+    let p = read_json(&page);
+    let c = chat(&p, 0);
+    assert_eq!(c["id"], id.as_str(), "{c}");
+    assert_eq!((c["state"].as_str(), c["past"].as_bool(), c["pid"].as_u64()), (Some("ended"), Some(true), None), "{c}");
+    let t = &p["agent"]["terminal"];
+    assert_eq!((t["counts"]["spawns"].as_u64(), t["counts"]["startResolves"].as_u64()), (Some(0), Some(0)), "{t}");
+    assert_eq!(p["agent"]["gate"]["scans"], 0, "no scan");
+    assert!(p["modal"].is_null(), "no question: {}", p["modal"]);
+    assert!(!markf.exists(), "nothing ran");
+    // the page
+    let pg = &p["chat"]["terminal"]["page"];
+    let lines: Vec<String> = pg["lines"].as_array().unwrap_or_else(|| panic!("no page: {}", p["chat"]["terminal"])).iter().map(|l| l.as_str().unwrap().to_string()).collect();
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    let head = lines[0].strip_prefix("Fake CLI (terminal agent) \u{b7} ").and_then(|r| r.strip_suffix(&format!(" \u{b7} {}", ws_key(&e)))).unwrap_or_else(|| panic!("{lines:?}"));
+    assert!(is_date_time(head), "{lines:?}");
+    assert_eq!(lines[1], "This terminal chat ended when Ferrum closed. Its screen was not kept.");
+    assert!(pg["startAgain"].is_array(), "{pg}");
+    assert!(pg["continue"].is_null(), "no resumeArgs, no Continue: {pg}");
+    // the row in the History tab: its title and the state "ended"
+    let rows = tab_rows(&st);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!((rows[0]["agent"].as_str(), rows[0]["title"].as_str(), rows[0]["state"].as_str()), (Some("term:fake"), Some("restart-title"), Some("ended")), "{rows:?}");
+    assert_eq!(st["agent"]["terminal"]["counts"]["spawns"], 0);
+    assert!(!markf.exists(), "nothing ran");
+}
+
+#[test]
+fn start_again_from_a_past_chat_passes_the_dialog_and_the_gate_again() {
+    let e = env();
+    let first = run(&e, &open_start());
+    let id = chat_id(&first);
+    // the definition changed meanwhile: the dialog shows it again before anything runs
+    let argf = e.dir.path().join("args");
+    std::fs::write(&e.fake_script, format!("args-to {}\nread-key\n", argf.display())).unwrap();
+    let mut def = fake_agent(&e.fake_script);
+    def["args"] = serde_json::json!([e.fake_script.to_string_lossy(), "--second"]);
+    write_agents(&e, serde_json::json!([def]), serde_json::json!({}));
+    let d = e.dir.path();
+    let (before, asked) = (d.join("before.json"), d.join("asked.json"));
+    let st = run(
+        &e,
+        &format!(
+            "{PAST_UP}{}dump-state {}\nadvance 500\nclick-at /chat/terminal/page/startAgain\nsettle\n{}dump-state {}\n{READ_AND_START}{GATE_START}{}",
+            resolved(0),
+            before.display(),
+            dialog_up("Fake CLI"),
+            asked.display(),
+            running(0)
+        ),
+    );
+    let b = read_json(&before);
+    assert_eq!(b["agent"]["terminal"]["counts"]["spawns"], 0);
+    assert_eq!(b["agent"]["gate"]["scans"], 0);
+    let a = read_json(&asked);
+    assert_eq!(a["agent"]["terminal"]["counts"]["spawns"], 0, "nothing runs while the dialog is up");
+    assert_eq!(a["agent"]["terminal"]["confirm"]["shown"], 1);
+    // the same chat runs again, through the gate
+    let c = chat(&st, 0);
+    assert_eq!((c["id"].as_str(), c["state"].as_str(), c["past"].as_bool()), (Some(id.as_str()), Some("running"), Some(false)), "{c}");
+    assert_eq!(st["agent"]["terminal"]["counts"]["spawns"], 1);
+    assert!(st["agent"]["gate"]["scans"].as_u64().is_some_and(|n| n >= 1), "the gate scanned: {}", st["agent"]["gate"]);
+    assert_eq!(wait_file(&argf).unwrap(), format!("{}\n--second\n", e.fake_script.display()));
+    assert_eq!(st["chat"]["terminal"]["page"], serde_json::Value::Null, "a running chat has no page");
+}
+
+#[test]
+fn with_the_feature_off_a_past_terminal_chat_is_listed_and_not_startable() {
+    let e = env();
+    let first = run(&e, &open_start());
+    let id = chat_id(&first);
+    let before = std::fs::read(e.state.join("chat-history.json")).expect("the index");
+    let markf = e.dir.path().join("mark");
+    std::fs::write(&e.fake_script, format!("mark {}\nread-key\n", markf.display())).unwrap();
+    write_agents(&e, serde_json::json!([fake_agent(&e.fake_script)]), serde_json::json!({"ferrum.features.terminalAgents": false}));
+    let page = e.dir.path().join("page.json");
+    let st = run(&e, &format!("{PAST_UP}dump-state {}\ntry-cmd workbench.action.chat.terminal.startAgain {{\"chat\": \"{id}\"}}\nwait 300\nsettle\n{HISTORY_TAB}", page.display()));
+    let p = read_json(&page);
+    assert_eq!(p["features"]["terminalAgents"]["on"], false);
+    let pg = &p["chat"]["terminal"]["page"];
+    let off = ferrum::features::Feature::TerminalAgents.off_text();
+    assert_eq!(pg["note"], off, "{pg}");
+    assert_eq!(pg["lines"][2], off, "{pg}");
+    assert!(pg["startAgain"].is_null() && pg["continue"].is_null(), "no button: {pg}");
+    assert_eq!(st["agent"]["terminal"]["counts"]["spawns"], 0);
+    assert!(!markf.exists(), "nothing ran");
+    let rows = tab_rows(&st);
+    assert!(rows.iter().any(|r| r["agent"] == "term:fake" && r["id"] == id.as_str()), "the row is listed: {rows:?}");
+    // nothing of the index was rewritten by the switch
+    assert_eq!(std::fs::read(e.state.join("chat-history.json")).unwrap(), before, "the index file changed");
+    // rename, pin (Agent Mode's list) and delete work while it is off
+    let st = run_agent_mode(
+        &e,
+        &format!(
+            "settle\ncmd agent.test.history {{\"do\": \"rename\", \"agent\": \"term:fake\", \"id\": \"{id}\", \"title\": \"Renamed while off\"}}\nsettle\n\
+             cmd ferrum.agentMode.chatAction {{\"do\": \"pin\", \"folder\": \"{}\", \"agent\": \"term:fake\", \"id\": \"{id}\"}}\nsettle\nwait 200\nsettle\n",
+            ws_key(&e)
+        ),
+    );
+    let en = entry_of(&index_of(&e), &id).expect("the entry");
+    assert_eq!((en["renamed"].as_str(), en["pinned"].as_bool()), (Some("Renamed while off"), Some(true)), "{en}");
+    let nav_rows: Vec<serde_json::Value> = st["agentMode"]["nav"]["sections"].as_array().unwrap().iter().flat_map(|s| s["rows"].as_array().unwrap().clone()).collect();
+    assert!(nav_rows.iter().any(|r| r["agent"] == "term:fake" && r["title"] == "Renamed while off" && r["pinned"] == true), "{nav_rows:?}");
+    run(&e, &format!("settle\ncmd agent.test.history {{\"do\": \"delete\", \"agent\": \"term:fake\", \"id\": \"{id}\"}}\nsettle\n"));
+    assert!(entry_of(&index_of(&e), &id).is_none(), "deleted");
+}
+
+#[test]
+fn opening_a_past_chat_starts_nothing_by_itself() {
+    let e = env();
+    run(&e, &open_start());
+    let markf = e.dir.path().join("mark");
+    std::fs::write(&e.fake_script, format!("mark {}\nread-key\n", markf.display())).unwrap();
+    let nothing = |st: &serde_json::Value, how: &str| {
+        let t = &st["agent"]["terminal"];
+        assert_eq!((t["counts"]["spawns"].as_u64(), t["counts"]["startResolves"].as_u64()), (Some(0), Some(0)), "{how}: {t}");
+        assert_eq!(st["agent"]["gate"]["scans"], 0, "{how}: a scan");
+        assert!(st["modal"].is_null(), "{how}: {}", st["modal"]);
+        assert_eq!(chat(st, 0)["state"], "ended", "{how}");
+        assert!(!markf.exists(), "{how}: something ran");
+    };
+    // the reopen after the restart, then a click on its row in the History tab
+    let hook = e.dir.path().join("hook.json");
+    let st = run(&e, &format!("{PAST_UP}dump-state {}\n{HISTORY_TAB}click-at /chat/historyTab/rows/0/rect\nsettle\nwait 300\nsettle\n", hook.display()));
+    nothing(&read_json(&hook), "the reopen hook");
+    nothing(&st, "History");
+    assert_eq!(chat(&st, 0)["shown"], true);
+    // Agent Mode: a click on its row in the nav
+    let st = run_agent_mode(&e, "settle\nwait-for 20000 /agentMode/nav/sections/0/rows/0/agent == \"term:fake\"\nclick-at /agentMode/nav/sections/0/rows/0/rect\nsettle\nwait 300\nsettle\n");
+    nothing(&st, "the nav");
+    assert_eq!(chat(&st, 0)["past"], true);
+}
+
+#[test]
+fn a_past_chat_of_a_removed_agent_keeps_its_name_and_cannot_start() {
+    let e = env();
+    let id = chat_id(&run(&e, &open_start()));
+    write_agents(&e, serde_json::json!([]), serde_json::json!({}));
+    let page = e.dir.path().join("page.json");
+    let st = run(&e, &format!("{PAST_UP}dump-state {}\ncmd workbench.action.chat.terminal.startAgain\nwait 300\nsettle\ncmd workbench.action.chat.history\nwait-for 20000 /agent/history/gathering == false\nsettle\n", page.display()));
+    let p = read_json(&page);
+    let pg = &p["chat"]["terminal"]["page"];
+    assert!(pg["lines"][0].as_str().is_some_and(|l| l.starts_with("Fake CLI (terminal agent) \u{b7} ")), "{pg}");
+    assert_eq!(pg["note"], "This terminal agent is no longer in your settings.", "{pg}");
+    assert!(pg["startAgain"].is_null() && pg["continue"].is_null(), "no button: {pg}");
+    assert_eq!(st["agent"]["terminal"]["counts"]["spawns"], 0);
+    assert_eq!(st["agent"]["terminal"]["counts"]["startResolves"], 0);
+    // Show Chats... names the agent with its stored name
+    let pick = st["agent"]["history"]["pick"].as_array().expect("the pick");
+    let row = pick.iter().find(|r| r["id"] == format!("term:fake\n{id}")).unwrap_or_else(|| panic!("{pick:?}"));
+    assert!(row["description"].as_str().is_some_and(|d| d.starts_with("Fake CLI (terminal agent)")), "{row}");
+}
+
+#[test]
+fn deleting_a_running_chat_asks_and_stops_it() {
+    let e = env();
+    let d = e.dir.path();
+    let (pidf, hupf) = (d.join("pid"), d.join("hup"));
+    let def = agent_def(&e, "fake", "Fake CLI", &format!("pid-to {}\nwait-hup\nblock\n", pidf.display()), &[], serde_json::json!({"FAKE_TERM_HUP": hupf.to_string_lossy()}));
+    write_agents(&e, serde_json::json!([def]), serde_json::json!({}));
+    let (asked, cancelled) = (d.join("asked.json"), d.join("cancelled.json"));
+    let dialog = "cmd agent.test.history {\"do\": \"deleteDialog\", \"agent\": \"term:fake\", \"of\": \"terminal\", \"title\": \"A chat\"}\nwait-for 5000 /modal != null\nsettle\nadvance 500\n";
+    let script = format!(
+        "{}{dialog}dump-state {}\nclick-at /modal/rects/1\nsettle\ndump-state {}\n{dialog}click-at /modal/rects/0\nsettle\nwait-for 20000 /agent/terminal/chats == []\nwait 6000\n",
+        open_start(),
+        asked.display(),
+        cancelled.display()
+    );
+    let (st, ()) = run_watching(&e, &script, &[], |over| {
+        let pid = pid_of(&pidf);
+        assert_eq!(wait_file(&hupf).as_deref(), Some("hup"), "the program got the hangup");
+        assert!(pid_gone(pid, DEADLINE), "the program ended");
+        assert!(!over(), "it ended while the window was open: the delete stopped it");
+    });
+    let a = read_json(&asked);
+    assert_eq!(a["modal"]["message"], "Fake CLI (terminal agent) is still running in this chat. Stop it and delete the chat?");
+    assert_eq!(a["modal"]["buttons"], serde_json::json!(["Stop and Delete", "Cancel"]));
+    let c = read_json(&cancelled);
+    assert_eq!(chat(&c, 0)["state"], "running", "Cancel keeps it running");
+    assert_eq!(c["agent"]["terminal"]["counts"]["stops"], 0);
+    let id = chat_id(&c);
+    assert_eq!(st["agent"]["terminal"]["counts"]["stops"], 1);
+    let ix = index_of(&e);
+    assert!(entry_of(&ix, &id).is_none(), "the entry was removed: {ix}");
+    assert!(!st["toasts"].as_array().unwrap().iter().any(|t| t["key"].as_str().is_some_and(|k| k.starts_with("agent.terminal."))), "{}", st["toasts"]);
+}
+
+#[test]
+fn pin_and_rename_work_like_any_chat() {
+    let e = env();
+    let st = run(&e, &format!("{}cmd agent.test.history {{\"do\": \"rename\", \"agent\": \"term:fake\", \"of\": \"terminal\", \"title\": \"Renamed chat\"}}\nsettle\n{HISTORY_TAB}", open_start()));
+    let id = chat_id(&st);
+    let rows = tab_rows(&st);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["title"], "Renamed chat");
+    let st = run_agent_mode(&e, &format!("settle\ncmd ferrum.agentMode.chatAction {{\"do\": \"pin\", \"folder\": \"{}\", \"agent\": \"term:fake\", \"id\": \"{id}\"}}\nsettle\nwait 200\nsettle\n", ws_key(&e)));
+    let en = entry_of(&index_of(&e), &id).expect("the entry");
+    assert_eq!((en["renamed"].as_str(), en["pinned"].as_bool()), (Some("Renamed chat"), Some(true)), "{en}");
+    let pinned = st["agentMode"]["nav"]["sections"].as_array().unwrap().iter().find(|s| s["title"] == "Pinned").unwrap_or_else(|| panic!("{}", st["agentMode"]["nav"]));
+    assert_eq!(pinned["rows"][0]["title"], "Renamed chat");
+    assert_eq!(pinned["rows"][0]["agent"], "term:fake");
+}

@@ -96,6 +96,8 @@ pub fn apply(wb: &mut Workbench, chat: &str, ev: HostTermEvent) {
             {
                 c.title = Some(t);
                 wb.agent.chat_dirty = true;
+                // the lists' rows show the program's title of now: they are built again
+                wb.agent.history.version += 1;
             }
         }
         HostTermEvent::Bell => match bell_means(wb, c) {

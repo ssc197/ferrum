@@ -16,6 +16,10 @@
 //!   its press and its release are both on it, after the guard.
 //! * Nothing here polls: a repaint follows an event or a wake, the one timer is the surface's
 //!   resize debounce, and a chat that is not shown is `Hidden` (its output wakes nothing).
+//! * **A past chat** has no terminal: its page says whose chat it was,
+//!   when and where, that it ended when Ferrum closed, and offers Start Again and Continue (with
+//!   the same guard as the banner's). With the feature off, or the agent gone from the settings,
+//!   one line stands where the buttons would be.
 //! * No screen text, and nothing typed, is logged or written down. The dump holds the screen
 //!   only in test mode.
 
@@ -24,7 +28,7 @@ use std::time::{Duration, Instant};
 use ferrum_gfx::{Cx, Event, FontId, Key, Modifiers, MouseButton, Point, Rect, Scene};
 use serde_json::{Value, json};
 
-use super::{State, TermChat, agent as agent_of, shown, shown_id};
+use super::{GONE_TEXT, PAST_TEXT, State, TermChat, agent as agent_of, shown, shown_id};
 use crate::menu::MenuEntry;
 use crate::modal::INPUT_GUARD;
 use crate::terminal::surface::{StyleCache, Surface, SurfaceGeo};
@@ -64,7 +68,8 @@ pub fn layout(wb: &Workbench, body: Rect) -> Layout {
     let inner = Rect::new(body.x + pad, body.y + pad, (body.w - pad * 2.0).max(m.px(40.0)), (body.h - pad * 2.0).max(m.px(40.0)));
     let strip = Rect::new(inner.x, (inner.bottom() - strip_h).max(inner.y), inner.w, strip_h);
     let mut bottom = strip.y - gap;
-    let banner = shown(wb).and_then(banner_text).map(|_| {
+    // a past chat's buttons are on its page, not in a banner
+    let banner = shown(wb).filter(|c| c.past.is_none()).and_then(banner_text).map(|_| {
         let r = Rect::new(inner.x, (bottom - banner_h).max(inner.y), inner.w, banner_h);
         bottom = r.y - gap;
         r
@@ -83,6 +88,45 @@ pub fn banner_text(c: &TermChat) -> Option<String> {
         State::Lost(why) => Some(why.clone()),
         State::Ended => c.error.as_deref().map(ferrum_agent::policy::reveal),
         _ => None,
+    }
+}
+
+/// A past chat's page: its first line, the line where the buttons are
+/// not (the feature off, the agent gone from the settings, why the last start did not happen),
+/// whether Start Again and Continue are offered.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Page {
+    pub head: String,
+    pub note: Option<String>,
+    pub buttons: bool,
+    pub cont: bool,
+}
+
+/// The page of `c`, when it is a past chat with no program.
+pub fn page(wb: &Workbench, c: &TermChat) -> Option<Page> {
+    let head = c.past.clone()?;
+    if c.surface.is_some() {
+        return None;
+    }
+    let configured = agent_of(wb, &c.agent);
+    let (note, buttons) = if !super::on(wb) {
+        // the feature off (Agents on): one line where the buttons would be
+        (Some(crate::features::terminal_agents_off_text(wb).to_string()), false)
+    } else if configured.is_none() {
+        (Some(GONE_TEXT.to_string()), false)
+    } else {
+        (c.error.as_deref().map(ferrum_agent::policy::reveal), matches!(c.state, State::Ended | State::Exited(_) | State::Lost(_)))
+    };
+    let cont = buttons && configured.is_some_and(|a| a.resume_args.as_ref().is_some_and(|r| !r.is_empty()));
+    Some(Page { head, note, buttons, cont })
+}
+
+/// Does `c` show Start Again (and Continue) now: its banner, or its past page's buttons?
+fn buttons_of(wb: &Workbench, c: &TermChat) -> (bool, bool) {
+    let has_continue = agent_of(wb, &c.agent).is_some_and(|a| a.resume_args.as_ref().is_some_and(|r| !r.is_empty()));
+    match c.past.is_some() {
+        true => page(wb, c).map_or((false, false), |p| (p.buttons, p.cont)),
+        false => (banner_text(c).is_some(), has_continue),
     }
 }
 
@@ -195,12 +239,14 @@ impl Ui {
         let Some(chat) = shown(wb) else { return };
         let (id, started) = (chat.id.clone(), chat.started_ms);
         let name = ferrum_agent::policy::reveal(&chat.name);
-        let banner = banner_text(chat);
-        let has_continue = agent_of(wb, &chat.agent).is_some_and(|a| a.resume_args.as_ref().is_some_and(|r| !r.is_empty()));
+        // a past chat: its page instead of a banner
+        let page = page(wb, chat);
+        let banner = if chat.past.is_some() { None } else { banner_text(chat) };
+        let (buttons_up, has_continue) = buttons_of(wb, chat);
         let (agent_id, state_name) = (chat.agent.clone(), chat.state.name().to_string());
         let lay = layout(wb, body);
         // a banner that is new (or another chat's) starts unfocused and unarmed
-        let key = banner.as_ref().map(|_| (id.clone(), state_name.clone(), started));
+        let key = buttons_up.then(|| (id.clone(), state_name.clone(), started));
         if key != self.banner_key {
             // (the guard of a new banner starts at its first paint)
             self.banner_at = key.as_ref().map(|_| wb.clock.now());
@@ -209,7 +255,7 @@ impl Ui {
             self.armed = false;
             self.pressed = None;
         }
-        if banner.is_none() && self.focus != Focus::Terminal {
+        if !buttons_up && self.focus != Focus::Terminal {
             self.focus = Focus::Terminal;
         }
         let term_focus = focused && self.focus == Focus::Terminal;
@@ -267,6 +313,11 @@ impl Ui {
                     }
                 }
             }
+            None if page.is_some() => {
+                // a past chat: its page on the view's own background (painted below)
+                self.geo = SurfaceGeo { rect: lay.terminal, grid: lay.terminal, track: Rect::ZERO, cw, ch };
+                screen = if wb.commands.test_mode { Value::String(String::new()) } else { Value::Null };
+            }
             None => {
                 // no program yet (the question is up) or none any more: the terminal's own colour, empty
                 scene.fill_rect(lay.terminal, ferrum_gfx::Color::from_u8(self.style.style.grid.pal.bg));
@@ -277,8 +328,9 @@ impl Ui {
         if let Some(c) = wb.agent.term.chats.iter_mut().find(|c| c.id == id) {
             c.surface = surface;
         }
-        // the focused terminal has the 2 px `focusBorder` ring, also while its screen is empty
-        if term_focus {
+        // the focused terminal has the 2 px `focusBorder` ring, also while its screen is empty (a
+        // past chat's page has no terminal to focus)
+        if term_focus && page.is_none() {
             scene.border(lay.terminal, m.px(2.0), 0.0, th.focus_border);
             self.ring = true;
         }
@@ -324,6 +376,55 @@ impl Ui {
             });
         }
 
+        // ---- a past chat's page: its first line, the sentence, then the buttons or the
+        // one line where they would be
+        let mut page_dump = Value::Null;
+        if let Some(p) = page.as_ref() {
+            let pad = m.px(12.0);
+            let (x, w) = (lay.terminal.x + pad, (lay.terminal.w - pad * 2.0).max(m.px(20.0)));
+            let line_h = m.px(24.0);
+            let mut y = lay.terminal.y + pad;
+            let mut lines = vec![p.head.clone(), PAST_TEXT.to_string()];
+            let head = crate::view_kit::ellipsize(cx, &p.head, crate::workbench::UI_SEMIBOLD, m.ui, w, th.fg);
+            scene.draw_text_line(&head, Point::new(x, y), line_h);
+            y += line_h;
+            let said = crate::view_kit::ellipsize(cx, PAST_TEXT, FontId::UI, m.ui, w, th.desc_fg);
+            scene.draw_text_line(&said, Point::new(x, y), line_h);
+            y += line_h;
+            if let Some(n) = &p.note {
+                let l = crate::view_kit::ellipsize(cx, n, FontId::UI, m.ui, w, th.fg);
+                scene.draw_text_line(&l, Point::new(x, y), line_h);
+                y += line_h;
+                lines.push(n.clone());
+            }
+            if p.buttons {
+                y += m.px(8.0);
+                let bh = m.px(28.0);
+                let bw = |cx: &mut Cx, label: &str| cx.text().shape(label, FontId::UI, m.ui, th.fg).width() + m.px(24.0);
+                let w0 = bw(cx, START_AGAIN);
+                self.start_again = Rect::new(x, y, w0, bh);
+                crate::view_kit::paint_button(scene, cx, &th, &m, self.start_again, START_AGAIN, self.hover == Some(Hit::StartAgain), true);
+                if self.focus == Focus::Banner(0) && focused {
+                    crate::view_kit::focus_ring(scene, &th, &m, self.start_again, m.px(8.0));
+                }
+                if p.cont {
+                    let w1 = bw(cx, CONTINUE);
+                    self.cont = Rect::new(self.start_again.right() + m.px(8.0), y, w1, bh);
+                    crate::view_kit::paint_secondary_button(scene, cx, &th, &m, self.cont, CONTINUE, self.hover == Some(Hit::Continue));
+                    if self.focus == Focus::Banner(1) && focused {
+                        crate::view_kit::focus_ring(scene, &th, &m, self.cont, m.px(8.0));
+                    }
+                }
+            }
+            page_dump = json!({
+                "lines": lines,
+                "note": p.note,
+                "startAgain": p.buttons.then(|| crate::script::rect_json(self.start_again)),
+                "continue": p.cont.then(|| crate::script::rect_json(self.cont)),
+                "focus": match self.focus { Focus::Banner(0) => json!("startAgain"), Focus::Banner(_) => json!("continue"), Focus::Terminal => Value::Null },
+            });
+        }
+
         // ---- the strip: the terminal mark, the name, the statement, "Learn more"
         let mark = crate::mark::mark_for(&agent_id, Some(&name), agent_of(wb, &agent_id).map(|a| (a.name.as_str(), a.icon)));
         let sr = lay.strip;
@@ -363,6 +464,7 @@ impl Ui {
                 "mark": crate::mark::json(&mark, Some(mark_r)),
             },
             "banner": banner_dump,
+            "page": page_dump,
             "input": Value::Null,
             "screen": screen,
             "selection": selection,
@@ -375,9 +477,9 @@ impl Ui {
     pub fn event(&mut self, wb: &mut Workbench, ev: &Event, cx: &mut Cx, keys_here: bool) -> Out {
         let Some(chat) = shown(wb) else { return Out::Pass };
         let id = chat.id.clone();
-        let banner = banner_text(chat).is_some();
+        // a past chat's page has its buttons where a banner has them
+        let (banner, has_continue) = buttons_of(wb, chat);
         let guard_passed = banner && self.guard_passed(wb, chat);
-        let has_continue = agent_of(wb, &chat.agent).is_some_and(|a| a.resume_args.as_ref().is_some_and(|r| !r.is_empty()));
         match ev {
             Event::KeyDown { key, mods, .. } => {
                 if !keys_here {
@@ -674,7 +776,11 @@ mod tests {
             approved: None,
             surface: None,
             title: None,
+            // the chat's index entry and its past page
+            folder_key: None,
+            persisted_title: None,
             started_ms: 0,
+            past: None,
             // the fields of the program's signals
             attention: None,
             notice: None,

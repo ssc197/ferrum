@@ -852,6 +852,21 @@ fn a_stopped_chat_leaves_no_toast() {
     );
     assert_eq!(term_toasts(&read_dump(&before)).len(), 1);
     assert!(term_toasts(&st).is_empty(), "{}", st["toasts"]);
+    // deleting the chat from History (its program running, the toast up)
+    let e = env();
+    set_script(&e, &format!("{READY}read-key\nbell\nread-key\n"));
+    let before = e.dir.path().join("before.json");
+    let st = run(
+        &e,
+        &format!(
+            "{}{WAIT_READY}{BLUR}chat-term-send x\nwait-for 20000 /agent/terminal/chats/0/toasted == true\nsettle\ndump-state {}\ncmd agent.test.history {{\"do\": \"delete\", \"agent\": \"term:fake\", \"of\": \"terminal\"}}\nwait-for 20000 /agent/terminal/chats == []\nsettle\n",
+            open(),
+            before.display()
+        ),
+    );
+    assert_eq!(term_toasts(&read_dump(&before)).len(), 1);
+    assert!(term_toasts(&st).is_empty(), "{}", st["toasts"]);
+    assert_eq!(st["titleBar"]["chatBadge"], 0, "the count went with the chat: {}", st["agent"]["attention"]);
 }
 
 #[test]
@@ -1228,4 +1243,157 @@ fn a_stopped_chat_tells_its_program_nothing() {
     // closing hangup)
     let bytes = std::fs::read_to_string(&got).unwrap_or_default();
     assert!(bytes.is_empty(), "the stopped program was told about the focus: {bytes:?}");
+}
+
+// ---------------------------------------------------------------- the painted rows of a terminal chat
+
+/// The painted items inside row `row` (`[x, y, w, h]`) of the dump at `painted`.
+fn items_in_row(painted: &Path, row: &Value) -> Vec<Value> {
+    let p: Value = serde_json::from_str(&std::fs::read_to_string(painted).unwrap()).unwrap();
+    let r: Vec<f64> = row.as_array().unwrap_or_else(|| panic!("no row rect: {row}")).iter().map(|x| x.as_f64().unwrap()).collect();
+    p.as_array()
+        .expect("painted items")
+        .iter()
+        .filter(|i| {
+            let (x, y) = match i["kind"].as_str() {
+                Some("text") => (i["x"].as_f64().unwrap(), i["y"].as_f64().unwrap()),
+                Some("rect") => (i["rect"][0].as_f64().unwrap(), i["rect"][1].as_f64().unwrap()),
+                _ => return false,
+            };
+            x >= r[0] && x < r[0] + r[2] && y >= r[1] - 0.5 && y < r[1] + r[3]
+        })
+        .cloned()
+        .collect()
+}
+
+/// The state slot's dot of a row: its fill (a small round rect), if one is painted.
+fn row_dots(items: &[Value]) -> Vec<String> {
+    items
+        .iter()
+        .filter(|i| i["kind"] == "rect" && i["rect"][2].as_f64().is_some_and(|w| w > 3.0 && w < 10.0) && i["rect"][2] == i["rect"][3])
+        .map(|i| i["fill"].as_str().unwrap().to_string())
+        .collect()
+}
+
+fn row_texts(items: &[Value]) -> Vec<String> {
+    items.iter().filter(|i| i["kind"] == "text").map(|i| i["text"].as_str().unwrap().to_string()).collect()
+}
+
+/// A long title of combining marks (each "W" carries two).
+fn marked_title() -> String {
+    format!("Marks {}", "W\u{301}\u{302}".repeat(80))
+}
+
+/// The History tab's painted row of a terminal chat: the state slot (the grey dot while it works,
+/// the Brass dot while it waits, "ended" after its exit), the title clipped to the row (also one
+/// of combining marks) and following the program's title.
+#[test]
+fn the_history_tab_paints_a_terminal_chats_row() {
+    let e = env();
+    set_script(&e, &format!("{READY}read-key\ntitle {}\nosc 9;4;1;50\nread-key\nbell\nread-key\ntitle second-title\nread-key\nexit 0\n", marked_title()));
+    let d = e.dir.path();
+    let (s1, s2, s3) = (d.join("s1.json"), d.join("s2.json"), d.join("s3.json"));
+    let (p1, p2, p3, p4) = (d.join("p1.json"), d.join("p2.json"), d.join("p3.json"), d.join("p4.json"));
+    let st = run(
+        &e,
+        &format!(
+            "{}{WAIT_READY}click-at /chat/header/tabs/2/rect\nsettle\n\
+             chat-term-send a\nwait-for 20000 /agent/terminal/chats/0/attention == \"working\"\nsettle\ndump-state {}\ndump-painted {}\n\
+             chat-term-send b\nwait-for 20000 /agent/terminal/chats/0/attention == \"waiting\"\nsettle\ndump-state {}\ndump-painted {}\n\
+             chat-term-send c\nwait-for 20000 /agent/terminal/chats/0/title == \"second-title\"\nsettle\ndump-state {}\ndump-painted {}\n\
+             chat-term-send d\nwait-for 20000 /agent/terminal/chats/0/state == \"exited\"\nsettle\ndump-painted {}\n",
+            open(),
+            s1.display(),
+            p1.display(),
+            s2.display(),
+            p2.display(),
+            s3.display(),
+            p3.display(),
+            p4.display()
+        ),
+    );
+    let row = |st: &Value| st["chat"]["historyTab"]["rows"][0].clone();
+    // working: the grey dot; the title of combining marks cut with an ellipsis inside the row
+    let r1 = row(&read_dump(&s1));
+    assert_eq!(r1["state"], "running", "{r1}");
+    let i1 = items_in_row(&p1, &r1["rect"]);
+    let working = row_dots(&i1);
+    assert_eq!(working.len(), 1, "{i1:?}");
+    assert!(!row_texts(&i1).iter().any(|t| t == "ended"));
+    let stored = r1["title"].as_str().unwrap();
+    assert!(stored.starts_with("Marks W\u{301}\u{302}") && stored.chars().count() <= 120, "{stored}");
+    let rr: Vec<f64> = r1["rect"].as_array().unwrap().iter().map(|x| x.as_f64().unwrap()).collect();
+    let title = i1.iter().find(|i| i["kind"] == "text" && i["text"].as_str().is_some_and(|t| t.starts_with("Marks"))).unwrap_or_else(|| panic!("no title: {i1:?}"));
+    let t = title["text"].as_str().unwrap();
+    assert!(t.ends_with('\u{2026}') && t.chars().count() < stored.chars().count(), "cut with an ellipsis: {t}");
+    let clip: Vec<f64> = title["clip"].as_array().unwrap().iter().map(|x| x.as_f64().unwrap()).collect();
+    assert!(clip[0] >= rr[0] && clip[0] + clip[2] <= rr[0] + rr[2] && clip[1] >= rr[1] - 0.5 && clip[1] + clip[3] <= rr[1] + rr[3] + 0.5, "the clip {clip:?} is inside the row {rr:?}");
+    assert!(title["x"].as_f64().unwrap() + title["width"].as_f64().unwrap() <= clip[0] + clip[2] + 0.5, "the title fits its clip: {title}");
+    // waiting: the Brass dot (another colour)
+    let r2 = row(&read_dump(&s2));
+    assert_eq!(r2["state"], "waiting", "{r2}");
+    let waiting = row_dots(&items_in_row(&p2, &r2["rect"]));
+    assert_eq!(waiting.len(), 1);
+    assert_ne!(waiting[0], working[0], "the waiting dot is not the working dot");
+    // the program's next title: the row follows
+    let r3 = row(&read_dump(&s3));
+    assert_eq!(r3["title"], "second-title", "{r3}");
+    assert!(row_texts(&items_in_row(&p3, &r3["rect"])).iter().any(|t| t == "second-title"));
+    // after the exit: "ended", no dot
+    let r4 = row(&st);
+    assert_eq!(r4["state"], "ended", "{r4}");
+    let i4 = items_in_row(&p4, &r4["rect"]);
+    assert!(row_texts(&i4).iter().any(|t| t == "ended"), "{i4:?}");
+    assert!(row_dots(&i4).is_empty(), "{i4:?}");
+    assert!(row_texts(&i4).iter().any(|t| t == "second-title"));
+}
+
+/// Agent Mode's nav: the painted state slot of a terminal chat's row and its tooltip's state line.
+#[test]
+fn agent_modes_nav_paints_a_terminal_chats_row_and_its_tooltip_says_the_state() {
+    let e = env();
+    set_script(&e, &format!("{READY}read-key\nosc 9;4;1;50\nread-key\nbell\nread-key\nexit 0\n"));
+    let d = e.dir.path();
+    let (s1, s2, t1, t2) = (d.join("s1.json"), d.join("s2.json"), d.join("t1.json"), d.join("t2.json"));
+    let (p1, p2, p3) = (d.join("p1.json"), d.join("p2.json"), d.join("p3.json"));
+    const ROW: &str = "/agentMode/nav/sections/0/rows/0";
+    let hover = |out: &Path| format!("move-to {ROW}/rect\nwait 700\ndump-state {}\nmove-to /chat/terminal/rect\nsettle\n", out.display());
+    let st = run_agent_mode(
+        &e,
+        &format!(
+            "{}{WAIT_READY}wait-for 20000 {ROW}/agent == \"term:fake\"\n\
+             chat-term-send a\nwait-for 20000 /agent/terminal/chats/0/attention == \"working\"\nsettle\ndump-state {}\ndump-painted {}\n{}\
+             chat-term-send b\nwait-for 20000 /agent/terminal/chats/0/attention == \"waiting\"\nsettle\ndump-state {}\ndump-painted {}\n{}\
+             chat-term-send c\nwait-for 20000 /agent/terminal/chats/0/state == \"exited\"\nsettle\ndump-painted {}\nmove-to {ROW}/rect\nwait 700\n",
+            open(),
+            s1.display(),
+            p1.display(),
+            hover(&t1),
+            s2.display(),
+            p2.display(),
+            hover(&t2),
+            p3.display()
+        ),
+    );
+    let row = |st: &Value| st["agentMode"]["nav"]["sections"][0]["rows"][0].clone();
+    let tip = |st: &Value| st["tooltip"]["shown"].as_str().unwrap_or_else(|| panic!("no tooltip: {}", st["tooltip"])).to_string();
+    let r1 = row(&read_dump(&s1));
+    assert_eq!((r1["agent"].as_str(), r1["state"].as_str()), (Some("term:fake"), Some("running")), "{r1}");
+    let i1 = items_in_row(&p1, &r1["rect"]);
+    let working = row_dots(&i1);
+    assert_eq!(working.len(), 1, "{r1} {i1:?}");
+    assert!(tip(&read_dump(&t1)).ends_with("\nworking"), "{}", tip(&read_dump(&t1)));
+    let r2 = row(&read_dump(&s2));
+    assert_eq!(r2["state"], "waiting", "{r2}");
+    let i2 = items_in_row(&p2, &r2["rect"]);
+    let waiting = row_dots(&i2);
+    assert_eq!(waiting.len(), 1, "{r2} {i2:?}");
+    assert_ne!(waiting[0], working[0]);
+    assert!(tip(&read_dump(&t2)).ends_with("\nwaiting for you"), "{}", tip(&read_dump(&t2)));
+    let r3 = row(&st);
+    assert_eq!(r3["state"], "ended", "{r3}");
+    let i3 = items_in_row(&p3, &r3["rect"]);
+    assert!(row_texts(&i3).iter().any(|t| t == "ended"), "{i3:?}");
+    assert!(row_dots(&i3).is_empty(), "{i3:?}");
+    assert!(tip(&st).ends_with("\nended"), "{}", tip(&st));
 }

@@ -212,7 +212,17 @@ fn rebuild(wb: &mut Workbench, t: &mut Tab) {
     if t.built.as_ref() == Some(&want) {
         return;
     }
-    let listed = super::history::index(wb).merge(&key, &t.sources);
+    // a terminal chat of this window that was not renamed shows its program's title of
+    // now (through `title_text`; written to the index on exit)
+    let live = super::termchat::live_titles(wb);
+    let ix = super::history::index(wb);
+    let renamed: BTreeSet<(String, String)> = ix.entries.iter().filter(|e| e.folder == key && e.renamed.is_some()).map(|e| (e.agent.clone(), e.id.clone())).collect();
+    let mut listed = ix.merge(&key, &t.sources);
+    for s in listed.iter_mut().filter(|s| !renamed.contains(&(s.agent.clone(), s.id.clone()))) {
+        if let Some((_, _, title)) = live.iter().find(|(a, i, _)| *a == s.agent && *i == s.id) {
+            s.title = title.clone();
+        }
+    }
     t.untitled = listed.iter().filter(|s| s.title.is_empty()).map(|s| (s.agent.clone(), s.id.clone())).collect();
     let rows: Vec<Row> = listed
         .into_iter()

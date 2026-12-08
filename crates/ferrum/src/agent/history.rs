@@ -84,6 +84,9 @@ pub struct History {
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
     writer: Option<Sender<(PathBuf, String)>>,
+    /// Told when the writer thread ends (it drained its queue): the quit waits for it within its
+    /// bound ([`quit_flush`], a terminal chat's title written on quit reaches the disk).
+    writer_done: Option<Receiver<()>>,
     gather: Option<Gather>,
     generation: u64,
     ext: Vec<(String, i64, Ext)>,
@@ -100,6 +103,8 @@ pub struct History {
     pick_live: Option<u64>,
     pub reads: u64,
     pub resumed: u64,
+    /// Writes of the index handed to the writer thread
+    pub writes: u64,
     /// Bumped on every change of the index (Agent Mode's chat list rebuilds on a change).
     pub version: u64,
     /// The IDE chat's History tab while it is open (`history_tab.rs`).
@@ -119,6 +124,7 @@ impl Default for History {
             tx,
             rx,
             writer: None,
+            writer_done: None,
             gather: None,
             generation: 0,
             ext: Vec::new(),
@@ -131,6 +137,7 @@ impl Default for History {
             pick_live: None,
             reads: 0,
             resumed: 0,
+            writes: 0,
             version: 0,
             tab: None,
             loaded_mtime: None,
@@ -213,7 +220,16 @@ pub(crate) fn save(wb: &mut Workbench) {
     let Some(ix) = wb.agent.history.index.as_ref() else { return };
     let text = ix.to_json().to_string();
     wb.agent.history.version += 1;
+    wb.agent.history.writes += 1;
     write_on_writer(wb, index_path(), text);
+}
+
+/// Quit: the writer thread gets no more work and ends once it has written what is queued (a
+/// terminal chat's title persisted by the quit among it). The receiver is told when it ended;
+/// the quit waits for it within its bound. `None`: no writer runs.
+pub fn quit_flush(wb: &mut Workbench) -> Option<Receiver<()>> {
+    wb.agent.history.writer = None;
+    wb.agent.history.writer_done.take()
 }
 
 /// Write `text` to `path` (owner-only, a new file and a rename) on the history writer thread,
@@ -223,9 +239,12 @@ pub(crate) fn write_on_writer(wb: &mut Workbench, path: PathBuf, text: String) {
     let hs = &mut wb.agent.history;
     if hs.writer.is_none() {
         let (tx, rx) = unbounded::<(PathBuf, String)>();
+        let (done_tx, done_rx) = unbounded::<()>();
         let written = hs.written_mtime.clone();
         let index = index_path();
         let spawned = std::thread::Builder::new().name("ferrum-agent-history".into()).spawn(move || {
+            // told when the queue is drained and closed (the quit waits for it: `quit_flush`)
+            let _done = DoneOnDrop(done_tx);
             while let Ok(first) = rx.recv() {
                 // only the newest of what is queued, per file
                 let mut newest: Vec<(PathBuf, String)> = vec![first];
@@ -254,9 +273,19 @@ pub(crate) fn write_on_writer(wb: &mut Workbench, path: PathBuf, text: String) {
             return;
         }
         hs.writer = Some(tx);
+        hs.writer_done = Some(done_rx);
     }
     if let Some(w) = &hs.writer {
         let _ = w.send((path, text));
+    }
+}
+
+/// Sends once when dropped: the writer thread's end, also when it panicked.
+struct DoneOnDrop(Sender<()>);
+
+impl Drop for DoneOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.send(());
     }
 }
 
@@ -436,12 +465,37 @@ pub(crate) fn agent_name(wb: &Workbench, agent: &str) -> String {
     match agent {
         h::CLAUDE => "Claude Code".into(),
         h::CODEX => "Codex".into(),
+        // a terminal agent: "<name> (terminal agent)", the configured name, else the
+        // newest name stored with its chats (revealed), else its id
+        a if super::termchat::is_terminal(a) => match super::termchat::agent(wb, a) {
+            Some(def) => def.printed(),
+            None => {
+                let stored = wb.agent.history.index.as_ref().and_then(|ix| ix.entries.iter().filter(|e| e.agent == a && e.agent_name.is_some()).max_by_key(|e| e.updated_ms)).and_then(|e| e.agent_name.clone());
+                super::termchat::printed_name(wb, a, stored.as_deref())
+            }
+        },
         a => wb.agent.display_name(a),
     }
 }
 
+/// "5 Dec 2026, 14:32": a time in local time, for a terminal chat's default title and its past
+/// page; empty for no time.
+pub(crate) fn local_time_text(wb: &mut Workbench, ms: i64) -> String {
+    if ms <= 0 {
+        return String::new();
+    }
+    let zone = wb.agent.history.zone.get_or_insert_with(ferrum_agent::routines::Zone::local);
+    let t = zone.to_local(ms.div_euclid(1000));
+    let month = ferrum_agent::routines::tz::MONTH_NAMES[(t.m.clamp(1, 12) - 1) as usize];
+    format!("{} {month} {}, {:02}:{:02}", t.d, t.y, t.hh, t.mm)
+}
+
 /// The current chat of this window (agent, session): the live one or the restored one.
 pub(crate) fn current(wb: &Workbench) -> Option<(String, String)> {
+    // a terminal chat whose body is on screen is the current chat
+    if let Some(ids) = super::termchat::shown_ids(wb) {
+        return Some(ids);
+    }
     let sel = wb.agent.selected.clone();
     if let Some(sid) = wb.agent.conns.get(&sel).and_then(|c| c.session.clone()) {
         return Some((sel, sid));
@@ -544,6 +598,12 @@ fn open_list(wb: &mut Workbench, purpose: Purpose2, all: Vec<Summary>, notes: Ve
 pub(crate) fn open_past(wb: &mut Workbench, cx: &mut Cx, s: Summary) {
     // another chat is the body now; a terminal chat's program keeps running, hidden
     super::termchat::unshow(wb);
+    // a terminal chat: shown again when it is this window's, else its past page;
+    // nothing is started
+    if super::termchat::is_terminal(&s.agent) {
+        super::termchat::open_past(wb, cx, &s);
+        return;
+    }
     if wb.agent.entry(&s.agent).is_none() {
         wb.notify(Level::Warning, &format!("{} is not an agent of this Ferrum.", s.agent));
         return;
@@ -677,6 +737,11 @@ pub fn maybe_reopen(wb: &mut Workbench) {
     wb.agent.history.reopen_checked = Some(raw);
     let Some((key, _)) = folder(wb) else { return };
     let Some((agent, id)) = index(wb).open.get(&key).cloned() else { return };
+    // a terminal chat is shown as its past page (an `Ended` chat): nothing is started
+    if super::termchat::is_terminal(&agent) {
+        super::termchat::reopen(wb, &agent, &id);
+        return;
+    }
     // only Claude Code and Codex keep a history to continue from: another agent's chat is not
     // reopened (and does not raise a notice on every start)
     if !matches!(agent.as_str(), h::CLAUDE | h::CODEX) || wb.agent.entry(&agent).is_none() || wb.agent.conns.get(&agent).is_some_and(|c| c.session.is_some()) {
@@ -684,6 +749,23 @@ pub fn maybe_reopen(wb: &mut Workbench) {
     }
     let s = index(wb).merge(&key, &[]).into_iter().find(|s| s.agent == agent && s.id == id).unwrap_or(Summary { agent, id, ..Default::default() });
     load(wb, s, true);
+}
+
+/// The folder's open chat is a terminal chat: it is shown as its past page (an `Ended`
+/// chat) before the welcome is painted, and nothing is started. Called on paints of the chat view
+/// with no chat shown; another agent's open chat is left to [`maybe_reopen`].
+pub fn maybe_reopen_terminal(wb: &mut Workbench) {
+    let Some(raw) = wb.workspace.as_ref().map(|w| format!("{:?}", w.root)) else { return };
+    if wb.agent.history.reopen_checked.as_deref() == Some(raw.as_str()) || super::unavailable(wb).is_some() {
+        return;
+    }
+    let Some((key, _)) = folder(wb) else { return };
+    let Some((agent, id)) = index(wb).open.get(&key).cloned() else { return };
+    if !super::termchat::is_terminal(&agent) {
+        return;
+    }
+    wb.agent.history.reopen_checked = Some(raw);
+    super::termchat::reopen(wb, &agent, &id);
 }
 
 /// The session layer asks for a chat session: a shown past chat of `id` is resumed.
@@ -793,7 +875,7 @@ pub fn on_new_chat(wb: &mut Workbench) {
 
 /// `(key, agent, id)` is the chat on screen: the folder's open chat, and in Agent Mode the
 /// chat the next start without a path shows.
-fn note_shown(wb: &mut Workbench, key: &str, agent: &str, id: &str) {
+pub(crate) fn note_shown(wb: &mut Workbench, key: &str, agent: &str, id: &str) {
     let agent_mode = crate::agent_mode::is_agent(wb);
     let ix = index(wb);
     ix.set_open(key, Some((agent, id)));
@@ -947,6 +1029,19 @@ pub(crate) fn delete_in(wb: &mut Workbench, key: &str, s: Summary) {
 /// user asks for it too (Claude Code: the session file to the trash; Codex: `thread/delete`).
 pub(crate) fn delete(wb: &mut Workbench, s: Summary) {
     let name = agent_name(wb, &s.agent);
+    // a terminal chat whose program runs in this window: asked first; its program is
+    // stopped and the chat removed (no "session file" choice: a terminal agent has none Ferrum
+    // knows)
+    if super::termchat::is_terminal(&s.agent) && super::termchat::is_running(wb, &s.id) {
+        let detail = format!("\u{201c}{}\u{201d} is removed from Ferrum's chat list and its program is stopped.", ferrum_agent::policy::reveal(&s.title));
+        let m = crate::modal::Modal::new(&format!("{name} is still running in this chat. Stop it and delete the chat?"), &detail, &["Stop and Delete", "Cancel"], 1, move |wb, _cx, c| {
+            if c == 0 {
+                delete_now(wb, &s, false);
+            }
+        });
+        wb.show_modal(m.irreversible(0));
+        return;
+    }
     let (extra, detail) = match s.agent.as_str() {
         h::CLAUDE => (Some("Delete the Agent's Session File Too"), format!("\u{201c}{}\u{201d} is removed from Ferrum's chat list. {name} keeps its own session file unless you delete it too (it is moved to the trash).", ferrum_agent::policy::reveal(&s.title))),
         h::CODEX if codex_ready(wb) => (Some("Delete It in Codex Too"), format!("\u{201c}{}\u{201d} is removed from Ferrum's chat list. Codex keeps the chat unless you delete it there too (Codex's own thread/delete).", ferrum_agent::policy::reveal(&s.title))),
@@ -1023,6 +1118,11 @@ fn delete_with_scratch_folder(wb: &mut Workbench, s: &Summary) {
 
 pub fn delete_now(wb: &mut Workbench, s: &Summary, agent_too: bool) {
     let Some((key, _)) = folder(wb) else { return };
+    // a terminal chat of this window goes with its entry: its program stopped (hangup,
+    // then kill), its toast and its count dismissed
+    if super::termchat::is_terminal(&s.agent) {
+        super::termchat::forget(wb, &s.id);
+    }
     index(wb).hide(&key, &s.agent, &s.id);
     save(wb);
     if wb.agent.history.restored.as_ref().is_some_and(|r| r.agent == s.agent && r.id == s.id) {
@@ -1104,6 +1204,8 @@ pub fn register(wb: &mut Workbench) {
                 match which {
                     "current" => c.and_then(|c| c.session.clone()),
                     "previous" => c.and_then(|c| c.history.last().cloned()),
+                    // the newest terminal chat of the window
+                    "terminal" => wb.agent.term.current.clone(),
                     _ => None,
                 }
             };
@@ -1141,6 +1243,7 @@ pub fn dump(wb: &Workbench) -> Value {
         "picksOpened": hs.picks_opened,
         "reads": hs.reads,
         "resumed": hs.resumed,
+        "writes": hs.writes,
         "gathering": hs.gather.is_some(),
         "open": hs.index.as_ref().and_then(|ix| folder(wb).and_then(|(k, _)| ix.open.get(&k).cloned())).map(|(a, i)| json!([a, i])),
         "indexEntries": hs.index.as_ref().map(|ix| ix.entries.len()),

@@ -335,6 +335,9 @@ fn rebuild(wb: &mut Workbench) {
         return;
     }
     let remote_on = wb.features.on(crate::features::Feature::Remote);
+    // a terminal chat of this window that was not renamed shows its program's title of
+    // now (through `title_text`; written to the index on exit)
+    let live = crate::agent::termchat::live_titles(wb);
     let ix = crate::agent::history::index(wb);
     let hidden_projects = ix.hidden_projects.clone();
     let rows: Vec<Row> = ix
@@ -347,7 +350,7 @@ fn rebuild(wb: &mut Workbench) {
             folder: e.folder.clone(),
             agent: e.agent.clone(),
             id: e.id.clone(),
-            title: ferrum_agent::policy::reveal(e.renamed.as_deref().filter(|t| !t.is_empty()).unwrap_or(if e.title.is_empty() { "(untitled chat)" } else { &e.title })),
+            title: ferrum_agent::policy::reveal(e.renamed.as_deref().filter(|t| !t.is_empty()).or_else(|| live.iter().find(|(a, i, _)| *a == e.agent && *i == e.id).map(|(_, _, t)| t.as_str())).unwrap_or(if e.title.is_empty() { "(untitled chat)" } else { &e.title })),
             pinned: e.pinned,
             updated_ms: e.updated_ms,
             messages: e.messages,
