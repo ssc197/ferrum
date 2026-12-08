@@ -244,6 +244,8 @@ impl Ui {
         let banner = if chat.past.is_some() { None } else { banner_text(chat) };
         let (buttons_up, has_continue) = buttons_of(wb, chat);
         let (agent_id, state_name) = (chat.agent.clone(), chat.state.name().to_string());
+        //  the start waits for the folder's snapshot: its line in the body
+        let status = super::review::waiting_for_before(wb, &id).then_some(super::review::WAIT_TEXT);
         let lay = layout(wb, body);
         // a banner that is new (or another chat's) starts unfocused and unarmed
         let key = buttons_up.then(|| (id.clone(), state_name.clone(), started));
@@ -321,6 +323,11 @@ impl Ui {
             None => {
                 // no program yet (the question is up) or none any more: the terminal's own colour, empty
                 scene.fill_rect(lay.terminal, ferrum_gfx::Color::from_u8(self.style.style.grid.pal.bg));
+                if let Some(t) = status {
+                    let pad = m.px(12.0);
+                    let l = crate::view_kit::ellipsize(cx, t, FontId::UI, m.ui, (lay.terminal.w - pad * 2.0).max(m.px(20.0)), th.desc_fg);
+                    scene.draw_text_line(&l, Point::new(lay.terminal.x + pad, lay.terminal.y + pad), m.px(24.0));
+                }
                 self.geo = SurfaceGeo { rect: lay.terminal, grid: lay.terminal, track: Rect::ZERO, cw, ch };
                 screen = if wb.commands.test_mode { Value::String(String::new()) } else { Value::Null };
             }
@@ -464,6 +471,7 @@ impl Ui {
                 "mark": crate::mark::json(&mark, Some(mark_r)),
             },
             "banner": banner_dump,
+            "status": status,
             "page": page_dump,
             "input": Value::Null,
             "screen": screen,

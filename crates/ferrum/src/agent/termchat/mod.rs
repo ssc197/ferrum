@@ -338,6 +338,9 @@ pub fn reload(wb: &mut Workbench, from_file_event: bool) {
         // stopped by `stop_all` / `stop_all_resuming` before; one left would be ended by the drop
         // below: hangup, then kill.)
         withdraw_all(wb, true);
+        // the chats' snapshots are dropped off the UI thread; the count stays
+        review::forget_all(wb);
+        let review = std::mem::take(&mut wb.agent.term.review);
         // nothing of the setting is read while the feature is not in effect
         let counts = std::mem::take(&mut wb.agent.term.counts);
         let skipped = std::mem::take(&mut wb.agent.term.skipped_custom);
@@ -345,7 +348,7 @@ pub fn reload(wb: &mut Workbench, from_file_event: bool) {
         // a past chat's page stays (listed, not startable): no program belongs to it
         let past: Vec<TermChat> = std::mem::take(&mut wb.agent.term.chats).into_iter().filter(|c| c.past.is_some() && c.surface.is_none()).collect();
         let shown = wb.agent.term.shown.clone().filter(|s| past.iter().any(|c| c.id == *s));
-        wb.agent.term = TermChats { counts, skipped_custom: skipped, busy, chats: past, current: shown.clone(), shown, ..Default::default() };
+        wb.agent.term = TermChats { counts, review, skipped_custom: skipped, busy, chats: past, current: shown.clone(), shown, ..Default::default() };
         wb.toasts.dismiss_key(CHANGED_OUTSIDE);
         return;
     }
@@ -642,7 +645,9 @@ pub fn dump(wb: &Workbench) -> Value {
             // What changed in the folder since the chat started (`null` before a comparison)
             "review": review::dump(wb, &c.id),
             "rowState": row_state(wb, &c.agent, &c.id),
-            "stateText": signals::state_text(c),
+            "stateText": state_text(wb, &c.id),
+            // the chat has a "before" snapshot to compare with
+            "reviewSnapshot": review::has_snapshot(wb, &c.id),
             // what was approved: never a value of the definition
             "approved": c.approved.as_ref().map(|a| json!({"fingerprint": ferrum_agent::sha256::hex(&a.fingerprint), "host": a.host, "resume": a.resume, "program": a.program.exec.to_string_lossy()})),
         })).collect::<Vec<_>>(),
@@ -652,6 +657,8 @@ pub fn dump(wb: &Workbench) -> Value {
         "current": t.current,
         "confirm": confirm::dump(wb),
         "resolving": t.resolve_rx.is_some(),
+        // the chat whose folder snapshot is being taken
+        "snapshotFor": review::job_chat(wb),
         "queued": t.queued,
         "counts": {"changedOutside": t.counts.changed_outside, "resolveJobs": t.counts.resolve_jobs, "spawns": t.counts.spawns, "stops": t.counts.stops, "exits": t.counts.exits, "restartsFromChange": t.counts.restarts_from_change, "refusedLimit": t.counts.refused_limit, "startResolves": t.counts.start_resolves, "snapshots": t.review.snapshots},
     })
@@ -768,12 +775,19 @@ pub(crate) fn fail(wb: &mut Workbench, chat: &str, why: &str) {
         // the gate's leftovers of this start are not used by a later one
         super::guard::terminal_attempt_over(wb, &a, true);
     }
+    // the start's "before" snapshot, or the one on its way, is not used later
+    review::start_over(wb, chat);
     wb.agent.chat_dirty = true;
 }
 
-/// the first-run dialog, the gate (its scan and its dialog) and the resolution's wake. Every
-/// entry resolves the program again first; nothing runs before [`spawn`], and `spawn` is reached
-/// only right after a fresh resolution matched what the dialog showed.
+/// The start of `chat` (`resume`: Continue's arguments): the ONE start path,
+/// re-entered from the folder snapshot's wake, the first-run dialog, the gate (its scan and its
+/// dialog) and the resolution's wake. The folder's "before" snapshot for Review comes FIRST
+/// Every check (the feature, the limit, the resolution, the first-run
+/// dialog's rules, the `PATH`, the folder, the gate) runs after it, and the gate's answer is
+/// followed by the spawn at once. Every entry resolves the program again; nothing runs before
+/// [`spawn`], and `spawn` is reached only right after a fresh resolution matched what the dialog
+/// showed.
 pub fn start(wb: &mut Workbench, cx: &mut Cx, chat: &str, resume: bool) {
     let _ = cx;
     let Some(c) = wb.agent.term.chats.iter().find(|c| c.id == chat) else { return };
@@ -794,6 +808,25 @@ pub fn start(wb: &mut Workbench, cx: &mut Cx, chat: &str, resume: bool) {
         return fail(wb, chat, LIMIT_TEXT);
     }
     let Some(def) = agent(wb, &agent_id).cloned() else { return fail(wb, chat, GONE_TEXT) };
+    // the folder's "before" snapshot first; its wake enters here again
+    match review::before_for_start(wb, chat) {
+        review::Before::Ready => {}
+        review::Before::Wait => {
+            if wb.agent.term.gating.as_deref() == Some(chat) {
+                // nothing of a gate pass from before the wait is used after it
+                wb.agent.term.gating = None;
+                super::guard::terminal_attempt_over(wb, &agent_id, false);
+            }
+            if let Some(c) = chat_mut(wb, chat) {
+                c.resumed = resume;
+                c.error = None;
+                c.state = State::Confirming;
+            }
+            wb.agent.chat_dirty = true;
+            return;
+        }
+        review::Before::Failed(why) => return fail(wb, chat, why),
+    }
     let roots: Vec<PathBuf> = super::hostfs::root_display(wb).into_iter().collect();
     let (tx, rx) = unbounded();
     let waker = wb.waker.clone();
@@ -935,9 +968,10 @@ pub(crate) fn still_what_was_shown(wb: &Workbench, a: &Approved) -> bool {
 }
 
 /// Step 6: the process. Called only by [`resolved`], right after the check of
-/// [`still_what_was_shown`] with a fresh resolution and the gate. Asks the feature again and
-/// checks the approved copy once more first; starts the [`Approved`] copy only, through
-/// [`child_config`] (never a shell). A refusal or a failed start ends the start with a sentence.
+/// [`still_what_was_shown`] with a fresh resolution and the gate (nothing waits between them: the
+/// folder's snapshot was taken before both). Asks the feature again and checks the approved copy
+/// once more first; starts the [`Approved`] copy only, through [`child_config`] (never a shell).
+/// A refusal or a failed start ends the start with a sentence.
 pub(crate) fn spawn(wb: &mut Workbench, cx: &mut Cx, chat: &str) {
     let _ = cx;
     // the feature (and everything else of step 1) asked again right before the spawn
@@ -968,15 +1002,10 @@ pub(crate) fn spawn(wb: &mut Workbench, cx: &mut Cx, chat: &str) {
         Ok(cfg) => cfg,
         Err(why) => return fail(wb, chat, &why),
     };
-    //  the folder's "before" snapshot precedes the process: the start waits for it (this
-    // function is called again on the wake that brings it, with every check above made again)
-    match review::before_for_spawn(wb, chat) {
-        review::Before::Ready => {}
-        review::Before::Wait => {
-            wb.agent.chat_dirty = true;
-            return;
-        }
-        review::Before::Failed(why) => return fail(wb, chat, why),
+    //  the folder's "before" snapshot precedes the process: taken at the start's first
+    // step; never a process without it
+    if !review::holds(wb, chat) {
+        return fail(wb, chat, review::NO_SNAPSHOT_TEXT);
     }
     let name = a.agent.printed();
     match HostTerminal::spawn_local(cfg, wb.waker.clone()) {
@@ -1100,11 +1129,19 @@ fn dismiss_toasts(wb: &mut Workbench, prefix: &str) {
 /// killed 500 ms later with its process group (`Terminal::end`: on its reaper thread, never
 /// waited for here); the chat is `Exited` and keeps its place and its screen. The chat's toasts go. A start that
 /// waits for the first-run dialog or the folder's question is left to that dialog: no command
-/// answers or withdraws it (`stop_all` withdraws it without a decision).
+/// answers or withdraws it (`stop_all` withdraws it without a decision). A start that waits for
+/// the folder's snapshot (before any dialog) ends with `why`.
 pub fn stop(wb: &mut Workbench, chat: &str, why: &str) {
     let Some(state) = wb.agent.term.chats.iter().find(|c| c.id == chat).map(|c| c.state.clone()) else { return };
     match state {
-        State::Confirming | State::Gating => return,
+        State::Confirming | State::Gating => {
+            //  a start that waits for the folder's snapshot (no dialog is up
+            // yet) is ended: nothing starts when the snapshot comes
+            if review::waiting_for_before(wb, chat) {
+                fail(wb, chat, why);
+            }
+            return;
+        }
         State::Starting | State::Running => {
             if let Some(c) = chat_mut(wb, chat) {
                 c.state = State::Exited(None);
@@ -1393,6 +1430,10 @@ pub fn row_state(wb: &Workbench, agent: &str, id: &str) -> Option<&'static str> 
 
 /// The state line of the tooltip of terminal chat `id`'s row.
 pub fn state_text(wb: &Workbench, id: &str) -> Option<&'static str> {
+    //  the start waits for the folder's snapshot
+    if review::waiting_for_before(wb, id) {
+        return Some(review::WAIT_TEXT);
+    }
     wb.agent.term.chats.iter().find(|c| c.id == id).and_then(signals::state_text)
 }
 
@@ -1526,13 +1567,19 @@ pub fn withdraw_all(wb: &mut Workbench, resume: bool) {
         }
     }
     let mut any = false;
+    let mut over = Vec::new();
     for c in wb.agent.term.chats.iter_mut() {
         if matches!(c.state, State::Confirming | State::Gating) {
             c.state = State::Ended;
             c.error = Some(WITHDRAWN_TEXT.into());
             c.job = None;
             any = true;
+            over.push(c.id.clone());
         }
+    }
+    // their snapshots, and one on its way, are dropped
+    for id in &over {
+        review::start_over(wb, id);
     }
     if any {
         wb.agent.chat_dirty = true;

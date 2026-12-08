@@ -1304,11 +1304,18 @@ fn tracker(wb: &mut Workbench, root: &Path) -> Arc<std::sync::Mutex<manifest::Tr
         // reset with every folder switch)
         return t.clone();
     }
-    // tests: a lowered entry bound (a folder "larger than the snapshot bound")
-    let bound = std::env::var("FERRUM_TEST_SNAPSHOT_MAX_ENTRIES").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(manifest::MAX_ENTRIES);
-    let mut tr = manifest::Tracker::new(root, bound);
-    // tests: a file system that reports no change and walks slowly (a WSL share)
-    if let Some(ms) = std::env::var("FERRUM_TEST_UNWATCHED_WALK_MS").ok().and_then(|v| v.parse::<u64>().ok()) {
+    // tests (a debug build's scripted run only; a release binary holds
+    // neither name): a lowered entry bound (a folder "larger than the snapshot bound"), and a file
+    // system that reports no change and walks slowly (a WSL share)
+    #[cfg(debug_assertions)]
+    let (bound, walk_ms) = {
+        let test = |name: &str| wb.start.test_mode.then(|| std::env::var(name).ok().and_then(|v| v.parse::<u64>().ok())).flatten();
+        (test("FERRUM_TEST_SNAPSHOT_MAX_ENTRIES").map(|v| v as usize), test("FERRUM_TEST_UNWATCHED_WALK_MS"))
+    };
+    #[cfg(not(debug_assertions))]
+    let (bound, walk_ms): (Option<usize>, Option<u64>) = (None, None);
+    let mut tr = manifest::Tracker::new(root, bound.unwrap_or(manifest::MAX_ENTRIES));
+    if let Some(ms) = walk_ms {
         tr = tr.unwatched_for_test(std::time::Duration::from_millis(ms));
     }
     let t = Arc::new(std::sync::Mutex::new(tr));
