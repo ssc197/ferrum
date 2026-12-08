@@ -256,11 +256,31 @@ fn remap_index(i: usize, from: usize, kept: &[bool]) -> Option<usize> {
 /// Rows the `@` popup shows at once (the list scrolls beyond).
 const AT_ROWS: usize = 8;
 
-/// The marks the chat view paints, by agent id, valid for one `nav::marks_signature`.
+/// The marks the chat view paints, by agent id, valid for one key: `nav::marks_signature` (what
+/// the settings name the agents) and the history's version (what the index stores).
 #[derive(Default)]
 struct MarkCache {
-    sig: u64,
+    sig: (u64, u64),
     by_agent: HashMap<String, Arc<crate::mark::Mark>>,
+}
+
+impl MarkCache {
+    /// The mark of `agent` for `sig`: kept while `cacheable`; nothing is kept while the history
+    /// index is not loaded (a removed agent's stored name is not known yet: its id would be
+    /// cached as its name).
+    fn get(&mut self, sig: (u64, u64), cacheable: bool, agent: &str, build: impl FnOnce() -> Arc<crate::mark::Mark>) -> Arc<crate::mark::Mark> {
+        if self.sig != sig {
+            *self = MarkCache { sig, by_agent: HashMap::new() };
+        }
+        if let Some(m) = self.by_agent.get(agent) {
+            return m.clone();
+        }
+        let m = build();
+        if cacheable {
+            self.by_agent.insert(agent.to_string(), m.clone());
+        }
+        m
+    }
 }
 
 /// The chat panel's background: the editor's colour in Agent Mode, the side bar's in the IDE
@@ -455,20 +475,17 @@ struct Painted {
 
 impl ChatView {
     /// The mark of `agent` (its configured name and icon, else the name its chats stored): built
-    /// once per change of what names the agents, then shared.
+    /// once per change of what names the agents or of the history index, then shared. Every call
+    /// hashes the agents' names and ids (`nav::marks_signature`: a small hash per paint, no
+    /// allocation); nothing is rebuilt unless the key changed.
     fn agent_mark(&mut self, wb: &Workbench, agent: &str) -> Arc<crate::mark::Mark> {
-        let sig = crate::agent_mode::nav::marks_signature(wb);
-        if self.marks.sig != sig {
-            self.marks = MarkCache { sig, by_agent: HashMap::new() };
-        }
-        if let Some(m) = self.marks.by_agent.get(agent) {
-            return m.clone();
-        }
-        // a chat of this agent in the index names it when the settings no longer do
-        let stored = super::history::stored_agent_name(wb, agent);
-        let m = Arc::new(crate::agent_mode::nav::mark_in(&crate::agent_mode::nav::configured_agents(wb), agent, stored.as_deref()));
-        self.marks.by_agent.insert(agent.to_string(), m.clone());
-        m
+        let sig = (crate::agent_mode::nav::marks_signature(wb), wb.agent.history.version);
+        let loaded = super::history::index_loaded(wb);
+        self.marks.get(sig, loaded, agent, || {
+            // a chat of this agent in the index names it when the settings no longer do
+            let stored = super::history::stored_agent_name(wb, agent);
+            Arc::new(crate::agent_mode::nav::mark_in(&crate::agent_mode::nav::configured_agents(wb), agent, stored.as_deref()))
+        })
     }
 
     pub fn new() -> ChatView {
@@ -6101,5 +6118,22 @@ mod at_query_tests {
         assert_eq!(remap_index(4, 2, &kept), Some(3), "one dropped before it");
         assert_eq!(remap_index(6, 2, &kept), Some(4), "two dropped before it");
         assert_eq!(remap_index(7, 2, &kept), Some(5), "after the range (a later act): shifted by what was dropped");
+    }
+
+    /// The mark cache: a mark is kept for one signature only, and not at all
+    /// while the history index is not loaded (a removed agent's stored name is not known yet, so
+    /// its id would be cached as its name).
+    #[test]
+    fn the_mark_cache_keeps_nothing_while_the_index_is_unloaded() {
+        let build = |name: &str| std::sync::Arc::new(crate::mark::mark_for("evil", Some(name), None));
+        let mut c = super::MarkCache::default();
+        // index not loaded: built again every time, and no later call sees it
+        assert_eq!(c.get((1, 0), false, "evil", || build("evil")).name, "evil");
+        assert_eq!(c.get((1, 0), true, "evil", || build("Old Tool")).name, "Old Tool");
+        // loaded: kept, built once
+        assert_eq!(c.get((1, 0), true, "evil", || build("never built")).name, "Old Tool");
+        // the signature or the index's version changed: built again
+        assert_eq!(c.get((2, 0), true, "evil", || build("Renamed")).name, "Renamed");
+        assert_eq!(c.get((2, 1), true, "evil", || build("Reloaded")).name, "Reloaded");
     }
 }

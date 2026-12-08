@@ -236,12 +236,25 @@ pub fn mark_for(agent: &str, stored_name: Option<&str>, configured: Option<(&str
     Mark { kind, shape: shape_of(kind), glyph, name }
 }
 
-/// The name as Ferrum prints it: a terminal agent's always says "(terminal)".
+/// The name as Ferrum prints it: a terminal agent's always says "(terminal)", and a custom ACP
+/// agent named like a built-in one ([`reads_as_builtin`]) says "(custom)", so no label of an
+/// untrusted definition reads exactly as Claude Code's or Codex's.
 pub fn label(mark: &Mark) -> String {
     match mark.kind {
         MarkKind::Terminal => format!("{} (terminal)", mark.name),
+        MarkKind::Acp if reads_as_builtin(&mark.name) => format!("{} (custom)", mark.name),
         _ => mark.name.clone(),
     }
+}
+
+/// Does a (revealed) name read as "Claude Code" or "Codex": equal ignoring case and any run of
+/// white space (NBSP, ideographic space and the like count as white space), trimmed? Characters
+/// `reveal` marks are already visible escapes in `name`, so they differ anyway. Not covered:
+/// look-alike letters of other scripts (a Cyrillic "o" in "Codex") and names that merely contain
+/// a built-in's name ("Claude Code 2").
+fn reads_as_builtin(name: &str) -> bool {
+    let plain = name.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
+    plain == "claude code" || plain == "codex"
 }
 
 /// The dump-state form: `{"kind", "shape", "fallback", "glyph", "name", "rect"}`: the
@@ -269,7 +282,9 @@ fn json_shown(mark: &Mark, rect: Option<Rect>, logo: bool) -> Value {
         Shape::TerminalWindow => "terminalWindow",
     };
     let fallback = mark.shape == Shape::Logo && !logo;
-    json!({"kind": kind, "shape": shape, "fallback": fallback, "glyph": mark.glyph.to_string(), "name": mark.name, "rect": rect.map(crate::script::rect_json)})
+    // the name as a custom agent that reads as a built-in prints it (a terminal agent's stays as it is)
+    let name = if mark.kind == MarkKind::Acp { label(mark) } else { mark.name.clone() };
+    json!({"kind": kind, "shape": shape, "fallback": fallback, "glyph": mark.glyph.to_string(), "name": name, "rect": rect.map(crate::script::rect_json)})
 }
 
 /// The agent colour of a chat (the chat header's agent square).
@@ -846,6 +861,36 @@ mod tests {
         assert_eq!(label(&mark_for(CLAUDE, None, None)), "Claude Code");
         assert_eq!(label(&mark_for(CODEX, None, None)), "Codex");
         assert_eq!(label(&mark_for("zeta", None, Some(("Zeta", None)))), "Zeta");
+    }
+
+    /// a custom agent whose name reads as a built-in's says "(custom)" in every
+    /// label; the built-ins' own labels stay.
+    #[test]
+    fn a_custom_agent_named_like_a_built_in_says_custom() {
+        for name in ["Claude Code", "claude code", "  CLAUDE CODE  ", "Claude\u{a0}Code", "Claude   Code", "Claude\u{3000}Code", "Codex", "CODEX", " codex "] {
+            for k in [mark_for("evil", None, Some((name, None))), mark_for("evil", Some(name), None)] {
+                assert_eq!(k.kind, MarkKind::Acp);
+                let l = label(&k);
+                assert!(l.ends_with(" (custom)"), "{name:?}: {l}");
+                assert!(l != "Claude Code" && l != "Codex", "{name:?}: {l}");
+                // the dump's name says it too
+                assert_eq!(json_shown(&k, None, false)["name"], l.as_str(), "{name:?}");
+            }
+        }
+        // other names are printed as they are
+        for name in ["Zeta", "Claude Code 2", "Codexa", "Claude", "My Codex"] {
+            let k = mark_for("evil", None, Some((name, None)));
+            assert_eq!(label(&k), name);
+            assert_eq!(json_shown(&k, None, false)["name"], name);
+        }
+        // a hidden character is made visible by `reveal`, so the name never reads as equal
+        let k = mark_for("evil", None, Some(("Claude\u{200b} Code\t", None)));
+        assert!(label(&k).contains("\\u{200b}"), "{}", label(&k));
+        // the built-ins' own labels and a terminal agent's are as before
+        assert_eq!(label(&mark_for(CLAUDE, None, None)), "Claude Code");
+        assert_eq!(label(&mark_for(CODEX, None, None)), "Codex");
+        assert_eq!(label(&mark_for("term:g", None, Some(("Claude Code", None)))), "Claude Code (terminal)");
+        assert_eq!(json_shown(&mark_for(CLAUDE, None, None), None, false)["name"], "Claude Code");
     }
 
     #[test]

@@ -97,6 +97,9 @@ pub struct Tab {
     hover: Option<Hover>,
     geo: Geo,
     rect: Rect,
+    /// `Workbench::frame_count` of the last paint of the tab (the tab stays open under a view
+    /// that does not paint it: its rects are then not on screen).
+    painted_frame: u64,
     sources: Vec<Listing>,
     sources_version: u64,
     closed: bool,
@@ -123,6 +126,7 @@ impl Tab {
             hover: None,
             geo: Geo::default(),
             rect: Rect::ZERO,
+            painted_frame: 0,
             sources: Vec::new(),
             sources_version: 0,
             closed: false,
@@ -321,6 +325,7 @@ fn paint_tab(wb: &mut Workbench, t: &mut Tab, scene: &mut Scene, cx: &mut Cx, re
     let th = wb.theme.clone();
     let m = wb.m;
     t.rect = rect;
+    t.painted_frame = wb.frame_count;
     let pad = m.px(12.0);
     // search field, then the grouping toggle at the right
     let search = Rect::new(rect.x + pad, rect.y + m.px(8.0), (rect.w - pad * 2.0).max(0.0), m.px(32.0));
@@ -535,10 +540,11 @@ pub fn dump(wb: &Workbench) -> Value {
 
 /// The tooltip of the History tab's row under `pos`: its title, the agent, the project and the
 /// time, and the state of a terminal chat of this window. Through the one
-/// tooltip mechanism (`tooltip.rs`), as every other row.
+/// tooltip mechanism (`tooltip.rs`), as every other row. Only while the tab is what the last
+/// paint drew (its rects are those of that paint).
 pub fn tooltip_at(wb: &Workbench, pos: Point) -> Option<crate::tooltip::Target> {
     let t = wb.agent.history.tab.as_ref()?;
-    if t.renaming.is_some() || !t.geo.list.contains(pos) {
+    if t.painted_frame != wb.frame_count || t.renaming.is_some() || !t.geo.list.contains(pos) {
         return None;
     }
     let (it, rect) = t.geo.lines.iter().find(|(_, r)| r.contains(pos))?;

@@ -484,6 +484,11 @@ fn day_group(zone: &ferrum_agent::routines::Zone, now: i64, ms: i64) -> (&'stati
     }
 }
 
+/// Is the chat index loaded (else a stored agent name is not known yet)?
+pub(crate) fn index_loaded(wb: &Workbench) -> bool {
+    wb.agent.history.index.is_some()
+}
+
 /// The newest name the chat index stored with a chat of `agent` (untrusted text: a mark reveals it).
 pub(crate) fn stored_agent_name(wb: &Workbench, agent: &str) -> Option<String> {
     wb.agent.history.index.as_ref().and_then(|ix| ix.entries.iter().filter(|e| e.agent == agent && e.agent_name.is_some()).max_by_key(|e| e.updated_ms)).and_then(|e| e.agent_name.clone())

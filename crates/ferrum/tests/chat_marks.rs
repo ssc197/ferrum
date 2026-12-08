@@ -265,6 +265,58 @@ fn nav_rows_of(st: &Value) -> Vec<Value> {
     nav_rows(st)
 }
 
+/// a custom ACP agent named like a built-in says "(custom)" in its row's label,
+/// tooltip, dump name and Quick Pick row; the built-ins' own rows do not.
+#[test]
+fn a_custom_agent_named_like_a_builtin_says_custom() {
+    let e = plain();
+    let ws = e.ws.to_string_lossy().into_owned();
+    let entries = json!([
+        entry(&ws, "claude-code", None, CLAUDE_CHAT, "Real one", 60),
+        entry(&ws, "evil", Some("  claude CODE "), ZETA_CHAT, "Spoof", 120),
+        entry(&ws, "evil2", Some("Codex"), CODEX_CHAT, "Spoof two", 180),
+    ]);
+    std::fs::write(e.state.join("chat-history.json"), json!({"version": 1, "entries": entries, "hidden": [], "cleared": {}, "open": {}}).to_string()).unwrap();
+    let open = "cmd workbench.action.chat.open\nsettle\nclick-at /chat/header/tabs/2/rect\nwait-for 20000 /chat/historyTab/totalRows == 3\nsettle\n";
+    let st = run(&e, open);
+    let rows = history_rows(&st);
+    let real = of_agent(&rows, "claude-code");
+    assert_eq!(real["mark"]["name"], "Claude Code");
+    check_label(real, "Real one", "Claude Code");
+    for (agent, title, shown) in [("evil", "Spoof", "claude CODE (custom)"), ("evil2", "Spoof two", "Codex (custom)")] {
+        let r = of_agent(&rows, agent);
+        assert_eq!(r["mark"]["kind"], "acp", "{r}");
+        assert_eq!(r["mark"]["name"], shown, "{r}");
+        check_label(r, title, shown);
+        assert_eq!(r["tooltip"].as_str().unwrap().lines().nth(1).unwrap().split(" \u{b7} ").next().unwrap(), shown, "{r}");
+    }
+    // Agent Mode's rows and the Show Chats Quick Pick say it too
+    let st = run_agent_mode(&e, "settle\nwait-for 20000 /agentMode/nav/totalRows == 3\nsettle\n");
+    assert_eq!(of_agent(&nav_rows(&st), "evil2")["mark"]["name"], "Codex (custom)");
+    let st = run(&e, "cmd workbench.action.chat.open\nsettle\ncmd workbench.action.chat.history\nwait-for 20000 /agent/history/gathering == false\nsettle\n");
+    let pick = st["agent"]["history"]["pick"].as_array().expect("the pick").clone();
+    let desc = |id: &str| pick.iter().find(|r| r["id"] == id).unwrap_or_else(|| panic!("{pick:?}"))["description"].as_str().unwrap().to_string();
+    assert!(desc(&format!("evil\n{ZETA_CHAT}")).starts_with("claude CODE (custom) \u{b7} "), "{pick:?}");
+    assert!(desc(&format!("claude-code\n{CLAUDE_CHAT}")).starts_with("Claude Code \u{b7} "), "{pick:?}");
+}
+
+/// The History tab's tooltip answers only while the tab is what is on screen:
+/// the tab stays open under Agent Mode, which paints another view, and a hover there is not a row's.
+#[test]
+fn the_history_tabs_tooltip_answers_only_while_shown() {
+    let e = plain();
+    let first = run(&e, HISTORY);
+    let r = rect(&of_agent(&history_rows(&first), "claude-code")["rect"]);
+    let (x, y) = (r[0] + r[2] * 0.5, r[1] + r[3] * 0.5);
+    // shown: the row's tooltip (the control)
+    let st = run(&e, &format!("{HISTORY}move {x} {y}\nwait 700\n"));
+    assert!(st["tooltip"]["shown"].as_str().is_some(), "{}", st["tooltip"]);
+    // not shown: the tab is open, Agent Mode paints the chat in the centre; nothing of the History tab speaks
+    let st = run(&e, &format!("{HISTORY}cmd ferrum.mode.agent\nsettle\nmove {x} {y}\nwait 700\n"));
+    let t = st["tooltip"]["shown"].as_str().unwrap_or("");
+    assert!(!t.contains("Fix the parser"), "a stale History row answered: {t:?}");
+}
+
 /// An index entry whose stored agent name holds ESC, a bidi override and a line break.
 const HOSTILE: &str = "Evil\u{1b}[2Jna\u{202e}me\nx";
 
