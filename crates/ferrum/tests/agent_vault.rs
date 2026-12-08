@@ -329,6 +329,32 @@ fn a_read_by_rule_answers_how_many_today() {
     no_canary(&e, &out, auth.as_deref());
 }
 
+/// With FERRUM_LOG=trace the app's log (its stderr, and the
+/// Output panel's ring, which holds the same lines) has no form of the key pair a fetch sent. The
+/// HTTP client's protocol crate logs the bytes it sends at TRACE; the app's logger keeps every
+/// library but Ferrum's own at Warn.
+#[test]
+fn a_fetch_at_the_trace_log_level_logs_no_key() {
+    let srv = server();
+    let fetch = call("fetch", json!({"connection": "catalogs/catalog/stage", "method": "GET", "path": "/prompts"}), 41);
+    let e = claude_and_vault(json!([[fetch]]), &srv.origin());
+    let (code, out) = run_vault_env(&e, &one_turn(&e), &[("FERRUM_LOG", "trace")]);
+    assert_eq!(code, 0, "{}", out.len());
+    assert_eq!(ok_answer(&e, 41)["status"], 200);
+    let got = srv.requests();
+    assert_eq!(got.len(), 1, "the key pair was sent");
+    let auth = got[0].header("authorization").map(str::to_string);
+    assert!(out.contains("TRACE") || out.contains("DEBUG"), "the run logged below info: {} bytes of output", out.len());
+    // the app's stderr (every log line; the ring gets the same lines) and the dump (the ring's
+    // tail included)
+    no_canary(&e, &out, auth.as_deref());
+    // a hex dump in rows (16 bytes a row, as an HTTP library's TRACE lines print what it sent)
+    // cuts every long form of the key; the hex groups of all lines joined in order undo the cut
+    let hex: String = out.split_whitespace().filter(|w| (w.len() == 2 || w.len() == 4) && w.bytes().all(|b| b.is_ascii_hexdigit())).collect();
+    assert_eq!(found(hex.as_bytes(), &needles(1, auth.as_deref())), None, "the log holds a hex dump of the key");
+    assert!(!out.contains("ureq"), "a library logged below warn");
+}
+
 // ------------------------------------------------------------------ refusals, states, ends
 
 /// A server name that only looks like the hub's (the reserved prefix) never reaches it.

@@ -24,18 +24,12 @@ struct AppLogger {
     stderr: bool,
 }
 
-fn noisy(target: &str) -> bool {
-    ["wgpu", "naga", "sctk", "winit", "calloop", "cosmic_text", "fontdb", "notify", "ignore", "globset"]
-        .iter()
-        .any(|p| target.starts_with(p))
-}
-
 impl log::Log for AppLogger {
+    /// Fail closed by allowlist (`ferrum_platform::logfilter`): only Ferrum's own targets follow
+    /// FERRUM_LOG; every other library (the noisy GPU, window and file-watch crates of before, the
+    /// HTTP client that logs the bytes it sends, which hold a key, at TRACE) stays at Warn.
     fn enabled(&self, m: &log::Metadata) -> bool {
-        if noisy(m.target()) {
-            return m.level() <= log::Level::Warn;
-        }
-        m.level() <= self.level
+        ferrum_platform::logfilter::allowed(m.target(), m.level(), self.level)
     }
 
     fn log(&self, record: &log::Record) {
@@ -125,5 +119,37 @@ pub fn lines(start: usize, end: usize) -> Vec<String> {
             r.lines.range(start..end).cloned().collect()
         }
         Err(_) => Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use log::Log as _;
+
+    fn on(level: log::LevelFilter, target: &str, at: log::Level) -> bool {
+        AppLogger { level, stderr: false }.enabled(&log::Metadata::builder().target(target).level(at).build())
+    }
+
+    /// A third-party library (here the HTTP client's
+    /// protocol crate, which logs the bytes it sends at TRACE) never logs below Warn, whatever
+    /// FERRUM_LOG says; Ferrum's own targets follow the level.
+    #[test]
+    fn third_party_targets_never_log_below_warn() {
+        for t in ["ureq_proto::util", "ureq", "rustls::conn", "some_future_crate"] {
+            for at in [log::Level::Trace, log::Level::Debug, log::Level::Info] {
+                assert!(!on(log::LevelFilter::Trace, t, at), "{t} {at}");
+            }
+            assert!(on(log::LevelFilter::Trace, t, log::Level::Warn), "{t}");
+            assert!(on(log::LevelFilter::Trace, t, log::Level::Error), "{t}");
+        }
+        assert!(on(log::LevelFilter::Trace, "ferrum_vault::service", log::Level::Trace));
+        assert!(!on(log::LevelFilter::Info, "ferrum_vault::service", log::Level::Trace));
+        assert!(on(log::LevelFilter::Info, "ferrum_vault::service", log::Level::Info));
+        assert!(on(log::LevelFilter::Debug, "ferrum::vault", log::Level::Debug));
+        assert!(on(log::LevelFilter::Debug, "lsp", log::Level::Debug), "the LSP trace target is Ferrum's");
+        // a name that only starts like a workspace crate is not one
+        assert!(!on(log::LevelFilter::Trace, "ferrumite", log::Level::Trace));
+        assert!(!on(log::LevelFilter::Trace, "ferrum_vaultx::a", log::Level::Trace));
     }
 }

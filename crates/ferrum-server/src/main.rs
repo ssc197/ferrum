@@ -52,8 +52,10 @@ struct StderrLog {
 }
 
 impl log::Log for StderrLog {
+    /// The app's rule (`ferrum_platform::logfilter`): only Ferrum's own targets follow
+    /// FERRUM_SERVER_LOG; every other library stays at Warn (one could log the bytes it relays).
     fn enabled(&self, m: &log::Metadata) -> bool {
-        m.level() <= self.level
+        ferrum_platform::logfilter::allowed(m.target(), m.level(), self.level)
     }
     fn log(&self, r: &log::Record) {
         if self.enabled(r.metadata()) {

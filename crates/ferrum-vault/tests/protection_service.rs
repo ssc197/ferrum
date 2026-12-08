@@ -55,10 +55,17 @@ fn serial() -> MutexGuard<'static, ()> {
 struct Capture(Mutex<String>);
 
 impl log::Log for Capture {
-    fn enabled(&self, _: &log::Metadata) -> bool {
-        true
+    /// What the app writes at FERRUM_LOG=trace: the app's own filter (`ferrum::applog` uses
+    /// `ferrum_platform::logfilter::allowed`), so every Ferrum target is recorded at every level
+    /// and a third-party library from Warn up, as in the app (it once was `true`, which also recorded
+    /// was the HTTP library's TRACE dump of the bytes it sent).
+    fn enabled(&self, m: &log::Metadata) -> bool {
+        ferrum_platform::logfilter::allowed(m.target(), m.level(), log::LevelFilter::Trace) // (logging fix: was `true`)
     }
     fn log(&self, r: &log::Record) {
+        if !self.enabled(r.metadata()) {
+            return; // (logging fix: added, the filter above applied)
+        }
         self.0.lock().unwrap_or_else(|e| e.into_inner()).push_str(&format!("{} {}\n", r.level(), r.args()));
     }
     fn flush(&self) {}
@@ -2451,9 +2458,7 @@ impl Fx {
         v["proposed"] = json!({"agent": "claude-code", "on": "2026-12-07", "used": false});
         let t: Template = serde_json::from_value(v).unwrap();
         f.run(Command::SaveTemplate { template: t, based_on: None, ca_seen: None, seen: None, replaces: None }).unwrap();
-        // a key without the canary word: this test sends it, and the HTTP library's own TRACE
-        // lines (captured here for the whole binary) show the bytes it sent
-        f.run(save_key(REF, PROPOSED_KEY)).unwrap();
+        f.run(save_key(REF, SECRET)).unwrap();
         f.run(Command::SetFolder { folder: "/w".into(), template: NAME.into(), seen: None, on: true }).unwrap();
         f
     }
@@ -2466,9 +2471,6 @@ impl Fx {
         (copy, file)
     }
 }
-
-/// The key of the proposed template (sent to the fake server; see [`Fx::proposed`]).
-const PROPOSED_KEY: &str = "sk-proposal-test-0123456789";
 
 /// A read through the local endpoint that the server answers after 1.5 s.
 fn slow_read() -> Command {
