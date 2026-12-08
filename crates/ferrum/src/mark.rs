@@ -1,12 +1,13 @@
 //! The agent marks: the small shape beside every chat
 //! row, the chat header, the picker's cards and the toasts of terminal chats, drawn by
 //! Ferrum from scene primitives. The shape tells the kind and is a function of the kind
-//! alone: Claude Code is a filled square with `C`; Codex is drawn after Codex's own logo, a
-//! blue-violet scalloped cloud with a white `>_`
-//! a custom ACP agent is a circle outline with the first
-//! letter or digit of its name, a terminal agent the outline of a terminal window with a bar
-//! across its top and the prompt chevron, then `_` or its `icon` (never `C` or `X`, the
-//! built-in agents' letters). Colour is a second cue only.
+//! symbols, which only hint at each product's motif: Codex a hexagon in Ferrum's Codex
+//! green with a `>_` prompt cut out of it, Claude Code a plain eight-ray spark in Brass.
+//! Neither is a vendor's logo or an altered version of one; no vendor artwork, image or
+//! font is in the tree. A custom ACP agent is a circle outline with the first letter or
+//! digit of its name, a terminal agent the outline of a terminal window with a bar across
+//! its top and the prompt chevron, then `_` or its `icon` (never `C` or `X`). Colour is a
+//! second cue only.
 
 use ferrum_agent::history::{CLAUDE, CODEX};
 use ferrum_agent::policy::reveal;
@@ -33,9 +34,10 @@ pub enum MarkKind {
 /// The drawn shape: a function of [`MarkKind`] only ([`shape_of`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Shape {
-    FilledSquare,
-    /// Codex's own: a blue-violet cloud with a white `>_`, after Codex's logo.
-    Cloud,
+    /// Codex's: a flat-topped hexagon pointing left and right, solid, `>_` cut out of it.
+    Hexagon,
+    /// Claude Code's: a spark of four long arms and four shorter diagonals, solid, no tile.
+    Spark,
     Circle,
     TerminalWindow,
 }
@@ -45,8 +47,9 @@ pub struct Mark {
     pub kind: MarkKind,
     pub shape: Shape,
     /// The letter in the shape; for a terminal agent the character after the chevron (`_`
-    /// or its icon). Codex's stays `X` though its cloud draws `>_`: the letter reserved for
-    /// Codex (no terminal icon may be `X` or `x`), and its dump-state `glyph`.
+    /// or its icon). The built-ins keep `C` and `X` here though their marks draw no letter:
+    /// their dump-state `glyph`, and the letters reserved for them (no terminal icon may be
+    /// `C`, `c`, `X` or `x`).
     pub glyph: char,
     /// The agent's name, revealed (`policy::reveal`) and never empty.
     pub name: String,
@@ -55,8 +58,8 @@ pub struct Mark {
 /// The shape of a kind. Nothing else (a name, an icon, a glyph) chooses the shape.
 pub fn shape_of(kind: MarkKind) -> Shape {
     match kind {
-        MarkKind::ClaudeCode => Shape::FilledSquare,
-        MarkKind::Codex => Shape::Cloud,
+        MarkKind::ClaudeCode => Shape::Spark,
+        MarkKind::Codex => Shape::Hexagon,
         MarkKind::Acp => Shape::Circle,
         MarkKind::Terminal => Shape::TerminalWindow,
     }
@@ -85,7 +88,9 @@ pub fn mark_for(agent: &str, stored_name: Option<&str>, configured: Option<(&str
         MarkKind::Codex => ('X', "Codex".to_string()),
         MarkKind::Terminal => {
             // an icon is one ASCII letter or digit and never a built-in agent's letter, even
-            // if one reached this far (the settings refuse it)
+            // if one reached this far (the settings refuse it). The built-in marks no longer
+            // show `C` or `X`, but the rule stays: their glyph fields and labels still use
+            // those letters, and keeping them reserved leaves less to go wrong.
             let glyph = match configured.and_then(|c| c.1) {
                 Some(c) if c.is_ascii_alphanumeric() && !matches!(c, 'C' | 'c' | 'X' | 'x') => c,
                 _ => '_',
@@ -119,8 +124,8 @@ pub fn json(mark: &Mark, rect: Option<Rect>) -> Value {
         MarkKind::Terminal => "terminal",
     };
     let shape = match mark.shape {
-        Shape::FilledSquare => "filledSquare",
-        Shape::Cloud => "cloud",
+        Shape::Hexagon => "hexagon",
+        Shape::Spark => "spark",
         Shape::Circle => "circle",
         Shape::TerminalWindow => "terminalWindow",
     };
@@ -136,20 +141,16 @@ pub(crate) fn agent_colour(th: &UiTheme, agent: &str) -> Color {
     }
 }
 
-/// The Codex mark's prompt (`>_`), white as in Codex's logo.
-pub(crate) const CODEX_INK: Color = Color::rgb(0xFFFFFF);
+/// The Codex hexagon's fill: Ferrum's Codex colour (the theme's green, `agent_colour`), or
+/// the strong text colour where that does not reach 3:1 on the side bar.
+pub(crate) fn codex_fill(th: &UiTheme) -> Color {
+    legible(th, agent_colour(th, CODEX), th.sidebar_bg)
+}
 
-/// The Codex cloud's colours on a dark side bar, top then bottom: a lighter violet over a
-/// blue (each at least 3:1 on the dark themes' side bar and rows, and under the white `>_`).
-const CODEX_ON_DARK: [Color; 2] = [Color::rgb(0x8B7CF6), Color::rgb(0x7E86F8)];
-/// The same on a light side bar: deeper, so the cloud stands off the light rows.
-const CODEX_ON_LIGHT: [Color; 2] = [Color::rgb(0x6656EE), Color::rgb(0x3F56EE)];
-
-/// The Codex cloud's colours, top then bottom: the mark's own (Codex's logo), not a theme's
-/// participant colour, in the pair that stands off the side bar better.
-pub(crate) fn codex_fills(th: &UiTheme) -> [Color; 2] {
-    let bg = th.sidebar_bg;
-    if contrast(CODEX_ON_LIGHT[1], bg).min(contrast(CODEX_ON_LIGHT[0], bg)) > contrast(CODEX_ON_DARK[1], bg).min(contrast(CODEX_ON_DARK[0], bg)) { CODEX_ON_LIGHT } else { CODEX_ON_DARK }
+/// The Claude Code spark's fill: the theme's Brass (`agent_colour`), or the strong text
+/// colour where that does not reach 3:1 on the side bar.
+pub(crate) fn claude_fill(th: &UiTheme) -> Color {
+    legible(th, agent_colour(th, CLAUDE), th.sidebar_bg)
 }
 
 /// `fg`, or `th.text_strong` when `fg` would not reach 3:1 on `bg` (a theme without the
@@ -159,30 +160,17 @@ fn legible(th: &UiTheme, fg: Color, bg: Color) -> Color {
 }
 
 /// Paint `mark` in `r` (a square of `m.px(SIZE)` or larger), on the side bar's background.
-/// The colour is Claude Code's for its square, Codex's own (`codex_fills`) for its cloud,
-/// and the custom agents' colour for every other kind, so no other agent takes a built-in
-/// agent's colour either.
-pub fn paint(scene: &mut Scene, cx: &mut Cx, th: &UiTheme, m: &Metrics, r: Rect, mark: &Mark, agent: &str) {
-    if mark.shape == Shape::Cloud {
-        // Codex's own colours whatever the theme: the cloud in two steps, the lighter on
-        // top, then the prompt over both
-        let [top, bottom] = codex_fills(th);
-        let s = r.w.min(r.h);
-        cloud(scene, r, bottom);
-        scene.push_clip(Rect::new(r.x, r.y, r.w, (r.y + s * 0.5).round() - r.y));
-        cloud(scene, r, top);
-        scene.pop_clip();
-        prompt(scene, r, CODEX_INK);
-        return;
-    }
-    let bg = th.sidebar_bg;
+/// The colour is Ferrum's Codex green for its hexagon, Brass for Claude Code's spark, and the
+/// custom agents' colour for every other kind, so no other agent takes a built-in agent's
+/// colour either.
+pub fn paint(scene: &mut Scene, cx: &mut Cx, th: &UiTheme, m: &Metrics, r: Rect, mark: &Mark, _agent: &str) {
     let col = match mark.kind {
-        MarkKind::ClaudeCode | MarkKind::Codex => agent_colour(th, agent),
-        MarkKind::Acp | MarkKind::Terminal => th.participants[7],
+        MarkKind::ClaudeCode => claude_fill(th),
+        MarkKind::Codex => codex_fill(th),
+        MarkKind::Acp | MarkKind::Terminal => legible(th, th.participants[7], th.sidebar_bg),
     };
-    let col = legible(th, col, bg);
-    // the letter on a filled square is cut out of it in the background's colour
-    let ink = if mark.shape == Shape::FilledSquare { legible(th, bg, col) } else { col };
+    // an outlined shape's letter is in its colour; the built-ins draw none
+    let ink = col;
     let lw = m.px(1.0).max(1.0);
     frame(scene, r, mark, col, ink, lw);
     if let Some((g, room, size)) = letter(r, mark, lw) {
@@ -206,11 +194,10 @@ pub fn paint(scene: &mut Scene, cx: &mut Cx, th: &UiTheme, m: &Metrics, r: Rect,
 
 /// Where the letter is centred in `r`, the room it must stay inside (within the frame's
 /// outline) and its font size; `None` for a terminal mark's `_` (a stroke, painted by
-/// [`frame`]).
+/// [`frame`]) and for the built-in marks (no letter).
 fn letter(r: Rect, mark: &Mark, lw: f32) -> Option<(Rect, Rect, f32)> {
     let s = r.w.min(r.h);
     match mark.shape {
-        Shape::FilledSquare => Some((r, r.inset(lw), (s * 0.72).round())),
         Shape::Circle => {
             // the square inside the circle's stroke
             let side = ((s - lw * 2.0) * std::f32::consts::FRAC_1_SQRT_2).floor();
@@ -222,8 +209,7 @@ fn letter(r: Rect, mark: &Mark, lw: f32) -> Option<(Rect, Rect, f32)> {
             let (_, right) = halves(body);
             Some((right, right, (body.h * 0.9).round().max(1.0)))
         }
-        Shape::TerminalWindow => None,
-        Shape::Cloud => None,
+        Shape::TerminalWindow | Shape::Hexagon | Shape::Spark => None,
     }
 }
 
@@ -248,12 +234,9 @@ fn halves(body: Rect) -> (Rect, Rect) {
 fn frame(scene: &mut Scene, r: Rect, mark: &Mark, col: Color, ink: Color, lw: f32) {
     let s = r.w.min(r.h);
     match mark.shape {
-        Shape::FilledSquare => scene.fill_rounded(r, (s * 0.28).round(), col),
+        Shape::Hexagon => cells(scene, r, col, &hexagon_cells()),
+        Shape::Spark => cells(scene, r, col, &SPARK),
         Shape::Circle => scene.border(r, lw, s * 0.5, col),
-        Shape::Cloud => {
-            cloud(scene, r, col);
-            prompt(scene, r, ink);
-        }
         Shape::TerminalWindow => {
             let rad = (s * 0.14).round();
             scene.border(r, lw, rad, col);
@@ -271,36 +254,82 @@ fn frame(scene: &mut Scene, r: Rect, mark: &Mark, col: Color, ink: Color, lw: f3
     }
 }
 
-/// The Codex cloud's silhouette in the square `r`: a round body and eight round lobes on a
-/// ring around it, so the outline is scalloped (no straight edge, no corner), after the
-/// cloud of Codex's logo. Units are fourteenths of the side, so 14 px is the design grid.
-fn cloud(scene: &mut Scene, r: Rect, col: Color) {
-    let u = r.w.min(r.h) / 14.0;
-    let c = r.center();
-    let body = 4.9 * u;
-    scene.fill_rounded(Rect::new(c.x - body, c.y - body, body * 2.0, body * 2.0), body, col);
-    let (ring, lobe) = (4.8 * u, 2.2 * u);
-    for i in 0..8 {
-        let (sin, cos) = (i as f32 * std::f32::consts::FRAC_PI_4).sin_cos();
-        let (x, y) = (c.x + cos * ring, c.y + sin * ring);
-        scene.fill_rounded(Rect::new(x - lobe, y - lobe, lobe * 2.0, lobe * 2.0), lobe, col);
-    }
+/// The built-in marks are drawn on a 14 x 14 grid of cells (14 px is the design size).
+const GRID: i32 = 14;
+
+/// The hexagon's rows: how far each row is inset from either side. Flat top and bottom rows
+/// 8 cells wide, sides that step one cell every two rows, points two rows tall at the middle.
+const HEX_INSETS: [i32; 14] = [3, 3, 2, 2, 1, 1, 0, 0, 1, 1, 2, 2, 3, 3];
+
+/// The `>_` cut out of the hexagon: the chevron's left cell per row from row 3 (two cells a
+/// row), then the bar `(x, y, w, h)`.
+const CHEVRON: [i32; 7] = [4, 5, 6, 7, 6, 5, 4];
+const CHEVRON_TOP: i32 = 3;
+const PROMPT_BAR: (i32, i32, i32, i32) = (8, 9, 3, 2);
+
+/// The spark `(x, y, w, h)`: four arms two cells wide to the edges, a 4 x 4 core, and four
+/// diagonals stepped out from the core's corners, shorter than the arms.
+const SPARK: [(i32, i32, i32, i32); 13] = [
+    (6, 0, 2, 5),
+    (6, 9, 2, 5),
+    (0, 6, 5, 2),
+    (9, 6, 5, 2),
+    (5, 5, 4, 4),
+    (4, 4, 1, 1),
+    (9, 4, 1, 1),
+    (4, 9, 1, 1),
+    (9, 9, 1, 1),
+    (2, 2, 2, 2),
+    (10, 2, 2, 2),
+    (2, 10, 2, 2),
+    (10, 10, 2, 2),
+];
+
+/// Whether cell `(x, y)` is part of the cut-out `>_`.
+fn in_prompt(x: i32, y: i32) -> bool {
+    let (bx, by, bw, bh) = PROMPT_BAR;
+    let chevron = usize::try_from(y - CHEVRON_TOP).ok().and_then(|i| CHEVRON.get(i)).is_some_and(|&c| x == c || x == c + 1);
+    chevron || (bx..bx + bw).contains(&x) && (by..by + bh).contains(&y)
 }
 
-/// The white `>_` of the Codex mark: the chevron left of centre, the bar right of its point
-/// and lower; round ends (a dot of the stroke's width at each end), the chevron's point left
-/// sharp so it reads as `>` and not `)` at 14 px.
-fn prompt(scene: &mut Scene, r: Rect, ink: Color) {
-    let u = r.w.min(r.h) / 14.0;
-    let w = (1.4 * u).max(1.0);
-    let at = |x: f32, y: f32| Point::new(r.x + x * u, r.y + y * u);
-    let (a, b, c) = (at(3.8, 4.1), at(6.9, 7.0), at(3.8, 9.9));
-    let (d, e) = (at(8.0, 9.9), at(10.5, 9.9));
-    scene.line(a, b, w, ink);
-    scene.line(b, c, w, ink);
-    scene.line(d, e, w, ink);
-    for p in [a, c, d, e] {
-        scene.fill_rounded(Rect::new(p.x - w * 0.5, p.y - w * 0.5, w, w), w * 0.5, ink);
+/// The hexagon's filled cells as runs `(x, y, w, 1)`: each row between its insets, minus the
+/// prompt, which is left unpainted so the row behind shows through.
+fn hexagon_cells() -> Vec<(i32, i32, i32, i32)> {
+    let mut runs = Vec::new();
+    for (y, &inset) in (0..).zip(HEX_INSETS.iter()) {
+        let mut x = inset;
+        while x < GRID - inset {
+            if in_prompt(x, y) {
+                x += 1;
+                continue;
+            }
+            let start = x;
+            while x < GRID - inset && !in_prompt(x, y) {
+                x += 1;
+            }
+            runs.push((start, y, x - start, 1));
+        }
+    }
+    runs
+}
+
+/// Fill the cells `(x, y, w, h)` of the grid laid over the square `r`. Every edge falls on a
+/// whole physical pixel at any scale, and the edges are rounded from the nearer side of the
+/// grid so the drawing stays mirror-symmetric (at 14 px each cell is one pixel; at 18 px or
+/// scale 1.5 some cells are a pixel wider than others).
+fn cells(scene: &mut Scene, r: Rect, col: Color, list: &[(i32, i32, i32, i32)]) {
+    let sc = scene.scale_factor();
+    let side = (r.w.min(r.h) * sc).round();
+    // the drawing's square in physical px, centred on `r`
+    let ox = (r.center().x * sc - side * 0.5).round();
+    let oy = (r.center().y * sc - side * 0.5).round();
+    let edge = |k: i32| -> f32 {
+        let u = side / GRID as f32;
+        if k * 2 <= GRID { (k as f32 * u).round() } else { side - ((GRID - k) as f32 * u).round() }
+    };
+    for &(x, y, w, h) in list {
+        let (x0, x1, y0, y1) = (ox + edge(x), ox + edge(x + w), oy + edge(y), oy + edge(y + h));
+        scene.fill_rect(Rect::new(x0 / sc, y0 / sc, (x1 - x0) / sc, (y1 - y0) / sc), col);
     }
 }
 
@@ -310,10 +339,6 @@ fn prompt(scene: &mut Scene, r: Rect, ink: Color) {
 /// name, `High Contrast` (VS Code's high-contrast colours, no Ferrum keys), or the window's.
 #[cfg(debug_assertions)]
 pub fn sheet(scene: &mut Scene, cx: &mut Cx, current: &UiTheme, m: &Metrics, size: ferrum_gfx::Size, theme: &str) {
-    let (theme, variants) = match theme.trim_end().strip_suffix("variants") {
-        Some(t) if t.is_empty() || t.ends_with(' ') => (t.trim(), true),
-        _ => (theme, false),
-    };
     let hc;
     let built;
     let th = match theme {
@@ -328,10 +353,6 @@ pub fn sheet(scene: &mut Scene, cx: &mut Cx, current: &UiTheme, m: &Metrics, siz
         }
     };
     scene.fill_rect(Rect::new(0.0, 0.0, size.w, size.h), th.sidebar_bg);
-    if variants {
-        variants_sheet(scene, cx, th, m, size, theme);
-        return;
-    }
     // (id, configured name, icon); a built-in agent's name is its own whatever this says
     let rows: [(&str, &str, Option<char>); 10] = [
         (CLAUDE, "", None),
@@ -367,159 +388,6 @@ pub fn sheet(scene: &mut Scene, cx: &mut Cx, current: &UiTheme, m: &Metrics, siz
     }
 }
 
-#[cfg(debug_assertions)]
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Variant {
-    CodexA,
-    CodexB,
-    CodexC,
-    ClaudeA,
-    ClaudeB,
-    ClaudeC,
-}
-
-/// Blue-violet of the Codex variants per theme kind: lighter on a dark side bar, deeper on a
-/// light one (3:1 on the side bar and on a selected row, and under the cut-out prompt).
-#[cfg(debug_assertions)]
-fn variant_codex(th: &UiTheme) -> Color {
-    let (dark, light) = (Color::rgb(0x8F82F7), Color::rgb(0x5A48E0));
-    let bg = th.sidebar_bg;
-    if contrast(light, bg).min(contrast(light, th.list_active_bg)) > contrast(dark, bg).min(contrast(dark, th.list_active_bg)) { light } else { dark }
-}
-
-/// Claude Code's warm colour: Brass, as the real rows use, or `text_strong` when it does not
-/// reach 3:1 (as `paint` does).
-#[cfg(debug_assertions)]
-fn variant_claude(th: &UiTheme) -> Color {
-    legible(th, agent_colour(th, CLAUDE), th.sidebar_bg)
-}
-
-/// Fill the cells `(x, y, w, h)` of the 14 x 14 design grid of `r`, each edge rounded to a
-/// whole pixel (so 14 px is exact and 18 px stays crisp).
-#[cfg(debug_assertions)]
-fn cells(scene: &mut Scene, r: Rect, col: Color, list: &[(i32, i32, i32, i32)]) {
-    let u = r.w.min(r.h) / 14.0;
-    for &(x, y, w, h) in list {
-        let (x0, y0) = ((r.x + x as f32 * u).round(), (r.y + y as f32 * u).round());
-        let (x1, y1) = ((r.x + (x + w) as f32 * u).round(), (r.y + (y + h) as f32 * u).round());
-        scene.fill_rect(Rect::new(x0, y0, (x1 - x0).max(1.0), (y1 - y0).max(1.0)), col);
-    }
-}
-
-/// `>_` on the grid: a 2 px chevron (7 rows from `y`), then the 2 px prompt bar.
-#[cfg(debug_assertions)]
-fn prompt_cells(y: i32) -> Vec<(i32, i32, i32, i32)> {
-    let mut v: Vec<_> = [3, 4, 5, 6, 5, 4, 3].iter().enumerate().map(|(i, &x)| (x, y + i as i32, 2, 1)).collect();
-    v.push((8, y + 6, 3, 2));
-    v
-}
-
-/// One variant painted in `r` over a row background `under`.
-#[cfg(debug_assertions)]
-fn paint_variant(scene: &mut Scene, cx: &mut Cx, th: &UiTheme, r: Rect, v: Variant, under: Color) {
-    let s = r.w.min(r.h);
-    let codex = variant_codex(th);
-    let claude = variant_claude(th);
-    let ink = |fill: Color| legible(th, under, fill);
-    match v {
-        // the house style, the letter swapped for the prompt: a filled rounded square
-        Variant::CodexA => {
-            scene.fill_rounded(r, (s * 0.28).round(), codex);
-            cells(scene, r, ink(codex), &prompt_cells(3));
-        }
-        // a flat-topped hexagon pointing left and right, 14 x 12, the prompt cut out
-        Variant::CodexB => {
-            let insets = [3, 2, 2, 1, 1, 0, 0, 1, 1, 2, 2, 3];
-            let rows: Vec<_> = insets.iter().enumerate().map(|(i, &n)| (n, 1 + i as i32, 14 - 2 * n, 1)).collect();
-            cells(scene, r, codex, &rows);
-            cells(scene, r, ink(codex), &prompt_cells(3));
-        }
-        // no fill, no bar: four corner brackets and a large prompt in the colour
-        Variant::CodexC => {
-            let b = [(0, 0, 4, 1), (0, 0, 1, 4), (10, 0, 4, 1), (13, 0, 1, 4), (0, 13, 4, 1), (0, 10, 1, 4), (10, 13, 4, 1), (13, 10, 1, 4)];
-            cells(scene, r, codex, &b);
-            let mut v: Vec<_> = [3, 4, 5, 6, 6, 5, 4, 3].iter().enumerate().map(|(i, &x)| (x, 3 + i as i32, 2, 1)).collect();
-            v.push((9, 9, 3, 2));
-            cells(scene, r, codex, &v);
-        }
-        // the filled rounded square, an eight-ray spark cut out of it
-        Variant::ClaudeA => {
-            scene.fill_rounded(r, (s * 0.28).round(), claude);
-            cells(scene, r, ink(claude), &[(6, 2, 2, 4), (6, 8, 2, 4), (2, 6, 4, 2), (8, 6, 4, 2), (6, 6, 2, 2), (3, 3, 1, 1), (4, 4, 1, 1), (10, 3, 1, 1), (9, 4, 1, 1), (3, 10, 1, 1), (4, 9, 1, 1), (10, 10, 1, 1), (9, 9, 1, 1)]);
-        }
-        // the spark alone, filled, nothing behind it
-        Variant::ClaudeB => {
-            let c = [(6, 0, 2, 5), (6, 9, 2, 5), (0, 6, 5, 2), (9, 6, 5, 2), (5, 5, 4, 4), (2, 2, 2, 2), (10, 2, 2, 2), (2, 10, 2, 2), (10, 10, 2, 2), (4, 4, 1, 1), (9, 4, 1, 1), (4, 9, 1, 1), (9, 9, 1, 1)];
-            cells(scene, r, claude, &c);
-        }
-        // today's square with its cut-out C (a little smaller) and one small spark at the corner
-        Variant::ClaudeC => {
-            let u = s / 14.0;
-            let sq = Rect::new(r.x, (r.y + 3.0 * u).round(), (11.0 * u).round(), (11.0 * u).round());
-            scene.fill_rounded(sq, (3.0 * u).round(), claude);
-            let size = (sq.h * 0.72).round();
-            let l = cx.text().shape("C", FontId::UI_SEMIBOLD, size, ink(claude));
-            let (x, y) = ((sq.x + (sq.w - l.width()) * 0.5 - u * 0.5).round(), (sq.y + sq.h * 0.5 + size * 0.36).round());
-            scene.draw_text_color(&l, Point::new(x, y), ink(claude));
-            // the spark sits in a notch cut out of the square's corner, a pixel clear of it
-            cells(scene, r, under, &[(9, 0, 5, 5)]);
-            cells(scene, r, claude, &[(11, 0, 1, 5), (9, 2, 5, 1), (10, 1, 1, 1), (12, 1, 1, 1), (10, 3, 1, 1), (12, 3, 1, 1)]);
-        }
-    }
-}
-
-/// `mark-sheet <theme> variants`: the choice sheet. Left column Codex A, B, C then the
-/// terminal mark and a custom agent for comparison; right column Claude Code A, B, C then
-/// what the rows draw today (Claude Code's `C` square, HEAD's Codex cloud). Each row: 14 px,
-/// 18 px, then both on a selected row.
-#[cfg(debug_assertions)]
-fn variants_sheet(scene: &mut Scene, cx: &mut Cx, th: &UiTheme, m: &Metrics, size: ferrum_gfx::Size, theme: &str) {
-    enum Row {
-        V(Variant, &'static str),
-        Real(&'static str, &'static str, Option<char>, &'static str),
-    }
-    use Row::{Real, V};
-    let rows = [
-        V(Variant::CodexA, "Codex A"),
-        V(Variant::CodexB, "Codex B"),
-        V(Variant::CodexC, "Codex C"),
-        Real("term:gemini", "Gemini CLI", None, "terminal (today)"),
-        Real("custom", "Zeta", None, "custom agent (today)"),
-        V(Variant::ClaudeA, "Claude Code A"),
-        V(Variant::ClaudeB, "Claude Code B"),
-        V(Variant::ClaudeC, "Claude Code C"),
-        Real(CLAUDE, "", None, "Claude Code (today)"),
-        Real(CODEX, "", None, "Codex cloud (HEAD)"),
-    ];
-    let row_h = m.px(22.0);
-    let col_w = (size.w * 0.5).floor();
-    let cell = m.px(26.0);
-    let head = cx.text().shape(&format!("{} \u{b7} variants \u{b7} 14 px, 18 px; then selected", if theme.is_empty() { "Current theme" } else { theme }), FontId::UI, m.ui_small, th.text_subtle);
-    scene.draw_text_line(&head, Point::new(m.px(8.0), 0.0), row_h);
-    for (i, row) in rows.iter().enumerate() {
-        let x0 = (i / 5) as f32 * col_w + m.px(8.0);
-        let y = row_h * (1 + i % 5) as f32 + m.px(4.0);
-        let name = match row {
-            V(_, n) | Real(_, _, _, n) => *n,
-        };
-        for (j, (px, selected)) in [(SIZE, false), (18.0, false), (SIZE, true), (18.0, true)].into_iter().enumerate() {
-            let x = x0 + cell * j as f32;
-            let under = if selected { th.list_active_bg } else { th.sidebar_bg };
-            if selected {
-                scene.fill_rounded(Rect::new(x - m.px(3.0), y, cell, row_h), m.px(4.0), under);
-            }
-            let sq = m.px(px);
-            let r = Rect::new(x, y + ((row_h - sq) * 0.5).round(), sq, sq);
-            match row {
-                V(v, _) => paint_variant(scene, cx, th, r, *v, under),
-                Real(id, n, icon, _) => paint(scene, cx, th, m, r, &mark_for(id, None, Some((n, *icon))), id),
-            }
-        }
-        let l = cx.text().shape(name, FontId::UI, m.ui, th.sidebar_fg);
-        scene.draw_text_line(&l, Point::new(x0 + cell * 4.0 + m.px(4.0), y), row_h);
-    }
-}
-
 /// VS Code's "Default High Contrast" colours the sheet needs (no `ferrum.*` keys, so the
 /// participant colours fall back to the terminal's ANSI colours).
 #[cfg(debug_assertions)]
@@ -546,23 +414,31 @@ mod tests {
         v
     }
 
+    // built-in marks are now Codex's hexagon and Claude Code's spark
+    // so the test pins those two shapes to the two ids instead of the square
     #[test]
-    fn builtin_agents_are_the_only_filled_squares() {
+    fn builtin_agents_are_the_only_hexagon_and_spark() {
         let c = mark_for(CLAUDE, Some("Something else"), None);
-        assert_eq!((c.kind, c.shape, c.glyph, c.name.as_str()), (MarkKind::ClaudeCode, Shape::FilledSquare, 'C', "Claude Code"));
+        // Claude Code is a spark, no longer a filled square;
+        // kind, glyph and name stay
+        assert_eq!((c.kind, c.shape, c.glyph, c.name.as_str()), (MarkKind::ClaudeCode, Shape::Spark, 'C', "Claude Code"));
         let x = mark_for(CODEX, Some("Something else"), Some(("Other", Some('G'))));
-        // Codex is drawn after its own logo (a cloud with `>_`) by the
-        assert_eq!((x.kind, x.shape, x.glyph, x.name.as_str()), (MarkKind::Codex, Shape::Cloud, 'X', "Codex"));
-        assert_ne!(x.shape, Shape::FilledSquare);
-        // nothing else is a filled square or the Codex cloud, whatever its id, name or icon
-        let others = ["claude", "Claude-Code", "claude-code ", "codex-acp", "openai-codex", "gemini", "", "term:claude-code", "term:codex", "term:x"];
+        // Codex is a hexagon with `>_` cut out, no longer
+        // the earlier, rejected Codex shape; kind, glyph and name stay
+        assert_eq!((x.kind, x.shape, x.glyph, x.name.as_str()), (MarkKind::Codex, Shape::Hexagon, 'X', "Codex"));
+        assert_ne!(x.shape, c.shape);
+        // nothing else is a hexagon or a spark, whatever its id, name or icon: it is a circle
+        // or a terminal window
+        let others = ["claude", "Claude-Code", "claude-code ", "codex-acp", "openai-codex", "gemini", "", "term:claude-code", "term:codex", "term:x", "term:C", "hexagon", "spark"];
         for id in others {
-            for name in [None, Some("Claude Code"), Some("Codex")] {
+            for name in [None, Some("Claude Code"), Some("Codex"), Some("Hexagon"), Some("Spark")] {
                 for icon in icons() {
                     let k = mark_for(id, name, name.map(|n| (n, icon)));
-                    assert_ne!(k.shape, Shape::FilledSquare, "{id:?} {name:?} {icon:?}");
-                    assert_ne!(k.shape, Shape::Cloud, "{id:?} {name:?} {icon:?}");
+                    assert_ne!(k.shape, Shape::Hexagon, "{id:?} {name:?} {icon:?}");
+                    assert_ne!(k.shape, Shape::Spark, "{id:?} {name:?} {icon:?}");
+                    assert!(matches!(k.shape, Shape::Circle | Shape::TerminalWindow), "{id:?} {name:?} {icon:?}");
                     assert!(!matches!(k.kind, MarkKind::ClaudeCode | MarkKind::Codex), "{id:?} {name:?} {icon:?}");
+                    assert!(!matches!(json(&k, None)["shape"].as_str(), Some("hexagon" | "spark")), "{id:?} {name:?} {icon:?}");
                 }
             }
         }
@@ -581,12 +457,14 @@ mod tests {
         // its own name is used, from the settings first, else the index
         assert_eq!(mark_for("a", Some("Stored"), None).name, "Stored");
         assert_eq!(mark_for("a", Some("Stored"), Some(("Now", None))).name, "Now");
-        // a custom agent named like a built-in is still a circle, never a filled square
+        // a custom agent named like a built-in is still a circle, never a built-in's shape
         for name in ["Cx", "Claude Proxy", "Claude Code", "Codex", "X"] {
             let k = mark_for("my-agent", None, Some((name, None)));
             assert_eq!((k.kind, k.shape), (MarkKind::Acp, Shape::Circle), "{name}");
-            assert_ne!(k.shape, Shape::FilledSquare, "{name}");
-            assert_ne!(k.shape, Shape::Cloud, "{name}");
+            // The built-in shapes are now the spark and the
+            // hexagon (were the filled square and the earlier, rejected Codex shape)
+            assert_ne!(k.shape, Shape::Spark, "{name}");
+            assert_ne!(k.shape, Shape::Hexagon, "{name}");
             assert_eq!(k.name, name);
         }
         // an icon reaching an ACP agent is not used: the glyph comes from the name
@@ -647,8 +525,13 @@ mod tests {
                     assert_ne!(j["glyph"], b["glyph"], "{icon:?} {name}");
                 }
                 assert_eq!(k.shape, Shape::TerminalWindow, "{icon:?} {name}");
-                assert_ne!(k.shape, Shape::Cloud, "{icon:?} {name}");
-                assert_ne!(json(&k, None)["shape"], "cloud", "{icon:?} {name}");
+                // The built-in shapes are the hexagon and the
+                // spark
+                assert_ne!(k.shape, Shape::Hexagon, "{icon:?} {name}");
+                assert_ne!(k.shape, Shape::Spark, "{icon:?} {name}");
+                assert_ne!(json(&k, None)["shape"], "hexagon", "{icon:?} {name}");
+                assert_ne!(json(&k, None)["shape"], "spark", "{icon:?} {name}");
+                // the built-ins no longer show their letters, but `C` and `X` stay reserved
                 assert!(!matches!(k.glyph, 'C' | 'c' | 'X' | 'x'), "{icon:?} {name}: {}", k.glyph);
                 assert_ne!(k, builtins[0]);
                 assert_ne!(k, builtins[1]);
@@ -710,9 +593,11 @@ mod tests {
         let k = mark_for("term:g", None, Some(("Gemini CLI", Some('G'))));
         assert_eq!(json(&k, None), serde_json::json!({"kind": "terminal", "shape": "terminalWindow", "glyph": "G", "name": "Gemini CLI", "rect": null}));
         let j = json(&mark_for(CLAUDE, None, None), Some(Rect::new(1.0, 2.0, 14.0, 14.0)));
-        assert_eq!(j, serde_json::json!({"kind": "claudeCode", "shape": "filledSquare", "glyph": "C", "name": "Claude Code", "rect": [1.0, 2.0, 14.0, 14.0]}));
+        // Claude Code's shape is "spark"
+        assert_eq!(j, serde_json::json!({"kind": "claudeCode", "shape": "spark", "glyph": "C", "name": "Claude Code", "rect": [1.0, 2.0, 14.0, 14.0]}));
         assert_eq!(json(&mark_for(CODEX, None, None), None)["kind"], "codex");
-        assert_eq!(json(&mark_for(CODEX, None, None), None)["shape"], "cloud");
+        // Codex's shape is "hexagon"
+        assert_eq!(json(&mark_for(CODEX, None, None), None)["shape"], "hexagon");
         assert_eq!(json(&mark_for(CODEX, None, None), None)["glyph"], "X");
         assert_eq!(json(&mark_for("z", None, Some(("Zeta", None))), None)["shape"], "circle");
     }
@@ -781,15 +666,17 @@ mod tests {
         let k = mark_for("term:g", None, Some(("Gemini CLI", Some('G'))));
         let (shapes, text) = colours(&painted(&ok, rect(), &k, "term:g"));
         assert!(!shapes.is_empty() && shapes.iter().chain(&text).all(|c| *c == ok.participants[7]), "{shapes:?} {text:?}");
-        // a built-in square at 3:1 or more keeps its colour, its letter cut out in the side bar's
+        // Claude Code's spark at 3:1 or more keeps its colour
+        // and has no letter
         let c = mark_for(CLAUDE, None, None);
         let (shapes, text) = colours(&painted(&ok, rect(), &c, CLAUDE));
-        assert_eq!((shapes, text), (vec![ok.participants[3]], vec![ok.sidebar_bg]));
-        // under 3:1 the square turns strong, and the letter stays legible on it
+        assert!(!shapes.is_empty() && shapes.iter().all(|s| *s == ok.participants[3]), "{shapes:?}");
+        assert!(text.is_empty(), "{text:?}");
+        // under 3:1 the spark turns strong
         let dim = theme("#202020", "#F0F0F0", "#2A2A2A", "#A0A0C0");
         let (shapes, text) = colours(&painted(&dim, rect(), &c, CLAUDE));
-        assert_eq!(shapes, vec![strong]);
-        assert!(contrast(text[0], strong) >= 3.0, "{text:?}");
+        assert!(!shapes.is_empty() && shapes.iter().all(|s| *s == strong), "{shapes:?}");
+        assert!(text.is_empty(), "{text:?}");
     }
 
     #[test]
@@ -797,11 +684,9 @@ mod tests {
         let th = UiTheme::new(ferrum_syntax::Theme::ferrum_forge());
         let r = rect();
         for g in ['W', 'M', '8'] {
-            let marks = [
-                mark_for("acp", None, Some((&g.to_string(), None))),
-                mark_for("term:a", None, Some(("A", Some(g)))),
-                Mark { kind: MarkKind::ClaudeCode, shape: Shape::FilledSquare, glyph: g, name: "x".into() },
-            ];
+            // No built-in mark draws a letter any more, so the
+            // filled square's case is gone; the two outlined shapes keep theirs
+            let marks = [mark_for("acp", None, Some((&g.to_string(), None))), mark_for("term:a", None, Some(("A", Some(g))))];
             for k in marks {
                 assert_eq!(k.glyph, g);
                 let p = painted(&th, r, &k, "acp");
@@ -819,6 +704,10 @@ mod tests {
                     assert!(w <= side + 0.01, "{g}: {w} wider than {side}");
                 }
             }
+        }
+        // and the built-ins paint no letter at all
+        for k in [mark_for(CLAUDE, None, None), mark_for(CODEX, None, None)] {
+            assert!(!painted(&th, r, &k, CLAUDE).iter().any(|q| matches!(q, Painted::Text { .. })), "{k:?}");
         }
     }
 
@@ -838,59 +727,165 @@ mod tests {
         p.iter().any(|q| matches!(q, Painted::Rect { rect, style, .. } if style.fill.a > 0.0 && in_rounded(*rect, style.radius, pt)))
     }
 
-    #[test]
-    fn the_codex_mark_is_a_cloud_with_the_prompt() {
-        let k = mark_for(CODEX, None, None);
-        assert_eq!((k.kind, k.shape), (MarkKind::Codex, Shape::Cloud));
-        let p = frame_of(&k);
-        let r = rect();
-        // filled, no outline, and never the whole square: no fill is the square itself
-        assert!(!p.iter().any(|q| matches!(q, Painted::Rect { style, .. } if style.border_width > 0.0)), "no outline: {p:?}");
-        assert!(!p.iter().any(|q| matches!(q, Painted::Rect { rect, .. } if *rect == r)), "not the square: {p:?}");
-        // a silhouette of several overlapping rounded lobes
-        let lobes = p.iter().filter(|q| matches!(q, Painted::Rect { style, .. } if style.fill.a > 0.0 && style.radius > 0.0)).count();
-        assert!(lobes >= 5, "lobes: {p:?}");
-        // the centre and the middle of each side are inside, the four corners outside (not
-        // a square), and the outline is scalloped: between two lobes on the diagonal the
-        // edge comes in further than a circle's would (not a circle)
-        let c = r.center();
-        for pt in [c, Point::new(c.x, r.y + 1.0), Point::new(c.x, r.bottom() - 1.0), Point::new(r.x + 1.0, c.y), Point::new(r.right() - 1.0, c.y)] {
-            assert!(filled(&p, pt), "{pt:?} inside: {p:?}");
-        }
-        for pt in [Point::new(r.x + 1.0, r.y + 1.0), Point::new(r.right() - 1.0, r.y + 1.0), Point::new(r.x + 1.0, r.bottom() - 1.0), Point::new(r.right() - 1.0, r.bottom() - 1.0)] {
-            assert!(!filled(&p, pt), "{pt:?} outside: {p:?}");
-        }
-        // along each ray from the centre, how far the silhouette reaches
-        let reach = |deg: f32| -> f32 {
-            let (s, co) = deg.to_radians().sin_cos();
-            let mut d = 0.0;
-            while d < SIZE && filled(&p, Point::new(c.x + co * d, c.y + s * d)) {
-                d += 0.05;
+    /// The cells of the 14 x 14 grid of `r` that `p` covers at 1x (`[y][x]`).
+    fn cells_of(p: &[Painted], r: Rect) -> [[bool; 14]; 14] {
+        let mut g = [[false; 14]; 14];
+        for (y, row) in g.iter_mut().enumerate() {
+            for (x, c) in row.iter_mut().enumerate() {
+                *c = filled(p, Point::new(r.x + x as f32 + 0.5, r.y + y as f32 + 0.5));
             }
-            d
-        };
-        let reaches: Vec<f32> = (0..72).map(|i| reach(i as f32 * 5.0)).collect();
-        let (lo, hi) = reaches.iter().fold((f32::MAX, 0.0f32), |(lo, hi), &d| (lo.min(d), hi.max(d)));
-        assert!(hi - lo >= 0.5, "scallops: the reach varies by {} ({reaches:?})", hi - lo);
-        // the reach rises and falls at least eight times around (the lobes)
-        let peaks = (0..72).filter(|&i| reaches[i] > reaches[(i + 71) % 72] && reaches[i] >= reaches[(i + 1) % 72]).count();
-        assert!(peaks >= 6, "lobes around the outline: {peaks} ({reaches:?})");
-        // `>`: a stroke down to the right, then down to the left, meeting at its point, in the
-        // left half; `_`: one level stroke right of it and lower; all in the ink
-        let ink = Color::rgb(0xffffff);
-        let lines: Vec<_> = p.iter().filter_map(|q| if let Painted::Line { p0, p1, color, .. } = q { Some((*p0, *p1, *color)) } else { None }).collect();
-        assert!(lines.iter().all(|l| l.2 == ink), "{lines:?}");
-        let chevron = lines.windows(2).find(|w| w[0].1 == w[1].0 && w[0].0.x < w[0].1.x && w[0].0.y < w[0].1.y && w[1].1.x < w[1].0.x && w[1].1.y > w[1].0.y);
-        let chevron = chevron.unwrap_or_else(|| panic!("chevron: {lines:?}"));
-        assert!(chevron[0].1.x <= c.x + 0.5, "the chevron's point left of centre: {lines:?}");
-        let bar = lines.iter().find(|l| l.0.y == l.1.y && l.1.x > l.0.x).unwrap_or_else(|| panic!("bar: {lines:?}"));
-        assert!(bar.0.x >= chevron[0].1.x - 0.5 && bar.0.y > chevron[0].1.y, "the bar right of the point and lower: {lines:?}");
-        // every stroke inside the silhouette
-        for l in &lines {
-            assert!(filled(&p, l.0) && filled(&p, l.1), "stroke outside the cloud: {l:?}");
         }
+        g
     }
 
+    /// A cell map for a failure message: `#` filled, `.` empty.
+    fn map(g: &[[bool; 14]; 14]) -> String {
+        g.iter().map(|row| row.iter().map(|&c| if c { '#' } else { '.' }).collect::<String>()).collect::<Vec<_>>().join("\n")
+    }
+
+    /// The first and last filled cell of each row (the outline), `None` for an empty row.
+    fn extents(g: &[[bool; 14]; 14]) -> Vec<Option<(usize, usize)>> {
+        g.iter().map(|row| Some((row.iter().position(|&c| c)?, row.iter().rposition(|&c| c)?))).collect()
+    }
+
+    /// Whether every empty cell is reached from the grid's edge through empty cells (the
+    /// shape encloses nothing: no closed outline).
+    fn no_enclosed_cell(g: &[[bool; 14]; 14]) -> bool {
+        let mut seen = [[false; 14]; 14];
+        let mut stack: Vec<(usize, usize)> = (0..14).flat_map(|i| [(i, 0), (i, 13), (0, i), (13, i)]).filter(|&(x, y)| !g[y][x]).collect();
+        while let Some((x, y)) = stack.pop() {
+            if seen[y][x] {
+                continue;
+            }
+            seen[y][x] = true;
+            for (dx, dy) in [(-1i32, 0i32), (1, 0), (0, -1), (0, 1)] {
+                let (nx, ny) = (x as i32 + dx, y as i32 + dy);
+                if (0..14).contains(&nx) && (0..14).contains(&ny) && !g[ny as usize][nx as usize] {
+                    stack.push((nx as usize, ny as usize));
+                }
+            }
+        }
+        (0..14).all(|y| (0..14).all(|x| g[y][x] || seen[y][x]))
+    }
+
+    // replaces the earlier Codex shape test
+    #[test]
+    fn the_codex_mark_is_a_hexagon_with_the_prompt() {
+        let k = mark_for(CODEX, None, None);
+        assert_eq!((k.kind, k.shape), (MarkKind::Codex, Shape::Hexagon));
+        let p = frame_of(&k);
+        let r = rect();
+        // solid fill in one colour: no outline, no stroke, no letter, never the whole square
+        assert!(!p.is_empty());
+        assert!(p.iter().all(|q| matches!(q, Painted::Rect { style, .. } if style.border_width == 0.0 && style.fill == Color::rgb(0x336699))), "{p:?}");
+        assert!(!p.iter().any(|q| matches!(q, Painted::Rect { rect, .. } if *rect == r)), "not the square: {p:?}");
+        let g = cells_of(&p, r);
+        let m = map(&g);
+        let ext = extents(&g);
+        assert!(ext.iter().all(Option::is_some), "every row painted:\n{m}");
+        let ext: Vec<(usize, usize)> = ext.into_iter().flatten().collect();
+        // left-right symmetric outline
+        assert!(ext.iter().all(|&(a, b)| a == 13 - b), "symmetric:\n{m}");
+        let width = |y: usize| ext[y].1 - ext[y].0 + 1;
+        // the widest rows in the middle reach both edges (the two points); top and bottom
+        // rows are narrower and flat (one unbroken run)
+        assert_eq!((width(6), width(7)), (14, 14), "\n{m}");
+        for y in [0, 13] {
+            assert!(width(y) <= 9 && width(y) >= 6, "row {y}: {}\n{m}", width(y));
+            assert!(g[y][ext[y].0..=ext[y].1].iter().all(|&c| c), "flat edge row {y}\n{m}");
+        }
+        // straight slanted sides: the outline widens by at most a cell per row to the
+        // middle and narrows after, and the points are short (no straight vertical side)
+        for y in 1..14 {
+            let (a, b) = (ext[y - 1].0 as i32, ext[y].0 as i32);
+            if y <= 6 {
+                assert!(b <= a && a - b <= 1, "row {y}\n{m}");
+            } else if y >= 8 {
+                assert!(b >= a && b - a <= 1, "row {y}\n{m}");
+            }
+        }
+        assert!((0..14).filter(|&y| g[y][0]).count() <= 2, "point, not a side:\n{m}");
+        // the four corners empty: not a square, not a rounded tile
+        for (x, y) in [(0, 0), (13, 0), (0, 13), (13, 13), (1, 1), (12, 1), (1, 12), (12, 12)] {
+            assert!(!g[y][x], "corner ({x}, {y})\n{m}");
+        }
+        // not a circle either: the top edge is a long flat run, which a circle's is not
+        assert!(width(0) >= 6, "\n{m}");
+        // `>_` cut out: the holes inside the outline
+        let holes: Vec<(usize, usize)> = (0..14).flat_map(|y| (ext[y].0..=ext[y].1).filter(move |&x| !g[y][x]).map(move |x| (x, y))).collect();
+        assert!(!holes.is_empty(), "\n{m}");
+        // every hole has paint on its left and its right in its row (inside, not a notch)
+        assert!(holes.iter().all(|&(x, y)| x > ext[y].0 && x < ext[y].1), "\n{m}");
+        // the chevron: each row's first run of holes, two cells whose position moves right to
+        // a point and back
+        let chevron: Vec<(usize, Vec<usize>)> = (0..14)
+            .filter_map(|y| {
+                let first = holes.iter().find(|h| h.1 == y)?.0;
+                Some((y, (first..14).take_while(|&x| holes.contains(&(x, y))).collect::<Vec<_>>()))
+            })
+            .take_while(|(_, xs)| xs[0] < 8)
+            .collect();
+        assert!(chevron.len() >= 7, "chevron rows: {chevron:?}\n{m}");
+        let lefts: Vec<usize> = chevron.iter().map(|(_, xs)| xs[0]).collect();
+        let tip = lefts.iter().enumerate().max_by_key(|(_, x)| **x).map(|(i, _)| i).unwrap();
+        assert!(tip > 0 && tip < lefts.len() - 1, "a point in the middle: {lefts:?}");
+        assert!(lefts[..=tip].windows(2).all(|w| w[1] == w[0] + 1) && lefts[tip..].windows(2).all(|w| w[1] + 1 == w[0] || w[1] == w[0]), "{lefts:?}\n{m}");
+        assert!(chevron.iter().all(|(_, xs)| xs.len() == 2 && xs[1] == xs[0] + 1), "two cells wide: {chevron:?}\n{m}");
+        // the bar: at least 3 x 1 holes from under the point rightwards, below it
+        let (tip_y, tip_x) = (chevron[tip].0, lefts[tip] + 1);
+        let bar: Vec<&(usize, usize)> = holes.iter().filter(|h| h.0 >= tip_x && h.1 > tip_y && !chevron.iter().any(|(y, xs)| *y == h.1 && xs.contains(&h.0))).collect();
+        let bar_row = bar.iter().map(|h| h.1).min().expect("a bar");
+        assert!(bar.iter().filter(|h| h.1 == bar_row).count() >= 3, "bar: {bar:?}\n{m}");
+        // nothing but the chevron and the bar is cut out
+        assert_eq!(holes.len(), chevron.iter().map(|(_, xs)| xs.len()).sum::<usize>() + bar.len(), "\n{m}");
+    }
+
+    #[test]
+    fn the_claude_code_mark_is_a_spark() {
+        let k = mark_for(CLAUDE, None, None);
+        assert_eq!((k.kind, k.shape), (MarkKind::ClaudeCode, Shape::Spark));
+        let p = frame_of(&k);
+        let r = rect();
+        assert!(!p.is_empty());
+        assert!(p.iter().all(|q| matches!(q, Painted::Rect { style, .. } if style.border_width == 0.0 && style.fill == Color::rgb(0x336699))), "{p:?}");
+        let g = cells_of(&p, r);
+        let m = map(&g);
+        // symmetric left-right, top-bottom and across the diagonal (a regular spark)
+        for y in 0..14 {
+            for x in 0..14 {
+                assert_eq!(g[y][x], g[y][13 - x], "({x}, {y})\n{m}");
+                assert_eq!(g[y][x], g[13 - y][x], "({x}, {y})\n{m}");
+                assert_eq!(g[y][x], g[x][y], "({x}, {y})\n{m}");
+            }
+        }
+        // a solid core
+        assert!((5..9).all(|y| (5..9).all(|x| g[y][x])), "core\n{m}");
+        // four arms, two cells wide, reach the edge cells; nothing else touches an edge
+        for (x, y) in [(6, 0), (7, 0), (6, 13), (7, 13), (0, 6), (0, 7), (13, 6), (13, 7)] {
+            assert!(g[y][x], "arm end ({x}, {y})\n{m}");
+        }
+        assert_eq!((0..14).filter(|&x| g[0][x]).count(), 2, "\n{m}");
+        // four diagonal rays, shorter than the arms: they leave the corner cells empty
+        let diag = (0..7).rev().take_while(|&i| g[i][i]).count();
+        assert!((3..7).contains(&diag), "diagonal reach {diag}\n{m}");
+        assert!(!g[0][0] && !g[1][1], "\n{m}");
+        // the diagonal ray is separate from the arms near the edge: empty between them
+        assert!(!g[1][4] && !g[4][1], "\n{m}");
+        // eight rays, no more: around a ring of cells at distance 5 from the centre the
+        // filled runs number eight
+        let ring: Vec<bool> = (0..64)
+            .map(|i| {
+                let a = i as f32 / 64.0 * std::f32::consts::TAU;
+                let (x, y) = (7.0 + a.cos() * 5.5, 7.0 + a.sin() * 5.5);
+                g[y as usize][x as usize]
+            })
+            .collect();
+        let runs = (0..64).filter(|&i| ring[i] && !ring[(i + 63) % 64]).count();
+        assert_eq!(runs, 8, "rays\n{m}");
+    }
+
+    // replaces the earlier Codex shape's `the_codex_and_terminal_marks_differ_by_outline`
+    // the same question for the hexagon
     #[test]
     fn the_codex_and_terminal_marks_differ_by_outline() {
         let x = frame_of(&mark_for(CODEX, None, None));
@@ -900,37 +895,139 @@ mod tests {
         assert!(t.iter().any(|q| matches!(q, Painted::Rect { rect, style, .. } if *rect == r && style.border_width > 0.0)), "{t:?}");
         let bar = |q: &Painted| matches!(q, Painted::Rect { rect, style, .. } if rect.y == r.y && rect.w >= r.w - 0.01 && rect.h < r.h * 0.5 && style.fill.a > 0.0);
         assert!(t.iter().any(bar), "{t:?}");
-        // the Codex mark has neither: no outline, no bar, no straight top edge (along the
-        // top row the silhouette covers far less than the full width)
+        // the Codex mark has neither: no outline, no bar, solid fill only
         assert!(!x.iter().any(bar), "no title bar: {x:?}");
         assert!(!x.iter().any(|q| matches!(q, Painted::Rect { style, .. } if style.border_width > 0.0)), "no window frame: {x:?}");
-        let top = (0..140).filter(|i| filled(&x, Point::new(r.x + (*i as f32 + 0.5) * 0.1, r.y + 0.5))).count() as f32 * 0.1;
-        assert!(top < r.w * 0.5, "the top edge is {top} px of {}", r.w);
-        // and the terminal mark's corners are painted where the cloud's are empty
+        assert!(x.iter().all(|q| matches!(q, Painted::Rect { style, .. } if style.fill.a > 0.0)), "solid: {x:?}");
+        let g = cells_of(&x, r);
+        // no straight full-height vertical side: no column is painted in more than half the rows
+        // at the outline, and the top row covers well under the full width
+        for col in [0, 13] {
+            assert!((0..14).filter(|&y| g[y][col]).count() <= 2, "column {col}\n{}", map(&g));
+        }
+        assert!((0..14).filter(|&c| g[0][c]).count() < 10, "\n{}", map(&g));
+        // and the terminal mark's corners are painted where the hexagon's are empty
         let corner = Point::new(r.x + 0.5, r.y + 0.5);
         assert!(t.iter().any(|q| matches!(q, Painted::Rect { rect, .. } if rect.contains(corner))) && !filled(&x, corner));
     }
 
     #[test]
-    fn the_codex_colours_hold_in_every_theme() {
+    fn the_spark_differs_from_a_custom_agent_and_a_terminal_mark_by_outline() {
+        let s = frame_of(&mark_for(CLAUDE, None, None));
+        let r = rect();
+        // a custom agent's circle and a terminal window are closed outlines; the spark is none
+        for k in [mark_for("acp", None, Some(("Claude Code", None))), mark_for("term:claude", Some("Claude Code"), Some(("Claude Code", Some('C'))))] {
+            let o = frame_of(&k);
+            assert!(o.iter().any(|q| matches!(q, Painted::Rect { style, .. } if style.border_width > 0.0)), "{k:?}");
+        }
+        assert!(!s.iter().any(|q| matches!(q, Painted::Rect { style, .. } if style.border_width > 0.0)), "no outline: {s:?}");
+        let g = cells_of(&s, r);
+        assert!(no_enclosed_cell(&g), "nothing enclosed\n{}", map(&g));
+        // its corners are empty, where the terminal window's are painted
+        for (x, y) in [(0, 0), (13, 0), (0, 13), (13, 13)] {
+            assert!(!g[y][x], "\n{}", map(&g));
+        }
+    }
+
+    /// What a mark can sit on: the side bar, then a selected, an inactive selected and a hovered
+    /// row over it.
+    fn row_backgrounds(th: &UiTheme) -> [Color; 4] {
+        [th.sidebar_bg, th.list_active_bg, th.list_inactive_bg, th.list_hover_bg].map(|c| crate::theme::over(c, th.sidebar_bg))
+    }
+
+    /// Every theme the marks are checked in: the five built-in ones and High Contrast.
+    fn all_themes() -> Vec<UiTheme> {
         let mut themes: Vec<UiTheme> = ferrum_syntax::Theme::BUILTIN_NAMES.iter().map(|n| UiTheme::new(ferrum_syntax::Theme::builtin(n).expect("built in"))).collect();
         themes.push(UiTheme::new(ferrum_syntax::Theme::from_json_str(HIGH_CONTRAST).expect("high contrast")));
-        for th in &themes {
+        themes
+    }
+
+    // replaces the earlier Codex colour test: one fill now (Ferrum's green
+    // for Codex, no longer the earlier two-colour pair), and the prompt is the row showing
+    // through, so each pair is the fill against a row
+    #[test]
+    fn the_codex_colours_hold_in_every_theme() {
+        for th in &all_themes() {
             let k = mark_for(CODEX, None, None);
             let p = painted(th, rect(), &k, CODEX);
             let (shapes, text) = colours(&p);
-            // the mark's own colour, whatever the theme's participant colours; no letter
+            // Ferrum's own Codex colour (the green `agent_colour` gives Codex), unless that
+            // fails on the side bar; no letter
             assert!(text.is_empty(), "{text:?}");
-            let fills = codex_fills(th);
-            assert!(shapes.iter().all(|c| fills.contains(c) || *c == CODEX_INK), "{shapes:?}");
-            assert!(shapes.contains(&CODEX_INK));
-            for fill in fills {
-                assert!(shapes.contains(&fill), "{fill:?} {shapes:?}");
-                // the prompt on the cloud, and the cloud on the side bar and every row state
-                assert!(contrast(CODEX_INK, fill) >= 3.0, "{fill:?}: {}", contrast(CODEX_INK, fill));
-                for bg in [th.sidebar_bg, th.list_active_bg, th.list_inactive_bg, th.list_hover_bg] {
-                    let bg = crate::theme::over(bg, th.sidebar_bg);
-                    assert!(contrast(fill, bg) >= 3.0, "{fill:?} on {bg:?}: {}", contrast(fill, bg));
+            let fill = codex_fill(th);
+            if contrast(agent_colour(th, CODEX), th.sidebar_bg) >= 3.0 {
+                assert_eq!(fill, agent_colour(th, CODEX), "{}", th.name);
+            }
+            assert!(!shapes.is_empty() && shapes.iter().all(|c| *c == fill), "{shapes:?}");
+            // the prompt is cut out: nothing is painted in its cells, the row shows through
+            let g = cells_of(&p, rect());
+            assert!((0..14).any(|y| (1..13).any(|x| !g[y][x] && g[y][x - 1] && g[y][(x + 1)..].iter().any(|&c| c))), "\n{}", map(&g));
+            for bg in row_backgrounds(th) {
+                // the hexagon on the row, and the row (the `>_`) inside the hexagon
+                assert!(contrast(fill, bg) >= 3.0, "{} {fill:?} on {bg:?}: {}", th.name, contrast(fill, bg));
+                assert!(contrast(bg, fill) >= 3.0, "{} prompt {bg:?} in {fill:?}: {}", th.name, contrast(bg, fill));
+            }
+        }
+    }
+
+    #[test]
+    fn the_claude_code_colours_hold_in_every_theme() {
+        for th in &all_themes() {
+            let k = mark_for(CLAUDE, None, None);
+            let (shapes, text) = colours(&painted(th, rect(), &k, CLAUDE));
+            assert!(text.is_empty(), "{text:?}");
+            let fill = claude_fill(th);
+            assert!(!shapes.is_empty() && shapes.iter().all(|c| *c == fill), "{shapes:?}");
+            // the theme's Claude Code colour (Brass), unless that fails on the side bar
+            if contrast(agent_colour(th, CLAUDE), th.sidebar_bg) >= 3.0 {
+                assert_eq!(fill, agent_colour(th, CLAUDE));
+            }
+            // no tile: only the spark against each row state
+            for bg in row_backgrounds(th) {
+                assert!(contrast(fill, bg) >= 3.0, "{} {fill:?} on {bg:?}: {}", th.name, contrast(fill, bg));
+            }
+        }
+    }
+
+    #[test]
+    fn the_builtin_marks_sit_on_whole_pixels() {
+        // at 14 and 18 px, scale 1, 1.5 and 2, from a rect that is off the pixel grid
+        for k in [mark_for(CLAUDE, None, None), mark_for(CODEX, None, None)] {
+            for side in [SIZE, 18.0] {
+                for scale in [1.0f32, 1.5, 2.0] {
+                    let r = Rect::new(10.3, 20.6, side, side);
+                    let mut scene = Scene::new(Size::new(200.0, 200.0), scale);
+                    frame(&mut scene, r, &k, Color::rgb(0x336699), Color::rgb(0xffffff), 1.0);
+                    let p = scene.inspect();
+                    let whole = |v: f32| ((v * scale) - (v * scale).round()).abs() < 1e-3;
+                    let mut px: Vec<(i32, i32, i32, i32)> = Vec::new();
+                    for q in &p {
+                        let Painted::Rect { rect, .. } = q else { panic!("{q:?}") };
+                        assert!(whole(rect.x) && whole(rect.y) && whole(rect.right()) && whole(rect.bottom()), "{k:?} {side} {scale}: {rect:?}");
+                        let f = |v: f32| (v * scale).round() as i32;
+                        px.push((f(rect.x), f(rect.y), f(rect.right()), f(rect.bottom())));
+                    }
+                    // the drawing's box: its physical extent, centred on `r` within a pixel
+                    let (x0, y0) = (px.iter().map(|q| q.0).min().unwrap(), px.iter().map(|q| q.1).min().unwrap());
+                    let (x1, y1) = (px.iter().map(|q| q.2).max().unwrap(), px.iter().map(|q| q.3).max().unwrap());
+                    let c = r.center();
+                    assert!(((x0 + x1) as f32 * 0.5 - c.x * scale).abs() <= 0.5 + 1e-3, "{k:?} {side} {scale}: {x0}..{x1}");
+                    assert!(((y0 + y1) as f32 * 0.5 - c.y * scale).abs() <= 0.5 + 1e-3, "{k:?} {side} {scale}: {y0}..{y1}");
+                    // covered pixels, mirrored left-right inside the box: the spark entirely,
+                    // the hexagon's outline (its prompt is not symmetric)
+                    let cov = |x: i32, y: i32| px.iter().any(|q| x >= q.0 && x < q.2 && y >= q.1 && y < q.3);
+                    for y in y0..y1 {
+                        if k.shape == Shape::Spark {
+                            for x in x0..x1 {
+                                assert_eq!(cov(x, y), cov(x0 + x1 - 1 - x, y), "{side} {scale}: ({x}, {y})");
+                                assert_eq!(cov(x, y), cov(x, y0 + y1 - 1 - y), "{side} {scale}: ({x}, {y})");
+                            }
+                        } else {
+                            let first = (x0..x1).find(|&x| cov(x, y));
+                            let last = (x0..x1).rev().find(|&x| cov(x, y));
+                            assert_eq!(first.map(|f| f - x0), last.map(|l| x1 - 1 - l), "{side} {scale}: row {y}");
+                        }
+                    }
                 }
             }
         }
