@@ -236,6 +236,8 @@ pub fn quit_flush(wb: &mut Workbench) -> Option<Receiver<()>> {
 /// which blocks on its queue when idle. Of several writes queued for one file only the newest
 /// is written. (Also the terminal agents' approval store.)
 pub(crate) fn write_on_writer(wb: &mut Workbench, path: PathBuf, text: String) {
+    #[cfg(debug_assertions)]
+    let slow = slow_writer_for_tests(wb);
     let hs = &mut wb.agent.history;
     if hs.writer.is_none() {
         let (tx, rx) = unbounded::<(PathBuf, String)>();
@@ -246,6 +248,11 @@ pub(crate) fn write_on_writer(wb: &mut Workbench, path: PathBuf, text: String) {
             // told when the queue is drained and closed (the quit waits for it: `quit_flush`)
             let _done = DoneOnDrop(done_tx);
             while let Ok(first) = rx.recv() {
+                // a slow disk, in a debug build's scripted test only (the quit's wait is pinned)
+                #[cfg(debug_assertions)]
+                if slow {
+                    std::thread::sleep(std::time::Duration::from_millis(200));
+                }
                 // only the newest of what is queued, per file
                 let mut newest: Vec<(PathBuf, String)> = vec![first];
                 for (p, t) in rx.try_iter() {
@@ -278,6 +285,16 @@ pub(crate) fn write_on_writer(wb: &mut Workbench, path: PathBuf, text: String) {
     if let Some(w) = &hs.writer {
         let _ = w.send((path, text));
     }
+}
+
+/// Test only: `FERRUM_TEST_HISTORY_SLOW_WRITER=1` in a debug
+/// build's scripted run makes the history writer wait 200 ms before each write (a slow disk), so
+/// a test sees whether the quit waits for it. Read once; compiled in debug builds only (a release
+/// binary holds neither the name nor the wait).
+#[cfg(debug_assertions)]
+fn slow_writer_for_tests(wb: &Workbench) -> bool {
+    static SLOW: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    wb.commands.test_mode && *SLOW.get_or_init(|| std::env::var_os("FERRUM_TEST_HISTORY_SLOW_WRITER").is_some_and(|v| v == "1"))
 }
 
 /// Sends once when dropped: the writer thread's end, also when it panicked.
@@ -704,7 +721,7 @@ fn show_restored(wb: &mut Workbench, s: Summary, t: Transcript, deferred: bool, 
     let mut notes = t.notes.clone();
     let name = agent_name(wb, &s.agent);
     if deferred {
-        notes.push(format!("This {name} chat (\u{201c}{}\u{201d}) continues with your next message; its earlier messages are shown once {name} has started.", ferrum_agent::policy::reveal(&title)));
+        notes.push(format!("This {name} chat ({}) continues with your next message; its earlier messages are shown once {name} has started.", quoted_title(&title)));
     } else {
         notes.push(format!("Past {name} chat. Your next message continues it (review and attribution start with that turn)."));
     }
@@ -1005,6 +1022,15 @@ pub(crate) fn pin_in(wb: &mut Workbench, key: &str, agent: &str, id: &str, pinne
     save(wb);
 }
 
+/// A chat title inside Ferrum's own quotation marks `“…”`. A title
+/// is never Ferrum's words (a program's, an agent's or a rename), so it is quoted as a
+/// program's notification is (`terminal_agent::quoted_notice`: `\` and every quotation mark
+/// lookalike, U+201C and U+201D among them, escaped; hidden characters revealed; no mark at the
+/// edges; bounded): it cannot close the quotation and go on as Ferrum's words.
+fn quoted_title(title: &str) -> String {
+    format!("\u{201c}{}\u{201d}", ferrum_agent::terminal_agent::quoted_notice(title))
+}
+
 /// Agent Mode's chat list: Delete... of a chat. The window's folder: the existing dialog
 /// (with the agent's own record and the scratch folder); another folder: removed from
 /// Ferrum's list only (its agent store is read in that folder).
@@ -1014,7 +1040,7 @@ pub(crate) fn delete_in(wb: &mut Workbench, key: &str, s: Summary) {
         return;
     }
     let name = agent_name(wb, &s.agent);
-    let detail = format!("\u{201c}{}\u{201d} is removed from Ferrum's chat list; {name} keeps its own record.", ferrum_agent::policy::reveal(&s.title));
+    let detail = format!("{} is removed from Ferrum's chat list; {name} keeps its own record.", quoted_title(&s.title));
     let key = key.to_string();
     let m = crate::modal::Modal::new("Delete this chat from the history?", &detail, &["Remove from List", "Cancel"], 1, move |wb, _cx, c| {
         if c == 0 {
@@ -1033,7 +1059,7 @@ pub(crate) fn delete(wb: &mut Workbench, s: Summary) {
     // stopped and the chat removed (no "session file" choice: a terminal agent has none Ferrum
     // knows)
     if super::termchat::is_terminal(&s.agent) && super::termchat::is_running(wb, &s.id) {
-        let detail = format!("\u{201c}{}\u{201d} is removed from Ferrum's chat list and its program is stopped.", ferrum_agent::policy::reveal(&s.title));
+        let detail = format!("{} is removed from Ferrum's chat list and its program is stopped.", quoted_title(&s.title));
         let m = crate::modal::Modal::new(&format!("{name} is still running in this chat. Stop it and delete the chat?"), &detail, &["Stop and Delete", "Cancel"], 1, move |wb, _cx, c| {
             if c == 0 {
                 delete_now(wb, &s, false);
@@ -1043,9 +1069,9 @@ pub(crate) fn delete(wb: &mut Workbench, s: Summary) {
         return;
     }
     let (extra, detail) = match s.agent.as_str() {
-        h::CLAUDE => (Some("Delete the Agent's Session File Too"), format!("\u{201c}{}\u{201d} is removed from Ferrum's chat list. {name} keeps its own session file unless you delete it too (it is moved to the trash).", ferrum_agent::policy::reveal(&s.title))),
-        h::CODEX if codex_ready(wb) => (Some("Delete It in Codex Too"), format!("\u{201c}{}\u{201d} is removed from Ferrum's chat list. Codex keeps the chat unless you delete it there too (Codex's own thread/delete).", ferrum_agent::policy::reveal(&s.title))),
-        _ => (None, format!("\u{201c}{}\u{201d} is removed from Ferrum's chat list; {name} keeps its own record.", ferrum_agent::policy::reveal(&s.title))),
+        h::CLAUDE => (Some("Delete the Agent's Session File Too"), format!("{} is removed from Ferrum's chat list. {name} keeps its own session file unless you delete it too (it is moved to the trash).", quoted_title(&s.title))),
+        h::CODEX if codex_ready(wb) => (Some("Delete It in Codex Too"), format!("{} is removed from Ferrum's chat list. Codex keeps the chat unless you delete it there too (Codex's own thread/delete).", quoted_title(&s.title))),
+        _ => (None, format!("{} is removed from Ferrum's chat list; {name} keeps its own record.", quoted_title(&s.title))),
     };
     let mut buttons: Vec<String> = vec!["Remove from List".into()];
     if let Some(x) = extra {

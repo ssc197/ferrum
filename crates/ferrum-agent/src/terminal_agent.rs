@@ -889,7 +889,9 @@ fn prepended(c: char) -> bool {
 /// (not on its closing quote); at most [`NOTICE_MAX`] characters, every escape kept whole. Each
 /// character is escaped before anything is revealed, so a `\u{…}` here is always one that
 /// Ferrum revealed and the program's own text `\u{…}` reads `\\u{…}`. So the program's words
-/// cannot close their quotation and go on as Ferrum's.
+/// cannot close their quotation and go on as Ferrum's. The one function for every text that is
+/// not Ferrum's inside Ferrum's quotation marks (also a chat title or an
+/// agent's mode inside `“…”`).
 pub fn quoted_notice(s: &str) -> String {
     let mut buf = [0u8; 4];
     let mut units: Vec<String> = Vec::new();

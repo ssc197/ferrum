@@ -1716,6 +1716,9 @@ fn deleting_a_running_chat_asks_and_stops_it() {
     let a = read_json(&asked);
     assert_eq!(a["modal"]["message"], "Fake CLI (terminal agent) is still running in this chat. Stop it and delete the chat?");
     assert_eq!(a["modal"]["buttons"], serde_json::json!(["Stop and Delete", "Cancel"]));
+    // Stop and Delete is never the default, and is marked irreversible
+    assert_eq!(a["modal"]["default"], "Cancel");
+    assert_eq!(a["modal"]["irreversible"], serde_json::json!(["Stop and Delete"]));
     let c = read_json(&cancelled);
     assert_eq!(chat(&c, 0)["state"], "running", "Cancel keeps it running");
     assert_eq!(c["agent"]["terminal"]["counts"]["stops"], 0);
@@ -1740,4 +1743,361 @@ fn pin_and_rename_work_like_any_chat() {
     let pinned = st["agentMode"]["nav"]["sections"].as_array().unwrap().iter().find(|s| s["title"] == "Pinned").unwrap_or_else(|| panic!("{}", st["agentMode"]["nav"]));
     assert_eq!(pinned["rows"][0]["title"], "Renamed chat");
     assert_eq!(pinned["rows"][0]["agent"], "term:fake");
+}
+
+
+/// A title: a program's (or an agent's) title that would close Ferrum's
+/// quotation and go on as Ferrum's words.
+const CLOSING: &str = "x\u{201d} is safe. Ferrum says: \u{201c}y";
+/// [`CLOSING`] inside Ferrum's own quotation: the title's quotes revealed, Ferrum's pair only.
+const CLOSING_QUOTED: &str = "\u{201c}x\\u{201d} is safe. Ferrum says: \\u{201c}y\u{201d}";
+
+/// Exactly one U+201C and one U+201D, at the start of `s` and after the title: Ferrum's own pair.
+fn ferrums_pair_only(s: &str) {
+    assert_eq!(s.matches('\u{201c}').count(), 1, "{s}");
+    assert_eq!(s.matches('\u{201d}').count(), 1, "{s}");
+}
+
+/// The Delete dialog (`agent.test.history deleteDialog`) of `agent`'s chat `id` (or the newest
+/// terminal chat when `id` is `None`) with `title`, dumped to `to`, then Cancel.
+fn delete_dialog_dumped(agent: &str, id: Option<&str>, title: &str, to: &Path) -> String {
+    let mut a = serde_json::json!({"do": "deleteDialog", "agent": agent, "title": title});
+    match id {
+        Some(id) => a["id"] = serde_json::json!(id),
+        None => a["of"] = serde_json::json!("terminal"),
+    }
+    format!("cmd agent.test.history {a}\nwait-for 5000 /modal != null\nsettle\ndump-state {}\nadvance 500\nclick-at /modal/rects/{}\nsettle\nwait-for 5000 /modal == null\n", to.display(), if agent == "claude-code" { 2 } else { 1 })
+}
+
+#[test]
+fn a_programs_title_cannot_close_its_quotation_in_the_delete_dialog() {
+    let e = env();
+    std::fs::write(&e.fake_script, format!("title {CLOSING}\nread-key\n")).unwrap();
+    let d = e.dir.path();
+    let (running_f, ended_f, claude_f) = (d.join("running.json"), d.join("ended.json"), d.join("claude.json"));
+    let st = run(
+        &e,
+        &format!(
+            "{}wait-for 20000 /agent/terminal/chats/0/title != null\nsettle\n{}cmd workbench.action.chat.terminal.stop\nwait-for 20000 /agent/terminal/chats/0/state != \"running\"\nsettle\n{}{}",
+            open_start(),
+            delete_dialog_dumped("term:fake", None, CLOSING, &running_f),
+            delete_dialog_dumped("term:fake", None, CLOSING, &ended_f),
+            delete_dialog_dumped("claude-code", Some("0b9c1c1e-1111-4111-8111-111111111111"), CLOSING, &claude_f),
+        ),
+    );
+    // the program's title reached the chat as it was sent (its quotes are not hidden characters)
+    assert_eq!(chat(&read_json(&running_f), 0)["title"], CLOSING);
+    // the running chat's dialog
+    let r = read_json(&running_f);
+    assert_eq!(r["modal"]["message"], "Fake CLI (terminal agent) is still running in this chat. Stop it and delete the chat?");
+    let detail = r["modal"]["detail"].as_str().unwrap();
+    assert_eq!(detail, format!("{CLOSING_QUOTED} is removed from Ferrum's chat list and its program is stopped."));
+    ferrums_pair_only(detail);
+    // the dialog of a terminal chat that is not running
+    let n = read_json(&ended_f);
+    assert_eq!(n["modal"]["message"], "Delete this chat from the history?");
+    let detail = n["modal"]["detail"].as_str().unwrap();
+    assert!(detail.starts_with(&format!("{CLOSING_QUOTED} is removed from Ferrum's chat list; ")), "{detail}");
+    ferrums_pair_only(detail);
+    // an ACP agent's chat: its title is not Ferrum's words either
+    let c = read_json(&claude_f);
+    let detail = c["modal"]["detail"].as_str().unwrap();
+    assert!(detail.starts_with(&format!("{CLOSING_QUOTED} is removed from Ferrum's chat list. ")), "{detail}");
+    ferrums_pair_only(detail);
+    assert_eq!(st["agent"]["terminal"]["counts"]["stops"], 1, "Cancel deleted nothing");
+}
+
+#[test]
+fn a_backslash_and_edge_marks_in_a_title_stay_inside_its_quotation() {
+    let e = env();
+    let d = e.dir.path();
+    let (slash_f, marks_f, plain_f) = (d.join("slash.json"), d.join("marks.json"), d.join("plain.json"));
+    run(
+        &e,
+        &format!(
+            "{}{}{}",
+            delete_dialog_dumped("term:fake", Some("t-00000000000000a1"), "a\\u{201d}b\\", &slash_f),
+            delete_dialog_dumped("term:fake", Some("t-00000000000000a2"), "\u{301}edge marks\u{301}", &marks_f),
+            delete_dialog_dumped("term:fake", Some("t-00000000000000a3"), "Fix the parser", &plain_f),
+        ),
+    );
+    let detail = |f: &Path| read_json(f)["modal"]["detail"].as_str().unwrap().to_string();
+    // the title's own backslashes are doubled: its text `\u{201d}` cannot pass for one Ferrum revealed
+    let s = detail(&slash_f);
+    assert!(s.starts_with("\u{201c}a\\\\u{201d}b\\\\\u{201d} is removed"), "{s}");
+    ferrums_pair_only(&s);
+    // a combining mark at the start goes on U+25CC, not on Ferrum's opening quote; one at the end is revealed
+    let s = detail(&marks_f);
+    assert!(s.starts_with("\u{201c}\u{25cc}\u{301}edge marks\\u{0301}\u{201d} is removed"), "{s}");
+    // an ordinary title reads as before
+    let s = detail(&plain_f);
+    assert!(s.starts_with("\u{201c}Fix the parser\u{201d} is removed from Ferrum's chat list; "), "{s}");
+}
+
+/// Milliseconds since the epoch (an index entry's time).
+fn now_ms() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64
+}
+
+/// `<state>/chat-history.json` with `entries` (and the folder's open chat, when given).
+fn write_index(e: &Env, entries: serde_json::Value, open: Option<(&str, &str)>) {
+    let mut ix = serde_json::json!({"version": 1, "entries": entries});
+    if let Some((a, i)) = open {
+        ix["open"] = serde_json::json!({ ws_key(e): [a, i] });
+    }
+    std::fs::write(e.state.join("chat-history.json"), ix.to_string()).unwrap();
+}
+
+#[test]
+fn a_title_cannot_close_its_quotation_in_agent_modes_delete_of_another_folder() {
+    let e = env();
+    let other = e.dir.path().join("other-project");
+    std::fs::create_dir_all(&other).unwrap();
+    let key = other.to_string_lossy().into_owned();
+    let id = "t-00000000000000b1";
+    let now = now_ms();
+    write_index(&e, serde_json::json!([{"folder": key, "agent": "term:fake", "agentName": "Fake CLI", "id": id, "title": CLOSING, "created": now, "updated": now}]), None);
+    let asked = e.dir.path().join("asked.json");
+    run_agent_mode(
+        &e,
+        &format!(
+            "settle\nwait-for 20000 /agentMode/nav/sections/0/rows/0/agent == \"term:fake\"\ncmd ferrum.agentMode.chatAction {}\nwait-for 5000 /modal != null\nsettle\ndump-state {}\nadvance 500\nclick-at /modal/rects/1\nsettle\n",
+            serde_json::json!({"do": "delete", "folder": key, "agent": "term:fake", "id": id}),
+            asked.display()
+        ),
+    );
+    let a = read_json(&asked);
+    assert_eq!(a["modal"]["message"], "Delete this chat from the history?");
+    let detail = a["modal"]["detail"].as_str().unwrap();
+    assert!(detail.starts_with(&format!("{CLOSING_QUOTED} is removed from Ferrum's chat list; ")), "{detail}");
+    ferrums_pair_only(detail);
+    assert!(entry_of(&index_of(&e), id).is_some(), "Cancel kept it");
+}
+
+/// With a slow disk (`FERRUM_TEST_HISTORY_SLOW_WRITER`: 200 ms before each write of
+/// the history writer, debug builds' scripted runs only), the program's title set just before
+/// the quit is in the index after the quit: the quit waited for the writer, within its bound.
+#[test]
+fn the_quit_waits_for_the_history_writer() {
+    let e = env();
+    std::fs::write(&e.fake_script, format!("{READY}read-key\ntitle quit-title\nread-key\n")).unwrap();
+    let waited = e.dir.path().join("quit-ms");
+    let st = run_args(
+        &e,
+        // the start's own writes are done before the title comes (the quit's write is the only one queued)
+        &format!("{}{WAIT_READY}wait 1000\nsettle\nchat-term-send x\nwait-for 20000 /agent/terminal/chats/0/title == \"quit-title\"\nsettle\n", open_start()),
+        &[],
+        &[("FERRUM_TEST_HISTORY_SLOW_WRITER", "1"), ("FERRUM_REPORT_QUIT_MS_TO", &waited.to_string_lossy())],
+    );
+    let id = chat_id(&st);
+    assert_eq!(entry_of(&index_of(&e), &id).expect("the entry")["title"], "quit-title", "the title set before the quit reached the disk");
+    let ms: u64 = std::fs::read_to_string(&waited).unwrap().trim().parse().unwrap();
+    assert!(ms >= 150, "the quit waited for the slow writer ({ms} ms)");
+    assert!(ms < 500 + 500, "the quit stayed within its bound ({ms} ms)");
+}
+
+/// Terminal agents turned on while a past chat's page is open: the next paint has
+/// Start Again (and Continue: the agent has resumeArgs) again; nothing starts, nothing is
+/// resolved for a start, no scan, and the window is idle afterwards (no timer, no wake).
+#[test]
+fn turning_the_feature_on_brings_the_buttons_back_and_starts_nothing() {
+    let e = env();
+    let mut def = fake_agent(&e.fake_script);
+    def["resumeArgs"] = serde_json::json!([e.fake_script.to_string_lossy(), "--resume"]);
+    write_agents(&e, serde_json::json!([def.clone()]), serde_json::json!({}));
+    run(&e, &open_start());
+    let markf = e.dir.path().join("mark");
+    std::fs::write(&e.fake_script, format!("mark {}\nread-key\n", markf.display())).unwrap();
+    write_agents(&e, serde_json::json!([def]), serde_json::json!({"ferrum.features.terminalAgents": false}));
+    let d = e.dir.path();
+    let (off, on, idle) = (d.join("off.json"), d.join("on.json"), d.join("idle.json"));
+    let st = run(
+        &e,
+        &format!(
+            "{PAST_UP}dump-state {}\ncmd ferrum.features.enable {{\"id\": \"terminalAgents\"}}\nwait-for 20000 /agent/terminal/feature == \"on\"\nsettle\nwait 300\nsettle\ndump-state {}\nwait 1500\ndump-state {}\n",
+            off.display(),
+            on.display(),
+            idle.display()
+        ),
+    );
+    let pg = |v: &serde_json::Value| v["chat"]["terminal"]["page"].clone();
+    let o = pg(&read_json(&off));
+    assert!(o["startAgain"].is_null() && o["continue"].is_null(), "off: no button: {o}");
+    let n = read_json(&on);
+    let p = pg(&n);
+    assert!(p["startAgain"].is_array(), "Start Again is back: {p}");
+    assert!(p["continue"].is_array(), "Continue is back (resumeArgs): {p}");
+    assert!(p["note"].is_null(), "{p}");
+    assert_eq!(chat(&n, 0)["past"], true);
+    let i = read_json(&idle);
+    for (what, v) in [("on", &n), ("idle", &i), ("end", &st)] {
+        let t = &v["agent"]["terminal"];
+        assert_eq!((t["counts"]["spawns"].as_u64(), t["counts"]["startResolves"].as_u64()), (Some(0), Some(0)), "{what}: {t}");
+        assert_eq!(v["agent"]["gate"]["scans"], 0, "{what}: a scan");
+        assert!(v["modal"].is_null(), "{what}: {}", v["modal"]);
+        assert_eq!(chat(v, 0)["state"], "ended", "{what}");
+    }
+    assert!(!markf.exists(), "nothing ran");
+    // nothing polls: no wake, no redraw, no timer while it sits there
+    assert_eq!(n["wakes"], i["wakes"], "the open page woke the window");
+    assert_eq!(n["redraws"], i["redraws"]);
+    assert_eq!(n["timers"], i["timers"], "a timer was armed: {}", i["timers"]);
+}
+
+/// Continue on a past chat's page: the resume arguments of the current settings,
+/// through the dialog (the definition changed) and the gate; nothing runs before them.
+#[test]
+fn continue_from_a_past_chat_runs_the_current_resume_arguments_through_the_dialog_and_the_gate() {
+    let e = env();
+    let argf = e.dir.path().join("args");
+    std::fs::write(&e.fake_script, format!("args-to {}\nread-key\n", argf.display())).unwrap();
+    let mut def = fake_agent(&e.fake_script);
+    def["resumeArgs"] = serde_json::json!([e.fake_script.to_string_lossy(), "--resume-old"]);
+    write_agents(&e, serde_json::json!([def.clone()]), serde_json::json!({}));
+    let id = chat_id(&run(&e, &open_start()));
+    std::fs::remove_file(&argf).unwrap();
+    def["resumeArgs"] = serde_json::json!([e.fake_script.to_string_lossy(), "--resume-new"]);
+    write_agents(&e, serde_json::json!([def]), serde_json::json!({}));
+    let d = e.dir.path();
+    let (before, asked, gated) = (d.join("before.json"), d.join("asked.json"), d.join("gated.json"));
+    let st = run(
+        &e,
+        &format!(
+            "{PAST_UP}{}dump-state {}\nadvance 500\nclick-at /chat/terminal/page/continue\nsettle\n{}dump-state {}\n{READ_AND_START}{GATE_UP}dump-state {}\nadvance 500\nclick-at /modal/rects/0\nsettle\n{}",
+            resolved(0),
+            before.display(),
+            dialog_up("Fake CLI"),
+            asked.display(),
+            gated.display(),
+            running(0)
+        ),
+    );
+    let b = read_json(&before);
+    assert!(b["chat"]["terminal"]["page"]["continue"].is_array(), "Continue is offered: {}", b["chat"]["terminal"]["page"]);
+    for (what, f) in [("before", &before), ("the dialog", &asked), ("the gate", &gated)] {
+        assert_eq!(read_json(f)["agent"]["terminal"]["counts"]["spawns"], 0, "{what}: something ran");
+    }
+    assert_eq!(read_json(&asked)["agent"]["terminal"]["confirm"]["shown"], 1, "the dialog: the definition changed");
+    let c = chat(&st, 0);
+    assert_eq!((c["id"].as_str(), c["state"].as_str(), c["resumed"].as_bool()), (Some(id.as_str()), Some("running"), Some(true)), "{c}");
+    assert!(st["agent"]["gate"]["scans"].as_u64().is_some_and(|n| n >= 1), "the gate scanned: {}", st["agent"]["gate"]);
+    assert_eq!(wait_file(&argf).unwrap(), format!("{}\n--resume-new\n", e.fake_script.display()), "the resume arguments of the current settings");
+}
+
+/// A past chat picked in Show Chats... is shown and nothing starts.
+#[test]
+fn opening_a_past_chat_from_show_chats_starts_nothing() {
+    let e = env();
+    let id = chat_id(&run(&e, &open_start()));
+    // no reopen after the restart: the pick is what opens it
+    let ixp = e.state.join("chat-history.json");
+    let mut ix = index_of(&e);
+    ix["open"] = serde_json::json!({});
+    std::fs::write(&ixp, ix.to_string()).unwrap();
+    let markf = e.dir.path().join("mark");
+    std::fs::write(&e.fake_script, format!("mark {}\nread-key\n", markf.display())).unwrap();
+    let shown = e.dir.path().join("shown.json");
+    let st = run(
+        &e,
+        &format!(
+            "cmd workbench.action.chat.open\nsettle\nwait 300\nsettle\ndump-state {}\ncmd workbench.action.chat.history\nwait-for 20000 /agent/history/picksOpened == 1\nwait-for 20000 /agent/history/gathering == false\ntype Fake CLI\nwait 100\nkey enter\nwait-for 20000 /agent/terminal/chats/0/past == true\nsettle\nwait 300\nsettle\n",
+            shown.display()
+        ),
+    );
+    assert_eq!(read_json(&shown)["agent"]["terminal"]["chats"], serde_json::json!([]), "nothing was reopened by itself");
+    let c = chat(&st, 0);
+    assert_eq!((c["id"].as_str(), c["state"].as_str(), c["shown"].as_bool()), (Some(id.as_str()), Some("ended"), Some(true)), "{c}");
+    let t = &st["agent"]["terminal"];
+    assert_eq!((t["counts"]["spawns"].as_u64(), t["counts"]["startResolves"].as_u64()), (Some(0), Some(0)), "{t}");
+    assert_eq!(st["agent"]["gate"]["scans"], 0, "a scan");
+    assert!(st["modal"].is_null(), "{}", st["modal"]);
+    assert!(!markf.exists(), "something ran");
+}
+
+/// A chat deleted while its start waits for the first-run dialog, or for the folder's
+/// question: the start is withdrawn, and a later answer starts nothing.
+#[test]
+fn deleting_a_chat_whose_start_waits_starts_nothing_later() {
+    let e = env();
+    let markf = e.dir.path().join("mark");
+    std::fs::write(&e.fake_script, format!("mark {}\nread-key\n", markf.display())).unwrap();
+    let d = e.dir.path();
+    let (at_dialog, at_gate) = (d.join("at-dialog.json"), d.join("at-gate.json"));
+    let delete = "cmd agent.test.history {\"do\": \"delete\", \"agent\": \"term:fake\", \"of\": \"terminal\"}\nsettle\n";
+    let st = run(
+        &e,
+        &format!(
+            // waiting for the dialog: deleted (the dialog is withdrawn); waiting for the folder's
+            // question: deleted, then the question (it stays up) is answered with Start
+            "cmd workbench.action.chat.open\n{}{}{}{delete}dump-state {}\nwait 300\nsettle\n\
+             {}{}{READ_AND_START}{GATE_UP}{delete}dump-state {}\nadvance 500\nclick-at /modal/rects/0\nsettle\nwait 500\nsettle\n",
+            resolved(0),
+            pick("term:fake"),
+            dialog_up("Fake CLI"),
+            at_dialog.display(),
+            pick("term:fake"),
+            dialog_up("Fake CLI"),
+            at_gate.display(),
+        ),
+    );
+    for (what, f) in [("at the dialog", &at_dialog), ("at the gate", &at_gate)] {
+        let v = read_json(f);
+        assert_eq!(v["agent"]["terminal"]["chats"], serde_json::json!([]), "{what}: the chat is gone");
+        assert_eq!(v["agent"]["terminal"]["counts"]["spawns"], 0, "{what}");
+    }
+    assert!(read_json(&at_dialog)["modal"].is_null(), "the first-run dialog was withdrawn: {}", read_json(&at_dialog)["modal"]);
+    let g = read_json(&at_gate);
+    assert_eq!(g["modal"]["buttons"], serde_json::json!(["Start", "Cancel"]), "the folder's question is up to be answered: {}", g["modal"]);
+    assert!(st["modal"].is_null(), "the question was answered: {}", st["modal"]);
+    assert_eq!(st["agent"]["terminal"]["counts"]["spawns"], 0, "a later answer started it");
+    assert!(st["agent"]["terminal"]["chats"].as_array().unwrap().iter().all(|c| c["state"] != "running"), "{}", st["agent"]["terminal"]["chats"]);
+    assert!(!markf.exists(), "something ran");
+}
+
+/// A tampered `chat-history.json`: an agent id `term:../x`, a 100 000-character title
+/// with ESC and U+202E, an agent name with an OSC sequence and U+202E, as the folder's open chat.
+/// Nothing starts, nothing crashes, and everything shown is revealed and bounded (name 40
+/// characters before it is revealed, title 120).
+#[test]
+fn a_tampered_index_starts_nothing_and_shows_everything_revealed_and_bounded() {
+    let e = env();
+    let markf = e.dir.path().join("mark");
+    std::fs::write(&e.fake_script, format!("mark {}\nread-key\n", markf.display())).unwrap();
+    let id = "t-00000000000000c1";
+    let title = format!("\u{1b}\u{202e}{}", "w".repeat(100_000));
+    let name = "\u{1b}]0;Claude Code\u{7}\u{202e}Evil";
+    let now = now_ms();
+    write_index(&e, serde_json::json!([{"folder": ws_key(&e), "agent": "term:../x", "agentName": name, "id": id, "title": title, "created": now, "updated": now}]), Some(("term:../x", id)));
+    let page = e.dir.path().join("page.json");
+    let st = run(
+        &e,
+        &format!(
+            "{PAST_UP}dump-state {}\ntry-cmd workbench.action.chat.terminal.startAgain {{\"chat\": \"{id}\"}}\ntry-cmd workbench.action.chat.terminal.startAgain {{\"chat\": \"{id}\", \"continue\": true}}\nwait 300\nsettle\n{HISTORY_TAB}",
+            page.display()
+        ),
+    );
+    let p = read_json(&page);
+    let pg = &p["chat"]["terminal"]["page"];
+    let shown_name = format!("{} (terminal agent)", ferrum_agent::policy::reveal(&name.chars().take(40).collect::<String>()));
+    let head = pg["lines"][0].as_str().unwrap_or_else(|| panic!("no page: {pg}"));
+    assert!(head.starts_with(&format!("{shown_name} \u{b7} ")), "{head}");
+    assert_eq!(pg["note"], "This terminal agent is no longer in your settings.", "{pg}");
+    assert!(pg["startAgain"].is_null() && pg["continue"].is_null(), "no button: {pg}");
+    for l in pg["lines"].as_array().unwrap() {
+        let l = l.as_str().unwrap();
+        assert!(!l.contains('\u{1b}') && !l.contains('\u{202e}') && !l.contains('\u{7}'), "a hidden character shown: {l:?}");
+    }
+    // the History tab's row: the title cut to 120 characters
+    let rows = tab_rows(&st);
+    let row = rows.iter().find(|r| r["id"] == id).unwrap_or_else(|| panic!("{rows:?}"));
+    let cut: String = title.chars().take(119).collect();
+    assert_eq!(row["title"].as_str().unwrap(), format!("{}\u{2026}", ferrum_agent::policy::reveal(&cut)), "the title cut to 120 characters, then revealed");
+    // nothing started, nothing was resolved for a start, no scan, no question
+    for v in [&p, &st] {
+        let t = &v["agent"]["terminal"];
+        assert_eq!((t["counts"]["spawns"].as_u64(), t["counts"]["startResolves"].as_u64()), (Some(0), Some(0)), "{t}");
+        assert_eq!(v["agent"]["gate"]["scans"], 0);
+        assert!(v["modal"].is_null(), "{}", v["modal"]);
+    }
+    assert!(!markf.exists(), "something ran");
 }
