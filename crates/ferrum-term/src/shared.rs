@@ -95,6 +95,10 @@ impl Shared {
         self.title_wakes.store(on, Ordering::Relaxed);
     }
 
+    pub(crate) fn title_wakes(&self) -> bool {
+        self.title_wakes.load(Ordering::Relaxed)
+    }
+
     /// With `notify`: keeps the newest title (cut to [`MAX_TITLE_BYTES`]) and asks for a wake
     /// unless the terminal is hidden and no list showing it is on screen.
     fn push_title(&self, mut t: String) {

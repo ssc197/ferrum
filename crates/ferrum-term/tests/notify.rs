@@ -215,6 +215,24 @@ fn a_hidden_terminal_does_not_wake_for_titles_unless_asked() {
     assert!((woke as f64) <= secs * 4.0 + 2.0, "at most 4 a second: {woke} in {secs:.2} s");
 }
 
+/// The wake spacing: a hidden terminal agent with no list on screen that
+/// toggles its progress state and floods notifications wakes the UI at most once a second (a
+/// trailing wake delivers the newest state; no timer), not four times; with a list on screen
+/// (title wakes on) the slow rate of four a second is kept.
+#[test]
+fn a_hidden_terminal_that_toggles_its_signals_wakes_at_most_once_a_second() {
+    let script = r"sleep 0.5; i=0; while [ $i -lt 60 ]; do printf '\033]9;4;1;5\007\033]9;4;4\007\033]9;n%d\007' $i; sleep 0.05; i=$((i+1)); done; printf '\033]9;end\007'; sleep 5";
+    let mut h = spawn(script, true);
+    h.term.set_visibility(Visibility::Hidden);
+    let base = h.wakes.load(Ordering::SeqCst);
+    let start = Instant::now();
+    h.wait("the end", |h| notes(&h.events).iter().any(|n| n.1 == "end"));
+    let secs = start.elapsed().as_secs_f64();
+    let woke = h.wakes.load(Ordering::SeqCst) - base;
+    assert!(woke >= 2, "{woke}");
+    assert!((woke as f64) <= secs + 2.0, "at most one a second: {woke} in {secs:.2} s");
+}
+
 #[test]
 fn a_hidden_terminal_wakes_for_a_notification_not_for_output() {
     let script = r"sleep 0.5; i=0; while [ $i -lt 2000 ]; do echo 'some output line that nobody sees'; i=$((i+1)); done; sleep 0.5; printf '\033]9;done\007'; sleep 5";

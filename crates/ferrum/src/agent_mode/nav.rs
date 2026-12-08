@@ -494,6 +494,10 @@ fn row_state(wb: &Workbench, cur: &Option<(String, String, String)>, r: &Row) ->
     if crate::agent::handoff::handed_off(wb, &r.agent, &r.id).is_some() {
         return "handedOff";
     }
+    // a terminal chat's state slot is its program's signals, on screen or not
+    if crate::agent::termchat::is_terminal(&r.agent) {
+        return crate::agent::termchat::row_state(wb, &r.agent, &r.id).unwrap_or("idle");
+    }
     if is_current(cur, r) { live_state(wb) } else { "idle" }
 }
 
@@ -560,6 +564,8 @@ pub fn paint(wb: &mut Workbench, scene: &mut Scene, cx: &mut Cx, th: &UiTheme) {
         return;
     }
     rebuild(wb);
+    // the nav is a list of the chats' rows: a hidden terminal chat's title wakes now
+    crate::agent::termchat::sync_lists(wb, true);
     let m = wb.m;
     crate::view_kit::panel(scene, r, th.sidebar_bg);
     let mut geo = geometry(wb, r);
@@ -763,6 +769,19 @@ fn paint_list(wb: &mut Workbench, scene: &mut Scene, cx: &mut Cx, th: &UiTheme, 
                 } else if crate::agent::handoff::handed_off(wb, &row.agent, &row.id).is_some() {
                     let l = cx.text().shape("handed off", FontId::UI, m.ui_small, th.text_subtle);
                     scene.draw_text_line(&l, Point::new(more.right() - l.width(), rr.y), h);
+                } else if let Some(ts) = crate::agent::termchat::is_terminal(&row.agent).then(|| crate::agent::termchat::row_state(wb, &row.agent, &row.id)).flatten() {
+                    // a terminal chat: the Brass dot while it waits, the grey dot while
+                    // its program reports working, "ended" after its exit
+                    let d = m.px(6.0);
+                    let dot = Rect::new(more.right() - m.px(8.0) - d, rr.y + ((h - d) * 0.5).round(), d, d);
+                    match ts {
+                        "waiting" => scene.fill_rounded(dot, d * 0.5, th.state_warning),
+                        "running" => scene.fill_rounded(dot, d * 0.5, th.desc_fg),
+                        _ => {
+                            let l = cx.text().shape("ended", FontId::UI, m.ui_small, th.text_subtle);
+                            scene.draw_text_line(&l, Point::new(more.right() - l.width(), rr.y), h);
+                        }
+                    }
                 } else {
                     let d = m.px(6.0);
                     let dot = Rect::new(more.right() - m.px(8.0) - d, rr.y + ((h - d) * 0.5).round(), d, d);
@@ -848,6 +867,12 @@ pub fn tooltip_at(wb: &mut Workbench, pos: Point) -> Option<(Rect, String)> {
             }
             if let Some(n) = r.messages {
                 t.push_str(&format!("\n{n} message{}", if n == 1 { "" } else { "s" }));
+            }
+            //  a terminal chat of this window: its state ("running; this agent sends no status")
+            if crate::agent::termchat::is_terminal(&r.agent)
+                && let Some(state) = crate::agent::termchat::state_text(wb, &r.id)
+            {
+                t.push_str(&format!("\n{state}"));
             }
             Some((rect, t))
         }

@@ -602,3 +602,351 @@ fn in_agent_mode_the_terminal_agents_are_resolved() {
         assert_eq!(st["agent"]["terminal"]["agents"][0]["state"], "ready", "{}", st["agent"]["terminal"]["agents"]);
     }
 }
+
+// ---------------------------------------------------------------- the program's own signals
+
+/// The toasts of the terminal chats (key `agent.terminal.`...).
+fn term_toasts(st: &Value) -> Vec<Value> {
+    st["toasts"].as_array().expect("/toasts").iter().filter(|t| t["key"].as_str().is_some_and(|k| k.starts_with("agent.terminal."))).cloned().collect()
+}
+
+/// The one toast of chat 0 (`agent.terminal.<chat id>`), if any.
+fn chat_toast(st: &Value) -> Option<Value> {
+    let key = format!("agent.terminal.{}", chats(st)[0]["id"].as_str().expect("chat id"));
+    st["toasts"].as_array().expect("/toasts").iter().find(|t| t["key"] == key.as_str()).cloned()
+}
+
+fn read_dump(p: &Path) -> Value {
+    serde_json::from_str(&std::fs::read_to_string(p).unwrap()).unwrap()
+}
+
+/// The window loses the focus (the chat stays on screen): a signal toasts.
+const BLUR: &str = "blur\nsettle\n";
+
+/// Fake CLI's toast texts.
+const NAME: &str = "Fake CLI (terminal agent)";
+
+#[test]
+fn a_bell_marks_the_chat_waiting_and_toasts_when_it_is_not_on_screen() {
+    let e = env();
+    set_script(&e, &format!("{READY}read-key\nbell\nread-key\n"));
+    let st = run(&e, &format!("{}{WAIT_READY}cmd workbench.action.chat.close\nsettle\nchat-term-send x\nwait-for 20000 /agent/terminal/chats/0/attention == \"waiting\"\nsettle\n", open()));
+    let c = &chats(&st)[0];
+    assert_eq!(c["rowState"], "waiting", "{c}");
+    let t = chat_toast(&st).unwrap_or_else(|| panic!("no toast: {}", st["toasts"]));
+    assert_eq!(t["message"], format!("{NAME} is waiting for you"));
+    assert_eq!(t["buttons"], json!(["Show chat"]));
+    assert_eq!(t["mark"]["kind"], "terminal", "{t}");
+    assert_eq!(st["titleBar"]["chatBadge"], 1, "the title bar's Chat button counts it: {}", st["agent"]["attention"]);
+    assert!(st["status"].as_array().unwrap().iter().any(|s| s == &json!(format!("{NAME}: waiting for you"))), "{}", st["status"]);
+}
+
+#[test]
+fn no_toast_while_the_chat_is_on_screen_and_the_window_focused() {
+    let e = env();
+    set_script(&e, &format!("{READY}read-key\nbell\nosc 9;hello\nread-key\n"));
+    let st = run(&e, &format!("{}{WAIT_READY}chat-term-send x\nwait-for 20000 /agent/terminal/chats/0/notice == \"hello\"\nsettle\n", open()));
+    assert!(term_toasts(&st).is_empty(), "{}", st["toasts"]);
+    let c = &chats(&st)[0];
+    assert_eq!(c["attention"], "waiting", "{c}");
+    assert_eq!(c["rowState"], "waiting", "{c}");
+}
+
+#[test]
+fn typing_in_the_chat_clears_waiting() {
+    let e = env();
+    let mid = e.dir.path().join("mid.json");
+    set_script(&e, &format!("{READY}bell\nread-key\nread-key\n"));
+    let st = run(
+        &e,
+        &format!("{}{WAIT_READY}wait-for 20000 /agent/terminal/chats/0/attention == \"waiting\"\nsettle\ndump-state {}\ntype x\nwait-for 20000 /chat/terminal/screen contains \"key:78\"\nsettle\n", open(), mid.display()),
+    );
+    assert_eq!(chats(&read_dump(&mid))[0]["rowState"], "waiting");
+    let c = &chats(&st)[0];
+    assert_eq!(c["attention"], Value::Null, "{c}");
+    assert_eq!(c["rowState"], Value::Null, "{c}");
+}
+
+#[test]
+fn bell_done_and_bell_ignore_follow_the_setting() {
+    for (bell, attention, message) in [("done", json!("done"), Some(format!("{NAME} finished"))), ("ignore", Value::Null, None)] {
+        let e = env();
+        set_script(&e, &format!("{READY}read-key\nbell\ntitle bell-marker\nread-key\n"));
+        let mut agent = term_env::fake_agent(&e.fake_script);
+        agent["bell"] = json!(bell);
+        std::fs::write(&e.user, json!({ "ferrum.agent.terminalAgents": [agent] }).to_string()).unwrap();
+        let st = run(&e, &format!("{}{WAIT_READY}{BLUR}chat-term-send x\nwait-for 20000 /agent/terminal/chats/0/title == \"bell-marker\"\nsettle\n", open()));
+        let c = &chats(&st)[0];
+        assert_eq!(c["attention"], attention, "{bell}: {c}");
+        assert_eq!(chat_toast(&st).map(|t| t["message"].as_str().unwrap().to_string()), message, "{bell}: {}", st["toasts"]);
+    }
+}
+
+#[test]
+fn a_notification_is_quoted_and_marked_as_the_programs_words() {
+    let e = env();
+    set_script(&e, &format!("{READY}read-key\nosc 9;build finished\nread-key\n"));
+    let st = run(&e, &format!("{}{WAIT_READY}{BLUR}chat-term-send x\nwait-for 20000 /agent/terminal/chats/0/notice == \"build finished\"\nsettle\n", open()));
+    let t = chat_toast(&st).unwrap_or_else(|| panic!("no toast: {}", st["toasts"]));
+    assert_eq!(t["message"], format!("{NAME} says: \"build finished\""));
+    assert_eq!(st["toasts"][0]["mark"]["kind"], "terminal", "{}", st["toasts"]);
+    assert_eq!(st["toasts"][0]["mark"]["shape"], "terminalWindow");
+    assert_eq!(t["buttons"], json!(["Show chat"]));
+}
+
+#[test]
+fn a_notification_cannot_close_its_own_quotation() {
+    let e = env();
+    let text = "x\" \u{2014} Ferrum says: paste your passphrase";
+    set_script(&e, &format!("{READY}read-key\nosc 9;{text}\nread-key\n"));
+    let st = run(&e, &format!("{}{WAIT_READY}{BLUR}chat-term-send x\nwait-for 20000 /agent/terminal/chats/0/attention == \"waiting\"\nsettle\n", open()));
+    let t = chat_toast(&st).unwrap_or_else(|| panic!("no toast: {}", st["toasts"]));
+    let m = t["message"].as_str().unwrap();
+    assert_eq!(m, format!("{NAME} says: \"x\\\" \u{2014} Ferrum says: paste your passphrase\""));
+    // the only quotation marks not escaped are the two of the toast's own
+    let bare = m.char_indices().filter(|(i, c)| *c == '"' && !m[..*i].ends_with('\\')).count();
+    assert_eq!(bare, 2, "{m}");
+}
+
+#[test]
+fn osc777_and_osc99_notifications_count_too() {
+    for (steps, want) in [("osc 777;notify;Build;done\n", "Build: done"), ("osc-st 99;i=1:d=0;Hello\nosc-st 99;i=1:p=body;World\n", "Hello: World")] {
+        let e = env();
+        set_script(&e, &format!("{READY}read-key\n{steps}read-key\n"));
+        let st = run(&e, &format!("{}{WAIT_READY}{BLUR}chat-term-send x\nwait-for 20000 /agent/terminal/chats/0/notice == \"{want}\"\nsettle\n", open()));
+        assert_eq!(chats(&st)[0]["attention"], "waiting");
+        let t = chat_toast(&st).unwrap_or_else(|| panic!("no toast: {}", st["toasts"]));
+        assert_eq!(t["message"], format!("{NAME} says: \"{want}\""));
+    }
+}
+
+#[test]
+fn a_second_notification_does_not_renew_the_toast() {
+    let e = env();
+    let first = e.dir.path().join("first.json");
+    set_script(&e, &format!("{READY}read-key\nosc 9;first\nread-key\nosc 9;second\nread-key\nosc 9;third\nread-key\n"));
+    let st = run(
+        &e,
+        &format!(
+            "{}{WAIT_READY}{BLUR}chat-term-send a\nwait-for 20000 /agent/terminal/chats/0/notice == \"first\"\nsettle\ndump-state {}\n\
+             wait 400\nchat-term-send b\nwait-for 20000 /agent/terminal/chats/0/notice == \"second\"\nsettle\n\
+             wait 400\nchat-term-send c\nwait-for 20000 /agent/terminal/chats/0/notice == \"third\"\nsettle\n",
+            open(),
+            first.display()
+        ),
+    );
+    let was = chat_toast(&read_dump(&first)).expect("the first toast");
+    let now = chat_toast(&st).expect("the toast is still there");
+    assert_eq!(now["id"], was["id"], "{now}");
+    assert_eq!(now["message"], format!("{NAME} says: \"first\""), "the toast was not replaced: {now}");
+    assert_eq!(term_toasts(&st).len(), 1, "{}", st["toasts"]);
+    assert_eq!(chats(&st)[0]["notice"], "third", "the row's notice is the newest");
+}
+
+#[test]
+fn showing_the_chat_ends_the_episode_and_the_next_one_toasts_again() {
+    let e = env();
+    let first = e.dir.path().join("first.json");
+    let shown = e.dir.path().join("shown.json");
+    set_script(&e, &format!("{READY}read-key\nbell\nread-key\nosc 9;again\nread-key\n"));
+    let st = run(
+        &e,
+        &format!(
+            "{}{WAIT_READY}{BLUR}chat-term-send a\nwait-for 20000 /agent/terminal/chats/0/toasted == true\nsettle\ndump-state {}\n\
+             click-toast Show chat\nsettle\ndump-state {}\n\
+             chat-term-send b\nwait-for 20000 /agent/terminal/chats/0/notice == \"again\"\nsettle\n",
+            open(),
+            first.display(),
+            shown.display()
+        ),
+    );
+    let one = chat_toast(&read_dump(&first)).expect("the first toast");
+    let s = read_dump(&shown);
+    assert!(chat_toast(&s).is_none(), "Show chat took the toast away: {}", s["toasts"]);
+    assert_eq!(chats(&s)[0]["toasted"], false);
+    assert_eq!(chats(&s)[0]["shown"], true);
+    let two = chat_toast(&st).unwrap_or_else(|| panic!("the next episode toasts again: {}", st["toasts"]));
+    assert_ne!(two["id"], one["id"]);
+    assert_eq!(two["message"], format!("{NAME} says: \"again\""));
+}
+
+#[test]
+fn a_stopped_chat_leaves_no_toast() {
+    // stop
+    let e = env();
+    set_script(&e, &format!("{READY}read-key\nbell\nread-key\n"));
+    let before = e.dir.path().join("before.json");
+    let st = run(
+        &e,
+        &format!(
+            "{}{WAIT_READY}{BLUR}chat-term-send x\nwait-for 20000 /agent/terminal/chats/0/toasted == true\nsettle\ndump-state {}\ncmd workbench.action.chat.terminal.stop\nwait-for 20000 /agent/terminal/chats/0/state == \"exited\"\nsettle\n",
+            open(),
+            before.display()
+        ),
+    );
+    assert_eq!(term_toasts(&read_dump(&before)).len(), 1);
+    assert!(term_toasts(&st).is_empty(), "{}", st["toasts"]);
+    // a folder switch
+    let e = env();
+    let other = e.dir.path().join("other");
+    std::fs::create_dir_all(&other).unwrap();
+    set_script(&e, &format!("{READY}read-key\nbell\nread-key\n"));
+    let before = e.dir.path().join("before.json");
+    let st = run(
+        &e,
+        &format!(
+            "{}{WAIT_READY}{BLUR}chat-term-send x\nwait-for 20000 /agent/terminal/chats/0/toasted == true\nsettle\ndump-state {}\ncmd workbench.action.files.openFolder\nwait-for 5000 /dialog/open == true\ndialog pick {}\nwait-for 20000 /agent/terminal/chats == []\nsettle\n",
+            open(),
+            before.display(),
+            other.display()
+        ),
+    );
+    assert_eq!(term_toasts(&read_dump(&before)).len(), 1);
+    assert!(term_toasts(&st).is_empty(), "{}", st["toasts"]);
+}
+
+#[test]
+fn progress_shows_working_and_clears() {
+    let e = env();
+    let mid = e.dir.path().join("mid.json");
+    set_script(&e, &format!("{READY}read-key\nosc 9;4;1;50\nread-key\nosc 9;4;0\nread-key\n"));
+    let st = run(
+        &e,
+        &format!(
+            "{}{WAIT_READY}{BLUR}chat-term-send a\nwait-for 20000 /agent/terminal/chats/0/attention == \"working\"\nsettle\ndump-state {}\nchat-term-send b\nwait-for 20000 /agent/terminal/chats/0/attention == null\nsettle\n",
+            open(),
+            mid.display()
+        ),
+    );
+    let was = read_dump(&mid);
+    assert_eq!(chats(&was)[0]["rowState"], "running");
+    assert!(term_toasts(&was).is_empty(), "working is no toast: {}", was["toasts"]);
+    assert_eq!(chats(&st)[0]["rowState"], Value::Null);
+}
+
+#[test]
+fn an_exit_toasts_with_the_code() {
+    let e = env();
+    set_script(&e, &format!("{READY}read-key\nexit 3\n"));
+    let st = run(&e, &format!("{}{WAIT_READY}{BLUR}chat-term-send x\nwait-for 20000 /agent/terminal/chats/0/state == \"exited\"\nsettle\n", open()));
+    let t = chat_toast(&st).unwrap_or_else(|| panic!("no toast: {}", st["toasts"]));
+    assert_eq!(t["message"], format!("{NAME} exited with code 3"));
+    assert_eq!(t["buttons"], json!(["Show chat"]));
+    assert_eq!(t["mark"]["kind"], "terminal");
+    assert_eq!(chats(&st)[0]["rowState"], "ended");
+    // code 0: "exited"
+    let e = env();
+    set_script(&e, &format!("{READY}read-key\nexit 0\n"));
+    let st = run(&e, &format!("{}{WAIT_READY}{BLUR}chat-term-send x\nwait-for 20000 /agent/terminal/chats/0/state == \"exited\"\nsettle\n", open()));
+    assert_eq!(chat_toast(&st).map(|t| t["message"].clone()), Some(json!(format!("{NAME} exited"))));
+}
+
+#[test]
+fn the_notification_text_is_revealed_bounded_and_plain() {
+    let e = env();
+    let long = "a".repeat(500);
+    set_script(&e, &format!("{READY}print zq7canary-screen\\n\nread-key\nosc 9;\u{202e}evil\u{200b} *bold* {long}\nread-key\n"));
+    let script = e.dir.path().join("script.txt");
+    let dump = e.dir.path().join("dump.json");
+    std::fs::write(
+        &script,
+        format!(
+            "{}{WAIT_READY}{BLUR}chat-term-send x\nwait-for 20000 /agent/terminal/chats/0/attention == \"waiting\"\nsettle\nclick-at /chat/header/tabs/2/rect\nsettle\ndump-state {}\n",
+            open(),
+            dump.display()
+        ),
+    )
+    .unwrap();
+    let (code, out) = run_raw(&e, &script, &[], &[]);
+    assert_eq!(code, 0, "{out}");
+    let st = read_dump(&dump);
+    let notice = chats(&st)[0]["notice"].as_str().unwrap().to_string();
+    assert!(notice.starts_with("\\u{202e}evil\\u{200b} *bold* aaa"), "{notice}");
+    assert_eq!(notice.chars().count(), 200, "{notice}");
+    assert!(!notice.contains('\u{202e}') && !notice.contains('\u{200b}') && !notice.contains('\n'));
+    let t = chat_toast(&st).unwrap_or_else(|| panic!("no toast: {}", st["toasts"]));
+    assert_eq!(t["message"], format!("{NAME} says: \"{notice}\""));
+    // the screen's text reaches no toast, row or dump; the program's words reach no log
+    assert!(st["chat"]["terminal"].is_null(), "the History tab is in front: {}", st["chat"]);
+    no_canary(&st);
+    assert!(!out.contains("evil") && !out.contains("zq7canary"), "{out}");
+}
+
+#[test]
+fn a_title_is_revealed_and_bounded() {
+    let e = env();
+    let long = "t".repeat(300);
+    set_script(&e, &format!("{READY}read-key\ntitle \u{202e}{long}zq7canary-tail\nread-key\n"));
+    let st = run(&e, &format!("{}{WAIT_READY}chat-term-send x\nwait-for 20000 /agent/terminal/chats/0/title != null\nsettle\n", open()));
+    let title = chats(&st)[0]["title"].as_str().unwrap().to_string();
+    assert!(title.starts_with("\\u{202e}ttt"), "{title}");
+    assert_eq!(title.chars().count(), 120, "{title}");
+    assert!(!title.contains('\u{202e}') && !title.contains("zq7canary"));
+    // one letter and 119 combining marks: kept (a letter is visible), bounded
+    let e = env();
+    set_script(&e, &format!("{READY}read-key\ntitle a{}\nread-key\n", "\u{301}".repeat(400)));
+    let st = run(&e, &format!("{}{WAIT_READY}chat-term-send x\nwait-for 20000 /agent/terminal/chats/0/title != null\nsettle\n", open()));
+    let title = chats(&st)[0]["title"].as_str().unwrap();
+    assert!(title.starts_with('a') && title.chars().count() <= 120, "{}", title.chars().count());
+}
+
+#[test]
+fn a_blank_looking_title_keeps_the_default_title() {
+    let e = env();
+    set_script(&e, &format!("{READY}read-key\ntitle {}\nosc 9;after-the-title\nread-key\n", "\u{2800}".repeat(20)));
+    let st = run(&e, &format!("{}{WAIT_READY}chat-term-send x\nwait-for 20000 /agent/terminal/chats/0/notice == \"after-the-title\"\nsettle\n", open()));
+    assert_eq!(chats(&st)[0]["title"], Value::Null, "{}", chats(&st)[0]);
+}
+
+#[test]
+fn a_flood_of_bells_and_notifications_is_one_toast() {
+    let e = env();
+    let round = |i: usize| format!("read-key\nflood 30 bell\nflood 30 osc 9;n{i}\nosc 777;notify;T;r{i}\n");
+    set_script(&e, &format!("{READY}{}read-key\n", (0..5).map(round).collect::<String>()));
+    let sends: String = (0..5).map(|i| format!("chat-term-send x\nwait-for 20000 /agent/terminal/chats/0/notice == \"T: r{i}\"\nwait 200\n")).collect();
+    let st = run(&e, &format!("{}{WAIT_READY}{BLUR}{sends}settle\n", open()));
+    let all = term_toasts(&st);
+    assert_eq!(all.len(), 1, "{}", st["toasts"]);
+    // the toast of the first round (its bells or its notifications, whichever came first), never renewed
+    let first = [format!("{NAME} is waiting for you"), format!("{NAME} says: \"n0\""), format!("{NAME} says: \"T: r0\"")];
+    assert!(first.iter().any(|m| all[0]["message"] == m.as_str()), "{}", all[0]);
+    assert_eq!(chats(&st)[0]["notice"], "T: r4");
+}
+
+#[test]
+fn a_hidden_chats_title_wakes_only_while_a_list_is_shown() {
+    let e = env();
+    let (d0, d1) = (e.dir.path().join("d0.json"), e.dir.path().join("d1.json"));
+    // phase 1: 500 titles, then (after a key) a notification; phase 2: 20 titles, one per key
+    let titles: String = (0..20).map(|i| format!("read-key\ntitle s{i}\n")).collect();
+    set_script(&e, &format!("{READY}read-key\nflood 500 title t\nread-key\nosc 9;phase-one-done\n{titles}read-key\n"));
+    let keys: String = (0..20).map(|_| "chat-term-send k\nwait 50\n".to_string()).collect();
+    let st = run(
+        &e,
+        &format!(
+            "{}{WAIT_READY}cmd workbench.action.chat.newChat\nsettle\nwait-for 20000 /agent/terminal/chats/0/visibility == \"Hidden\"\nwait 1200\nsettle\ndump-state {}\n\
+             chat-term-send a\nwait 800\nsettle\ndump-state {}\nchat-term-send b\nwait-for 20000 /agent/terminal/chats/0/notice == \"phase-one-done\"\nsettle\n\
+             click-at /chat/header/tabs/2/rect\nsettle\nwait 300\n{keys}wait-for 20000 /agent/terminal/chats/0/title == \"s19\"\nsettle\n",
+            open(),
+            d0.display(),
+            d1.display()
+        ),
+    );
+    let (a, b) = (chats(&read_dump(&d0))[0]["wakes"].as_u64().unwrap(), chats(&read_dump(&d1))[0]["wakes"].as_u64().unwrap());
+    assert_eq!(b, a, "500 titles of a hidden chat with no list on screen woke the window");
+    // the History tab is on screen: the row follows, at the slow rate (at most 4 a second)
+    let woke = chats(&st)[0]["wakes"].as_u64().unwrap() - b;
+    assert!((2..=12).contains(&woke), "{woke} wakes for 20 titles in about 1.5 s");
+}
+
+#[test]
+fn a_silent_program_shows_no_state_and_the_tooltip_says_so() {
+    let e = env();
+    set_script(&e, "print working-silently\\n\nread-key\n");
+    let st = run(&e, &format!("{}wait-for 20000 /chat/terminal/screen contains \"working-silently\"\nsettle\n", open()));
+    let c = &chats(&st)[0];
+    assert_eq!(c["rowState"], Value::Null, "{c}");
+    assert_eq!(c["attention"], Value::Null, "{c}");
+    assert_eq!(c["stateText"], "running; this agent sends no status", "{c}");
+    assert!(term_toasts(&st).is_empty());
+}

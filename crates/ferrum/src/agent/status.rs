@@ -1,5 +1,5 @@
 //! The agent's status bar item: idle / working (step N) / waiting for you / paused /
-//! error. Click focuses the chat. The step count changes the text at most once per
+//! error, or a terminal chat that waits for you. Click focuses the chat. The step count changes the text at most once per
 //! [`super::STATUS_MS`] (a flood of tool reports must not repaint the window).
 
 use ferrum_agent::runtime::RunState;
@@ -10,7 +10,21 @@ use crate::workbench::Workbench;
 
 pub const ID: &str = "status.agent";
 
+/// The item's (text, tooltip, counting): an ACP agent's card that waits first, then a terminal
+/// chat whose program waits
+/// "), then the selected ACP agent's state.
 fn state_text(wb: &Workbench) -> Option<(String, String, bool)> {
+    let acp = acp_state_text(wb);
+    if acp.as_ref().is_some_and(|(t, _, _)| t.ends_with(": waiting for you")) {
+        return acp;
+    }
+    if let Some((text, tip)) = super::termchat::signals::status(wb) {
+        return Some((text, tip, false));
+    }
+    acp
+}
+
+fn acp_state_text(wb: &Workbench) -> Option<(String, String, bool)> {
     let a = &wb.agent;
     let id = &a.selected;
     let c = a.conns.get(id)?;

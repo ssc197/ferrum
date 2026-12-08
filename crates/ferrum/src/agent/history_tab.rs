@@ -408,7 +408,25 @@ fn paint_tab(wb: &mut Workbench, t: &mut Tab, scene: &mut Scene, cx: &mut Cx, re
                 let tx = rr.x + m.px(10.0) + sq + m.px(8.0);
                 let time = relative(now, row.updated_ms);
                 let tl = cx.text().shape(&time, FontId::UI, m.ui_small, th.text_subtle);
-                let time_x = (rr.right() - m.px(10.0) - tl.width()).round();
+                let mut time_x = (rr.right() - m.px(10.0) - tl.width()).round();
+                // the state slot of a terminal chat, left of the time: the Brass dot while it
+                // waits, the grey dot while its program reports working, "ended" after its exit
+                let term_state = super::termchat::is_terminal(&row.agent).then(|| super::termchat::row_state(wb, &row.agent, &row.id)).flatten();
+                if let Some(ts) = term_state {
+                    let d = m.px(6.0);
+                    match ts {
+                        "waiting" | "running" => {
+                            time_x -= d + m.px(8.0);
+                            let dot = Rect::new(time_x + tl.width() + m.px(8.0), rr.y + ((h - d) * 0.5).round(), d, d);
+                            scene.fill_rounded(dot, d * 0.5, if ts == "waiting" { th.state_warning } else { th.desc_fg });
+                        }
+                        _ => {
+                            let l = cx.text().shape("ended", FontId::UI, m.ui_small, th.text_subtle);
+                            time_x -= l.width() + m.px(8.0);
+                            scene.draw_text_line(&l, Point::new(time_x + tl.width() + m.px(8.0), rr.y), h);
+                        }
+                    }
+                }
                 let fg = if on_screen { th.text_strong } else { th.sidebar_fg };
                 let tw = (time_x - m.px(8.0) - tx).max(0.0);
                 let title = if row.highlights.is_empty() {
@@ -432,7 +450,7 @@ fn paint_tab(wb: &mut Workbench, t: &mut Tab, scene: &mut Scene, cx: &mut Cx, re
                     scene.pop_clip();
                     scene.draw_text_line(&tl, Point::new(time_x, rr.y), h);
                 }
-                painted_rows.push(json!({"title": row.title, "time": time, "agent": row.agent, "id": row.id, "rect": rj(rr), "current": on_screen, "selected": selected, "hover": hovered}));
+                painted_rows.push(json!({"title": row.title, "time": time, "agent": row.agent, "id": row.id, "rect": rj(rr), "current": on_screen, "selected": selected, "hover": hovered, "state": term_state}));
                 t.geo.lines.push((it, rr));
             }
         }

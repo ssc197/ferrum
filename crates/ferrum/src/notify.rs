@@ -31,6 +31,9 @@ impl ToastAction {
 pub struct Toast {
     pub id: u64,
     pub level: Level,
+    /// A leading mark painted left of the text in place of the level's icon (a terminal
+    /// agent's toast carries its agent's mark).
+    pub mark: Option<crate::mark::Mark>,
     pub message: String,
     pub expires: Instant,
     /// Identity for update-in-place ([`Notifications::push_keyed`]).
@@ -197,6 +200,7 @@ impl Notifications {
         self.list.push(Toast {
             id: self.next,
             level,
+            mark: None,
             message: message.to_string(),
             expires: Instant::now() + Self::ttl(level),
             key: None,
@@ -257,6 +261,7 @@ impl Notifications {
         self.list.push(Toast {
             id: self.next,
             level,
+            mark: None,
             message: message.to_string(),
             expires,
             key: Some(key.to_string()),
@@ -330,6 +335,19 @@ impl Notifications {
         if self.list.len() != before {
             self.revision += 1;
             self.refill();
+        }
+    }
+
+    /// Give the toast `id` the leading mark `mark` (a change in view is a visible change).
+    pub fn set_mark(&mut self, id: u64, mark: Option<crate::mark::Mark>) {
+        let visible = self.list.iter().any(|t| t.id == id);
+        if let Some(t) = self.list.iter_mut().chain(self.hidden.iter_mut()).find(|t| t.id == id)
+            && t.mark != mark
+        {
+            t.mark = mark;
+            if visible {
+                self.revision += 1;
+            }
         }
     }
 
@@ -549,7 +567,14 @@ impl Notifications {
                 Level::Error => (Icon::Error, th.error_icon),
             };
             let is = m.px(16.0);
-            icons::draw(scene, icon, Rect::new(r.x + m.px(16.0), b.text.y + (lh - is) * 0.5, is, is), c);
+            match &t.mark {
+                // the agent's mark, 14 px, centred in the icon's place
+                Some(mark) => {
+                    let ms = m.px(crate::mark::SIZE);
+                    crate::mark::paint(scene, cx, th, m, mark_rect(r, b, m, ms), mark, "");
+                }
+                None => icons::draw(scene, icon, Rect::new(r.x + m.px(16.0), b.text.y + (lh - is) * 0.5, is, is), c),
+            }
             let lines: &[String] = t.wrap.as_ref().map_or(&[], |w| &w.lines);
             scene.push_clip(Rect::new(b.text.x, b.text.y, b.text.w + m.px(4.0), b.text.h));
             for (k, l) in lines.iter().skip(t.scroll).take(b.visible).enumerate() {
@@ -602,7 +627,9 @@ impl Notifications {
             .map(|t| {
                 let b = boxes.iter().find(|b| b.id == t.id);
                 serde_json::json!({
+                    "id": t.id,
                     "key": t.key, "level": format!("{:?}", t.level), "message": t.message, "sticky": t.sticky,
+                    "mark": t.mark.as_ref().map(|mk| crate::mark::json(mk, b.map(|b| mark_rect(b.rect, b, m, m.px(crate::mark::SIZE))))),
                     "buttons": t.actions.iter().map(|a| a.label.clone()).collect::<Vec<_>>(),
                     "lines": t.wrap.as_ref().map(|w| w.lines.clone()),
                     "visibleLines": b.map(|b| b.visible),
@@ -619,6 +646,12 @@ impl Notifications {
             })
             .collect()
     }
+}
+
+/// Where a toast's leading mark is painted: the level icon's place, `size` square.
+fn mark_rect(r: Rect, b: &ToastBox, m: &Metrics, size: f32) -> Rect {
+    let (is, lh) = (m.px(16.0), m.px(20.0));
+    Rect::new(r.x + m.px(16.0) + (is - size) * 0.5, b.text.y + (lh - size) * 0.5, size, size)
 }
 
 /// The link under a long message.

@@ -497,6 +497,7 @@ workbench.action.chat.selectMode agents
 workbench.action.chat.selectModel agents
 workbench.action.chat.sendNow agents
 workbench.action.chat.submit agents
+workbench.action.chat.terminal.show terminalAgents
 workbench.action.chat.terminal.startAgain terminalAgents
 workbench.action.chat.terminal.stop terminalAgents
 workbench.action.chat.toggle agents

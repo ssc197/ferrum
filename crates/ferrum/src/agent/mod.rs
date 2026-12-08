@@ -1243,16 +1243,19 @@ pub fn attention_count(wb: &Workbench) -> usize {
     }
     wb.agent
         .attention
-        .values()
-        .filter(|c| match c {
+        .iter()
+        .filter(|(k, c)| match c {
             Some(pid) => wb.agent.cards.get(pid).is_some_and(|c| c.answer.is_none()),
+            // a terminal chat's toast key counts while its program still waits
+            None if k.starts_with(termchat::TOAST_PREFIX) => termchat::signals::waits(wb, k),
             None => true,
         })
         .count()
 }
 
 /// Something needs the user while the chat may be hidden: badge it (cleared when the chat
-/// is shown).
+/// is shown). `key` may be a terminal chat's toast key (`termchat::signals::toast_key`, no
+/// card): it counts while that chat's program waits.
 pub fn note_attention(wb: &mut Workbench, key: &str, card: Option<CardId>) {
     if !chat_visible(wb) {
         wb.agent.attention.insert(key.to_string(), card);

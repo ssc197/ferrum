@@ -140,7 +140,7 @@ pub struct Welcome {
 /// The state of `id`'s row (from what detection found; nothing is run here).
 pub fn row_state(wb: &Workbench, id: &str) -> RowState {
     if super::termchat::is_terminal(id) {
-        return super::termchat::row_state(wb, id);
+        return super::termchat::agent_row_state(wb, id);
     }
     match wb.agent.avail.get(id) {
         None | Some(Avail::Unknown) | Some(Avail::Detecting) => RowState::Checking,

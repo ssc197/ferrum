@@ -1075,6 +1075,8 @@ impl SidebarView for ChatView {
         // The shown terminal chat's program is looked at (a program of another chat, or of
         // a History tab or choice in its place, is not)
         super::termchat::sync_visibility(wb, true);
+        // a History tab painted in this view is a list of the chats' rows
+        super::termchat::sync_lists(wb, true);
         if std::mem::take(&mut wb.agent.chat_layout_due) {
             self.layout_due = true;
         }

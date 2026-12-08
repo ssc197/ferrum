@@ -437,6 +437,8 @@ impl Ui {
                     return Out::Pass;
                 }
                 self.focus = Focus::Terminal;
+                // a click in the terminal ends the chat's waiting episode
+                super::signals::clear_waiting(wb, &id);
                 if *button == MouseButton::Right {
                     wb.open_context_menu(*pos, vec![MenuEntry::item("Copy", "workbench.action.terminal.copySelection"), MenuEntry::item("Paste", "workbench.action.terminal.paste"), MenuEntry::Separator, MenuEntry::item("Select All", "workbench.action.terminal.selectAll")]);
                 } else {
@@ -569,6 +571,8 @@ impl Ui {
 
     /// A key press or typed text for the program (its surface refuses it once the program exited).
     fn send(&mut self, wb: &mut Workbench, cx: &mut Cx, id: &str, ev: &Event) {
+        // a key typed in the chat ends its waiting episode
+        super::signals::clear_waiting(wb, id);
         let style = self.style.style.clone();
         Self::with_surface(wb, id, |wb, s| s.key(wb, ev, cx, &style));
         cx.request_redraw();
@@ -659,6 +663,10 @@ mod tests {
             surface: None,
             title: None,
             started_ms: 0,
+            // the fields of the program's signals
+            attention: None,
+            notice: None,
+            toasted: false,
             stopped: None,
             osc52_told: false,
             focus_told: None,

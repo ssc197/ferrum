@@ -38,6 +38,14 @@ const MIN_WAKE_INTERVAL: Duration = Duration::from_millis(8);
 /// Minimum spacing between wakes while the window is unfocused or the terminal is hidden
 /// (title / bell / exit events only when hidden).
 const SLOW_WAKE_INTERVAL: Duration = Duration::from_millis(250);
+/// With `notify` (a terminal agent): the spacing of wakes while the terminal is hidden and no
+/// list showing it is on screen ([`Shared::set_title_wakes`] off). Then only a notification, a
+/// change of progress, a bell or the exit can ask for a wake, and a program that floods or
+/// toggles them costs at most one wake a second per hidden chat (eight a second for eight
+/// chats) instead of four. One-shot like every spacing of the gate: a request inside it is
+/// delivered by one trailing wake at its end (the poll's deadline), never by a timer; the
+/// exit is never held back (`WakeGate::fire`).
+const HIDDEN_SIGNAL_INTERVAL: Duration = Duration::from_secs(1);
 /// Cap on queued terminal-generated replies (DA/DSR/OSC answers). Past it they are
 /// dropped: a program that never reads stdin must not make us buffer without bound.
 const MAX_GENERATED_BYTES: usize = 64 * 1024;
@@ -170,6 +178,7 @@ impl WakeGate {
     fn interval(shared: &Shared) -> Duration {
         match shared.visibility() {
             Visibility::Visible => MIN_WAKE_INTERVAL,
+            Visibility::Hidden if shared.notify() && !shared.title_wakes() => HIDDEN_SIGNAL_INTERVAL,
             _ => SLOW_WAKE_INTERVAL,
         }
     }

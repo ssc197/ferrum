@@ -37,6 +37,7 @@ use std::path::PathBuf;
 
 pub mod confirm;
 pub mod review;
+pub mod signals;
 pub mod view;
 
 use crossbeam_channel::{Receiver, TryRecvError, unbounded};
@@ -154,8 +155,17 @@ pub struct TermChat {
     pub resumed: bool,
     pub approved: Option<Approved>,
     pub surface: Option<crate::terminal::surface::Surface>,
+    /// The program's title (OSC 0 / 2) through `terminal_agent::title_text` only; `None`: the
+    /// default title.
     pub title: Option<String>,
     pub started_ms: i64,
+    /// What the program last said about itself (`signals`): the row's state slot.
+    pub attention: Option<signals::Attention>,
+    /// The newest notification's text, from `terminal_agent::notice_text` (the row's notice).
+    pub notice: Option<String>,
+    /// A toast of this waiting episode was pushed: later bells and notifications update the
+    /// notice and the row only (`signals`).
+    pub toasted: bool,
     /// Why a running chat was ended by Ferrum or the user ([`stop`]); `None` after an exit of
     /// the program's own.
     pub stopped: Option<String>,
@@ -246,6 +256,9 @@ pub struct TermChats {
     pub shown: Option<String>,
     /// The cell size (width, height) of the last painted chat terminal, for a debounced resize.
     pub cell: (f32, f32),
+    /// A list that shows the terminal chats' rows (the History tab, Agent Mode's nav) is on
+    /// screen: every chat's title wakes the window ([`lists_shown`]).
+    lists: bool,
     /// Each agent's program as the last start resolved it (the resolution of NOW for
     /// [`still_what_was_shown`]; never what is spawned).
     last_resolved: BTreeMap<String, Program>,
@@ -456,6 +469,8 @@ fn avail_of(r: Result<Program, ResolveError>) -> TermAvail {
 pub fn on_wake(wb: &mut Workbench, cx: &mut Cx) -> bool {
     // who is looked at now (a hidden chat's output wakes nothing; its exit still does)
     sync_visibility(wb, super::chat_visible(wb) && !cx.is_occluded());
+    // whether a list showing the chats' rows is on screen (their titles wake the window then)
+    sync_lists(wb, !cx.is_occluded());
     let mut changed = surfaces_on_wake(wb);
     changed |= view::apply_pending_resize(wb);
     changed |= starts_on_wake(wb, cx);
@@ -491,8 +506,9 @@ fn apply_results(t: &mut TermChats, results: Vec<(String, TermAvail)>) -> bool {
     true
 }
 
-/// The state of a terminal agent's row.
-pub fn row_state(wb: &Workbench, agent_id: &str) -> RowState {
+/// The state of a terminal agent's row in the lists of agents (renamed from `row_state` in
+/// which is a chat row's state slot).
+pub fn agent_row_state(wb: &Workbench, agent_id: &str) -> RowState {
     match wb.agent.term.avail.get(agent_id) {
         None | Some(TermAvail::Checking) => RowState::Checking,
         Some(TermAvail::Ready { .. }) => RowState::Ready,
@@ -514,7 +530,7 @@ pub fn rows(wb: &Workbench) -> Vec<welcome::Row> {
         .iter()
         .map(|a| {
             let id = a.agent_id();
-            let state = row_state(wb, &id);
+            let state = agent_row_state(wb, &id);
             let shown = state.label().to_string();
             welcome::Row { id, name: a.printed(), state, shown }
         })
@@ -591,11 +607,19 @@ pub fn dump(wb: &Workbench) -> Value {
             "cols": c.surface.as_ref().map(|s| s.dims.0),
             "rows": c.surface.as_ref().map(|s| s.dims.1),
             "resolving": c.job.is_some(),
+            // The program's signals, every text through `title_text` / `notice_text`
+            "title": c.title,
+            "attention": c.attention.map(signals::Attention::name),
+            "notice": c.notice,
+            "toasted": c.toasted,
+            "rowState": row_state(wb, &c.agent, &c.id),
+            "stateText": signals::state_text(c),
             // what was approved: never a value of the definition
             "approved": c.approved.as_ref().map(|a| json!({"fingerprint": ferrum_agent::sha256::hex(&a.fingerprint), "host": a.host, "resume": a.resume, "program": a.program.exec.to_string_lossy()})),
         })).collect::<Vec<_>>(),
         "dialog": t.dialog,
         "gating": t.gating,
+        "listsShown": t.lists,
         "current": t.current,
         "confirm": confirm::dump(wb),
         "resolving": t.resolve_rx.is_some(),
@@ -639,6 +663,9 @@ pub fn new_chat(wb: &mut Workbench, cx: &mut Cx, agent_id: &str) {
         surface: None,
         title: None,
         started_ms: 0,
+        attention: None,
+        notice: None,
+        toasted: false,
         stopped: None,
         osc52_told: false,
         focus_told: None,
@@ -918,6 +945,8 @@ pub(crate) fn spawn(wb: &mut Workbench, cx: &mut Cx, chat: &str) {
             surface.last_resize = std::time::Instant::now().checked_sub(std::time::Duration::from_millis(500)).unwrap_or_else(std::time::Instant::now);
             // not shown yet: output wakes nothing (the chat view's paint or the next wake shows it); the exit still does
             surface.set_visibility(ferrum_term::Visibility::Hidden);
+            // its titles wake the window only while a list showing its row is on screen
+            surface.term.set_title_wakes(wb.agent.term.lists);
             let now = ferrum_agent::util::now_ms() as i64;
             if let Some(c) = chat_mut(wb, chat) {
                 c.surface = Some(surface);
@@ -926,6 +955,9 @@ pub(crate) fn spawn(wb: &mut Workbench, cx: &mut Cx, chat: &str) {
                 c.started_ms = now;
                 c.stopped = None;
                 c.error = None;
+                c.attention = None;
+                c.notice = None;
+                c.toasted = false;
             }
             wb.agent.term.counts.spawns += 1;
             review::started(wb, chat);
@@ -1011,7 +1043,8 @@ pub fn toast_prefix(chat: &str) -> String {
 
 /// Dismiss every toast whose key starts with `prefix`.
 fn dismiss_toasts(wb: &mut Workbench, prefix: &str) {
-    let keys: Vec<String> = wb.toasts.list.iter().filter_map(|t| t.key.clone()).filter(|k| k.starts_with(prefix) && k != CHANGED_OUTSIDE).collect();
+    // (also the ones out of view)
+    let keys: Vec<String> = wb.toasts.list.iter().chain(wb.toasts.hidden.iter()).filter_map(|t| t.key.clone()).filter(|k| k.starts_with(prefix) && k != CHANGED_OUTSIDE).collect();
     for k in keys {
         wb.toasts.dismiss_key(&k);
     }
@@ -1043,7 +1076,11 @@ pub fn stop(wb: &mut Workbench, chat: &str, why: &str) {
         }
         State::Exited(_) | State::Lost(_) | State::Ended => {}
     }
-    dismiss_toasts(wb, &toast_prefix(chat));
+    // its toasts (`agent.terminal.<chat id>`) and its count on the Chat button go
+    signals::dismiss(wb, chat);
+    if let Some(c) = chat_mut(wb, chat) {
+        c.attention = None;
+    }
     wb.agent.chat_dirty = true;
 }
 
@@ -1076,6 +1113,7 @@ fn end_all(wb: &mut Workbench, why: &str, resume: bool) {
     t.shown = None;
     // (the notice that the setting changed outside Ferrum stays: it is about the settings)
     dismiss_toasts(wb, TOAST_PREFIX);
+    wb.agent.attention.retain(|k, _| !k.starts_with(TOAST_PREFIX));
     wb.agent.chat_dirty = true;
 }
 
@@ -1096,10 +1134,12 @@ pub fn take_terminals(wb: &mut Workbench) -> Vec<HostTerminal> {
 
 /// The terminal events of every chat (on any wake; a hidden chat's output wakes nothing, its exit
 /// does): an exit is the chat's state with its code; a lost session says why. `OSC 7` folder
-/// changes are dropped. True when something changed.
+/// changes are dropped. The program's signals (its title, bells, notifications, progress and its
+/// own exit) go to [`signals::apply`]. True when something changed.
 fn surfaces_on_wake(wb: &mut Workbench) -> bool {
     let mut ended: Vec<String> = Vec::new();
     let mut blocked: Vec<String> = Vec::new();
+    let mut signalled: Vec<(String, HostTermEvent)> = Vec::new();
     for c in wb.agent.term.chats.iter_mut() {
         let Some(s) = c.surface.as_mut() else { continue };
         for ev in s.poll() {
@@ -1109,7 +1149,10 @@ fn surfaces_on_wake(wb: &mut Workbench) -> bool {
                     // from now on nothing typed, pasted or sent reaches the program (the surface's own check)
                     s.exited = true;
                     ended.push(c.id.clone());
+                    // the exit toast, once (an exit after Stop is not the program's own: not here)
+                    signalled.push((c.id.clone(), HostTermEvent::Exit(code)));
                 }
+                ev @ (HostTermEvent::Title(_) | HostTermEvent::Bell | HostTermEvent::Notify { .. } | HostTermEvent::Progress(_)) => signalled.push((c.id.clone(), ev)),
                 HostTermEvent::Failed(why) if matches!(c.state, State::Starting | State::Running) => {
                     c.state = State::Lost(ferrum_agent::policy::reveal(&why));
                     s.exited = true;
@@ -1126,6 +1169,9 @@ fn surfaces_on_wake(wb: &mut Workbench) -> bool {
     wb.agent.term.counts.exits += ended.len() as u64;
     for id in &ended {
         review::ended(wb, id);
+    }
+    for (id, ev) in signalled {
+        signals::apply(wb, &id, ev);
     }
     // the notice of a refused OSC 52 write: once per chat (a window can run several programs, and
     // each one that tries is told on; never what it sent)
@@ -1193,6 +1239,7 @@ pub fn sync_visibility(wb: &mut Workbench, on_screen: bool) {
     use ferrum_term::Visibility;
     let shown = shown_id(wb).map(str::to_string);
     let focused = wb.window_focused;
+    let mut seen: Option<String> = None;
     for c in wb.agent.term.chats.iter_mut() {
         let Some(s) = c.surface.as_mut() else { continue };
         let looked_at = on_screen && shown.as_deref() == Some(c.id.as_str());
@@ -1203,6 +1250,10 @@ pub fn sync_visibility(wb: &mut Workbench, on_screen: bool) {
         };
         if s.term.visibility() != v {
             s.set_visibility(v);
+            // the user looks at the chat now: its waiting episode's toast is over
+            if v == Visibility::Visible && c.toasted {
+                seen = Some(c.id.clone());
+            }
         }
         // a program that is not shown has not the focus: told so once (the chat
         // view's paint tells the shown one, also when it is shown again)
@@ -1211,6 +1262,73 @@ pub fn sync_visibility(wb: &mut Workbench, on_screen: bool) {
             c.focus_told = Some(false);
         }
     }
+    if let Some(id) = seen {
+        signals::seen(wb, &id);
+    }
+}
+
+/// Is a list that shows the terminal chats' rows on screen: the History tab in the chat view, or
+/// Agent Mode's nav? `window_shown`: the window is not occluded.
+fn lists_on_screen(wb: &Workbench, window_shown: bool) -> bool {
+    let agent_mode = crate::agent_mode::is_agent(wb);
+    let history = wb.agent.history.tab.is_some() && super::chat_visible(wb) && !agent_mode;
+    let nav = agent_mode && wb.layout.sidebar.w > 0.0;
+    window_shown && (history || nav)
+}
+
+/// Called on every wake and on the paint of the chat view and the nav: [`lists_shown`] when
+/// whether a list is on screen changed.
+pub fn sync_lists(wb: &mut Workbench, window_shown: bool) {
+    let shown = lists_on_screen(wb, window_shown);
+    if shown != wb.agent.term.lists {
+        lists_shown(wb, shown);
+    }
+}
+
+/// A list showing the chats' rows came on screen (`shown`) or went: every chat's terminal is
+/// told whether its titles wake the window while it is hidden (`HostTerminal::set_title_wakes`;
+/// a chat that is not hidden wakes for them anyway). Called only when the value changes.
+pub fn lists_shown(wb: &mut Workbench, shown: bool) {
+    wb.agent.term.lists = shown;
+    for c in wb.agent.term.chats.iter_mut() {
+        if let Some(s) = c.surface.as_mut() {
+            s.term.set_title_wakes(shown);
+        }
+    }
+}
+
+/// The state slot of the row of terminal chat `id` of agent `agent`: "waiting"
+/// (the Brass dot), "running" (the grey dot, while the program reports working), "ended" after
+/// an exit; `None` otherwise (also for a chat that is not this window's).
+pub fn row_state(wb: &Workbench, agent: &str, id: &str) -> Option<&'static str> {
+    let c = wb.agent.term.chats.iter().find(|c| c.id == id && c.agent == agent)?;
+    match c.state {
+        State::Exited(_) | State::Lost(_) | State::Ended => Some("ended"),
+        State::Starting | State::Running => match c.attention {
+            Some(signals::Attention::Waiting) => Some("waiting"),
+            Some(signals::Attention::Working) => Some("running"),
+            _ => None,
+        },
+        State::Confirming | State::Gating => None,
+    }
+}
+
+/// The state line of the tooltip of terminal chat `id`'s row.
+pub fn state_text(wb: &Workbench, id: &str) -> Option<&'static str> {
+    wb.agent.term.chats.iter().find(|c| c.id == id).and_then(signals::state_text)
+}
+
+/// `workbench.action.chat.terminal.show` (`{"chat": "<id>"}`: a toast's "Show chat"): the chat
+/// view shows that chat; its waiting episode's toast is over.
+pub(crate) fn show_chat(wb: &mut Workbench, cx: &mut Cx, args: &Value) {
+    let Some(chat) = chat_arg(wb, args) else { return };
+    wb.agent.term.shown = Some(chat.clone());
+    wb.agent.term.current = Some(chat.clone());
+    super::history_tab::close(wb);
+    super::open_chat(wb, cx);
+    signals::seen(wb, &chat);
+    wb.agent.chat_dirty = true;
+    cx.request_redraw();
 }
 
 /// "Learn more" in the strip under a terminal chat: what Ferrum does and does not do for a terminal
@@ -1271,6 +1389,7 @@ pub fn register(wb: &mut Workbench) {
         .category("Chat"),
     );
     c.register(Command::new("workbench.action.chat.terminal.startAgain", "Start Terminal Agent Again", start_again).category("Chat"));
+    c.register(Command::new(signals::SHOW_COMMAND, "Show Terminal Agent Chat", show_chat).category("Chat"));
 }
 
 /// The fingerprint in the gate's launch profile of `agent_id`: the approved definition of the
