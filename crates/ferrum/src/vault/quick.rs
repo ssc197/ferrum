@@ -1151,7 +1151,7 @@ fn host_room(m: &Metrics, width: f32) -> f32 {
 
 /// The host cut into rows by the measured width of the font it is painted in, so no row is
 /// wider than `room` (a row holds at least one character).
-fn measured_host_rows(cx: &mut Cx, host: &str, size: f32, room: f32) -> Vec<String> {
+pub(crate) fn measured_host_rows(cx: &mut Cx, host: &str, size: f32, room: f32) -> Vec<String> {
     let mut rows = Vec::new();
     let mut row = String::new();
     for c in host.chars() {

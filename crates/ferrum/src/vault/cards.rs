@@ -40,6 +40,45 @@ pub const STOPPED_WAITING: &str = "The agent stopped waiting";
 /// The fact of a body that is not UTF-8 text.
 pub const NOT_TEXT: &str = "The body is not text: its content is not shown";
 
+/// The warning of every card of a key set up from an agent's proposal until one request of it
+/// was sent: warning colour, on a line of its own above the buttons.
+/// `{host}` is the host of the card's own URL, the one the request goes to.
+pub const PROPOSED_FIRST: &str = "Your key goes to {host}. Proposed by {agent} on {date}; you have not used this key before.";
+/// [`PROPOSED_FIRST`] for a mark whose agent or date Ferrum does not know (never its text).
+pub const PROPOSED_FIRST_UNKNOWN: &str = "Your key goes to {host}. Proposed by an agent; you have not used this key before.";
+/// The plain fact of a card of a proposed key once one request of it was sent.
+pub const PROPOSED_FACT: &str = "Set up from {agent}'s proposal on {date}";
+/// [`PROPOSED_FACT`] for a mark whose agent or date Ferrum does not know.
+pub const PROPOSED_FACT_UNKNOWN: &str = "Set up from an agent's proposal";
+
+/// The host of `url` as the request goes to it (with its port when the URL names one): what
+/// follows the scheme up to the path, the query or the fragment, without user info. Whole,
+/// never cut.
+pub fn host_of(url: &str) -> &str {
+    let rest = url.split_once("://").map_or(url, |(_, r)| r);
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..end];
+    authority.rsplit_once('@').map_or(authority, |(_, h)| h)
+}
+
+/// The card's line of a proposal mark: the warning while the
+/// key was never used, the plain fact after. Only Ferrum's words, the agent's kind and a date
+/// that is `YYYY-MM-DD` are used: a mark Ferrum does not know says "an agent", never its text.
+fn proposed_line(p: &ferrum_vault::model::Proposed, url: &str) -> String {
+    let known = p.agent.label().zip(p.date());
+    if p.used {
+        return match known {
+            Some((agent, date)) => PROPOSED_FACT.replace("{agent}", agent).replace("{date}", date),
+            None => PROPOSED_FACT_UNKNOWN.to_string(),
+        };
+    }
+    let host = one_line(host_of(url));
+    match known {
+        Some((agent, date)) => PROPOSED_FIRST.replace("{agent}", agent).replace("{date}", date).replace("{host}", &host),
+        None => PROPOSED_FIRST_UNKNOWN.replace("{host}", &host),
+    }
+}
+
 /// `s` revealed on one line: `reveal_text`, then its line breaks and tabs made visible too.
 pub fn one_line(s: &str) -> String {
     reveal_text(s).chars().map(|c| if c == '\n' || c == '\t' { reveal(c.encode_utf8(&mut [0; 4])) } else { c.to_string() }).collect()
@@ -120,6 +159,11 @@ pub fn card_of(facts: &CardFacts, agent_name: &str, rpc_id: &str) -> ConnectionC
         shown.push(ADDED_AFTER_GRANT.to_string());
     }
     shown.push(one_line(&facts.auth_fact));
+    // a key set up from an agent's proposal: the warning until it was used once (painted above
+    // the buttons, `FactPlace::Proposed`), then one plain fact
+    if let Some(p) = &facts.proposed {
+        shown.push(proposed_line(p, &facts.url));
+    }
     // headers of the local address's request left out instead of refused
     // the user approves what is really sent
     let not_sent = ferrum_vault::endpoint::translate::not_sent(&facts.dropped);
@@ -256,6 +300,8 @@ pub fn more_lines_fact(c: &ConnectionCard, expanded: bool) -> Option<String> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FactPlace {
     Body,
+    /// The warning of a proposed key not used yet: a line of its own above the buttons.
+    Proposed,
     Reason,
     Facts,
 }
@@ -263,12 +309,19 @@ pub enum FactPlace {
 pub fn fact_place(f: &str) -> FactPlace {
     if f.starts_with("The reason is longer than ") {
         FactPlace::Reason
+    } else if f.starts_with(FIRST_HEAD) {
+        FactPlace::Proposed
     } else if f == NOT_TEXT || f.contains(&format!(" longer than {} characters, ", thousands(LINE_CHARS))) {
         FactPlace::Body
     } else {
         FactPlace::Facts
     }
 }
+
+/// The start of [`PROPOSED_FIRST`] and [`PROPOSED_FIRST_UNKNOWN`], before the host.
+const FIRST_HEAD: &str = "Your key goes to ";
+/// What follows the host in both.
+const FIRST_AFTER_HOST: &str = ". Proposed by ";
 
 /// A fact painted in the danger colour with the warning mark: what changes or deletes data on a
 /// protected environment, and everything the card does not show.
@@ -621,6 +674,29 @@ fn walk(cx: &mut Cx, m: &Metrics, r: Rect, c: &ConnectionCard, typed: &str, focu
         }
         hits.field = Some(fr);
         y = fr.bottom();
+    }
+    // 8. a key set up from an agent's proposal, not used yet: the
+    // warning on a line of its own above the buttons, in the warning colour, the host whole on
+    // rows of its own in the code font (cut by measured width, never elided)
+    if let Some(f) = c.facts.iter().find(|f| fact_place(f) == FactPlace::Proposed) {
+        y += m.px(10.0);
+        let host_end = f.find(FIRST_AFTER_HOST).unwrap_or(f.len());
+        let host = f.get(FIRST_HEAD.len()..host_end).unwrap_or("");
+        let after = f[host_end..].strip_prefix(". ").unwrap_or("");
+        let room = inner - m.px(20.0);
+        let mut rows: Vec<(String, FontId)> = vec![(FIRST_HEAD.trim_end().to_string(), FontId::UI)];
+        rows.extend(crate::vault::quick::measured_host_rows(cx, host, code, room).into_iter().map(|r| (r, FontId::MONO)));
+        rows.extend(wrap_ui(cx, after, FontId::UI, fact_fs, room).into_iter().map(|r| (r, FontId::UI)));
+        if let Some((scene, th)) = out.as_mut() {
+            crate::icons::draw(scene, crate::icons::Icon::Warning, Rect::new(x, y + m.px(3.0), m.px(12.0), m.px(12.0)), th.state_warning);
+            for (i, (t, font)) in rows.iter().enumerate() {
+                let size = if *font == FontId::MONO { code } else { fact_fs };
+                let l = cx.text().shape(t, *font, size, th.state_warning);
+                scene.draw_text_line(&l, Point::new(x + m.px(20.0), y + i as f32 * fact_line), fact_line);
+            }
+        }
+        y += rows.len() as f32 * fact_line;
+        hits.facts.push(f.clone());
     }
     hits.buttons_y = y + m.px(12.0);
     hits

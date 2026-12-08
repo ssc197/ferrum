@@ -1892,3 +1892,240 @@ fn the_agents_report_under_a_record_is_its_own_block() {
         }
     }
 }
+
+// ------------------------------------------------------------------ Propose key
+
+use ferrum::vault::cards::{self as vcards, PROPOSED_FACT_UNKNOWN};
+use ferrum_vault::model::{Proposed, Proposer};
+use ferrum_vault::service::CardFacts;
+
+const MARK_DATE: &str = "2026-12-07";
+
+fn mark(agent: Proposer, used: bool) -> Proposed {
+    Proposed { agent, on: MARK_DATE.into(), used }
+}
+
+/// The facts of a read card of `url` with the proposal mark `proposed`.
+fn facts_of(url: &str, proposed: Option<Proposed>) -> CardFacts {
+    CardFacts {
+        call: 1,
+        reference: "catalogs/catalog/tst".into(),
+        template: "catalogs".into(),
+        environment: "tst".into(),
+        method: "GET".into(),
+        url: url.into(),
+        agent_headers: Vec::new(),
+        dropped: Vec::new(),
+        body: None,
+        body_sha256: String::new(),
+        body_bytes: 0,
+        write: false,
+        deletes: false,
+        protected: false,
+        treated_as_read: false,
+        auth_fact: "Ferrum adds the Basic credentials of catalogs/catalog/tst".into(),
+        proposed,
+        reason: None,
+        added_after_grant: false,
+        offer_reads_grant: true,
+    }
+}
+
+fn warning(host: &str, agent: &str) -> String {
+    format!("Your key goes to {host}. Proposed by {agent} on {MARK_DATE}; you have not used this key before.")
+}
+
+/// Claude Code playing `script`, a vault with `catalogs` (as [`claude_and_vault`]) set up from
+/// a proposal of `agent`, not used yet.
+fn claude_and_proposed_vault(mut script: Value, origin: &str) -> agent_env::Env {
+    script["unique_rids"] = json!(true);
+    let e = env_claude(script);
+    let (pk, sk) = canary(1);
+    let k: &[(&str, &str)] = &[("public_key", &pk), ("secret_key", &sk)];
+    let keys: Vec<(&str, &[(&str, &str)])> = ["catalogs/catalog/stage", "catalogs/catalog/tst", "catalogs/catalog/prod"].iter().map(|r| (*r, k)).collect();
+    let mut t = catalogs(origin);
+    t.proposed = Some(mark(Proposer::ClaudeCode, false));
+    seed_vault(&e.cfg, &[t], &keys, &[(&folder(&e), "catalogs")]);
+    e
+}
+
+/// The host of a fake server's origin (`127.0.0.1:<port>`).
+fn host_of_origin(origin: &str) -> String {
+    origin.trim_start_matches("http://").to_string()
+}
+
+/// A vault service of this test (no app) on a fresh directory: a template whose host is a
+/// placeholder (`{h}`, an instance's variable), set up from a proposal, on for "/w". The card
+/// of a read of it, as the service gives it.
+fn card_of_a_placeholder_host(port: u16) -> CardFacts {
+    use ferrum_vault::engine::SystemClock;
+    use ferrum_vault::keystore::MemoryKeyStore;
+    use ferrum_vault::model::{Instance, Reference};
+    use ferrum_vault::secret::SecretValue;
+    use ferrum_vault::service::{ChatMode, Command, Event, HubCall, HubReply, HubWindow, Outcome, Service, ServiceConfig};
+    use ferrum_vault::vault_file::KdfParams;
+    use std::sync::Arc;
+    use std::time::Duration;
+    let d = tempfile::tempdir().unwrap();
+    let config = ServiceConfig { config_dir: d.path().to_path_buf(), keystore: Arc::new(MemoryKeyStore::unavailable("no keyring in the tests")), clock: Arc::new(SystemClock::new()), kdf: KdfParams { m_kib: 64, t: 1, p: 1 }, os_roots: false, version: "test".into() };
+    let (s, rx) = Service::start(config, Arc::new(|| {}));
+    let run = |c: Command| -> Outcome {
+        let id = s.send(c);
+        loop {
+            match rx.recv_timeout(Duration::from_secs(60)).expect("no event within 60 s") {
+                Event::Finished { id: got, result } if got == id => return result.unwrap_or_else(|f| panic!("{}", f.message)),
+                _ => {}
+            }
+        }
+    };
+    run(Command::Load);
+    run(Command::SetPassphrase { new: SecretValue::from_str_copy(PASS) });
+    let mut t = catalogs(&format!("http://{{h}}:{port}"));
+    t.vars = vec!["h".into()];
+    t.proposed = Some(mark(Proposer::Codex, false));
+    run(Command::SaveTemplate { based_on: None, template: t, ca_seen: None, seen: None, replaces: None });
+    let r = Reference::parse("catalogs/catalog/tst").unwrap();
+    let mut i = Instance::new(&r);
+    i.vars.insert("h".into(), "127.0.0.1".into());
+    let (pk, sk) = canary(1);
+    let secrets = vec![("public_key".to_string(), SecretValue::from_str_copy(&pk)), ("secret_key".to_string(), SecretValue::from_str_copy(&sk))];
+    run(Command::SaveInstance { based_on: None, instance: i, secrets, keep_previous: false, seen: None, test_first: false });
+    run(Command::SetFolder { folder: "/w".into(), template: "catalogs".into(), seen: None, on: true });
+    let tool = match ferrum_vault::hub::route(&json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "fetch", "arguments": {"connection": "catalogs/catalog/tst", "method": "GET", "path": "/prompts"}}})) {
+        ferrum_vault::hub::Route::Call { call, .. } => call,
+        other => panic!("not a call: {other:?}"),
+    };
+    let call = HubCall { chat: "chat-1".into(), who: "Codex".into(), turn: 1, folder: Some("/w".into()), window: HubWindow::Editor, mode: ChatMode::Asking, tool };
+    match run(Command::HubCall(Box::new(call))) {
+        Outcome::Hub(HubReply::NeedsCard(c)) => *c,
+        other => panic!("expected a card: {other:?}"),
+    }
+}
+
+/// Every card of a key set up from a proposal
+/// and not used yet says where the key goes (the host of the card's own URL, whole, with its
+/// port) and who proposed it when; a write and a read alike, painted above the buttons.
+#[test]
+fn every_card_of_an_unused_proposed_key_names_the_host_and_the_proposer() {
+    for (agent, label) in [(Proposer::ClaudeCode, "Claude Code"), (Proposer::Codex, "Codex")] {
+        let c = vcards::card_of(&facts_of("https://exampleapp-stage-web-api.central.cloudapp.azure.com:8443/public/v1/runs?limit=5", Some(mark(agent, false))), "Claude Code", "1");
+        let want = warning("exampleapp-stage-web-api.central.cloudapp.azure.com:8443", label);
+        assert_eq!(c.facts.iter().filter(|f| **f == want).count(), 1, "{:?}", c.facts);
+        assert_eq!(vcards::fact_place(&want), vcards::FactPlace::Proposed);
+        // a write's card too
+        let mut w = facts_of("https://exampleapp-stage-web-api.central.cloudapp.azure.com:8443/public/v1/runs", Some(mark(agent, false)));
+        (w.method, w.write, w.offer_reads_grant) = ("POST".into(), true, false);
+        assert!(vcards::card_of(&w, "Claude Code", "1").facts.contains(&want));
+    }
+    // the host the request goes to, not the template's text: a placeholder host
+    let srv = server();
+    let port: u16 = srv.origin().rsplit(':').next().unwrap().parse().unwrap();
+    let f = card_of_a_placeholder_host(port);
+    assert!(f.url.starts_with(&format!("http://127.0.0.1:{port}/")), "{}", f.url);
+    let c = vcards::card_of(&f, "Codex", "1");
+    assert!(c.facts.contains(&warning(&format!("127.0.0.1:{port}"), "Codex")), "{:?}", c.facts);
+    assert!(!c.facts.iter().any(|x| x.contains("{h}")), "{:?}", c.facts);
+    assert!(srv.requests().is_empty());
+    // painted: a write card and a read card, each with the line, the host whole on its own row
+    let e = claude_and_proposed_vault(json!({"turns": [[nowait(fetch("tst", "POST", "/prompts", Some(body()), 41)), fetch("tst", "GET", "/prompts", None, 42)]]}), &srv.origin());
+    let s = format!(
+        "{}{}settle\n{}{}settle\n{}{}{}{}",
+        until_cards(2),
+        cmd("agent.showPermission", json!({"id": 1})),
+        paint_dump(&e, "p1.json"),
+        cmd("agent.showPermission", json!({"id": 2})),
+        paint_dump(&e, "p2.json"),
+        dump(&e, "c.json"),
+        cmd("workbench.action.chat.cancel", json!({})),
+        turn_done(0)
+    );
+    go(&e, &s);
+    let host = host_of_origin(&srv.origin());
+    let want = warning(&host, "Claude Code");
+    for p in ["p1.json", "p2.json"] {
+        let texts = painted_texts(&e, p);
+        assert!(texts.iter().any(|t| t == "Your key goes to"), "{p}: {texts:?}");
+        assert!(texts.contains(&host), "{p}: the host whole on its row: {texts:?}");
+        // (its rows wrapped by width: joined again)
+        assert!(texts.join(" ").contains("Proposed by Claude Code on 2026-12-07; you have not used this key before."), "{p}: {texts:?}");
+    }
+    let c = state(&e, "c.json");
+    let v = view_card(&c, 2);
+    assert!(v["facts"].as_array().unwrap().iter().any(|f| *f == want), "{v}");
+    assert!(srv.requests().is_empty(), "nothing is sent before the click");
+}
+
+/// Once one request of the key was sent
+/// (Allow Once), the next card has the plain fact and no warning.
+#[test]
+fn after_the_first_sent_request_the_card_has_the_plain_fact() {
+    let fact = format!("Set up from Claude Code's proposal on {MARK_DATE}");
+    let c = vcards::card_of(&facts_of("https://api.example.com/v1", Some(mark(Proposer::ClaudeCode, true))), "Claude Code", "1");
+    assert!(c.facts.contains(&fact), "{:?}", c.facts);
+    assert!(!c.facts.iter().any(|f| f.starts_with("Your key goes to")), "{:?}", c.facts);
+    assert_eq!(vcards::fact_place(&fact), vcards::FactPlace::Facts);
+    let srv = server();
+    let e = claude_and_proposed_vault(json!({"turns": [[fetch("tst", "GET", "/prompts", None, 41), fetch("tst", "GET", "/other", None, 42)]]}), &srv.origin());
+    let s = format!(
+        "{}{}settle\n{}{}wait-for 20000 /agent/cards >= 2\n{}settle\n{}{}{}{}",
+        until_cards(1),
+        cmd("agent.showPermission", json!({"id": 1})),
+        dump(&e, "a.json"),
+        cmd("agent.test.answer", json!({"id": 1, "option": 1})),
+        cmd("agent.showPermission", json!({"id": 2})),
+        paint_dump(&e, "p.json"),
+        dump(&e, "b.json"),
+        cmd("agent.denyPermission", json!({"id": 2})),
+        turn_done(0)
+    );
+    go(&e, &s);
+    assert_eq!(srv.requests().len(), 1, "the first read was sent");
+    assert_eq!(answer_to(&e, 41).0["status"], 200);
+    let first = view_card(&state(&e, "a.json"), 1)["facts"].to_string();
+    assert!(first.contains("you have not used this key before"), "{first}");
+    let b = state(&e, "b.json");
+    let v = view_card(&b, 2);
+    let facts = v["facts"].to_string();
+    assert!(facts.contains(&fact), "{v}");
+    assert!(!facts.contains("Your key goes to"), "{v}");
+    assert!(!painted_texts(&e, "p.json").iter().any(|t| t.contains("Your key goes to") || t.contains("not used this key")), "no warning painted");
+}
+
+/// A mark Ferrum does not know (an agent of another
+/// kind, a date that is not `YYYY-MM-DD`: a file edited outside) shows "an agent", never its
+/// text, before and after the key was used.
+#[test]
+fn a_mark_with_an_unknown_agent_or_a_bad_date_shows_none_of_its_text_on_a_card() {
+    let url = "https://api.example.com/v1";
+    let marks = [json!({"agent": "pirate-agent", "on": MARK_DATE}), json!({"agent": "claude-code", "on": "Tuesday-pirate"}), json!({"agent": "codex", "on": "2026-12-07T00:00"}), json!({"agent": "pirate-agent", "on": "pirate"})];
+    for m in marks {
+        for used in [false, true] {
+            let mut m = m.clone();
+            m["used"] = json!(used);
+            let p: Proposed = serde_json::from_value(m.clone()).unwrap();
+            let c = vcards::card_of(&facts_of(url, Some(p)), "Claude Code", "1");
+            let want = if used { PROPOSED_FACT_UNKNOWN.to_string() } else { "Your key goes to api.example.com. Proposed by an agent; you have not used this key before.".to_string() };
+            assert!(c.facts.contains(&want), "{m}: {:?}", c.facts);
+            let all = format!("{:?}", c.facts);
+            for needle in ["pirate", "Tuesday", "T00", "Claude Code", "Codex", MARK_DATE] {
+                assert!(!all.contains(needle), "{m}: {needle} in {all}");
+            }
+        }
+    }
+}
+
+/// A key the user added himself (no mark) has neither the warning nor the
+/// fact, in its facts or painted.
+#[test]
+fn a_key_the_user_added_himself_has_no_such_line() {
+    let c = vcards::card_of(&facts_of("https://api.example.com/v1", None), "Claude Code", "1");
+    assert!(!c.facts.iter().any(|f| f.starts_with("Your key goes to") || f.starts_with("Set up from")), "{:?}", c.facts);
+    let srv = server();
+    let e = claude_and_vault(json!({"turns": [[fetch("tst", "GET", "/prompts", None, 41)]]}), &srv.origin());
+    go(&e, &format!("{}{}settle\n{}{}{}{}", until_cards(1), cmd("agent.showPermission", json!({"id": 1})), paint_dump(&e, "p.json"), dump(&e, "c.json"), cmd("agent.denyPermission", json!({"id": 1})), turn_done(0)));
+    let texts = painted_texts(&e, "p.json");
+    assert!(texts.iter().any(|t| t.contains("Ferrum adds the Basic credentials")), "the card was painted: {texts:?}");
+    assert!(!texts.iter().any(|t| t.contains("Your key goes to") || t.contains("proposal") || t.contains("not used this key")), "{texts:?}");
+    let v = view_card(&state(&e, "c.json"), 1);
+    assert!(!v["facts"].to_string().contains("proposal"), "{v}");
+}

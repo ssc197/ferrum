@@ -1912,3 +1912,102 @@ fn a_card_of_a_proposed_key_carries_the_mark() {
     let c = card(g.fetch(json!({"connection": TST, "method": "POST", "path": "/items"})));
     assert_eq!(c.proposed, None);
 }
+
+/// `catalogs` set up from Claude Code's proposal, not used yet.
+fn proposed_fx() -> Fx {
+    Fx::with(false, |o| {
+        let mut v = catalogs(o);
+        v["proposed"] = json!({"agent": "claude-code", "on": "2026-12-07", "used": false});
+        v
+    })
+}
+
+/// Whether the mark says used: in the sealed copy, and in `connections.json`.
+fn marks(f: &Fx) -> (Option<bool>, Option<bool>) {
+    let copy = f.copy().templates.get("catalogs").and_then(|t| t.proposed.as_ref()).map(|p| p.used);
+    let doc: Value = serde_json::from_slice(&std::fs::read(f.file("connections.json")).unwrap()).unwrap();
+    let file = doc["templates"].as_array().unwrap().iter().find(|t| t["name"] == "catalogs").and_then(|t| t.get("proposed")).map(|p| p["used"].as_bool().unwrap_or(false));
+    (copy, file)
+}
+
+/// Until a request of a proposed key was sent,
+/// every read of it shows a card, one of an environment that reads by rule included; nothing
+/// is sent before the click. Once it was used, the environment's own rule holds again.
+#[test]
+fn the_first_request_of_a_proposed_key_always_shows_a_card() {
+    let mut f = proposed_fx();
+    let c = card(f.fetch(get(STAGE, "/prompts")));
+    assert!(!c.write && c.proposed.as_ref().is_some_and(|p| !p.used), "{c:?}");
+    let other = card(f.fetch(get(TST, "/prompts")));
+    assert!(f.server.requests().is_empty(), "nothing is sent without the click");
+    assert_eq!(ok(f.decide(c.call, CardDecision::AllowOnce))["status"], 200);
+    assert_eq!(f.server.requests().len(), 1);
+    ok(f.fetch(get(STAGE, "/prompts")));
+    assert_eq!(f.server.requests().len(), 2, "used once: stage reads by its rule again");
+    assert_eq!(err(f.decide(other.call, CardDecision::Deny)), ("denied".into(), DENIED.into()));
+    // the same template without the mark: stage reads by rule from the first request
+    drop(f);
+    let mut g = Fx::new();
+    ok(g.fetch(get(STAGE, "/prompts")));
+    assert_eq!(g.server.requests().len(), 1);
+}
+
+/// The mark becomes used only when a request
+/// of the key was sent after the user's Allow, in the copy and in `connections.json`; a Deny,
+/// a Stop, a lock, a refusal, or a mark that cannot be written leave it unused (fail closed:
+/// the next card warns again).
+#[test]
+fn the_mark_becomes_used_only_when_a_request_was_sent() {
+    let mut f = proposed_fx();
+    let unused = (Some(false), Some(false));
+    assert_eq!(marks(&f), unused);
+    // Deny
+    let c = card(f.fetch(get(TST, "/prompts")));
+    assert_eq!(err(f.decide(c.call, CardDecision::Deny)), ("denied".into(), DENIED.into()));
+    assert_eq!(marks(&f), unused, "Deny");
+    // Stop (the call cancelled while its card waits)
+    let c = card(f.fetch(get(TST, "/prompts")));
+    assert!(matches!(f.run(Command::HubCancel { call: c.call }), Ok(Outcome::Done)));
+    assert_eq!(err(f.decide(c.call, CardDecision::AllowOnce)), ("cancelled".into(), GONE.into()));
+    assert_eq!(marks(&f), unused, "Stop");
+    // a lock
+    let c = card(f.fetch(get(TST, "/prompts")));
+    f.run(Command::Lock).unwrap();
+    assert_eq!(err(f.decide(c.call, CardDecision::AllowOnce)), ("cancelled".into(), GONE.into()));
+    f.run(Command::Unlock { passphrase: sv(PASS) }).unwrap();
+    assert_eq!(marks(&f), unused, "a lock");
+    // refused at the click: the switch went off after the card
+    let c = card(f.fetch(get(TST, "/prompts")));
+    f.on("/w", "catalogs", false);
+    assert_eq!(err(f.decide(c.call, CardDecision::AllowOnce)).0, "unknown_connection");
+    f.on("/w", "catalogs", true);
+    assert_eq!(marks(&f), unused, "refused");
+    assert!(f.server.requests().is_empty());
+    // sent, but the mark cannot be written: still unused, and the files as they were
+    let root = f.cfg.join(ferrum_vault::store::DIR_NAME);
+    let before = std::fs::read(f.file("connections.json")).unwrap();
+    let c = card(f.fetch(get(TST, "/prompts")));
+    test_fail_vault_writes(&root, true);
+    let sent = f.decide(c.call, CardDecision::AllowOnce);
+    test_fail_vault_writes(&root, false);
+    assert_eq!(ok(sent)["status"], 200, "the user allowed it: it is sent");
+    assert_eq!(f.server.requests().len(), 1);
+    assert_eq!(marks(&f), unused, "a mark that cannot be written stays unused");
+    assert_eq!(std::fs::read(f.file("connections.json")).unwrap(), before, "connections.json put back");
+    let c = card(f.fetch(get(TST, "/prompts")));
+    assert!(c.proposed.as_ref().is_some_and(|p| !p.used), "the next card warns again: {c:?}");
+    // Allow Once: used, in the copy and in the files, nothing else changed
+    let copy = f.copy();
+    assert_eq!(ok(f.decide(c.call, CardDecision::AllowOnce))["status"], 200);
+    assert_eq!(f.server.requests().len(), 2);
+    assert_eq!(marks(&f), (Some(true), Some(true)), "Allow Once");
+    let mut want = copy.templates["catalogs"].clone();
+    want.proposed.as_mut().unwrap().used = true;
+    assert_eq!(f.copy().templates["catalogs"], want, "only the mark changed");
+    let files: Connections = serde_json::from_slice(&std::fs::read(f.file("connections.json")).unwrap()).unwrap();
+    assert!(seal::same_as_sealed(files.template("catalogs").unwrap(), &f.copy().templates["catalogs"]), "the files and the copy agree");
+    // the next card carries the used mark
+    let c = card(f.fetch(get(TST, "/other")));
+    assert!(c.proposed.as_ref().is_some_and(|p| p.used), "{c:?}");
+    assert_eq!(err(f.decide(c.call, CardDecision::Deny)).0, "denied");
+}
