@@ -43,7 +43,9 @@ const SAVE: &str = "scroll-at /vault/quick/name/rect -3000\nsettle\nscroll-at /v
 const FAKE_CLAUDE: &str = env!("CARGO_BIN_EXE_ferrum-fake-claude");
 const FAKE_CODEX: &str = env!("CARGO_BIN_EXE_ferrum-fake-codex");
 
-/// The fake agent `exe` as `name` on the runs' PATH, playing `script`.
+/// The fake agent `exe` as `name` on the runs' PATH, playing `script`. The script is found
+/// through `FAKE_CLAUDE_SCRIPT` / `FAKE_CODEX_SCRIPT` ([`run`]), never through the name the agent
+/// was started by (`<argv0>.json` is `claude.exe.json` on Windows).
 fn agent_on_path(e: &Env, exe: &str, name: &str, script: Value) {
     let bin = e.root.join("bin");
     std::fs::create_dir_all(&bin).unwrap();
@@ -51,7 +53,13 @@ fn agent_on_path(e: &Env, exe: &str, name: &str, script: Value) {
     std::os::unix::fs::symlink(exe, bin.join(name)).unwrap();
     #[cfg(not(unix))]
     std::fs::copy(exe, bin.join(format!("{name}.exe"))).unwrap();
-    std::fs::write(bin.join(format!("{name}.json")), script.to_string()).unwrap();
+    std::fs::write(script_of(e, name), script.to_string()).unwrap();
+}
+
+/// Where the script of fake agent `name` is written: a name of its own, so a run that fell back
+/// to `<argv0>.json` would find no script and fail.
+fn script_of(e: &Env, name: &str) -> PathBuf {
+    e.root.join("bin").join(format!("{name}-script.json"))
 }
 
 /// The user settings: the default agent and `more`.
@@ -95,7 +103,9 @@ fn agent_path(e: &Env) -> String {
 fn run(e: &Env, script: &str) -> (i32, String) {
     let path = agent_path(e);
     let out = e.root.join("vault-url.txt").to_string_lossy().into_owned();
-    run_with_env(e, script, &[("PATH", &path), ("FAKE_CODEX_VAULT_URL_OUT", &out)])
+    let claude = script_of(e, "claude").to_string_lossy().into_owned();
+    let codex = script_of(e, "codex").to_string_lossy().into_owned();
+    run_with_env(e, script, &[("PATH", &path), ("FAKE_CODEX_VAULT_URL_OUT", &out), ("FAKE_CLAUDE_SCRIPT", &claude), ("FAKE_CODEX_SCRIPT", &codex)])
 }
 
 /// The chat opened (once, before the first turn) and the agent detected.

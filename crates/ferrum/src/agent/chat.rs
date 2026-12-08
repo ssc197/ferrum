@@ -3573,7 +3573,7 @@ impl ChatView {
                     }
                     Row::Extra(Extra::KeyProposal(_)) => {
                         if let Some(p) = props.get(&ri) {
-                            self.paint_proposal(wb, scene, cx, Rect::new(x, y, cw, h), p, now);
+                            self.paint_proposal(wb, scene, cx, Rect::new(x, y, cw, h), p, now, tr);
                         }
                     }
                     Row::Extra(Extra::Card(pid)) => {
@@ -3958,7 +3958,11 @@ impl ChatView {
     /// After a click it is one line. Its buttons take a press or Enter only after the input guard
     /// of the cards, counted from when the row was last armed: it appeared, it changed (its state,
     /// its place), or it came back after frames without it.
-    fn paint_proposal(&mut self, wb: &Workbench, scene: &mut Scene, cx: &mut Cx, r: Rect, p: &PropRow, now: Duration) {
+    /// `view`: the transcript's visible rect. A button or link not wholly inside it is painted (as
+    /// far as the clip shows it) but takes no click: a row partly in view never has a hidden
+    /// button over the chat's input, Send or Stop.
+    #[allow(clippy::too_many_arguments)]
+    fn paint_proposal(&mut self, wb: &Workbench, scene: &mut Scene, cx: &mut Cx, r: Rect, p: &PropRow, now: Duration, view: Rect) {
         let th = &wb.theme;
         let m = wb.m;
         let size = prop_size(&m);
@@ -4026,15 +4030,23 @@ impl ChatView {
                     let by = y + m.px(8.0);
                     let w1 = (shape(cx, crate::vault::propose::REVIEW, m.ui, th.fg).width() + m.px(28.0)).min(inner);
                     let r1 = Rect::new(x, by, w1, bh);
-                    self.button(scene, cx, wb, r1, crate::vault::propose::REVIEW, Act::ProposalReview(p.id), Btn::Secondary, ready);
+                    if whole_in(r1, view) {
+                        self.button(scene, cx, wb, r1, crate::vault::propose::REVIEW, Act::ProposalReview(p.id), Btn::Secondary, ready);
+                        review = Some(r1);
+                    } else {
+                        clipped_button(scene, cx, wb, r1, crate::vault::propose::REVIEW);
+                    }
                     let w2 = (shape(cx, crate::vault::propose::DISMISS, m.ui, th.fg).width() + m.px(28.0)).min(inner);
                     let (bx, by2) = if x + w1 + m.px(8.0) + w2 <= x + inner { (x + w1 + m.px(8.0), by) } else { (x, by + bh + m.px(8.0)) };
                     let r2 = Rect::new(bx, by2, w2, bh);
-                    self.button(scene, cx, wb, r2, crate::vault::propose::DISMISS, Act::ProposalDismiss(p.id), Btn::Secondary, ready);
+                    if whole_in(r2, view) {
+                        self.button(scene, cx, wb, r2, crate::vault::propose::DISMISS, Act::ProposalDismiss(p.id), Btn::Secondary, ready);
+                        dismiss = Some(r2);
+                    } else {
+                        clipped_button(scene, cx, wb, r2, crate::vault::propose::DISMISS);
+                    }
                     texts.push(crate::vault::propose::REVIEW.to_string());
                     texts.push(crate::vault::propose::DISMISS.to_string());
-                    review = Some(r1);
-                    dismiss = Some(r2);
                 }
                 PLine::Short { text, again: link } => {
                     let tl = shape(cx, text, size, th.desc_fg);
@@ -4045,16 +4057,18 @@ impl ChatView {
                         let label = crate::vault::propose::OPEN_AGAIN;
                         let ll = shape(cx, label, size, th.link_fg);
                         let lr = Rect::new(x + tl.width() + m.px(12.0), y + m.px(1.0), (ll.width() + m.px(4.0)).min((inner - tl.width() - m.px(12.0)).max(m.px(20.0))), m.px(20.0));
-                        let k = self.push(lr, Act::ProposalOpenAgain(p.id));
-                        if (self.is_hot(k) || self.is_focus(k)) && ready {
-                            scene.fill_rect(Rect::new(lr.x, lr.bottom() - m.px(3.0), ll.width(), 1.0), th.link_fg);
-                        }
-                        if self.is_focus(k) {
-                            scene.border(lr, 1.0, m.px(3.0), th.focus_border);
+                        if whole_in(lr, view) {
+                            let k = self.push(lr, Act::ProposalOpenAgain(p.id));
+                            if (self.is_hot(k) || self.is_focus(k)) && ready {
+                                scene.fill_rect(Rect::new(lr.x, lr.bottom() - m.px(3.0), ll.width(), 1.0), th.link_fg);
+                            }
+                            if self.is_focus(k) {
+                                scene.border(lr, 1.0, m.px(3.0), th.focus_border);
+                            }
+                            again = Some(lr);
                         }
                         scene.draw_text_line(&ll, Point::new(lr.x, lr.y), lr.h);
                         texts.push(label.to_string());
-                        again = Some(lr);
                     }
                 }
             }
@@ -4587,6 +4601,21 @@ enum PLine {
 }
 
 /// A key proposal's row laid out: its lines and height (the same layout paints it).
+/// `r` lies wholly inside `view`.
+fn whole_in(r: Rect, view: Rect) -> bool {
+    r.x >= view.x && r.y >= view.y && r.x + r.w <= view.x + view.w && r.y + r.h <= view.y + view.h
+}
+
+/// A row's button outside the transcript's view: painted as a disabled secondary button (the
+/// clip shows what is in view), never an action.
+fn clipped_button(scene: &mut Scene, cx: &mut Cx, wb: &Workbench, r: Rect, label: &str) {
+    let th = &wb.theme;
+    let m = wb.m;
+    scene.fill_rounded(r, m.px(8.0).min(r.h * 0.5), th.button_secondary_bg.fade(0.45));
+    let l = shape(cx, label, m.ui, th.button_secondary_fg.fade(0.5));
+    scene.draw_text_line(&l, Point::new((r.x + (r.w - l.width()) * 0.5).round(), r.y), r.h);
+}
+
 /// What a proposal row looked like when its guard was armed: its state and its rounded rect.
 type PropKey = (u8, [i32; 4]);
 

@@ -616,3 +616,77 @@ fn no_proposal_text_is_in_the_app_log_through_either_door() {
     }
 }
 
+
+// ------------------------------------------------------------------ a row partly in view
+
+fn rect4(v: &Value) -> (f64, f64, f64, f64) {
+    let a = v.as_array().cloned().unwrap_or_default();
+    let n = |i: usize| a.get(i).and_then(Value::as_f64).unwrap_or(f64::NAN);
+    (n(0), n(1), n(2), n(3))
+}
+
+/// A waiting row scrolled so that its buttons lie under the chat's input: they are clipped away,
+/// so they take no click; a click at the input's place reaches the input, never the row
+#[test]
+fn a_rows_buttons_under_the_chat_input_take_no_click() {
+    let long: String = (0..60).map(|i| format!("line {i} of the answer\n\n")).collect();
+    let turns = json!([[{"text": long}], [propose(proposal("stage-azure"), 41), {"text": "done"}]]);
+    let head = format!("{WIDE}{OPEN_CLAUDE}{SUBMIT}{}settle\n{}{}settle\n", turn_done(0), submit("two"), turn_done(1));
+    // where the row's Review and the input are when the row is in view
+    let e = claude(turns.clone());
+    ok(&e, &format!("{}{}", head, dump(&e, "a.json")));
+    let a = state(&e, "a.json");
+    let (rx, ry, _, rh) = rect4(&row_of(&a, 1)["review"]);
+    let (_, ty, _, th) = rect4(&a["agent"]["view"]["forge"]["composer"]["textRect"]);
+    assert!(rx.is_finite() && ty.is_finite(), "{}", a["agent"]["view"]["forge"]);
+    // scrolled up so that Review's middle is at the input's middle; then a click there
+    let d = ((ty + th / 2.0) - (ry + rh / 2.0)).round();
+    assert!(d > 0.0, "the row is above the input: {d}");
+    let (x, y) = (rx + 10.0, ty + th / 2.0);
+    let e = claude(turns);
+    let s = format!("{}scroll 1100 400 -{d}\nsettle\n{}{GUARD}click {x} {y}\nsettle\n{GUARD}settle\n{}", head, dump(&e, "b.json"), dump(&e, "c.json"));
+    ok(&e, &s);
+    let b = state(&e, "b.json");
+    assert_eq!(rect4(&row_of(&b, 1)["rect"]).1.round(), (rect4(&row_of(&a, 1)["rect"]).1 + d).round(), "the row moved down under the input");
+    let acts: Vec<String> = b["agent"]["view"]["acts"].as_array().cloned().unwrap_or_default().iter().filter_map(|a| a["act"].as_str().map(str::to_string)).collect();
+    assert!(!acts.iter().any(|a| a.starts_with("Proposal")), "a clipped button is an action: {acts:?}");
+    assert!(row_of(&b, 1)["review"].is_null(), "a clipped Review is not a button: {}", row_of(&b, 1));
+    let c = state(&e, "c.json");
+    assert_eq!(rows(&c)[0]["state"], "waiting", "{:?}", rows(&c));
+    assert!(c["vault"]["quick"].is_null(), "Add key opened");
+    assert_eq!(c["agent"]["view"]["forge"]["composer"]["inputFocused"], true, "the click reached the input");
+}
+
+/// The guard starts again when the row moves (a scroll, a window resize) or comes back (the chat
+/// switched away through History and back): a click at once does nothing, a click after the
+/// guard works.
+#[test]
+fn the_guard_starts_again_after_a_scroll_a_resize_and_a_chat_switch() {
+    let long: String = (0..60).map(|i| format!("line {i} of the answer\n\n")).collect();
+    let tall = json!([[{"text": long}], [propose(proposal("stage-azure"), 41), {"text": "done"}]]);
+    let two = format!("{WIDE}{OPEN_CLAUDE}{SUBMIT}{}settle\n{}{}settle\n", turn_done(0), submit("two"), turn_done(1));
+    let one = format!("{WIDE}{OPEN_CLAUDE}{SUBMIT}{}settle\n", turn_done(0));
+    let back = "cmd agent.test.history {\"do\": \"open\", \"agent\": \"claude-code\", \"of\": \"previous\"}\nsettle\n";
+    let by = json!({"one": [propose(proposal("stage-azure"), 41), {"text": "a"}], "other": [{"text": "b"}]});
+    let cases: Vec<(&str, agent_env::Env, String, String)> = vec![
+        ("a scroll", claude(tall), two, "scroll 1100 400 -40\nsettle\n".to_string()),
+        ("a resize", claude(json!([[propose(proposal("stage-azure"), 41), {"text": "done"}]])), one, "resize 1300 1000\nsettle\n".to_string()),
+        (
+            "a chat switch",
+            env_claude(json!({"by_text": by, "unique_rids": true})),
+            format!("{WIDE}{OPEN_CLAUDE}{}{}settle\n", submit("one"), turn_done(0)),
+            format!("{NEW_CHAT}{}wait-for 120000 /agent/conns/0/turns/1/running == false\nsettle\n{back}", submit("other")),
+        ),
+    ];
+    for (what, e, head, change) in cases {
+        let s = format!("{head}{GUARD}settle\n{}{change}{}{}{}{}{}", dump(&e, "a.json"), dump(&e, "b.json"), click_now(1, "review"), dump(&e, "c.json"), click(1, "review"), dump(&e, "d.json"));
+        ok(&e, &s);
+        let (a, b, c, d) = (state(&e, "a.json"), state(&e, "b.json"), state(&e, "c.json"), state(&e, "d.json"));
+        assert_eq!(row_of(&a, 1)["ready"], true, "{what}: the guard was over before");
+        assert_ne!(row_of(&a, 1)["rect"], json!(null), "{what}");
+        assert_eq!(row_of(&b, 1)["ready"], false, "{what}: the guard starts again");
+        assert_eq!(rows(&c)[0]["state"], "waiting", "{what}: a click at once does nothing: {:?}", rows(&c));
+        assert!(c["vault"]["quick"].is_null(), "{what}");
+        assert_eq!(rows(&d)[0]["state"], "opened", "{what}: after the guard the click works");
+    }
+}
