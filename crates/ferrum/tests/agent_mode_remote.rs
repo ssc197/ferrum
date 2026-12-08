@@ -188,7 +188,9 @@ fn remote_at_mentions_come_from_the_server_and_an_old_server_says_to_reconnect()
             std::fs::write(e.ws.join(f), "x\n").unwrap();
         }
         let wait = if old { "wait 800\n".to_string() } else { "wait-for 15000 /agentMode/attach/answered == \"\"\n".to_string() };
-        let typed = if old { String::new() } else { "type mainrs\nwait-for 15000 /agentMode/attach/answered == \"mainrs\"\nsettle\n".to_string() };
+        let typed = if old { String::new() } else { // The whole list comes once and the pick narrows it itself, so there is
+            // no answer for "mainrs" to wait for (it asked the server per keystroke before)
+            "type mainrs\nwait-for 15000 /quickInput/items/0 == \"main.rs\"\nsettle\n".to_string() };
         let s = format!("{OPEN_CLAUDE}cmd workbench.action.chat.attachFile\n{wait}{typed}{}key enter\nsettle\n{}", dump(&e, "pick.json"), dump(&e, "after.json"));
         let env: &[(&str, &str)] = if old { &[("FERRUM_SERVER_WITHOUT_CAPS", "agent-paths")] } else { &[] };
         let (code, out) = run_remote(&e, &s, &["--agent", &p(&e.ws)], env);
@@ -204,7 +206,8 @@ fn remote_at_mentions_come_from_the_server_and_an_old_server_says_to_reconnect()
             assert_eq!(q["items"][0], "main.rs", "{q}");
             assert_eq!(q["ids"][0], p(&e.ws.join("src/main.rs")), "{q}");
             assert!(q["items"].to_string().contains("maintain.rs"), "{q}");
-            assert!(pick["agentMode"]["attach"]["queries"].as_u64().unwrap() >= 2, "{}", pick["agentMode"]["attach"]);
+            // one question; the rest is filtered locally (not one question per keystroke)
+            assert_eq!(pick["agentMode"]["attach"]["queries"], 1, "{}", pick["agentMode"]["attach"]);
             let after = state(&e, "after.json");
             assert!(after["chat"]["attachments"].to_string().contains("main.rs") || after["agent"].to_string().contains("main.rs"), "attached: {}", after["chat"]);
         }
@@ -604,4 +607,84 @@ fn the_projects_add_menu_lists_connect_only_with_remote_on() {
     assert!(on.contains("Connect to WSL") && on.contains("Open folder"), "{on}");
     let off = menu(true).to_string();
     assert!(off.contains("Open folder") && !off.contains("Connect to WSL"), "{off}");
+}
+
+/// `@` in a remote (WSL) window is the same popup at the input as a local folder's, fed by the
+/// server's list (`AgentPaths`, asked once per opening and narrowed here per keystroke): it
+/// opens at the input, narrows as you type, Enter accepts a file without sending, a folder is
+/// accepted as a folder reference. A server without `agent-paths` keeps the centred pick.
+#[test]
+fn remote_at_is_a_popup_at_the_input_fed_by_the_server() {
+    let e = env_claude(true, json!({"turns": []}));
+    std::fs::create_dir_all(e.ws.join("src/deep")).unwrap();
+    for f in ["src/main.rs", "src/deep/maintain.rs", "README.md"] {
+        std::fs::write(e.ws.join(f), "x\n").unwrap();
+    }
+    let s = format!(
+        "{OPEN_CLAUDE}type @\nwait-for 15000 /agent/view/at/items contains \"main.rs\"\n{}type mainrs\nwait-for 15000 /agent/view/at/items/0 == \"main.rs\"\n{}key enter\nsettle\n{}type @de\nwait-for 15000 /agent/view/at/items/0 == \"deep/\"\nkey enter\nsettle\n{}",
+        dump(&e, "open.json"),
+        dump(&e, "narrow.json"),
+        dump(&e, "file.json"),
+        dump(&e, "folder.json"),
+    );
+    let (code, out) = run_remote(&e, &s, &["--agent", &p(&e.ws)], &[]);
+    assert_eq!(code, 0, "{out}");
+    let o = state(&e, "open.json");
+    let at = &o["agent"]["view"]["at"];
+    assert!(o["quickInput"].is_null(), "not the centred pick: {}", o["quickInput"]);
+    assert_eq!(o["agentMode"]["services"]["finder"], "dormant");
+    let items = at["items"].to_string();
+    assert!(items.contains("main.rs") && items.contains("src/") && items.contains("README.md"), "files and folders from the server: {items}");
+    let (pop, input) = (at["rect"].as_array().unwrap(), at["inputRect"].as_array().unwrap());
+    let f = |v: &Value| v.as_f64().unwrap();
+    assert!(f(&pop[1]) + f(&pop[3]) <= f(&input[1]) + 1.0 || f(&pop[1]) >= f(&input[1]) + f(&input[3]) - 1.0, "at the input: popup {pop:?} input {input:?}");
+    assert_eq!(o["agent"]["attach"]["source"], "remote");
+    let n = state(&e, "narrow.json");
+    assert_eq!(n["agent"]["view"]["at"]["items"][0], "main.rs", "{}", n["agent"]["view"]["at"]);
+    let file = state(&e, "file.json");
+    assert_eq!(file["agent"]["view"]["attachments"], json!(["main.rs"]), "{}", file["agent"]["view"]);
+    assert_eq!(file["agent"]["view"]["attachmentKinds"][0]["path"], p(&e.ws.join("src/main.rs")), "the host's Linux path");
+    assert_eq!(file["agent"]["view"]["input"], "", "the @query became the chip");
+    let d = state(&e, "folder.json");
+    assert_eq!(d["agent"]["view"]["attachmentKinds"][1]["dir"], true, "a folder reference: {}", d["agent"]["view"]["attachmentKinds"]);
+    // The folder chip reads "deep/" like a local one, and no path has a backslash
+    assert_eq!(d["agent"]["view"]["attachments"][1], "deep/", "{}", d["agent"]["view"]["attachments"]);
+    assert!(!d["agent"]["view"]["attachmentKinds"].to_string().contains("\\\\"), "a Linux path: {}", d["agent"]["view"]["attachmentKinds"]);
+    // nothing was sent
+    let log = std::fs::read_to_string(e.root.join("bin/claude.log")).unwrap_or_default();
+    assert!(!log.contains("\"type\":\"user\""), "Enter accepted, it did not send: {log}");
+    // a server that cannot list: the centred pick, as before
+    let e2 = env_claude(true, json!({"turns": []}));
+    std::fs::write(e2.ws.join("a.rs"), "x\n").unwrap();
+    let s = format!("{OPEN_CLAUDE}type @\nwait 800\nsettle\n{}", dump(&e2, "old.json"));
+    let (code, out) = run_remote(&e2, &s, &["--agent", &p(&e2.ws)], &[("FERRUM_SERVER_WITHOUT_CAPS", "agent-paths")]);
+    assert_eq!(code, 0, "{out}");
+    let old = state(&e2, "old.json");
+    assert_eq!(old["agent"]["view"]["at"]["open"], false);
+    assert!(!old["quickInput"].is_null(), "the pick: {}", old["quickInput"]);
+}
+
+/// A remote folder too long to list whole: the first list is cut and the popup says so;
+/// a query is then narrowed by the server, one question at a time; a server that cannot answer
+/// is stated, never silent. (The cut is a test hook: 3 files, not 20 000.)
+#[test]
+fn remote_at_in_a_long_folder_says_it_is_cut_and_asks_the_server_per_query() {
+    let e = env_claude(true, json!({"turns": []}));
+    for i in 0..10 {
+        std::fs::write(e.ws.join(format!("f{i}.rs")), "x\n").unwrap();
+    }
+    std::fs::write(e.ws.join("zebra.md"), "x\n").unwrap();
+    let s = format!(
+        "{OPEN_CLAUDE}type @\nwait-for 15000 /agent/view/at/message == \"Showing the first 3; type to narrow\"\n{}type zeb\nwait-for 15000 /agent/view/at/items/0 == \"zebra.md\"\n{}",
+        dump(&e, "cut.json"),
+        dump(&e, "asked.json"),
+    );
+    let (code, out) = run_remote(&e, &s, &["--agent", &p(&e.ws)], &[("FERRUM_TEST_AT_LIST_CAP", "3")]);
+    assert_eq!(code, 0, "{out}");
+    let c = state(&e, "cut.json");
+    assert_eq!(c["agent"]["view"]["at"]["items"].as_array().unwrap().len(), 3, "the first 3: {}", c["agent"]["view"]["at"]);
+    assert_eq!(c["agent"]["attach"]["asks"], 0, "the empty query asks nothing more");
+    let a = state(&e, "asked.json");
+    assert!(a["agent"]["attach"]["asks"].as_u64().unwrap() >= 1, "the server narrowed it: {}", a["agent"]["attach"]);
+    assert!(a["agent"]["attach"]["asks"].as_u64().unwrap() <= 3, "one question at a time, the newest wins: {}", a["agent"]["attach"]);
 }

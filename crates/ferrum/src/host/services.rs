@@ -585,7 +585,17 @@ pub enum HostGitResult {
 }
 
 pub enum HostGit {
-    Local { svc: GitService, state: Option<Arc<HostRepoState>>, seen: Option<Arc<RepoState>> },
+    Local {
+        svc: GitService,
+        state: Option<Arc<HostRepoState>>,
+        seen: Option<Arc<RepoState>>,
+        /// Why the repository could not be read (`GitEvent::Problem`).
+        problem: Option<ferrum_workspace::git::RepoProblem>,
+        /// The first read is slow (`GitEvent::Slow`).
+        slow: bool,
+        /// Discovery found no repository (`GitEvent::Repo(None)`).
+        no_repo: bool,
+    },
     Remote { svc: ferrum_remote::RemoteGit, state: Option<Arc<HostRepoState>>, results: Vec<HostGitResult>, no_repo: bool },
     /// Agent Mode: no repository, no watch, never a `git` process.
     Dormant,
@@ -598,8 +608,7 @@ impl HostGit {
     }
 
     pub fn local(root: PathBuf, waker: Waker, watcher: Option<&Watcher>) -> HostGit {
-        HostGit::Local { svc: GitService::new(root, waker, watcher.map(Watcher::scoped)), state: None, seen: None }
-
+        HostGit::Local { svc: GitService::new(root, waker, watcher.map(Watcher::scoped)), state: None, seen: None, problem: None, slow: false, no_repo: false }
     }
 
     pub fn remote(svc: ferrum_remote::RemoteGit) -> HostGit {
@@ -636,9 +645,23 @@ impl HostGit {
     /// Drain the service. Returns true when the repository state changed (a new `Arc`).
     pub fn poll(&mut self) -> bool {
         match self {
-            HostGit::Local { svc, state, seen } => {
+            HostGit::Local { svc, state, seen, problem, slow, no_repo } => {
                 // `poll` keeps the newest state in the service; only its identity matters.
-                let _ = svc.poll();
+                let mut other = false;
+                for e in svc.poll() {
+                    match e {
+                        ferrum_workspace::git::GitEvent::Problem(p) => {
+                            other |= *problem != p;
+                            *problem = p;
+                        }
+                        ferrum_workspace::git::GitEvent::Slow(s) => {
+                            other |= *slow != s;
+                            *slow = s;
+                        }
+                        ferrum_workspace::git::GitEvent::Repo(r) => *no_repo = r.is_none(),
+                        _ => {}
+                    }
+                }
                 let now = svc.state().cloned();
                 let same = match (&now, &*seen) {
                     (Some(a), Some(b)) => Arc::ptr_eq(a, b),
@@ -649,7 +672,7 @@ impl HostGit {
                     *state = now.as_deref().map(|s| Arc::new(HostRepoState::from_local(s)));
                     *seen = now;
                 }
-                !same
+                !same || other
             }
             HostGit::Remote { svc, state, results, no_repo } => {
                 let mut changed = false;
@@ -683,9 +706,30 @@ impl HostGit {
         }
     }
 
-    /// The remote service said the folder is not in a repository.
+    /// The service said the folder is not in a repository (git answered "not a git
+    /// repository": also locally, where a `.git` up the tree made the view expect one).
     pub fn known_no_repo(&self) -> bool {
-        matches!(self, HostGit::Remote { no_repo: true, .. })
+        matches!(self, HostGit::Remote { no_repo: true, .. } | HostGit::Local { no_repo: true, problem: None, state: None, .. })
+    }
+
+    /// Why the repository could not be read (local; `None` while fine or loading).
+    pub fn problem(&self) -> Option<&ferrum_workspace::git::RepoProblem> {
+        match self {
+            HostGit::Local { problem, .. } => problem.as_ref(),
+            _ => None,
+        }
+    }
+
+    /// The first read of the repository is taking long (local).
+    pub fn is_slow(&self) -> bool {
+        matches!(self, HostGit::Local { slow: true, .. })
+    }
+
+    /// End the read in progress (the view's Cancel).
+    pub fn cancel_load(&self) {
+        if let HostGit::Local { svc, .. } = self {
+            svc.cancel_load();
+        }
     }
 
     /// Results of remote git work since the last call (always empty locally).

@@ -767,3 +767,254 @@ fn non_repository_shows_empty_state() {
     assert_eq!(code, 0, "{err}");
     assert_eq!(st["sidebarViews"][2]["state"]["repo"], false);
 }
+
+// ----------------------------------------------------- a repository git refuses or is slow
+//
+// A WSL folder opened from Windows (`\\wsl.localhost\Ubuntu\...`, a
+// large monorepo on the slow 9P share) showed "Loading repository…" for ever. These tests put
+// a FAKE `git` first on PATH (the app runs `git` through a PATH lookup on Unix) and assert
+// what the Source Control view shows. They never run a real `git config --global`.
+
+/// A fake `git` in its own folder: logs each call's arguments (after the global options the
+/// app adds: `-c k=v`, `-C dir`, `--flags`) to `<root>/git-calls.log`, one call per line,
+/// then runs `body` with `$sub` the subcommand and `"$@"` starting at it.
+#[cfg(unix)]
+fn fake_git(e: &Env, body: &str) -> (PathBuf, PathBuf) {
+    use std::os::unix::fs::PermissionsExt;
+    let bin = e.root.join("fake-bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let log = e.root.join("git-calls.log");
+    let script = format!(
+        "#!/bin/sh\nwhile [ $# -gt 0 ]; do\n  case \"$1\" in\n    -c|-C) shift 2;;\n    --*) shift;;\n    *) break;;\n  esac\ndone\n\
+         printf '%s\\n' \"$*\" >> '{log}'\nsub=\"$1\"\nWS='{ws}'\nROOT='{root}'\n{body}\n",
+        log = log.display(),
+        ws = e.ws.display(),
+        root = e.root.display(),
+    );
+    let git = bin.join("git");
+    std::fs::write(&git, script).unwrap();
+    std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o755)).unwrap();
+    // The folder looks like a repository on disk (`.git` exists), as a real one does.
+    std::fs::create_dir_all(e.ws.join(".git")).unwrap();
+    (bin, log)
+}
+
+/// [`run`] with the fake git first on PATH.
+#[cfg(unix)]
+fn run_fake(e: &Env, bin: &Path, script: &str, args: &[&str]) -> (i32, String, Value) {
+    let state = e.root.join(format!("state-{}.json", rand_suffix()));
+    let script_path = e.root.join(format!("script-{}.txt", rand_suffix()));
+    std::fs::write(&script_path, format!("{}\ndump-state {}\n", deliberate(script), state.display())).unwrap();
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
+    let out = common::output(
+        Command::new(env!("CARGO_BIN_EXE_ferrum"))
+            .arg("--no-render")
+            .arg("--script")
+            .arg(&script_path)
+            .args(args)
+            .env("PATH", path)
+            // A second guard besides PATH order: a `git config --global` that reached a real
+            // git would write into these, never into the developer's own configuration.
+            .env("HOME", e.root.join("home"))
+            .env("GIT_CONFIG_GLOBAL", e.root.join("gitconfig"))
+            .env("FERRUM_CONFIG_DIR", &e.cfg)
+            .env("FERRUM_STATE_DIR", std::path::Path::new(&e.cfg).join("state"))
+            .env("XDG_DATA_HOME", &e.xdg)
+            .env("FERRUM_LOG", "warn"),
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    let v = std::fs::read_to_string(&state).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(Value::Null);
+    (out.status.code().unwrap_or(-1), stderr, v)
+}
+
+#[cfg(unix)]
+fn calls(log: &Path) -> Vec<String> {
+    std::fs::read_to_string(log).unwrap_or_default().lines().map(String::from).collect()
+}
+
+#[cfg(unix)]
+const UNSAFE: &str = "Git refused to open this repository because the folder is owned by someone else (common for a WSL folder opened from Windows).";
+
+/// Git for Windows' refusal of a WSL folder opened through `\\wsl.localhost` (safe.directory):
+/// every command fails with exit 128 until the user adds an exception. Ferrum used to treat
+/// this as "no state yet" and showed "Loading repository…" for ever.
+#[cfg(unix)]
+#[test]
+fn a_repository_git_refuses_as_dubiously_owned_says_so_and_trusts_only_on_confirmed_click() {
+    let e = env();
+    let body = r#"
+if [ -f "$ROOT/trusted" ]; then
+  case "$sub" in
+    rev-parse) printf '%s\n%s\n' "$WS" "$WS/.git"; exit 0;;
+    status) printf '# branch.oid 0123456789012345678901234567890123456789\000# branch.head main\000'; exit 0;;
+    *) exit 0;;
+  esac
+fi
+if [ "$sub" = config ] && [ "$2" = --global ]; then touch "$ROOT/trusted"; exit 0; fi
+cat >&2 <<'MSG'
+fatal: detected dubious ownership in repository at '//wsl.localhost/Ubuntu/home/me/proj'
+'//wsl.localhost/Ubuntu/home/me/proj' is owned by:
+	'S-1-5-21-1-2-3-1001'
+but the current user is:
+	'S-1-5-21-1-2-3-1002'
+To add an exception for this directory, call:
+
+	git config --global --add safe.directory '%(prefix)///wsl.localhost/Ubuntu/home/me/proj'
+MSG
+exit 128
+"#;
+    let (bin, log) = fake_git(&e, body);
+    // Cancel first: nothing runs.
+    let script = format!(
+        "settle\ncmd workbench.view.scm\nwait-state 15000 {SCM}/notice/kind \"unsafe\"\nassert-state {SCM}/notice/text \"{UNSAFE}\"\n\
+         click-at {SCM}/noticeHits/trust\nwait-for 5000 /modal/message != null\n\
+         assert-state /modal/message \"Trust '%(prefix)///wsl.localhost/Ubuntu/home/me/proj' for Git?\"\nadvance 600\nclick-at /modal/rects/1\nsettle\nwait 300\n\
+         assert-state {SCM}/notice/kind \"unsafe\""
+    );
+    let (code, err, st) = run_fake(&e, &bin, &script, &[&p(&e.ws)]);
+    assert_eq!(code, 0, "{err}\n{}", st["sidebarViews"][2]["state"]);
+    let s = &st["sidebarViews"][2]["state"];
+    // Retry comes after Trust on this notice.
+    assert_eq!(s["notice"]["actions"], json!(["trust", "retry"]), "a Linux folder is not in WSL: no Reopen in WSL");
+    assert!(st["modal"]["detail"].is_null() || st["modal"].is_null(), "the dialog closed");
+    assert!(!calls(&log).iter().any(|c| c.starts_with("config --global")), "Cancel runs nothing: {:?}", calls(&log));
+    // Confirm: exactly `git config --global --add safe.directory <path as git printed it>`,
+    // then the repository loads.
+    let script = format!(
+        "settle\ncmd workbench.view.scm\nwait-state 15000 {SCM}/notice/kind \"unsafe\"\n\
+         click-at {SCM}/noticeHits/trust\nwait-for 5000 /modal/message != null\nadvance 600\nclick-at /modal/rects/0\n\
+         wait-state 15000 {SCM}/branch \"main\"\nassert-state {SCM}/notice null"
+    );
+    let (code, err, st) = run_fake(&e, &bin, &script, &[&p(&e.ws)]);
+    assert_eq!(code, 0, "{err}\n{}", st["sidebarViews"][2]["state"]);
+    let cfg: Vec<String> = calls(&log).into_iter().filter(|c| c.starts_with("config --global")).collect();
+    assert_eq!(cfg, ["config --global --add safe.directory %(prefix)///wsl.localhost/Ubuntu/home/me/proj"]);
+}
+
+/// Any other failure: the first line of git's error (credentials in a URL removed) and Retry.
+#[cfg(unix)]
+#[test]
+fn a_failing_git_shows_its_first_error_line_without_credentials_and_retry_reads_again() {
+    let e = env();
+    let body = r#"
+case "$sub" in
+  rev-parse) printf '%s\n%s\n' "$WS" "$WS/.git"; exit 0;;
+  status)
+    if [ -f "$ROOT/fixed" ]; then printf '# branch.oid 0123456789012345678901234567890123456789\000# branch.head main\000'; exit 0; fi
+    printf "fatal: unable to read 'https://alice:s3cret@example.com/r.git' (bad object)\nhint: second line\n" >&2; exit 128;;
+  *) exit 0;;
+esac
+"#;
+    let (bin, _log) = fake_git(&e, body);
+    let script = format!(
+        "settle\ncmd workbench.view.scm\nwait-state 15000 {SCM}/notice/kind \"failed\"\n\
+         assert-state {SCM}/notice/text \"Git could not read this repository: fatal: unable to read 'https://example.com/r.git' (bad object)\"\n\
+         assert-state {SCM}/notice/actions [\"retry\"]\nwrite-file {root}/fixed x\nwait 500\nassert-state {SCM}/notice/kind \"failed\"\n\
+         click-at {SCM}/noticeHits/retry\nwait-state 15000 {SCM}/branch \"main\"\nassert-state {SCM}/notice null",
+        root = e.root.display()
+    );
+    let (code, err, st) = run_fake(&e, &bin, &script, &[&p(&e.ws)]);
+    assert_eq!(code, 0, "{err}\n{}", st["sidebarViews"][2]["state"]);
+    assert!(!err.contains("s3cret") && !st.to_string().contains("s3cret"), "no credentials anywhere");
+}
+
+/// A `git status` that takes very long (a huge tree on a slow share): after a short time the
+/// view says it is still reading, with Cancel; Cancel ends the git process and says so.
+#[cfg(unix)]
+#[test]
+fn a_slow_status_says_still_reading_and_cancel_ends_it() {
+    let e = env();
+    let body = r#"
+case "$sub" in
+  rev-parse) printf '%s\n%s\n' "$WS" "$WS/.git"; exit 0;;
+  status) echo $$ > "$ROOT/status.pid"; exec sleep 600;;
+  *) exit 0;;
+esac
+"#;
+    let (bin, _log) = fake_git(&e, body);
+    let script = format!(
+        "settle\ncmd workbench.view.scm\nwait-state 15000 {SCM}/notice/text \"Loading repository… (still reading; this folder is slow)\"\n\
+         assert-state {SCM}/notice/actions [\"cancel\"]\nclick-at {SCM}/noticeHits/cancel\n\
+         wait-state 15000 {SCM}/notice/text \"Reading the repository was cancelled.\"\nassert-state {SCM}/notice/actions [\"retry\"]"
+    );
+    let (code, err, st) = run_fake(&e, &bin, &script, &[&p(&e.ws)]);
+    assert_eq!(code, 0, "{err}\n{}", st["sidebarViews"][2]["state"]);
+    let pid = std::fs::read_to_string(e.root.join("status.pid")).unwrap().trim().to_string();
+    let alive = Command::new("kill").args(["-0", &pid]).output().map(|o| o.status.success()).unwrap_or(false);
+    assert!(!alive, "Cancel ended the git process {pid}");
+}
+
+/// A storm of refresh requests (file-watcher events on a slow share) while a slow status
+/// runs: the running read is not restarted, at most one more is queued, and the result lands
+/// (late, after the "still reading" note).
+#[cfg(unix)]
+#[test]
+fn refresh_storm_during_a_slow_status_coalesces_and_the_late_result_lands() {
+    let e = env();
+    let body = r#"
+case "$sub" in
+  rev-parse) printf '%s\n%s\n' "$WS" "$WS/.git"; exit 0;;
+  status) echo x >> "$ROOT/status.count"; sleep 4; printf '# branch.oid 0123456789012345678901234567890123456789\000# branch.head main\000'; exit 0;;
+  *) exit 0;;
+esac
+"#;
+    let (bin, _log) = fake_git(&e, body);
+    let mut script = format!("settle\ncmd workbench.view.scm\nwait-state 15000 {SCM}/notice/text \"Loading repository… (still reading; this folder is slow)\"\n");
+    for _ in 0..30 {
+        script.push_str("cmd git.refresh\n");
+    }
+    script.push_str(&format!("wait-state 20000 {SCM}/branch \"main\"\nassert-state {SCM}/notice null\nwait 300"));
+    let (code, err, st) = run_fake(&e, &bin, &script, &[&p(&e.ws)]);
+    assert_eq!(code, 0, "{err}\n{}", st["sidebarViews"][2]["state"]);
+    let n = std::fs::read_to_string(e.root.join("status.count")).unwrap_or_default().lines().count();
+    assert!((1..=2).contains(&n), "30 refreshes during one read: {n} status runs (expected the running one and at most one more)");
+}
+
+/// The top level git reports may be spelled differently from the window's folder (on
+/// Windows `//wsl.localhost/...` for a folder opened as `\\wsl.localhost\...`; here a doubled
+/// leading slash): the repository still loads and its changes are listed.
+#[cfg(unix)]
+#[test]
+fn a_toplevel_spelled_differently_from_the_folder_still_loads() {
+    let e = env();
+    std::fs::write(e.ws.join("a.txt"), "x\n").unwrap();
+    let body = r#"
+case "$sub" in
+  rev-parse) printf '/%s\n/%s\n' "$WS" "$WS/.git"; exit 0;;
+  status) printf '# branch.oid 0123456789012345678901234567890123456789\000# branch.head main\0001 .M N... 100644 100644 100644 e69de29bb2d1d6434b8b29ae775ad8c2e48c5391 e69de29bb2d1d6434b8b29ae775ad8c2e48c5391 a.txt\000'; exit 0;;
+  *) exit 0;;
+esac
+"#;
+    let (bin, _log) = fake_git(&e, body);
+    let script = format!("settle\ncmd workbench.view.scm\nwait-state 15000 {SCM}/branch \"main\"\nwait-state 5000 {SCM}/badge 1\nassert-state {SCM}/notice null");
+    let (code, err, st) = run_fake(&e, &bin, &script, &[&p(&e.ws)]);
+    assert_eq!(code, 0, "{err}\n{}", st["sidebarViews"][2]["state"]);
+}
+
+/// After the user fixed Git's configuration outside Ferrum (a terminal), nothing else
+/// reloads a refused repository: the notice has Retry, and it reads again.
+#[cfg(unix)]
+#[test]
+fn the_refusal_notice_has_retry_that_reads_again_after_an_outside_fix() {
+    let e = env();
+    let body = r#"
+if [ -f "$ROOT/fixed" ]; then
+  case "$sub" in
+    rev-parse) printf '%s\n%s\n' "$WS" "$WS/.git"; exit 0;;
+    status) printf '# branch.oid 0123456789012345678901234567890123456789\000# branch.head main\000'; exit 0;;
+    *) exit 0;;
+  esac
+fi
+printf "fatal: detected dubious ownership in repository at '%s'\n\tgit config --global --add safe.directory '%s'\n" "$WS" "$WS" >&2
+exit 128
+"#;
+    let (bin, _log) = fake_git(&e, body);
+    let script = format!(
+        "settle\ncmd workbench.view.scm\nwait-state 15000 {SCM}/notice/kind \"unsafe\"\nassert-state {SCM}/notice/actions [\"trust\",\"retry\"]\n\
+         write-file {root}/fixed x\nwait 500\nassert-state {SCM}/notice/kind \"unsafe\"\n\
+         click-at {SCM}/noticeHits/retry\nwait-state 15000 {SCM}/branch \"main\"\nassert-state {SCM}/notice null",
+        root = e.root.display()
+    );
+    let (code, err, st) = run_fake(&e, &bin, &script, &[&p(&e.ws)]);
+    assert_eq!(code, 0, "{err}\n{}", st["sidebarViews"][2]["state"]);
+}

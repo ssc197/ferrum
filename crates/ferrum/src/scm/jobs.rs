@@ -24,6 +24,8 @@ pub enum OpKind {
     Checkout,
     CreateBranch,
     Init,
+    /// "Trust this repository for Git": `git config --global --add safe.directory`.
+    SafeDirectory,
 }
 
 pub enum JobResult {
@@ -183,6 +185,11 @@ pub fn branches(root: PathBuf) -> JobResult {
 /// `git init` through the workspace crate's hardened git invocation path.
 pub fn init(root: PathBuf) -> JobResult {
     op(OpKind::Init, git::init(&root))
+}
+
+/// The user's confirmed "Trust this repository for Git" (see `git::add_safe_directory`).
+pub fn safe_directory(path: String) -> JobResult {
+    op(OpKind::SafeDirectory, git::add_safe_directory(&path))
 }
 
 /// HEAD and working-tree contents for the diff view.
