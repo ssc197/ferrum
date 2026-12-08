@@ -3253,11 +3253,8 @@ impl ChatView {
         let dim = q.steering;
         self.icon_act(scene, wb, ed, Act::Queue(key, Q::Edit), false, |s, r, c| super::follow::draw_pencil(s, r, if dim { c.fade(0.5) } else { c }));
         self.icon_act(scene, wb, sn, Act::Queue(key, send), false, |s, r, c| {
-            let c = if dim { c.fade(0.5) } else { c };
-            let (ax, top, bot) = (r.x + r.w * 0.5, r.y + r.h * 0.05, r.bottom() - r.h * 0.05);
-            s.line(Point::new(ax, top + 1.0), Point::new(ax, bot), 1.5, c);
-            s.line(Point::new(ax - r.w * 0.38, top + r.h * 0.4), Point::new(ax, top + 0.5), 1.5, c);
-            s.line(Point::new(ax + r.w * 0.38, top + r.h * 0.4), Point::new(ax, top + 0.5), 1.5, c);
+            // An arrow up to a bar, not the composer's plain arrow
+            crate::icons::ink::send_now(s, r, if dim { c.fade(0.5) } else { c });
         });
         self.icon_act(scene, wb, rm, Act::Queue(key, Q::Remove), false, |s, r, c| icons::draw(s, Icon::Close, r, if dim { c.fade(0.5) } else { c }));
         if let Some(n) = &note {
@@ -3917,7 +3914,7 @@ impl ChatView {
                                 let hl = shape(cx, &name, m.px(12.0), th.desc_fg);
                                 scene.draw_text_line(&hl, Point::new(x + av + m.px(8.0), yy), av);
                                 let cr = Rect::new(tr.right() - pad - m.px(22.0), yy - m.px(2.0), m.px(22.0), m.px(22.0));
-                                self.icon_act(scene, wb, cr, Act::Copy(text.clone()), false, |s, r, c| view_kit::draw_glyph(s, view_kit::Glyph::Copy, r, c));
+                                self.icon_act(scene, wb, cr, Act::Copy(text.clone()), false, |s, r, c| view_kit::draw_glyph(s, view_kit::Glyph::Copy, r.inset(-(wb.m.px(16.0) - r.w.min(r.h)) * 0.5), c)); // (icon redraw: the 16 px box in the same slot) changed (icon tooltips): was OpenFile
                                 yy += m.px(28.0);
                             }
                             if let Some(l) = laid.get(&ri) {

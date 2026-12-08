@@ -532,18 +532,9 @@ fn act_glyph(sc: &mut Scene, act: Act, r: Rect, c: Color) {
         }
         Act::Restart => icons::draw(sc, Icon::Refresh, r, c),
         Act::Update => {}
-        Act::Test => {
-            // play
-            sc.line(p(-0.2, -0.3), p(-0.2, 0.3), lw, c);
-            sc.line(p(-0.2, -0.3), p(0.3, 0.0), lw, c);
-            sc.line(p(-0.2, 0.3), p(0.3, 0.0), lw, c);
-        }
-        Act::More => {
-            for x in [-0.24, 0.0, 0.24] {
-                let o = p(x, 0.0);
-                sc.fill_rounded(Rect::new(o.x - lw, o.y - lw, lw * 2.0, lw * 2.0), lw, c);
-            }
-        }
+        // A solid play triangle and three bigger dots, same slot
+        Act::Test => crate::icons::ink::play(sc, r, c),
+        Act::More => crate::icons::ink::dots(sc, r, c),
     }
 }
 

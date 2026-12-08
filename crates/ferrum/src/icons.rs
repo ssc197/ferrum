@@ -2,6 +2,8 @@
 
 use ferrum_gfx::{Color, Point, Rect, Scene};
 
+pub mod ink;
+
 /// Icons the workbench can draw. `Char` falls back to a Unicode symbol rendered with the
 /// UI font (only use symbols verified to exist in the installed fonts).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -86,9 +88,10 @@ pub fn draw(scene: &mut Scene, icon: Icon, r: Rect, c: Color) {
     let p = |x: f32, y: f32| Point::new(cx + x * s, cy + y * s);
     let lw = (s / 14.0).clamp(1.0, 2.2);
     match icon {
-        Icon::Person | Icon::LiveShare => {
+        Icon::LiveShare => ink::live_share(scene, r, c),
+        Icon::Person => {
             // Head and shoulders; the share form shifts left and adds a plus.
-            let dx = if icon == Icon::LiveShare { -0.12 } else { 0.0 };
+            let dx = 0.0;
             let hr = 0.15 * s;
             scene.border(Rect::new(cx + dx * s - hr, cy - 0.32 * s, hr * 2.0, hr * 2.0), lw, hr, c);
             scene.line(p(dx - 0.3, 0.36), p(dx - 0.26, 0.16), lw, c);
@@ -96,10 +99,6 @@ pub fn draw(scene: &mut Scene, icon: Icon, r: Rect, c: Color) {
             scene.line(p(dx - 0.12, 0.04), p(dx + 0.12, 0.04), lw, c);
             scene.line(p(dx + 0.12, 0.04), p(dx + 0.26, 0.16), lw, c);
             scene.line(p(dx + 0.26, 0.16), p(dx + 0.3, 0.36), lw, c);
-            if icon == Icon::LiveShare {
-                scene.line(p(0.34, -0.24), p(0.34, 0.04), lw, c);
-                scene.line(p(0.2, -0.1), p(0.48, -0.1), lw, c);
-            }
         }
         Icon::Files => {
             // Back page + front page with folded corner.
@@ -159,43 +158,13 @@ pub fn draw(scene: &mut Scene, icon: Icon, r: Rect, c: Color) {
             scene.line(p(-0.13, -0.13), p(0.13, 0.13), lw, c);
             scene.line(p(0.13, -0.13), p(-0.13, 0.13), lw, c);
         }
-        Icon::Customize => {
-            // a wrench: a ring at the upper right, its handle down-left
-            let rr = 0.13 * s;
-            let o = p(0.17, -0.17);
-            scene.border(Rect::new(o.x - rr, o.y - rr, rr * 2.0, rr * 2.0), lw, rr, c);
-            scene.line(p(0.08, -0.08), p(-0.3, 0.3), lw * 1.6, c);
-            // a spark at the lower right (agents)
-            scene.line(p(0.24, 0.12), p(0.24, 0.4), lw, c);
-            scene.line(p(0.1, 0.26), p(0.38, 0.26), lw, c);
-            // a spark at the upper left
-            scene.line(p(-0.3, -0.38), p(-0.3, -0.16), lw, c);
-            scene.line(p(-0.41, -0.27), p(-0.19, -0.27), lw, c);
-        }
-        Icon::AgentSpark => {
-            // four points on the axes joined through a waist near the centre (concave sides)
-            let (out, waist) = if s <= 16.5 { (0.40, 0.11) } else { (0.44, 0.10) };
-            let pts = [p(0.0, -out), p(waist, -waist), p(out, 0.0), p(waist, waist), p(0.0, out), p(-waist, waist), p(-out, 0.0), p(-waist, -waist)];
-            let w = if s <= 16.5 { lw.max(1.0) } else { lw * 1.1 };
-            for i in 0..pts.len() {
-                scene.line(pts[i], pts[(i + 1) % pts.len()], w, c);
-            }
-            // a small spark at the upper right (more than one agent, the "customize" note)
-            let q = |x: f32, y: f32| p(x, y);
-            scene.line(q(0.30, -0.42), q(0.30, -0.24), w * 0.85, c);
-            scene.line(q(0.21, -0.33), q(0.39, -0.33), w * 0.85, c);
-        }
+        Icon::Customize => ink::customize(scene, r, c),
+        Icon::AgentSpark => ink::agent_spark(scene, r, c),
         Icon::Add => {
             scene.line(p(-0.3, 0.0), p(0.3, 0.0), lw, c);
             scene.line(p(0.0, -0.3), p(0.0, 0.3), lw, c);
         }
-        Icon::Remote => {
-            // `>` upper left, `<` lower right, like VS Code's remote indicator.
-            scene.line(p(-0.36, -0.36), p(-0.12, -0.14), lw, c);
-            scene.line(p(-0.12, -0.14), p(-0.36, 0.08), lw, c);
-            scene.line(p(0.36, -0.08), p(0.12, 0.14), lw, c);
-            scene.line(p(0.12, 0.14), p(0.36, 0.36), lw, c);
-        }
+        Icon::Remote => ink::remote(scene, r, c),
         Icon::Warning => {
             scene.line(p(0.0, -0.36), p(-0.38, 0.3), lw, c);
             scene.line(p(0.0, -0.36), p(0.38, 0.3), lw, c);
@@ -307,37 +276,9 @@ pub fn draw(scene: &mut Scene, icon: Icon, r: Rect, c: Color) {
                 scene.line(p(-0.3, 0.06), p(0.42, 0.06), lw, c);
             }
         }
-        Icon::NewFile | Icon::NewFolder => {
-            if icon == Icon::NewFile {
-                scene.border(
-                    Rect::new(cx - 0.3 * s, cy - 0.36 * s, 0.46 * s, 0.66 * s),
-                    lw,
-                    1.0,
-                    c,
-                );
-            } else {
-                scene.border(
-                    Rect::new(cx - 0.38 * s, cy - 0.22 * s, 0.62 * s, 0.48 * s),
-                    lw,
-                    1.0,
-                    c,
-                );
-                scene.line(p(-0.38, -0.22), p(-0.2, -0.32), lw, c);
-            }
-            scene.line(p(0.28, 0.06), p(0.28, 0.38), lw, c);
-            scene.line(p(0.12, 0.22), p(0.44, 0.22), lw, c);
-        }
-        Icon::Refresh => {
-            let rr = 0.28 * s;
-            scene.border(Rect::new(cx - rr, cy - rr, rr * 2.0, rr * 2.0), lw, rr, c);
-            // Gap + arrow head on the top right.
-            scene.fill_rect(
-                Rect::new(cx + 0.02 * s, cy - 0.34 * s, 0.3 * s, 0.2 * s),
-                Color::TRANSPARENT,
-            );
-            scene.line(p(0.12, -0.36), p(0.28, -0.28), lw, c);
-            scene.line(p(0.28, -0.28), p(0.2, -0.12), lw, c);
-        }
+        Icon::NewFile => ink::new_file(scene, r, c),
+        Icon::NewFolder => ink::new_folder(scene, r, c),
+        Icon::Refresh => ink::refresh(scene, r, c),
         Icon::History => {
             let rr = 0.32 * s;
             scene.border(Rect::new(cx - rr, cy - rr, rr * 2.0, rr * 2.0), lw, rr, c);
@@ -349,60 +290,10 @@ pub fn draw(scene: &mut Scene, icon: Icon, r: Rect, c: Color) {
             scene.line(p(0.0, -0.2), p(0.0, 0.0), lw, c);
             scene.line(p(0.0, 0.0), p(0.14, 0.1), lw, c);
         }
-        Icon::Collapse => {
-            scene.border(
-                Rect::new(cx - 0.3 * s, cy - 0.3 * s, 0.6 * s, 0.6 * s),
-                lw,
-                1.0,
-                c,
-            );
-            scene.line(p(-0.15, 0.0), p(0.15, 0.0), lw, c);
-        }
-        Icon::ReplaceOne | Icon::ReplaceAll => {
-            scene.border(
-                Rect::new(cx - 0.36 * s, cy - 0.3 * s, 0.3 * s, 0.26 * s),
-                lw,
-                1.0,
-                c,
-            );
-            scene.line(p(0.06, -0.17), p(0.36, -0.17), lw, c);
-            scene.line(p(0.26, -0.26), p(0.36, -0.17), lw, c);
-            scene.border(
-                Rect::new(cx + 0.06 * s, cy + 0.06 * s, 0.3 * s, 0.26 * s),
-                lw,
-                1.0,
-                c,
-            );
-            if icon == Icon::ReplaceAll {
-                scene.border(
-                    Rect::new(cx - 0.36 * s, cy + 0.06 * s, 0.3 * s, 0.26 * s),
-                    lw,
-                    1.0,
-                    c,
-                );
-            }
-        }
-        Icon::Sync(step) => {
-            let rot = step as f32 * std::f32::consts::TAU / 12.0;
-            let rr = 0.3 * s;
-            // A point on the circle at `a` radians (0 = right, clockwise on screen), rotated.
-            let at = |a: f32, rad: f32| Point::new(cx + (a + rot).cos() * rad, cy + (a + rot).sin() * rad);
-            use std::f32::consts::PI;
-            for half in [0.0, PI] {
-                // An arc of ~140 degrees, then an arrow head at its end.
-                let (a0, a1) = (half + 0.25 * PI, half + 0.95 * PI);
-                let n = 8;
-                for i in 0..n {
-                    let t0 = a0 + (a1 - a0) * i as f32 / n as f32;
-                    let t1 = a0 + (a1 - a0) * (i + 1) as f32 / n as f32;
-                    scene.line(at(t0, rr), at(t1, rr), lw, c);
-                }
-                let tip = at(a1, rr);
-                let head = 0.16 * s;
-                scene.line(tip, at(a1 - 0.32, rr + head * 0.7), lw, c);
-                scene.line(tip, at(a1 - 0.32, rr - head * 0.7), lw, c);
-            }
-        }
+        Icon::Collapse => ink::collapse_all(scene, r, c),
+        Icon::ReplaceOne => ink::replace(scene, r, c, false),
+        Icon::ReplaceAll => ink::replace(scene, r, c, true),
+        Icon::Sync(step) => ink::sync(scene, r, c, step as f32 * std::f32::consts::TAU / 12.0),
         Icon::CloudUpload => {
             // Cloud outline: a flat base and three bumps, with an up arrow through it.
             let base_y = cy + 0.18 * s;
@@ -437,31 +328,93 @@ pub fn draw(scene: &mut Scene, icon: Icon, r: Rect, c: Color) {
             scene.line(p(-0.3, 0.2), p(-0.3, 0.38), lw, c);
             scene.line(p(-0.3, 0.38), p(-0.12, 0.2), lw, c);
         }
-        Icon::LayoutSidebarLeft(on) | Icon::LayoutPanel(on) | Icon::LayoutSidebarRight(on) => {
-            let outer = Rect::new((cx - 0.4 * s).round(), (cy - 0.34 * s).round(), (0.8 * s).round(), (0.68 * s).round());
-            scene.border(outer, lw, 1.0, c);
-            let part = match icon {
-                Icon::LayoutSidebarLeft(_) => Rect::new(outer.x, outer.y, (outer.w * 0.36).round(), outer.h),
-                Icon::LayoutSidebarRight(_) => {
-                    let w = (outer.w * 0.36).round();
-                    Rect::new(outer.right() - w, outer.y, w, outer.h)
-                }
-                _ => {
-                    let h = (outer.h * 0.42).round();
-                    Rect::new(outer.x, outer.bottom() - h, outer.w, h)
-                }
-            };
-            if on {
-                scene.fill_rect(part, c);
-            } else {
-                match icon {
-                    Icon::LayoutSidebarLeft(_) => scene.fill_rect(Rect::new(part.right() - lw, part.y, lw, part.h), c),
-                    Icon::LayoutSidebarRight(_) => scene.fill_rect(Rect::new(part.x, part.y, lw, part.h), c),
-                    _ => scene.fill_rect(Rect::new(part.x, part.y, part.w, lw), c),
-                }
-            }
-        }
+        Icon::LayoutSidebarLeft(on) => ink::layout(scene, r, c, ink::LayoutPart::Left, on),
+        Icon::LayoutSidebarRight(on) => ink::layout(scene, r, c, ink::LayoutPart::Right, on),
+        Icon::LayoutPanel(on) => ink::layout(scene, r, c, ink::LayoutPart::Panel, on),
         Icon::Lightbulb => crate::lsp::symbols::draw_lightbulb(scene, r, c),
         Icon::Symbol(k) => crate::lsp::symbols::draw_symbol(scene, k, r, c),
+    }
+}
+
+/// Debug builds only: every `Icon` and `Glyph` (and the loose shapes) in a grid, each at
+/// the box a button gives it (a 22 px slot, 20 % inset) and in the standard 16 px box, with
+/// its name; the script step `icon-sheet <png>` renders it (never in a release build).
+#[cfg(debug_assertions)]
+pub fn paint_sheet(scene: &mut Scene, cx: &mut ferrum_gfx::Cx, th: &crate::theme::UiTheme, size: ferrum_gfx::Size) {
+    use crate::view_kit::{Glyph, draw_glyph};
+    type Draw = Box<dyn Fn(&mut Scene, Rect, Color)>;
+    let ic = |i: Icon| -> Draw { Box::new(move |s: &mut Scene, r: Rect, c: Color| draw(s, i, r, c)) };
+    let gl = |g: Glyph| -> Draw { Box::new(move |s: &mut Scene, r: Rect, c: Color| draw_glyph(s, g, r, c)) };
+    let mut items: Vec<(String, Draw)> = Vec::new();
+    for (n, i) in [
+        ("Files", Icon::Files), ("Search", Icon::Search), ("SourceControl", Icon::SourceControl), ("Extensions", Icon::Extensions), ("Output", Icon::Output),
+        ("Terminal", Icon::Terminal), ("Problems", Icon::Problems), ("Gear", Icon::Gear), ("ChevronRight", Icon::ChevronRight), ("ChevronDown", Icon::ChevronDown),
+        ("ChevronUp", Icon::ChevronUp), ("Close", Icon::Close), ("ArrowUp", Icon::ArrowUp), ("ArrowDown", Icon::ArrowDown), ("ArrowLeft", Icon::ArrowLeft),
+        ("ArrowRight", Icon::ArrowRight), ("Dot", Icon::Dot), ("SplitRight", Icon::SplitRight), ("Ellipsis", Icon::Ellipsis), ("Lock", Icon::Lock),
+        ("Branch", Icon::Branch), ("Bell", Icon::Bell), ("Error", Icon::Error), ("Warning", Icon::Warning), ("Info", Icon::Info),
+        ("NewFile", Icon::NewFile), ("NewFolder", Icon::NewFolder), ("Refresh", Icon::Refresh), ("History", Icon::History), ("Collapse", Icon::Collapse),
+        ("ReplaceOne", Icon::ReplaceOne), ("ReplaceAll", Icon::ReplaceAll), ("Lightbulb", Icon::Lightbulb), ("Remote", Icon::Remote), ("Customize", Icon::Customize),
+        ("AgentSpark", Icon::AgentSpark), ("Add", Icon::Add), ("Sync(0)", Icon::Sync(0)), ("Sync(3)", Icon::Sync(3)), ("CloudUpload", Icon::CloudUpload),
+        ("File", Icon::File), ("Folder", Icon::Folder), ("FolderOpen", Icon::FolderOpen), ("Chat", Icon::Chat),
+        ("LayoutSidebarLeft(on)", Icon::LayoutSidebarLeft(true)), ("LayoutSidebarLeft(off)", Icon::LayoutSidebarLeft(false)),
+        ("LayoutPanel(on)", Icon::LayoutPanel(true)), ("LayoutPanel(off)", Icon::LayoutPanel(false)),
+        ("LayoutSidebarRight(on)", Icon::LayoutSidebarRight(true)), ("LayoutSidebarRight(off)", Icon::LayoutSidebarRight(false)),
+        ("Person", Icon::Person), ("LiveShare", Icon::LiveShare),
+    ] {
+        items.push((format!("Icon::{n}"), ic(i)));
+    }
+    for (n, g) in [("Plus", Glyph::Plus), ("Minus", Glyph::Minus), ("Discard", Glyph::Discard), ("OpenFile", Glyph::OpenFile), ("Copy", Glyph::Copy), ("Check", Glyph::Check), ("ClearAll", Glyph::ClearAll)] {
+        items.push((format!("Glyph::{n}"), gl(g)));
+    }
+    items.push(("trash (terminal)".into(), Box::new(ink::trash)));
+    items.push(("play (Customize Test)".into(), Box::new(ink::play)));
+    items.push(("dots (Customize More)".into(), Box::new(ink::dots)));
+    items.push(("send now (queue)".into(), Box::new(ink::send_now)));
+    items.push(("pencil (queue Edit)".into(), Box::new(crate::agent::follow::draw_pencil)));
+    scene.fill_rect(Rect::new(0.0, 0.0, size.w, size.h), th.editor_bg);
+    let (cw, ch, cols) = (236.0f32, 34.0f32, 4usize);
+    for (i, (name, d)) in items.iter().enumerate() {
+        let (col, row) = (i % cols, i / cols);
+        let (x, y) = (8.0 + col as f32 * cw, 8.0 + row as f32 * ch);
+        // the button slot (22 px, hover shade on every other one), the icon at the button's inset
+        let slot = Rect::new(x, y + 2.0, 22.0, 22.0);
+        scene.fill_rounded(slot, 6.0, th.list_hover_bg.lerp(th.fg, 0.12));
+        d(scene, slot.inset(slot.w * 0.2), th.icon_fg);
+        // the same in the standard 16 px box, without the shade
+        let big = Rect::new(x + 30.0, y + 5.0, 16.0, 16.0);
+        d(scene, big, th.icon_fg);
+        let l = cx.text().shape(name, ferrum_gfx::FontId::UI, 11.0, th.fg);
+        scene.draw_text_line(&l, Point::new(x + 54.0, y + 4.0), 18.0);
+    }
+}
+
+#[cfg(test)]
+mod redraw_tests {
+    use super::*;
+    use ferrum_gfx::Size;
+
+    fn shape(f: impl Fn(&mut Scene, Rect, Color), scale: f32) -> String {
+        let mut sc = Scene::new(Size::new(64.0, 64.0), scale);
+        f(&mut sc, Rect::new(8.0, 8.0, 16.0, 16.0), Color::WHITE);
+        format!("{:?}", sc.inspect())
+    }
+
+    /// Icon redraw: pairs that must not be mistaken for each other differ in what is painted,
+    /// at every scale.
+    #[test]
+    fn icons_that_must_differ_are_painted_differently() {
+        for scale in [1.0, 1.5, 2.0] {
+            let d = |i: Icon| shape(move |s, r, c| draw(s, i, r, c), scale);
+            assert_ne!(d(Icon::ReplaceOne), d(Icon::ReplaceAll), "scale {scale}");
+            for (on, off) in [
+                (Icon::LayoutSidebarLeft(true), Icon::LayoutSidebarLeft(false)),
+                (Icon::LayoutPanel(true), Icon::LayoutPanel(false)),
+                (Icon::LayoutSidebarRight(true), Icon::LayoutSidebarRight(false)),
+            ] {
+                assert_ne!(d(on), d(off), "{on:?} scale {scale}");
+            }
+            // the queue's Send Now is not the plain up arrow of the composer's Send
+            assert_ne!(shape(ink::send_now, scale), d(Icon::ArrowUp), "scale {scale}");
+        }
     }
 }

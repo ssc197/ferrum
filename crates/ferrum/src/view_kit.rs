@@ -33,41 +33,19 @@ pub fn draw_glyph(scene: &mut Scene, g: Glyph, r: Rect, c: Color) {
             scene.line(p(0.0, -0.3), p(0.0, 0.3), lw, c);
         }
         Glyph::Minus => scene.line(p(-0.3, 0.0), p(0.3, 0.0), lw, c),
-        Glyph::Discard => {
-            // Counter-clockwise arrow: arrow head at the left, hook going back down.
-            scene.line(p(-0.32, -0.12), p(-0.1, -0.34), lw, c);
-            scene.line(p(-0.32, -0.12), p(-0.1, 0.08), lw, c);
-            scene.line(p(-0.32, -0.12), p(0.12, -0.12), lw, c);
-            scene.line(p(0.12, -0.12), p(0.34, 0.06), lw, c);
-            scene.line(p(0.34, 0.06), p(0.2, 0.3), lw, c);
-            scene.line(p(0.2, 0.3), p(-0.1, 0.3), lw, c);
-        }
+        Glyph::Discard => crate::icons::ink::discard(scene, r, c),
         Glyph::OpenFile => {
             scene.border(Rect::new(cx - 0.26 * s, cy - 0.36 * s, 0.52 * s, 0.72 * s), lw, 1.0, c);
             scene.line(p(-0.12, -0.12), p(0.12, -0.12), lw, c);
             scene.line(p(-0.12, 0.04), p(0.12, 0.04), lw, c);
             scene.line(p(-0.12, 0.2), p(0.04, 0.2), lw, c);
         }
-        Glyph::Copy => {
-            // the front sheet, down and to the right; the back sheet's edges around it
-            scene.border(Rect::new(cx - 0.14 * s, cy - 0.14 * s, 0.5 * s, 0.5 * s), lw, 1.0, c);
-            let (x0, y0, x1, y1) = (-0.36, -0.36, 0.14, 0.14);
-            scene.line(p(x0, y0), p(x1, y0), lw, c);
-            scene.line(p(x1, y0), p(x1, -0.14), lw, c);
-            scene.line(p(x0, y0), p(x0, y1), lw, c);
-            scene.line(p(x0, y1), p(-0.14, y1), lw, c);
-        }
+        Glyph::Copy => crate::icons::ink::copy(scene, r, c),
         Glyph::Check => {
             scene.line(p(-0.34, 0.02), p(-0.1, 0.26), lw * 1.2, c);
             scene.line(p(-0.1, 0.26), p(0.36, -0.28), lw * 1.2, c);
         }
-        Glyph::ClearAll => {
-            scene.line(p(-0.36, -0.22), p(0.12, -0.22), lw, c);
-            scene.line(p(-0.36, 0.0), p(0.0, 0.0), lw, c);
-            scene.line(p(-0.36, 0.22), p(-0.1, 0.22), lw, c);
-            scene.line(p(0.12, 0.02), p(0.36, 0.26), lw, c);
-            scene.line(p(0.36, 0.02), p(0.12, 0.26), lw, c);
-        }
+        Glyph::ClearAll => crate::icons::ink::clear_all(scene, r, c),
     }
 }
 

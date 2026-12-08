@@ -916,12 +916,8 @@ fn draw_plus(scene: &mut Scene, r: Rect, c: Color) {
 }
 
 fn draw_trash(scene: &mut Scene, r: Rect, c: Color) {
-    let w = r.w;
-    scene.fill_rect(Rect::new(r.x, r.y + w * 0.12, w, 1.0), c); // lid
-    scene.fill_rect(Rect::new(r.x + w * 0.35, r.y, w * 0.3, 1.0), c); // handle
-    scene.border(Rect::new(r.x + w * 0.12, r.y + w * 0.2, w * 0.76, r.h - w * 0.2), 1.0, 1.0, c);
-    scene.fill_rect(Rect::new(r.x + w * 0.4, r.y + w * 0.38, 1.0, r.h * 0.45), c);
-    scene.fill_rect(Rect::new(r.x + w * 0.6, r.y + w * 0.38, 1.0, r.h * 0.45), c);
+    // The codicon trash on the pixel grid (`icons::ink::trash`)
+    crate::icons::ink::trash(scene, r, c);
 }
 
 impl PanelView for TerminalView {

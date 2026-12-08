@@ -535,7 +535,7 @@ impl ChatView {
                     if self.pointer.is_some_and(|p| r.contains(p) && clip.contains(p)) {
                         let s = wb.m.px(22.0);
                         let b = Rect::new(r.right() - s - wb.m.px(6.0), r.y + wb.m.px(6.0), s, s);
-                        self.icon_act(scene, wb, b, Act::Copy(l.text.clone()), false, |sc, rr, col| crate::view_kit::draw_glyph(sc, crate::view_kit::Glyph::Copy, rr, col));
+                        self.icon_act(scene, wb, b, Act::Copy(l.text.clone()), false, |sc, rr, col| crate::view_kit::draw_glyph(sc, crate::view_kit::Glyph::Copy, rr.inset(-(wb.m.px(16.0) - rr.w.min(rr.h)) * 0.5), col)); // (icon redraw: the 16 px box in the same slot) changed (icon tooltips): was OpenFile
                     }
                 }
             }

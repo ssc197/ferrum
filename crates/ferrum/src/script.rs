@@ -6,7 +6,7 @@
 //! `key ctrl+shift+p` (space-separated keys = sequence), `type hello`, `click x y`,
 //! `rclick x y`, `mclick x y`, `dblclick x y`, `tripleclick x y`, `drag x1 y1 x2 y2`,
 //! `move x y`, `scroll x y dy`, `cmd <id> [json args]`, `wait <ms>`, `settle`,
-//! `shot <path.png>`, `dump-painted <path.json>`, `assert-text <substr>`, `assert-no-text <substr>`,
+//! `shot <path.png>`, `icon-sheet <path.png>` (debug builds: every icon in a grid), `dump-painted <path.json>`, `assert-text <substr>`, `assert-no-text <substr>`,
 //! `assert-state <json-pointer> <json value>`, `dump-state <path.json>`,
 //! `resize w h`, `write-file <path> <text with \n escapes>`, `blur`, `focus`.
 //! `win-key <chord> [text]`: one key press as Windows reports it, the chord's modifiers plus
@@ -212,6 +212,22 @@ impl Runner {
         if let Some(p) = std::path::Path::new(path).parent() {
             let _ = std::fs::create_dir_all(p);
         }
+        img.save_png(path)?;
+        println!("wrote {path} ({}x{})", img.width, img.height);
+        Ok(())
+    }
+
+    /// Debug builds only: `icon-sheet <png>` renders every `Icon` and `Glyph` at the
+    /// window's scale (see `icons::paint_sheet`).
+    #[cfg(debug_assertions)]
+    fn icon_sheet(&mut self, path: &str) -> Result<()> {
+        if !self.render {
+            log::info!("--no-render: skipping icon sheet {path}");
+            return Ok(());
+        }
+        let (size, scale) = (self.size, self.scale);
+        let th = self.wb.theme.clone();
+        let img = self.h.render(size, scale, |scene, cx| crate::icons::paint_sheet(scene, cx, &th, size))?;
         img.save_png(path)?;
         println!("wrote {path} ({}x{})", img.width, img.height);
         Ok(())
@@ -786,6 +802,9 @@ impl Runner {
             "wait-for" => self.wait_for(rest)?,
             "wait-delta" => self.wait_delta(rest)?,
             "shot" => self.shot(rest)?,
+            // debug builds only: every icon and glyph in a grid (`icon-sheet <png>`)
+            #[cfg(debug_assertions)]
+            "icon-sheet" => self.icon_sheet(rest)?,
             "assert-text" => {
                 let want = unescape(rest);
                 let text = self.active_text();
