@@ -813,6 +813,10 @@ fn run_fake(e: &Env, bin: &Path, script: &str, args: &[&str]) -> (i32, String, V
             .arg(&script_path)
             .args(args)
             .env("PATH", path)
+            // A second guard besides PATH order: a `git config --global` that reached a real
+            // git would write into these, never into the developer's own configuration.
+            .env("HOME", e.root.join("home"))
+            .env("GIT_CONFIG_GLOBAL", e.root.join("gitconfig"))
             .env("FERRUM_CONFIG_DIR", &e.cfg)
             .env("FERRUM_STATE_DIR", std::path::Path::new(&e.cfg).join("state"))
             .env("XDG_DATA_HOME", &e.xdg)
@@ -870,7 +874,8 @@ exit 128
     let (code, err, st) = run_fake(&e, &bin, &script, &[&p(&e.ws)]);
     assert_eq!(code, 0, "{err}\n{}", st["sidebarViews"][2]["state"]);
     let s = &st["sidebarViews"][2]["state"];
-    assert_eq!(s["notice"]["actions"], json!(["trust"]), "a Linux folder is not in WSL: no Reopen in WSL");
+    // Retry comes after Trust on this notice.
+    assert_eq!(s["notice"]["actions"], json!(["trust", "retry"]), "a Linux folder is not in WSL: no Reopen in WSL");
     assert!(st["modal"]["detail"].is_null() || st["modal"].is_null(), "the dialog closed");
     assert!(!calls(&log).iter().any(|c| c.starts_with("config --global")), "Cancel runs nothing: {:?}", calls(&log));
     // Confirm: exactly `git config --global --add safe.directory <path as git printed it>`,
@@ -982,6 +987,34 @@ esac
 "#;
     let (bin, _log) = fake_git(&e, body);
     let script = format!("settle\ncmd workbench.view.scm\nwait-state 15000 {SCM}/branch \"main\"\nwait-state 5000 {SCM}/badge 1\nassert-state {SCM}/notice null");
+    let (code, err, st) = run_fake(&e, &bin, &script, &[&p(&e.ws)]);
+    assert_eq!(code, 0, "{err}\n{}", st["sidebarViews"][2]["state"]);
+}
+
+/// After the user fixed Git's configuration outside Ferrum (a terminal), nothing else
+/// reloads a refused repository: the notice has Retry, and it reads again.
+#[cfg(unix)]
+#[test]
+fn the_refusal_notice_has_retry_that_reads_again_after_an_outside_fix() {
+    let e = env();
+    let body = r#"
+if [ -f "$ROOT/fixed" ]; then
+  case "$sub" in
+    rev-parse) printf '%s\n%s\n' "$WS" "$WS/.git"; exit 0;;
+    status) printf '# branch.oid 0123456789012345678901234567890123456789\000# branch.head main\000'; exit 0;;
+    *) exit 0;;
+  esac
+fi
+printf "fatal: detected dubious ownership in repository at '%s'\n\tgit config --global --add safe.directory '%s'\n" "$WS" "$WS" >&2
+exit 128
+"#;
+    let (bin, _log) = fake_git(&e, body);
+    let script = format!(
+        "settle\ncmd workbench.view.scm\nwait-state 15000 {SCM}/notice/kind \"unsafe\"\nassert-state {SCM}/notice/actions [\"trust\",\"retry\"]\n\
+         write-file {root}/fixed x\nwait 500\nassert-state {SCM}/notice/kind \"unsafe\"\n\
+         click-at {SCM}/noticeHits/retry\nwait-state 15000 {SCM}/branch \"main\"\nassert-state {SCM}/notice null",
+        root = e.root.display()
+    );
     let (code, err, st) = run_fake(&e, &bin, &script, &[&p(&e.ws)]);
     assert_eq!(code, 0, "{err}\n{}", st["sidebarViews"][2]["state"]);
 }

@@ -109,6 +109,11 @@ enum Act {
     Copy(String),
     /// A notice row's link: one of Ferrum's own commands (`Extra::Link`), run at the row.
     Command(&'static str),
+    /// A key proposal's row, by its id: "Review in Add key…", "Dismiss"
+    /// and "Open again". Behind the cards' input guard; never focused by the row's arrival.
+    ProposalReview(u64),
+    ProposalDismiss(u64),
+    ProposalOpenAgain(u64),
     /// The welcome: an agent's row, its own sign-in command, checking again, the vendor's
     /// install page, back to the list, Manage Workspace Trust.
     Agent(String),
@@ -207,9 +212,15 @@ enum ActMark {
 #[derive(Default)]
 struct AtPopup {
     open: bool,
+    /// The input lost the focus while the popup was open: the next mirror closes its state.
+    lost: bool,
+    /// Rows the last paint had room for (at most [`AT_ROWS`]; fewer in a small panel).
+    fit: usize,
     start: usize,
     /// The first row shown.
     scroll: usize,
+    /// The selected row the last paint scrolled into view (the wheel moves `scroll` alone).
+    revealed: usize,
     /// The box and its rows as last painted.
     rect: Option<Rect>,
     hits: Vec<(Rect, usize)>,
@@ -220,6 +231,26 @@ struct AtPopup {
     message: String,
     selected: usize,
     query: String,
+}
+
+/// The query of an `@` popup: the text between the `@` at byte `start` and the caret. `None`
+/// when that is not an `@` span any more (the `@` is gone or moved, the caret is not after it,
+/// a selection exists). Checked at every edit and again when a row is accepted.
+fn at_query(text: &str, start: usize, cursor: usize, no_selection: bool) -> Option<&str> {
+    (cursor > start && no_selection && text.get(start..start + 1) == Some("@")).then(|| text.get(start + 1..cursor)).flatten()
+}
+
+/// Where index `i` of the acts goes when those from `from` on are kept or dropped by `kept` (the
+/// ones after `kept` are all kept): `None` for a dropped one.
+fn remap_index(i: usize, from: usize, kept: &[bool]) -> Option<usize> {
+    if i < from {
+        return Some(i);
+    }
+    let off = i - from;
+    match kept.get(off) {
+        Some(false) => None,
+        _ => Some(from + kept[..off.min(kept.len())].iter().filter(|k| **k).count() + off.saturating_sub(kept.len())),
+    }
 }
 
 /// Rows the `@` popup shows at once (the list scrolls beyond).
@@ -247,6 +278,9 @@ pub struct ChatView {
     covers: Vec<(usize, Rect)>,
     scroll: f32,
     stick_bottom: bool,
+    /// While a permission card is held: (the scroll as the last paint left it, the card's top as an
+    /// offset from the conversation's top then).
+    hold_anchor: Option<(f32, f32)>,
     content_h: f32,
     transcript_rect: Rect,
     acts: Vec<(Rect, Act)>,
@@ -318,6 +352,10 @@ pub struct ChatView {
     /// content changed, it came back after frames without it). Its allows wait for both
     /// a move still re-arms the input guard.
     card_seen: HashMap<CardId, (bool, bool)>,
+    /// Per key proposal row on screen (its id): when its buttons' input guard started, what it
+    /// looked like then (its state and place) and the frame it was last painted in. A row that
+    /// appears, changes, moves or comes back after frames without it is armed again, as a card.
+    proposal_armed: HashMap<u64, (Duration, PropKey, u64)>,
     /// The transcript's visible rect of the paint under way (what "in view" means).
     card_view: Rect,
     catchup_open: bool,
@@ -368,6 +406,9 @@ struct Painted {
     choice: Option<Value>,
     /// The notice rows with a link as painted: text, label, command, the link's rect.
     notices: Vec<Value>,
+    /// The key proposal rows as painted, by id: state, texts, the host's rows, the buttons'
+    /// rects and whether their input guard is over.
+    proposals: serde_json::Map<String, Value>,
     /// The tool rows as painted: whose account each is (`source`: `ferrum`
     /// from a record, `agent`), what its status column holds and the texts it painted.
     tools: Vec<Value>,
@@ -398,6 +439,7 @@ impl ChatView {
             input,
             scroll: 0.0,
             stick_bottom: true,
+            hold_anchor: None,
             content_h: 0.0,
             transcript_rect: Rect::ZERO,
             acts: Vec::new(),
@@ -445,6 +487,7 @@ impl ChatView {
             card_layout: HashMap::new(),
             card_frame: HashMap::new(),
             card_seen: HashMap::new(),
+            proposal_armed: HashMap::new(),
             card_view: Rect::ZERO,
             catchup_open: false,
             last_width: 0.0,
@@ -478,6 +521,8 @@ impl ChatView {
     /// typed since), with its attachments.
     fn take_back(&mut self, wb: &mut Workbench) {
         let Some((text, attachments)) = wb.agent.send.restore.take() else { return };
+        // the text changes under the `@query` span
+        self.at_close(wb);
         let cur = self.input.text().to_string();
         if cur.trim().is_empty() {
             self.input.set_text(&text);
@@ -1644,6 +1689,16 @@ impl SidebarView for ChatView {
                     self.input.event(ev, cx);
                 }
                 self.pointer = Some(*pos);
+                // over a row of the `@` popup: it is the selected one
+                if self.at.open
+                    && let Some(k) = self.at.hits.iter().find(|(r, _)| r.contains(*pos)).map(|(_, k)| *k)
+                {
+                    if wb.agent.at.selected != k {
+                        wb.agent.at.selected = k;
+                        cx.request_redraw();
+                    }
+                    return true;
+                }
                 // a press on text that moves is a selection (past the edge the chat scrolls)
                 if self.sel_press.is_some() {
                     self.sel_drag(wb, *pos);
@@ -1767,11 +1822,24 @@ impl SidebarView for ChatView {
                     {
                         return true;
                     }
+                    // a proposal's buttons: only a press made after the row's guard
+                    if let Some(id) = proposal_of(&act)
+                        && !self.proposal_ok(id, at)
+                    {
+                        return true;
+                    }
                     self.activate(wb, cx, act, true);
                 }
                 true
             }
             Event::Scroll { delta, pos, .. } => {
+                // the wheel over the `@` popup scrolls its rows (not the conversation behind it)
+                if self.at.open && self.at.rect.is_some_and(|r| r.contains(*pos)) {
+                    let max = wb.agent.at.items.len().saturating_sub(self.at.fit.clamp(1, AT_ROWS));
+                    self.at.scroll = if delta.y > 0.0 { (self.at.scroll + 1).min(max) } else { self.at.scroll.saturating_sub(1) };
+                    cx.request_redraw();
+                    return true;
+                }
                 if self.transcript_rect.contains(*pos) || (centre::is_agent(wb) && wb.layout.aux.contains(*pos)) {
                     let max = (self.content_h - self.transcript_rect.h).max(0.0);
                     self.scroll = (self.scroll + delta.y).clamp(0.0, max);
@@ -2007,6 +2075,11 @@ impl SidebarView for ChatView {
                                 {
                                     return true;
                                 }
+                                if let Some(id) = proposal_of(&act)
+                                    && !self.proposal_ok(id, now)
+                                {
+                                    return true;
+                                }
                                 self.activate(wb, cx, act, false);
                             }
                         }
@@ -2034,12 +2107,16 @@ impl SidebarView for ChatView {
                     // Send Now: into the running turn (or Stop, then send)
                     Key::Enter if mods.ctrl && !mods.shift && !mods.alt => {
                         submit_from_view_inner(self, wb, cx, None, true);
+                        // (the text is gone: the popup goes with it)
+                        self.at_edited(wb, cx);
                         cx.request_redraw();
                         true
                     }
                     Key::Enter if mods.shift => {
                         let r = self.input.event(&Event::TextInput("\n".into()), cx);
                         let _ = r;
+                        // a new line ends the word: the popup closes
+                        self.at_edited(wb, cx);
                         true
                     }
                     Key::Up if !mods.shift && self.input.selection().is_empty() && !self.input.text()[..self.input.cursor()].contains('\n') && !self.history.is_empty() => {
@@ -2224,6 +2301,20 @@ impl ChatView {
     fn request_seen(&self, pid: &CardId) -> bool {
         self.card_seen.get(pid).is_none_or(|(h, l)| *h && *l)
     }
+
+    /// A key proposal row's button pressed (or Enter given) at `at`: only after the row's input
+    /// guard, counted from when the row was last armed on screen (a row never painted: never).
+    fn proposal_ok(&self, id: u64, at: Duration) -> bool {
+        self.proposal_armed.get(&id).is_some_and(|(s, _, _)| at >= *s + crate::modal::INPUT_GUARD)
+    }
+}
+
+/// The key proposal row a button act belongs to.
+fn proposal_of(act: &Act) -> Option<u64> {
+    match act {
+        Act::ProposalReview(id) | Act::ProposalDismiss(id) | Act::ProposalOpenAgain(id) => Some(*id),
+        _ => None,
+    }
 }
 
 fn card_press_ok(wb: &Workbench, pid: CardId, pressed_at: Duration) -> bool {
@@ -2289,6 +2380,8 @@ impl ChatView {
     /// `before` is what preceded the typed text.
     fn at_typed(&mut self, wb: &mut Workbench, cx: &mut Cx, before: &str) {
         if !(before.is_empty() || before.ends_with(char::is_whitespace)) {
+            // a second `@` in the word (`@@`, `@foo@`): the query is the text since the first
+            self.at_edited(wb, cx);
             return;
         }
         let at = self.input.cursor().saturating_sub(1);
@@ -2317,10 +2410,7 @@ impl ChatView {
         if !self.at.open {
             return;
         }
-        let text = self.input.text();
-        let c = self.input.cursor();
-        let st = self.at.start;
-        let span = (c > st && text.get(st..st + 1) == Some("@") && self.input.selection().is_empty()).then(|| text.get(st + 1..c)).flatten();
+        let span = at_query(self.input.text(), self.at.start, self.input.cursor(), self.input.selection().is_empty());
         match span {
             Some(q) if !q.contains(char::is_whitespace) => {
                 let q = q.to_string();
@@ -2337,13 +2427,36 @@ impl ChatView {
     /// Accept the selected row: the `@query` span becomes the attachment (a file, or a folder
     /// reference), by the rules of a drop.
     fn at_accept(&mut self, wb: &mut Workbench, cx: &mut Cx) {
-        let Some(it) = wb.agent.at.items.get(wb.agent.at.selected).cloned() else { return };
-        let end = self.input.cursor();
-        if end >= self.at.start {
-            self.input.replace_range(self.at.start..end, "");
+        let Some(it) = wb.agent.at.items.get(wb.agent.at.selected).cloned() else {
+            // no row (nothing found, no folder, still indexing): Enter / Tab close the popup, the text stays
+            // and nothing is sent
+            self.at_close(wb);
+            cx.request_redraw();
+            return;
+        };
+        // the `@query` span is checked again now: text restored or inserted in front, a send, a
+        // moved caret all make it something else, and then nothing is deleted
+        if at_query(self.input.text(), self.at.start, self.input.cursor(), self.input.selection().is_empty()).is_none() {
+            self.at_close(wb);
+            cx.request_redraw();
+            return;
         }
+        self.input.replace_range(self.at.start..self.input.cursor(), "");
         self.at_close(wb);
-        self.attach_paths(wb, &[PathBuf::from(&it.id)]);
+        let path = PathBuf::from(&it.id);
+        self.attach_paths(wb, std::slice::from_ref(&path));
+        // a folder of the list is a folder chip ("src/") whatever the host's facts say yet (a remote
+        // folder's facts may not have arrived)
+        if it.label.ends_with('/')
+            && let Some(a) = self.attachments.last_mut()
+            && a.path == path
+            && a.image.is_none()
+        {
+            a.dir = true;
+            if !a.label.ends_with('/') {
+                a.label.push('/');
+            }
+        }
         self.input.set_focused(true);
         cx.request_redraw();
     }
@@ -2353,8 +2466,13 @@ impl ChatView {
         if !self.at.open {
             return false;
         }
+        if at_query(self.input.text(), self.at.start, self.input.cursor(), self.input.selection().is_empty()).is_none() {
+            // the span is not there any more: the key is the input's
+            self.at_close(wb);
+            return false;
+        }
         let n = wb.agent.at.items.len();
-        let page = AT_ROWS.saturating_sub(1).max(1);
+        let page = self.at.fit.clamp(1, AT_ROWS).saturating_sub(1).max(1);
         match key {
             Key::Up if n > 0 => wb.agent.at.selected = wb.agent.at.selected.saturating_sub(1),
             Key::Down if n > 0 => wb.agent.at.selected = (wb.agent.at.selected + 1).min(n - 1),
@@ -2378,6 +2496,8 @@ impl ChatView {
             "items": self.at.shown,
             "message": self.at.message,
             "selected": self.at.selected,
+            "scroll": self.at.scroll,
+            "fit": self.at.fit,
             "rect": self.at.rect.map(j),
             "inputRect": j(self.at.input_rect),
             "caret": j(self.at.caret),
@@ -2393,8 +2513,10 @@ impl ChatView {
         let Some((input_box, panel)) = self.at_anchor.take() else { return };
         if !self.at.open || !self.input.is_focused() {
             if self.at.open && !self.input.is_focused() {
-                // the input lost the focus: the popup goes with it (state closed at the next key)
+                // the input lost the focus: the popup goes with it (its list state is closed at the
+                // next mirror, which may change the workbench)
                 self.at.open = false;
+                self.at.lost = true;
             }
             return;
         }
@@ -2410,25 +2532,36 @@ impl ChatView {
         self.at.selected = sel;
         self.at.query = self.input.text().get(self.at.start + 1..self.input.cursor()).unwrap_or("").to_string();
         let row = m.px(24.0);
-        let n = items.len().min(AT_ROWS);
-        let rows = n.max(1);
-        let h = rows as f32 * row + m.px(4.0);
+        // a line under the rows says what the list is (still indexing, cut short, a failure)
+        let footer = usize::from(!items.is_empty() && !wb.agent.at.message.is_empty());
+        let mut rows = items.len().clamp(1, AT_ROWS);
+        let mut h = (rows + footer) as f32 * row + m.px(4.0);
         let w = m.px(420.0).min(panel.w - m.px(16.0)).max(m.px(160.0));
         let cx0 = if caret.w > 0.0 { caret.x } else { input_box.x };
         let x = cx0.min(panel.right() - m.px(8.0) - w).max(panel.x + m.px(8.0)).round();
         let anchor_top = if caret.h > 0.0 { caret.y.min(input_box.y) } else { input_box.y };
         let mut y = anchor_top - h - m.px(4.0);
         if y < panel.y + m.px(4.0) {
-            // no room above: under the input
+            // no room above: under the input, fewer rows when the panel ends before the box does
             y = input_box.bottom() + m.px(4.0);
+            let room = panel.bottom() - y - m.px(4.0);
+            if h > room {
+                rows = (((room - m.px(4.0)) / row).floor() as usize).saturating_sub(footer).clamp(1, rows);
+                h = (rows + footer) as f32 * row + m.px(4.0);
+            }
+            y = y.min(panel.bottom() - h - m.px(2.0)).max(panel.y);
         }
+        self.at.fit = rows;
         let r = Rect::new(x, y.round(), w, h);
-        if sel < self.at.scroll {
-            self.at.scroll = sel;
-        } else if sel >= self.at.scroll + AT_ROWS {
-            self.at.scroll = sel + 1 - AT_ROWS;
+        if sel != self.at.revealed {
+            self.at.revealed = sel;
+            if sel < self.at.scroll {
+                self.at.scroll = sel;
+            } else if sel >= self.at.scroll + rows {
+                self.at.scroll = sel + 1 - rows;
+            }
         }
-        self.at.scroll = self.at.scroll.min(items.len().saturating_sub(AT_ROWS));
+        self.at.scroll = self.at.scroll.min(items.len().saturating_sub(rows));
         scene.push_layer();
         crate::view_kit::popup_box(scene, th, &m, r, m.px(6.0), th.menu_bg, th.menu_border, 1);
         self.at.rect = Some(r);
@@ -2437,7 +2570,7 @@ impl ChatView {
             let l = cx.text().shape(msg, FontId::UI, m.ui, th.text_subtle);
             scene.draw_text_line(&l, Point::new(r.x + m.px(8.0), r.y + m.px(2.0)), row);
         }
-        for (k, it) in items.iter().enumerate().skip(self.at.scroll).take(AT_ROWS) {
+        for (k, it) in items.iter().enumerate().skip(self.at.scroll).take(rows) {
             let y = r.y + m.px(2.0) + (k - self.at.scroll) as f32 * row;
             let rr = Rect::new(r.x + 1.0, y, r.w - 2.0, row);
             if k == sel {
@@ -2454,6 +2587,10 @@ impl ChatView {
                 scene.pop_clip();
             }
             self.at.hits.push((rr, k));
+        }
+        if footer == 1 {
+            let l = crate::view_kit::ellipsize(cx, &wb.agent.at.message, FontId::UI, m.ui_small, r.w - m.px(16.0), th.text_subtle);
+            scene.draw_text_line(&l, Point::new(r.x + m.px(8.0), r.y + m.px(2.0) + rows as f32 * row), row);
         }
         scene.pop_layer();
         self.covers.push((self.acts.len(), r));
@@ -2636,6 +2773,10 @@ impl ChatView {
             Act::Command(id) => {
                 wb.run_command(cx, id, &Value::Null);
             }
+            // a proposal's row: the user's click (its guard was checked where it was pressed)
+            Act::ProposalReview(id) => crate::vault::propose::review(wb, cx, id),
+            Act::ProposalDismiss(id) => crate::vault::propose::dismiss(wb, id),
+            Act::ProposalOpenAgain(id) => crate::vault::propose::open_again(wb, cx, id),
         }
         wb.agent.chat_dirty = true;
         cx.request_redraw();
@@ -2643,10 +2784,15 @@ impl ChatView {
 
     /// Mirror of the view for dump-state.
     fn mirror(&mut self, wb: &mut Workbench, welcome: Option<&super::welcome::Screen>) {
+        if std::mem::take(&mut self.at.lost) {
+            // the input lost the focus: the popup's list state (and its walk) goes too
+            at_files::close_popup(wb);
+        }
         wb.agent.view_state = json!({
             "acts": self.acts.iter().map(|(r, a)| json!({"act": a.label(), "rect": [r.x, r.y, r.w, r.h]})).collect::<Vec<_>>(),
             "focus": self.focus.as_ref().map(Act::label),
             "at": self.at_dump(),
+            "transcriptRect": [self.transcript_rect.x, self.transcript_rect.y, self.transcript_rect.w, self.transcript_rect.h],
             "input": self.input.text(),
             "inputSelection": self.input_selection(),
             "attachmentKinds": self.attachments.iter().map(|a| json!({"label": a.label, "path": a.path.display().to_string(), "dir": a.dir, "outside": a.outside, "image": a.image.as_ref().map(|i| json!({"mime": i.mime, "bytes": i.bytes.len(), "thumb": i.thumb.as_ref().map(|t| [t.width(), t.height()])})), "content": a.text.is_some()})).collect::<Vec<_>>(),
@@ -2695,6 +2841,7 @@ impl ChatView {
             "transcript": test.then(|| self.sel_dump()),
             "choice": p.choice,
             "notices": p.notices,
+            "proposals": p.proposals,
             "tools": p.tools,
             "activity": p.activity,
             "catchupBanner": p.catchup_banner.map(rj),
@@ -3437,7 +3584,9 @@ impl ChatView {
             self.layout_due = false;
             self.shown_items = Some((sid.clone(), sess.transcript.len()));
         }
-        self.deadline = ferrum_platform::process::thread_cpu_ns().map(|t| t + CHAT_LAYOUT_BUDGET_NS);
+        // (a test hook makes the budget tiny, so a run can watch the layout catch up frame by frame)
+        let budget = if wb.commands.test_mode { std::env::var("FERRUM_TEST_CHAT_LAYOUT_BUDGET_NS").ok().and_then(|v| v.parse().ok()).unwrap_or(CHAT_LAYOUT_BUDGET_NS) } else { CHAT_LAYOUT_BUDGET_NS };
+        self.deadline = ferrum_platform::process::thread_cpu_ns().map(|t| t + budget);
         let n_items = self.shown_items.as_ref().map_or(sess.transcript.len(), |(_, n)| (*n).min(sess.transcript.len()));
         let mut rows: Vec<Row> = Vec::new();
         if wb.agent.catchup.is_some() {
@@ -3506,6 +3655,8 @@ impl ChatView {
         // Heights
         let mut heights = Vec::with_capacity(rows.len());
         let mut laid: HashMap<usize, MdLayout> = HashMap::new();
+        // the key proposal rows laid out (their paint uses the same layout)
+        let mut props: HashMap<usize, PropRow> = HashMap::new();
         let code_pad = m.px(8.0);
         let mut prev_agent = false;
         let mut header_for: HashSet<usize> = HashSet::new();
@@ -3565,6 +3716,15 @@ impl ChatView {
                 }
                 Row::Extra(Extra::Card(pid)) => match wb.agent.cards.get(pid) {
                     Some(c) => card_height(cx, wb, c, cw),
+                    None => 0.0,
+                },
+                // a key proposal's row (none for an id `vault::propose` does not hold)
+                Row::Extra(Extra::KeyProposal(id)) => match proposal_row(cx, wb, *id, cw) {
+                    Some(p) => {
+                        let h = p.h;
+                        props.insert(ri, p);
+                        h
+                    }
                     None => 0.0,
                 },
                 Row::Extra(Extra::Stop { turn, .. }) => {
@@ -3641,15 +3801,31 @@ impl ChatView {
         if self.stick_bottom && !hold {
             self.scroll = max;
         }
+        // The hold keeps the card where it is ON SCREEN, not at an absolute scroll: the text above
+        // it is laid out in budgeted frames and grows as they catch up, which would push a card
+        // that is held at one absolute position down under the message box.
+        let card_top: Option<f32> = rows.iter().position(|r| matches!(r, Row::Extra(Extra::Card(pid)) if wb.agent.cards.get(pid).is_some_and(|c| c.answer.is_none()))).map(|pi| heights[..pi].iter().sum());
+        let top = m.px(18.0);
+        if let (true, Some(above), Some((was, shown_at))) = (hold, card_top, self.hold_anchor)
+            && was == self.scroll
+        {
+            // (a scroll the user made since is not undone)
+            self.scroll = top + above - shown_at;
+        }
         self.scroll = self.scroll.clamp(0.0, max);
+        // (recorded while a card is not held yet too: the frame that holds it starts from there)
+        self.hold_anchor = card_top.map(|above| (self.scroll, top + above - self.scroll));
         let mut y = tr.y + m.px(18.0) - self.scroll;
         let x = tr.x + pad;
         self.shown_cards.clear();
         // what is kept per card is kept only while it waits (B)
         prune_card_maps(&mut self.card_layout, &mut self.card_frame, |id| wb.agent.cards.get(id).is_some_and(|c| c.answer.is_none()));
         self.card_seen.retain(|id, _| wb.agent.cards.get(id).is_some_and(|c| c.answer.is_none()));
+        // a proposal row's guard is kept while its row exists
+        self.proposal_armed.retain(|id, _| crate::vault::propose::row(wb, *id).is_some());
         let mut newly_shown: Vec<CardId> = Vec::new();
         let mut rearm: Vec<CardId> = Vec::new();
+        let acts_from = self.acts.len();
         for (ri, r) in rows.iter().enumerate() {
             let h = heights[ri];
             let visible = y + h >= tr.y && y <= tr.bottom();
@@ -3753,6 +3929,11 @@ impl ChatView {
                     Row::Extra(Extra::VaultCall(rec)) => {
                         let rec = rec.clone();
                         self.paint_tool_row(wb, scene, cx, Rect::new(x, y, cw, h), &rec.key, None, Some(&rec));
+                    }
+                    Row::Extra(Extra::KeyProposal(_)) => {
+                        if let Some(p) = props.get(&ri) {
+                            self.paint_proposal(wb, scene, cx, Rect::new(x, y, cw, h), p, now, tr);
+                        }
                     }
                     Row::Extra(Extra::Card(pid)) => {
                         if let Some(c) = wb.agent.cards.get(pid).cloned() {
@@ -3891,6 +4072,26 @@ impl ChatView {
                 }
             }
             y += h;
+        }
+        // what the conversation registers is hit only inside the conversation's rectangle: a row
+        // that is partly or (by a card's position) wholly below it never presses what lies there
+        // (the message box)
+        let mut kept = Vec::new();
+        for (r, _) in &mut self.acts[acts_from..] {
+            let c = r.intersect(&tr);
+            kept.push(!c.is_empty());
+            if !c.is_empty() {
+                *r = c;
+            }
+        }
+        if kept.iter().any(|k| !k) {
+            for (at, _) in &mut self.covers {
+                *at = remap_index(*at, acts_from, &kept).unwrap_or(acts_from);
+            }
+            // the hover is an index into the acts too: it stays on the same button (or on none)
+            self.hover = self.hover.and_then(|h| remap_index(h, acts_from, &kept));
+            let tail: Vec<_> = self.acts.drain(acts_from..).zip(kept).filter(|(_, k)| *k).map(|(a, _)| a).collect();
+            self.acts.extend(tail);
         }
         wb.agent.chat_behind = behind;
         if behind == 0
@@ -4128,6 +4329,141 @@ impl ChatView {
             "agentColumn": agent_col.map(rj),
         }));
     }
+
+    /// A key proposal's row in the card design of 11: radius 12,
+    /// `ferrum.surface.card`, a neutral 1 px border (no accent fill), padding 14; Ferrum's title,
+    /// labels and sentences, the members after their labels (the host whole, monospace, cut by
+    /// character), and "Review in Add key…" / "Dismiss", both secondary, neither the default.
+    /// After a click it is one line. Its buttons take a press or Enter only after the input guard
+    /// of the cards, counted from when the row was last armed: it appeared, it changed (its state,
+    /// its place), or it came back after frames without it.
+    /// `view`: the transcript's visible rect. A button or link not wholly inside it is painted (as
+    /// far as the clip shows it) but takes no click: a row partly in view never has a hidden
+    /// button over the chat's input, Send or Stop.
+    #[allow(clippy::too_many_arguments)]
+    fn paint_proposal(&mut self, wb: &Workbench, scene: &mut Scene, cx: &mut Cx, r: Rect, p: &PropRow, now: Duration, view: Rect) {
+        let th = &wb.theme;
+        let m = wb.m;
+        let size = prop_size(&m);
+        let card = Rect::new(r.x, r.y + m.px(4.0), r.w, r.h - m.px(8.0));
+        let rad = m.px(12.0);
+        scene.fill_rounded(card, rad, th.surface_card);
+        scene.border(card, 1.0, rad, th.panel_outline);
+        // the input guard: armed again on any change of what or where the row is
+        let key = (p.state_code(), [card.x.round() as i32, card.y.round() as i32, card.w.round() as i32, card.h.round() as i32]);
+        let frame = wb.frame_count;
+        let armed = match self.proposal_armed.get(&p.id) {
+            Some((at, k, f)) if *k == key && f.saturating_add(1) >= frame => *at,
+            _ => now,
+        };
+        self.proposal_armed.insert(p.id, (armed, key, frame));
+        let ready = now >= armed + crate::modal::INPUT_GUARD;
+        let short = matches!(p.lines.first(), Some(PLine::Short { .. }));
+        let pad = if short { m.px(8.0) } else { m.px(14.0) };
+        let x = card.x + pad;
+        let inner = card.w - pad * 2.0;
+        let lw = prop_label_w(&m);
+        let row_h = m.px(18.0);
+        let mut y = card.y + pad;
+        let mut texts: Vec<String> = Vec::new();
+        let mut host_rows: Vec<String> = Vec::new();
+        let mut fields: Vec<Value> = Vec::new();
+        let (mut review, mut dismiss, mut again) = (None, None, None);
+        let rj = |r: Rect| json!([r.x, r.y, r.w, r.h]);
+        for l in &p.lines {
+            let lh = prop_line_h(&m, l);
+            match l {
+                PLine::Title(t) => {
+                    let tl = view_kit::ellipsize(cx, t, crate::workbench::UI_SEMIBOLD, m.ui, inner, th.text_strong);
+                    scene.draw_text_line(&tl, Point::new(x, y), m.px(20.0));
+                    texts.push(t.clone());
+                }
+                PLine::Field { label, rows, mono, warn } => {
+                    if !label.is_empty() {
+                        let ll = shape(cx, label, size, th.desc_fg);
+                        scene.draw_text_line(&ll, Point::new(x, y), row_h);
+                        texts.push(label.to_string());
+                    }
+                    let col = if *warn { th.state_warning } else { th.fg };
+                    for (i, t) in rows.iter().enumerate() {
+                        // whole: the rows were cut to the room, nothing is elided
+                        let vl = cx.text().shape(t, if *mono { FontId::MONO } else { FontId::UI }, size, col);
+                        scene.draw_text_line(&vl, Point::new(x + lw, y + i as f32 * row_h), row_h);
+                        texts.push(t.clone());
+                    }
+                    if *mono {
+                        host_rows.extend(rows.iter().cloned());
+                    }
+                    fields.push(json!({"label": label, "rows": rows, "mono": mono, "warning": warn}));
+                }
+                PLine::Text { rows, warn } => {
+                    let col = if *warn { th.state_warning } else { th.desc_fg };
+                    for (i, t) in rows.iter().enumerate() {
+                        let tl = shape(cx, t, size, col);
+                        scene.draw_text_line(&tl, Point::new(x, y + i as f32 * row_h), row_h);
+                        texts.push(t.clone());
+                    }
+                }
+                PLine::Buttons => {
+                    let bh = m.px(28.0);
+                    let by = y + m.px(8.0);
+                    let w1 = (shape(cx, crate::vault::propose::REVIEW, m.ui, th.fg).width() + m.px(28.0)).min(inner);
+                    let r1 = Rect::new(x, by, w1, bh);
+                    if whole_in(r1, view) {
+                        self.button(scene, cx, wb, r1, crate::vault::propose::REVIEW, Act::ProposalReview(p.id), Btn::Secondary, ready);
+                        review = Some(r1);
+                    } else {
+                        clipped_button(scene, cx, wb, r1, crate::vault::propose::REVIEW);
+                    }
+                    let w2 = (shape(cx, crate::vault::propose::DISMISS, m.ui, th.fg).width() + m.px(28.0)).min(inner);
+                    let (bx, by2) = if x + w1 + m.px(8.0) + w2 <= x + inner { (x + w1 + m.px(8.0), by) } else { (x, by + bh + m.px(8.0)) };
+                    let r2 = Rect::new(bx, by2, w2, bh);
+                    if whole_in(r2, view) {
+                        self.button(scene, cx, wb, r2, crate::vault::propose::DISMISS, Act::ProposalDismiss(p.id), Btn::Secondary, ready);
+                        dismiss = Some(r2);
+                    } else {
+                        clipped_button(scene, cx, wb, r2, crate::vault::propose::DISMISS);
+                    }
+                    texts.push(crate::vault::propose::REVIEW.to_string());
+                    texts.push(crate::vault::propose::DISMISS.to_string());
+                }
+                PLine::Short { text, again: link } => {
+                    let tl = shape(cx, text, size, th.desc_fg);
+                    scene.draw_text_line(&tl, Point::new(x, y), m.px(22.0));
+                    texts.push(text.to_string());
+                    if *link {
+                        // the link in the link colour, painted and hit at the same rect
+                        let label = crate::vault::propose::OPEN_AGAIN;
+                        let ll = shape(cx, label, size, th.link_fg);
+                        let lr = Rect::new(x + tl.width() + m.px(12.0), y + m.px(1.0), (ll.width() + m.px(4.0)).min((inner - tl.width() - m.px(12.0)).max(m.px(20.0))), m.px(20.0));
+                        if whole_in(lr, view) {
+                            let k = self.push(lr, Act::ProposalOpenAgain(p.id));
+                            if (self.is_hot(k) || self.is_focus(k)) && ready {
+                                scene.fill_rect(Rect::new(lr.x, lr.bottom() - m.px(3.0), ll.width(), 1.0), th.link_fg);
+                            }
+                            if self.is_focus(k) {
+                                scene.border(lr, 1.0, m.px(3.0), th.focus_border);
+                            }
+                            again = Some(lr);
+                        }
+                        scene.draw_text_line(&ll, Point::new(lr.x, lr.y), lr.h);
+                        texts.push(label.to_string());
+                    }
+                }
+            }
+            y += lh;
+        }
+        let state = match p.state_code() {
+            0 => "waiting",
+            1 => "opened",
+            _ => "dismissed",
+        };
+        self.painted.proposals.insert(
+            p.id.to_string(),
+            json!({"id": p.id, "state": state, "texts": texts, "fields": fields, "hostRows": host_rows, "rect": rj(card), "review": review.map(rj), "dismiss": dismiss.map(rj), "openAgain": again.map(rj), "ready": ready}),
+        );
+    }
+
     /// The permission card: radius 12, `ferrum.surface.card`, 1 px
     /// `ferrum.attention.border` while it waits, padding 14, 12 px between rows: a Brass dot
     /// and the question; what Ferrum checked and what the agent reports; the options in
@@ -4624,6 +4960,208 @@ pub fn card_diff(c: &super::Card) -> Vec<(String, char)> {
     c.prompt.diff.clone()
 }
 
+// ------------------------------------------------------------ a key proposal's row
+
+/// A line of a key proposal's row. Only Ferrum's texts and labels, and
+/// the proposal's bounded members after their label: no title, reason or sentence of the
+/// agent's, and nothing of the vault (no host fact).
+enum PLine {
+    /// "<agent> proposes a key" (the agent's kind from the connection).
+    Title(String),
+    /// A label of Ferrum's and a member's rows: cut by character to the room, never elided (the
+    /// host in the monospace font); `warn`: the warning colour (a port other than 443).
+    Field { label: &'static str, rows: Vec<String>, mono: bool, warn: bool },
+    /// A sentence of Ferrum's, wrapped by words; `warn`: the warning colour.
+    Text { rows: Vec<String>, warn: bool },
+    /// "Review in Add key…" and "Dismiss", both secondary.
+    Buttons,
+    /// A row after its click, one line: "Opened in Add key" with "Open again", or "Dismissed".
+    Short { text: &'static str, again: bool },
+}
+
+/// A key proposal's row laid out: its lines and height (the same layout paints it).
+/// `r` lies wholly inside `view`.
+fn whole_in(r: Rect, view: Rect) -> bool {
+    r.x >= view.x && r.y >= view.y && r.x + r.w <= view.x + view.w && r.y + r.h <= view.y + view.h
+}
+
+/// A row's button outside the transcript's view: painted as a disabled secondary button (the
+/// clip shows what is in view), never an action.
+fn clipped_button(scene: &mut Scene, cx: &mut Cx, wb: &Workbench, r: Rect, label: &str) {
+    let th = &wb.theme;
+    let m = wb.m;
+    scene.fill_rounded(r, m.px(8.0).min(r.h * 0.5), th.button_secondary_bg.fade(0.45));
+    let l = shape(cx, label, m.ui, th.button_secondary_fg.fade(0.5));
+    scene.draw_text_line(&l, Point::new((r.x + (r.w - l.width()) * 0.5).round(), r.y), r.h);
+}
+
+/// What a proposal row looked like when its guard was armed: its state and its rounded rect.
+type PropKey = (u8, [i32; 4]);
+
+struct PropRow {
+    id: u64,
+    state: crate::vault::propose::RowState,
+    lines: Vec<PLine>,
+    h: f32,
+}
+
+impl PropRow {
+    fn state_code(&self) -> u8 {
+        use crate::vault::propose::RowState;
+        match self.state {
+            RowState::Waiting => 0,
+            RowState::Opened => 1,
+            RowState::Dismissed => 2,
+        }
+    }
+}
+
+/// The size of a proposal row's texts.
+fn prop_size(m: &crate::workbench::Metrics) -> f32 {
+    m.ui_small + 1.0
+}
+
+/// `text` cut into rows by the measured width of `font`, so no row is wider than `room` (a
+/// row holds at least one character): every character painted, none elided.
+fn char_rows(cx: &mut Cx, text: &str, font: FontId, size: f32, room: f32) -> Vec<String> {
+    let mut rows = Vec::new();
+    let mut row = String::new();
+    for c in text.chars() {
+        let mut next = row.clone();
+        next.push(c);
+        if !row.is_empty() && cx.text().shape(&next, font, size, Color::WHITE).width() > room {
+            rows.push(std::mem::take(&mut row));
+            row.push(c);
+        } else {
+            row = next;
+        }
+    }
+    if !row.is_empty() || rows.is_empty() {
+        rows.push(row);
+    }
+    rows
+}
+
+/// A sentence of Ferrum's wrapped by words to `room`.
+fn word_rows(cx: &mut Cx, text: &str, size: f32, room: f32) -> Vec<String> {
+    let mut rows = Vec::new();
+    let mut row = String::new();
+    for w in text.split(' ') {
+        let next = if row.is_empty() { w.to_string() } else { format!("{row} {w}") };
+        if !row.is_empty() && cx.text().shape(&next, FontId::UI, size, Color::WHITE).width() > room {
+            rows.push(std::mem::replace(&mut row, w.to_string()));
+        } else {
+            row = next;
+        }
+    }
+    if !row.is_empty() {
+        rows.push(row);
+    }
+    rows
+}
+
+/// "Sent as" in Ferrum's words, with the member's name in it.
+fn proposal_sent_as(c: &ferrum_vault::propose::Checked) -> String {
+    use ferrum_vault::model::Auth;
+    match c.auth() {
+        Auth::Basic { username_is_secret: true, .. } => "Basic (key as the user name)".to_string(),
+        Auth::Basic { .. } => format!("Basic (user name {} and key)", c.user_name().unwrap_or("")),
+        Auth::Header { header, prefix: Some(p), .. } if !p.trim().is_empty() => format!("A header: {header}, after the word {}", p.trim()),
+        Auth::Header { header, .. } => format!("A header: {header}"),
+        Auth::Query { param, .. } => format!("A query parameter: {param}"),
+        Auth::Bearer { .. } | Auth::None => "Bearer token".to_string(),
+    }
+}
+
+/// The line under the host: "over https", and the port when it is not 443 (then in the
+/// warning colour), and the path prefix.
+fn proposal_over(c: &ferrum_vault::propose::Checked) -> (String, bool) {
+    let mut over = String::from("over https");
+    if let Some(p) = c.port() {
+        over.push_str(&format!(", port {p}"));
+    }
+    if !c.prefix().is_empty() {
+        over.push_str(&format!(", under {}", c.prefix()));
+    }
+    (over, c.port().is_some())
+}
+
+/// The label column of a proposal's row.
+fn prop_label_w(m: &crate::workbench::Metrics) -> f32 {
+    m.px(76.0)
+}
+
+/// Row `id` of `vault::propose` laid out `cw` wide; None for an id it does not hold (a chat
+/// whose rows went: nothing is painted for it). Every value passes `reveal_text`.
+fn proposal_row(cx: &mut Cx, wb: &Workbench, id: u64, cw: f32) -> Option<PropRow> {
+    use crate::vault::propose::{self as pp, RowState};
+    let r = pp::row(wb, id)?;
+    let m = wb.m;
+    let size = prop_size(&m);
+    let pad = m.px(14.0);
+    let inner = (cw - pad * 2.0).max(m.px(60.0));
+    let room = (inner - prop_label_w(&m)).max(m.px(40.0));
+    let rv = |t: &str| ferrum_agent::policy::reveal_text(t);
+    let mut lines = Vec::new();
+    let mut h = m.px(8.0);
+    match (r.state, r.checked.as_ref()) {
+        (RowState::Waiting, Some(c)) => {
+            lines.push(PLine::Title(pp::with_agent(pp::ROW_TITLE, r.agent)));
+            let name = char_rows(cx, &rv(c.name()), FontId::UI, size, room);
+            lines.push(PLine::Field { label: "Name", rows: name, mono: false, warn: false });
+            let mut host = rv(c.host());
+            if let Some(p) = c.port() {
+                host.push_str(&format!(":{p}"));
+            }
+            lines.push(PLine::Field { label: "Sent to", rows: char_rows(cx, &host, FontId::MONO, size, room), mono: true, warn: false });
+            let (over, port) = proposal_over(c);
+            lines.push(PLine::Field { label: "", rows: char_rows(cx, &rv(&over), FontId::UI, size, room), mono: false, warn: port });
+            lines.push(PLine::Field { label: "Sent as", rows: char_rows(cx, &rv(&proposal_sent_as(c)), FontId::UI, size, room), mono: false, warn: false });
+            for (i, (k, v)) in c.fixed_headers().iter().enumerate() {
+                let t = rv(&format!("{k}: {v}"));
+                lines.push(PLine::Field { label: if i == 0 { "Also sent" } else { "" }, rows: char_rows(cx, &t, FontId::UI, size, room), mono: false, warn: false });
+            }
+            lines.push(PLine::Text { rows: word_rows(cx, pp::ROW_WARNING, size, inner), warn: true });
+            if let Some(t) = pp::more_text(r.more) {
+                lines.push(PLine::Text { rows: word_rows(cx, &t, size, inner), warn: false });
+            }
+            if r.no_door {
+                lines.push(PLine::Text { rows: word_rows(cx, pp::NO_DOOR, size, inner), warn: true });
+            }
+            lines.push(PLine::Buttons);
+            h += pad * 2.0;
+        }
+        (RowState::Opened, _) => {
+            lines.push(PLine::Short { text: pp::OPENED, again: true });
+            if r.no_door {
+                lines.push(PLine::Text { rows: word_rows(cx, pp::NO_DOOR, size, inner), warn: true });
+            }
+            h += m.px(8.0) * 2.0;
+        }
+        // Dismissed, or (never) a waiting row without its facts: one line, no button
+        _ => {
+            lines.push(PLine::Short { text: pp::DISMISSED, again: false });
+            h += m.px(8.0) * 2.0;
+        }
+    }
+    for l in &lines {
+        h += prop_line_h(&m, l);
+    }
+    Some(PropRow { id, state: r.state, lines, h })
+}
+
+/// The height of one line of a proposal's row.
+fn prop_line_h(m: &crate::workbench::Metrics, l: &PLine) -> f32 {
+    let row = m.px(18.0);
+    match l {
+        PLine::Title(_) => m.px(24.0),
+        PLine::Field { rows, .. } => rows.len() as f32 * row + m.px(2.0),
+        PLine::Text { rows, .. } => rows.len() as f32 * row + m.px(4.0),
+        PLine::Buttons => m.px(8.0) + m.px(28.0),
+        PLine::Short { .. } => m.px(22.0),
+    }
+}
+
 /// The height [`ChatView::paint_card`] uses (the same layout, row by row).
 fn card_height(cx: &mut Cx, wb: &Workbench, c: &super::Card, cw: f32) -> f32 {
     if !c.prompt.questions.is_empty() {
@@ -5072,19 +5610,19 @@ pub fn attach_file(wb: &mut Workbench, _cx: &mut Cx) {
     paths.retain(|p| root.as_ref().is_none_or(|r| super::hostfs::within(wb, p, r)) && seen.insert(p.clone()));
     // the folders of those files too (a folder is attached as a reference)
     let dirs: Vec<PathBuf> = match root.as_ref() {
-        Some(r) => crate::agent_mode::attach::parent_dirs(r, &paths),
+        Some(r) => crate::agent_mode::attach::parent_dirs(super::hostfs::rules(wb), r, &paths),
         None => Vec::new(),
     };
     let items: Vec<QuickItem> = paths
         .iter()
         .map(|p| QuickItem {
-            label: p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+            label: super::hostfs::rules(wb).file_name(p).unwrap_or_default(),
             description: rel(wb, &super::hostfs::parent(wb, p).unwrap_or_else(|| p.clone())),
             id: p.display().to_string(),
             ..Default::default()
         })
         .chain(dirs.iter().map(|d| QuickItem {
-            label: format!("{}/", d.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()),
+            label: format!("{}/", super::hostfs::rules(wb).file_name(d).unwrap_or_default()),
             description: rel(wb, &super::hostfs::parent(wb, d).unwrap_or_else(|| d.clone())),
             id: d.display().to_string(),
             ..Default::default()
@@ -5352,5 +5890,45 @@ mod tests {
         let t = format!("Writes: {root}{sep}a.rs and {sep}tmp{sep}x{root}{sep}b.rs (`{root}{sep}c.rs`)");
         let s = super::shorten_paths(&t, &root);
         assert_eq!(s, format!("Writes: a.rs and {sep}tmp{sep}x{root}{sep}b.rs (`c.rs`)"));
+    }
+}
+
+#[cfg(test)]
+mod at_query_tests {
+    use super::at_query;
+
+    /// The `@query` span is judged again at accept time: text restored or inserted in front, a
+    /// moved caret or a selection make it something else, and then nothing is deleted.
+    #[test]
+    fn the_at_span_is_checked_again_before_anything_is_deleted() {
+        assert_eq!(at_query("@a.t", 0, 4, true), Some("a.t"));
+        assert_eq!(at_query("hi @a.t", 3, 7, true), Some("a.t"));
+        // restored text put in front (`take_back`): the `@` is not at `start` any more
+        assert_eq!(at_query("old message\n@a.t", 0, 16, true), None);
+        // the caret is before or at the `@`
+        assert_eq!(at_query("hi @a.t", 3, 3, true), None);
+        assert_eq!(at_query("hi @a.t", 3, 1, true), None);
+        // a selection
+        assert_eq!(at_query("@a.t", 0, 4, false), None);
+        // the text was cleared (a send), or shortened below the span
+        assert_eq!(at_query("", 3, 0, true), None);
+        assert_eq!(at_query("hi", 3, 2, true), None);
+        // a multi-byte char at `start` is not a boundary panic
+        assert_eq!(at_query("h\u{e9}llo", 2, 4, true), None);
+    }
+
+    /// After the conversation's acts are clipped (some dropped), the hover index and the covers follow
+    /// their buttons: the highlight is on the button a click would hit.
+    #[test]
+    fn indexes_follow_their_acts_when_some_are_dropped() {
+        use super::remap_index;
+        // acts 0..2 before, 2..7 from the conversation: kept = [true, false, true, false, true]
+        let kept = [true, false, true, false, true];
+        assert_eq!(remap_index(1, 2, &kept), Some(1), "before the clipped range: unchanged");
+        assert_eq!(remap_index(2, 2, &kept), Some(2));
+        assert_eq!(remap_index(3, 2, &kept), None, "a dropped act has no index");
+        assert_eq!(remap_index(4, 2, &kept), Some(3), "one dropped before it");
+        assert_eq!(remap_index(6, 2, &kept), Some(4), "two dropped before it");
+        assert_eq!(remap_index(7, 2, &kept), Some(5), "after the range (a later act): shifted by what was dropped");
     }
 }

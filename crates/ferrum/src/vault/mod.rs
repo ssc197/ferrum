@@ -19,8 +19,10 @@
 //!   `actions` (row actions, the folder switch), `unlock` (the vault prompts), `forms` (the
 //!   template form's model; dump `/vault/form`), `form_view` (its painting),
 //!   `instances` (adding and editing keys), `testing` (test runs), `import` (key files),
-//!   `log` (the call log), `hub` (Claude Code's tool calls; dump `/vault/hub`), `endpoint`
-//!   (the local address, `FERRUM_VAULT_URL`; dump `/vault/endpoint`).
+//!   `log` (the call log), `hub` (Claude Code's tool calls; dump `/vault/hub`), `propose` (keys
+//!   proposed by agents; dump `/vault/propose`), `endpoint` (the local address,
+//!   `FERRUM_VAULT_URL`; dump `/vault/endpoint`), `protect` (the passphrase switch and the status
+//!   row; dump `/vault/protect`).
 
 pub mod actions;
 pub mod cards;
@@ -31,6 +33,8 @@ pub mod hub;
 pub mod import;
 pub mod instances;
 pub mod log;
+pub mod propose;
+pub mod protect;
 pub mod quick;
 pub mod sidebar;
 #[cfg(debug_assertions)]
@@ -113,6 +117,8 @@ pub struct VaultUi {
     pub import: import::ImportUi,
     /// The hub: Claude Code's tool calls in flight, the attached connections (`hub`).
     pub hub: hub::HubUi,
+    /// Keys proposed by agents: the rows in their chats, the turns' counts (`propose`).
+    pub propose: propose::ProposeUi,
     /// The local address: the listener (started by the first chat that gets it), the chats'
     /// slots, the local calls in flight (`endpoint`).
     pub endpoint: endpoint::EndpointUi,
@@ -132,6 +138,29 @@ pub struct VaultUi {
     /// Save and Test requests sent and not answered: the typed keys wait in the service until the
     /// test ends, so turning Vault off then loses them.
     pub save_tests: usize,
+    /// The passphrase switch is offered in this window ([`store_offered`]; the service's
+    /// `protection_switch`, the dump's `/vault/storeOffered`). Set when the service starts.
+    pub store_offered: bool,
+    /// No key store can answer in this window's run (a scripted release run, a build without
+    /// the OS store, a test run with none): the next vault after Start Over is made with Set
+    /// Passphrase..., so Start Over can say what the old passphrase vault's Lock When Idle
+    /// becomes. Set when the service starts.
+    pub no_store: bool,
+    /// Require a Passphrase... was sent and has not answered (`protect`): the status row says the
+    /// change runs and the command asks nothing meanwhile. Cleared by its answer (also the one a
+    /// stopped service gives every command in flight).
+    pub switching: bool,
+    /// Lock When Idle: the service's deadline (`Snapshot::idle_lock_at`) the one-shot
+    /// `TIMER_VAULT_IDLE_LOCK` was last armed for (None: not armed). A snapshot acts only when its
+    /// deadline differs from this one; nothing else arms the timer.
+    pub idle_armed: Option<std::time::SystemTime>,
+    /// The delay requested at that arming, in ms (`/vault/idleLock/delayMs`).
+    pub idle_delay_ms: Option<u64>,
+    /// How often the timer was armed in this window (`/vault/idleLock/arms`).
+    pub idle_arms: u64,
+    /// The token of the Lock When Idle menu open now: only its own entries choose a value
+    /// (`protect::lock_when_idle`), each once.
+    pub idle_menu: Option<u64>,
     /// Vault is being switched off and its open prompts are being closed: their cancel hooks say
     /// nothing (the user asked for no prompt to be cancelled).
     pub closing: bool,
@@ -220,29 +249,37 @@ pub fn keystore_choice(test_mode: bool, headless: bool, debug: bool) -> KeyStore
 /// per-directory account when `FERRUM_CONFIG_DIR` overrides it, hashed from the variable's
 /// bytes as given so development builds never touch the real vault's key. The item the builds
 /// before the rename kept under `Ferrum Connections` is moved to it when it opens the vault
-fn config(test_mode: bool, headless: bool) -> (ServiceConfig, KeyStoreChoice) {
+/// Also: no key store can answer in this run ([`VaultUi::no_store`]).
+fn config(test_mode: bool, headless: bool) -> (ServiceConfig, KeyStoreChoice, bool) {
     let overridden = std::env::var_os("FERRUM_CONFIG_DIR").map(PathBuf::from);
     let choice = keystore_choice(test_mode, headless, cfg!(debug_assertions));
-    let keystore: Arc<dyn ferrum_vault::keystore::KeyStore> = match choice {
-        KeyStoreChoice::Os => Arc::new(MigratingKeyStore::os(&key_account(overridden.as_deref()))),
+    // `fake`: the store is a test file store (the switch is offered)
+    // `none`: no store can answer in this run (the OS store of a build without one included)
+    let (keystore, fake, none): (Arc<dyn ferrum_vault::keystore::KeyStore>, bool, bool) = match choice {
+        KeyStoreChoice::Os => (Arc::new(MigratingKeyStore::os(&key_account(overridden.as_deref()))), false, !ferrum_vault::keystore::HAS_BACKEND),
         // A release build driven by a script never reads the OS key store (a
         // key-store vault stays closed; a passphrase vault needs its passphrase as always)
-        KeyStoreChoice::Unavailable => Arc::new(ferrum_vault::keystore::MemoryKeyStore::unavailable("a scripted run of a release build does not use the OS key store")),
+        KeyStoreChoice::Unavailable => (Arc::new(ferrum_vault::keystore::MemoryKeyStore::unavailable("a scripted run of a release build does not use the OS key store")), false, true),
         #[cfg(debug_assertions)]
-        KeyStoreChoice::Test => test_store::choose(std::env::var_os(test_store::VAR).as_deref(), overridden.as_deref(), cfg!(windows)),
+        KeyStoreChoice::Test => match test_store::choose_dir(std::env::var_os(test_store::VAR).as_deref(), overridden.as_deref(), cfg!(windows)) {
+            Ok(dir) => (Arc::new(test_store::FileKeyStore::new(&dir)), true, false),
+            Err(why) => (Arc::new(ferrum_vault::keystore::MemoryKeyStore::unavailable(why)), false, true),
+        },
         // (a release build never chooses it, and has no test store: fail closed)
         #[cfg(not(debug_assertions))]
-        KeyStoreChoice::Test => Arc::new(ferrum_vault::keystore::MemoryKeyStore::unavailable("no key store")),
+        KeyStoreChoice::Test => (Arc::new(ferrum_vault::keystore::MemoryKeyStore::unavailable("no key store")), false, true),
     };
     let config = ServiceConfig {
         config_dir: ferrum_workspace::settings::config_dir(),
         keystore,
         clock: Arc::new(SystemClock::new()),
+        wall: Arc::new(std::time::SystemTime::now), // Lock When Idle measures on the wall clock
         kdf: KdfParams::DEFAULT,
+        protection_switch: store_offered(fake, cfg!(windows), ferrum_vault::keystore::HAS_BACKEND, choice == KeyStoreChoice::Os),
         os_roots: true,
         version: env!("CARGO_PKG_VERSION").into(),
     };
-    (config, choice)
+    (config, choice, none)
 }
 
 /// The OS key store may be used: not in a scripted run (`--script`), in any build.
@@ -256,6 +293,15 @@ pub fn test_keystore_allowed(scripted: bool, debug: bool) -> bool {
     debug && scripted
 }
 
+/// The passphrase switch is offered (`ServiceConfig.protection_switch`, the dump's
+/// `/vault/storeOffered`): with a test file store (`fake`: a scripted debug run whose store is
+/// a `test_store::FileKeyStore`, on any system), or on Windows when the build has the OS store
+/// and this run uses it (`os_allowed`). Windows only in v1: macOS is not offered. The service
+/// still refuses when the store does not answer.
+pub fn store_offered(fake: bool, windows: bool, has_backend: bool, os_allowed: bool) -> bool {
+    fake || (windows && has_backend && os_allowed)
+}
+
 /// Start the service (once per window) and send `Load`. Spawning the thread is the only
 /// work done here; the files are read on the service thread.
 pub fn ensure_started(wb: &mut Workbench) {
@@ -267,10 +313,13 @@ pub fn ensure_started(wb: &mut Workbench) {
     if crate::features::refused(wb, crate::features::Feature::Vault, "vault_service") {
         return;
     }
-    let (config, keystore) = config(wb.commands.test_mode, wb.headless);
+    let (config, keystore, no_store) = config(wb.commands.test_mode, wb.headless);
+    let offered = config.protection_switch;
     let (svc, rx) = Service::start(config, wb.waker.clone());
     let c = st(wb);
     c.keystore = Some(keystore);
+    c.store_offered = offered;
+    c.no_store = no_store;
     c.svc = Some(svc);
     c.rx = Some(rx);
     c.svc_epoch += 1;
@@ -349,7 +398,9 @@ pub fn on_wake(wb: &mut Workbench, cx: &mut Cx) -> bool {
                 if s.agent_mode.is_some() {
                     c.agent_mode_seen = s.agent_mode;
                 }
+                let deadline = s.idle_lock_at;
                 c.snap = Some(s);
+                idle_deadline(wb, cx, deadline);
                 // locked (or closed): the cards waiting for the user end, truthfully
                 if closed {
                     hub::vault_closed(wb);
@@ -477,6 +528,10 @@ pub fn decorate_status(wb: &mut Workbench) {
         Some(VaultState::Failed(_)) => ("Vault needs attention", "The vault could not be opened. Click to open the Vault."),
     };
     let mut tip = tip.to_string();
+    // how the vault unlocks, where a store is offered: the status row's sentence
+    if let Some(form) = protect::status(wb) {
+        tip = format!("{tip} {form}");
+    }
     // where the lock state is described: what Lock does not protect, for a vault whose key is
     // in Windows' Credential Manager only
     let snap = wb.agent.custom.vault.snap.as_deref();
@@ -531,6 +586,7 @@ pub fn install(wb: &mut Workbench) {
     sidebar::register(wb);
     actions::register(wb);
     unlock::register(wb);
+    protect::register(wb);
     forms::register(wb);
     quick::register(wb);
     form_view::register(wb);
@@ -551,6 +607,8 @@ pub fn stop_service(wb: &mut Workbench, cx: &mut Cx) {
     let c = st(wb);
     let svc = c.svc.take();
     let waiting = stop(c);
+    wb.timers.cancel(cx, crate::workbench::TIMER_VAULT_IDLE_LOCK);
+    let c = st(wb);
     c.stop_shown = true;
     c.started = false;
     c.save_tests = 0;
@@ -739,6 +797,7 @@ fn stopped() -> Failure {
 fn service_ended(wb: &mut Workbench, cx: &mut Cx) {
     let allowed = hub::agent_mode_allowed(wb);
     let waiting = stop(st(wb));
+    wb.timers.cancel(cx, crate::workbench::TIMER_VAULT_IDLE_LOCK);
     fail(wb, &stopped());
     for then in waiting {
         then(wb, cx, Err(stopped()));
@@ -750,6 +809,57 @@ fn service_ended(wb: &mut Workbench, cx: &mut Cx) {
         hub::agent_mode_changed(wb);
     }
 }
+
+/// Lock When Idle in the app: a snapshot's deadline, compared with the one last armed for. Only a
+/// change acts: a new time arms the one-shot timer for the rest of it, None cancels it. A
+/// stream of snapshots (or of agents' calls) with the same deadline arms nothing.
+fn idle_deadline(wb: &mut Workbench, cx: &mut Cx, deadline: Option<std::time::SystemTime>) {
+    let c = st(wb);
+    if c.idle_armed == deadline {
+        return;
+    }
+    c.idle_armed = deadline;
+    match deadline {
+        Some(t) => {
+            // (a deadline already past: at once; the service locks before anything reaches it)
+            let after = t.duration_since(std::time::SystemTime::now()).unwrap_or_default();
+            c.idle_delay_ms = Some(u64::try_from(after.as_millis()).unwrap_or(u64::MAX));
+            c.idle_arms += 1;
+            wb.timers.request(cx, after, crate::workbench::TIMER_VAULT_IDLE_LOCK);
+        }
+        None => {
+            c.idle_delay_ms = None;
+            wb.timers.cancel(cx, crate::workbench::TIMER_VAULT_IDLE_LOCK);
+        }
+    }
+}
+
+/// The idle deadline's timer fired: `LockIfIdle` with the deadline it was armed for (the service
+/// locks it at its next command anyway; this is what makes it happen while nobody uses the
+/// window). A use the service saw meanwhile moved the deadline: it stays open, and that snapshot's
+/// deadline differs from the none kept here, so it arms the timer again, once. Never arms it here.
+pub fn idle_lock_fired(wb: &mut Workbench, _cx: &mut Cx) {
+    let c = st(wb);
+    let armed = c.idle_armed.take();
+    c.idle_delay_ms = None;
+    if c.svc.is_none() {
+        return;
+    }
+    let Some(cmd) = idle_fire_command(armed) else { return };
+    send(wb, cmd, |wb, _, r| {
+        if let Err(f) = r {
+            fail(wb, &f);
+        }
+    });
+}
+
+/// What the fired idle timer sends: `LockIfIdle` with the deadline it was armed for; with nothing
+/// armed, nothing (never a plain Lock; the service's own idle check before
+/// every command covers a real deadline).
+fn idle_fire_command(armed: Option<std::time::SystemTime>) -> Option<Command> {
+    armed.map(|at| Command::LockIfIdle { at })
+}
+
 
 /// Forget a service whose thread ended; returns the callbacks of the commands in flight, in
 /// the order they were sent. From now on [`fail`] shows [`STOPPED`] once.
@@ -763,6 +873,10 @@ fn stop(c: &mut VaultUi) -> Vec<Pending> {
     c.agent_mode_seen = None;
     c.loaded = false;
     c.stop_shown = false;
+    // no deadline without a service (the timer is cancelled by the callers, which hold the timers)
+    c.idle_armed = None;
+    c.idle_delay_ms = None;
+    c.idle_menu = None;
     let mut waiting: Vec<(u64, Pending)> = c.pending.drain().collect();
     waiting.sort_by_key(|(id, _)| *id);
     waiting.into_iter().map(|(_, p)| p).collect()
@@ -852,11 +966,22 @@ pub fn dump(wb: &Workbench) -> Value {
         "tests": testing::dump(wb),
         "import": import::dump(wb),
         "hub": hub::dump(wb),
+        "propose": propose::dump(wb),
         "endpoint": endpoint::dump(wb),
         "log": log::dump(wb),
         "unlock": unlock::dump(wb),
+        "protect": protect::dump(wb),
+        // the deadline last armed for (ms since the Unix epoch), the delay asked then, how often,
+        // and the checked entry of the Lock When Idle menu while it is open; no secret
+        "idleLock": json!({
+            "at": c.idle_armed.and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX)),
+            "delayMs": c.idle_delay_ms,
+            "arms": c.idle_arms,
+            "checked": protect::idle_menu_checked(wb),
+        }),
         "testSecretLen": c.test_secret_len,
         "keyStore": c.keystore.map(KeyStoreChoice::label),
+        "storeOffered": c.store_offered,
         "saveTests": c.save_tests,
         "stopping": c.stoppers.unfinished(),
     });
@@ -927,6 +1052,37 @@ mod tests {
         assert_eq!(keystore_choice(true, true, cfg!(debug_assertions)), if cfg!(debug_assertions) { Test } else { Unavailable });
     }
 
+    /// The test key store (`FERRUM_TEST_KEYSTORE`) is honoured only by a debug build in a
+    /// scripted (or headless) run.
+    #[test]
+    fn the_test_key_store_needs_a_debug_build_and_scripted_mode() {
+        for (scripted, debug, want) in [(false, false, false), (true, false, false), (false, true, false), (true, true, true)] {
+            assert_eq!(test_keystore_allowed(scripted, debug), want, "scripted {scripted}, debug {debug}");
+        }
+    }
+
+    /// The passphrase switch is offered with a test file store on every system, and otherwise
+    /// only on Windows where the build has a store and the run may use it: macOS
+    /// with a backend is not offered in v1, nor is a run without a store.
+    #[test]
+    fn a_store_is_offered_on_windows_only_or_with_the_fake() {
+        for fake in [false, true] {
+            for windows in [false, true] {
+                for has_backend in [false, true] {
+                    for os_allowed in [false, true] {
+                        let want = fake || (windows && has_backend && os_allowed);
+                        assert_eq!(store_offered(fake, windows, has_backend, os_allowed), want, "fake {fake}, windows {windows}, has_backend {has_backend}, os_allowed {os_allowed}");
+                    }
+                }
+            }
+        }
+        assert!(!store_offered(false, false, true, true), "macOS with its Keychain: not in v1");
+        assert!(!store_offered(false, true, true, false), "a scripted release run on Windows (no store)");
+        assert!(!store_offered(false, true, false, true), "a Windows build without the store");
+        assert!(store_offered(false, true, true, true), "a Windows window");
+        assert!(store_offered(true, false, false, false), "the test file store, on any system");
+    }
+
     fn noop() -> Pending {
         Box::new(|_, _, _| {})
     }
@@ -949,7 +1105,7 @@ mod tests {
     #[test]
     fn the_dump_shows_the_services_notices() {
         let said = "The vault was replaced by Start Over in another window. Unlock to use the new vault.";
-        let s = Snapshot { rev: 1, connections: Default::default(), folders: Default::default(), covered: Default::default(), vault: VaultState::Locked, kind: None, elsewhere: false, previous: Default::default(), drift: Vec::new(), agent_mode: None, log_error: None, dir: None, notices: vec![said.into()] }; // The new Snapshot field //
+        let s = Snapshot { rev: 1, connections: Default::default(), folders: Default::default(), covered: Default::default(), vault: VaultState::Locked, kind: None, elsewhere: false, form_changed: false, key_leftover: None, recoverable: false, idle_lock_at: None, auto_lock: None, previous: Default::default(), drift: Vec::new(), agent_mode: None, log_error: None, dir: None, notices: vec![said.into()] }; // the new Snapshot field (and agent_mode) // (the new Snapshot member covered) // (the new Snapshot members form_changed and key_leftover) (recoverable) (idle_lock_at and auto_lock)
         let f = file_json(Some(&s));
         assert_eq!(f["state"], "locked");
         assert_eq!(f["notices"], json!([said]));
@@ -961,7 +1117,7 @@ mod tests {
     /// alone never sets it.
     #[test]
     fn the_elsewhere_state_lasts_until_the_vault_opens() {
-        let snap = |elsewhere: bool, vault: VaultState, notices: Vec<String>| Snapshot { rev: 1, connections: Default::default(), folders: Default::default(), covered: Default::default(), vault, kind: None, elsewhere, previous: Default::default(), drift: Vec::new(), agent_mode: None, log_error: None, dir: None, notices }; // The new Snapshot field //
+        let snap = |elsewhere: bool, vault: VaultState, notices: Vec<String>| Snapshot { rev: 1, connections: Default::default(), folders: Default::default(), covered: Default::default(), vault, kind: None, elsewhere, form_changed: false, key_leftover: None, recoverable: false, idle_lock_at: None, auto_lock: None, previous: Default::default(), drift: Vec::new(), agent_mode: None, log_error: None, dir: None, notices }; // the new Snapshot field (and agent_mode) // (the new Snapshot member covered) // (the new Snapshot members form_changed and key_leftover) (recoverable) (idle_lock_at and auto_lock)
         let n = vec![ELSEWHERE.to_string()];
         assert!(elsewhere_of(&snap(true, VaultState::Locked, n.clone())));
         assert!(elsewhere_of(&snap(true, VaultState::Locked, Vec::new())), "it stays while locked");
@@ -983,7 +1139,7 @@ mod tests {
 
     #[test]
     fn a_stopped_service_forgets_its_snapshot() {
-        let mut c = VaultUi { snap: Some(Arc::new(Snapshot { rev: 1, connections: Default::default(), folders: Default::default(), covered: Default::default(), vault: VaultState::Open, kind: None, elsewhere: false, previous: Default::default(), drift: Vec::new(), agent_mode: None, log_error: None, dir: None, notices: Vec::new() })), ..Default::default() }; // The new Snapshot field //
+        let mut c = VaultUi { snap: Some(Arc::new(Snapshot { rev: 1, connections: Default::default(), folders: Default::default(), covered: Default::default(), vault: VaultState::Open, kind: None, elsewhere: false, form_changed: false, key_leftover: None, recoverable: false, idle_lock_at: None, auto_lock: None, previous: Default::default(), drift: Vec::new(), agent_mode: None, log_error: None, dir: None, notices: Vec::new() })), ..Default::default() }; // the new Snapshot field (and agent_mode) // (the new Snapshot member covered) // (the new Snapshot members form_changed and key_leftover) (recoverable) (idle_lock_at and auto_lock)
         let _ = stop(&mut c);
         assert!(c.snap.is_none());
     }
@@ -1017,5 +1173,14 @@ mod tests {
         // the next service that ends is shown again
         let _ = stop(&mut c);
         assert!(toast_once(&mut c, &stopped()));
+    }
+
+    /// The timer with nothing armed sends nothing; armed, `LockIfIdle` with its
+    /// deadline (never a plain Lock).
+    #[test]
+    fn a_fired_idle_timer_with_nothing_armed_sends_nothing() {
+        assert!(idle_fire_command(None).is_none());
+        let at = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000);
+        assert!(matches!(idle_fire_command(Some(at)), Some(Command::LockIfIdle { at: got }) if got == at));
     }
 }

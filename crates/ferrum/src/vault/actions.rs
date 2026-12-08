@@ -600,7 +600,10 @@ fn quick_groups(order: &[&Drift], conns: &Connections) -> Vec<QuickGroup> {
         }
         let env = &t.environments[0];
         let Ok(made) = quick_template(&t.name, &t.base_url, t.auth.clone(), env.reads == Reads::Allow) else { continue };
-        if made != *t {
+        // (a key saved from a proposal is sealed at Save, so a NEW connection that
+        // carries a mark was written outside; it is never grouped, so its "proposal mark" row is
+        // listed with the others and no tidy line vouches for where it came from)
+        if t.proposed.is_some() || made != *t {
             continue;
         }
         let (t_pre, i_pre) = (format!("{}: ", t.name), format!("{}/", t.name));

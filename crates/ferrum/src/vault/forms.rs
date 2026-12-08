@@ -418,6 +418,7 @@ impl TemplateForm {
             test: None,
             limits: Limits::default(),
             notes: String::new(),
+            proposed: None,
             openapi: None,
             allow_http: false,
             allow_encoded_slash: false,
@@ -1653,7 +1654,7 @@ mod tests {
         for r in refs {
             connections.upsert_instance(Instance::new(&Reference::parse(r).unwrap())).unwrap();
         }
-        Snapshot { rev: 1, connections, folders: Folders::default(), covered: Default::default(), vault: VaultState::Locked, kind: None, elsewhere: false, previous: Default::default(), drift: Vec::new(), agent_mode: None, log_error: None, dir: None, notices: Vec::new() } // The new Snapshot field //
+        Snapshot { rev: 1, connections, folders: Folders::default(), covered: Default::default(), vault: VaultState::Locked, kind: None, elsewhere: false, form_changed: false, key_leftover: None, recoverable: false, idle_lock_at: None, auto_lock: None, previous: Default::default(), drift: Vec::new(), agent_mode: None, log_error: None, dir: None, notices: Vec::new() } // the new Snapshot field (the new Snapshot field agent_mode) // (the new Snapshot member covered) // (the new Snapshot members form_changed and key_leftover) (recoverable) (idle_lock_at and auto_lock)
     }
 
     fn empty() -> Snapshot {

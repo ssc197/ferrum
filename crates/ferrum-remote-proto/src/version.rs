@@ -90,14 +90,21 @@
 /// without it answers `VaultRelayListen` `UNSUPPORTED` and an agent in that window gets no
 /// Vault address (reconnect to update). A client that never asked to listen closes any such
 /// channel at once.
-/// 18 = terminal agents (additive, behind [`CAP_TERMINAL_AGENTS`]): `OpenTerminal.agent_host` /
+/// 18 = a repository git cannot read (additive, behind [`CAP_GIT_PROBLEM`]): `GitProblem`
+/// (ownership refusal, git missing, cancelled, other failure), `GitSlow` and `GitCancelLoad`
+/// on the git channel. An older server never sends them and ignores the cancel (the client
+/// does not send it): the Source Control view of that window behaves as before (it may keep
+/// "Loading repository..." for a repository whose status fails, with no Cancel). An older
+/// client skips the two messages.
+/// 19 = terminal agents (additive, behind [`CAP_TERMINAL_AGENTS`]): `OpenTerminal.agent_host` /
 /// `expect` / `gate` / `notify`, `AgentProgramW.terminal`, `TermEventW` kinds 6 (notification,
 /// with `TermEventW.title`) and 7 (progress), `TermVisibility` values 3 / 4 (hidden with /
 /// without title wakes). Nothing branches on this number: the client checks the capability,
-/// the server the fields.
-/// Whichever merges second renumbers here, in this one
-/// constant.)
-pub const PROTOCOL_VERSION: u16 = 18;
+/// the server the fields. (It was 17, then 18, on its branch until the Vault relay took 17 and
+/// whichever merges second renumbers here, in this one constant.) A protocol 18 server (git
+/// problem, no terminal agents) does not list the capability: the client sends none of these
+/// fields and a terminal agent cannot start in that window (reconnect to update).
+pub const PROTOCOL_VERSION: u16 = 19;
 pub const MIN_COMPATIBLE: u16 = 1;
 
 /// What a server of this version implements (sent in `Welcome.caps`; the client hides
@@ -135,9 +142,14 @@ pub const CAPABILITIES: &[&str] = &[
     CAP_AGENT_PATHS,
     CAP_AGENT_SCRATCH,
     CAP_VAULT_RELAY,
-    CAP_GIT_WORKTREES,
     CAP_TERMINAL_AGENTS,
+    CAP_GIT_PROBLEM,
+    CAP_GIT_WORKTREES,
 ];
+
+/// The git channel reports why a repository cannot be read and answers `GitCancelLoad`
+/// (`GitProblem`, `GitSlow`; protocol 18).
+pub const CAP_GIT_PROBLEM: &str = "git-problem";
 
 /// The server relays a loopback port of its host to the editor's Vault endpoint
 /// (`VaultRelayListen`, `OpenVaultRelay`; protocol 17).

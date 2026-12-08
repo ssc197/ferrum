@@ -503,3 +503,18 @@ fn the_old_agent_enabled_key_set_to_false_asks_like_the_switch() {
     assert!(file.get("ferrum.agent.enabled").is_none(), "{file}");
     assert_ne!(file["ferrum.features.agents"], json!(false), "{file}");
 }
+
+/// "Agents may propose keys" is a user setting: the user scope lists it with
+/// its title, the Workspace scope does not.
+#[test]
+fn the_workspace_scope_does_not_list_the_setting() {
+    let e = env(None);
+    let key = "ferrum.vault.agentsProposeKeys";
+    let st = run(&e, "settle\nkey ctrl+,\nclick-at /settingsEditor/scopes/workspace\nsettle\nclick-at /settingsEditor/search\ntype propose keys\nsettle");
+    let s = &st["settingsEditor"];
+    assert_eq!(s["scope"], "workspace", "{s}");
+    assert!(!keys(&s["visible"]).contains(&key.to_string()), "{s}");
+    let st = run(&e, "settle\nkey ctrl+,\nclick-at /settingsEditor/search\ntype propose keys\nsettle");
+    assert!(keys(&st["settingsEditor"]["visible"]).contains(&key.to_string()), "{}", st["settingsEditor"]);
+    assert_eq!(st["settingsEditor"]["values"][key], true);
+}

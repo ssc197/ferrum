@@ -558,6 +558,107 @@ fn the_review_dialog_names_a_quick_key_once() {
     assert!(!texts.iter().any(|t| t == "New connection sneaky"), "{texts:#?}");
 }
 
+/// A hand-made single connection with a proposal mark as the file holds it:
+/// the agent's kind and the day as written, whatever they are.
+fn marked(name: &str, agent: &str, on: &str) -> Template {
+    let mut t = by_hand(name);
+    t.extra.clear();
+    let mut v = serde_json::to_value(&t).expect("json");
+    v["proposed"] = json!({"agent": agent, "on": on, "used": false});
+    serde_json::from_value(v).expect("a template")
+}
+
+/// The details of the single connection `name` after it was expanded (the dump `file`).
+fn details_of(e: &Env, file: &str, name: &str) -> Vec<String> {
+    let list = rows(e, file);
+    let at = list.iter().position(|r| r["key"] == format!("t:{name}")).expect("the row");
+    list[at + 1..].iter().take_while(|r| r["kind"] == "Detail").map(|r| r["text"].as_str().unwrap_or_default().to_string()).collect()
+}
+
+#[test]
+fn a_proposed_keys_details_say_who_proposed_it_and_when() {
+    let e = env();
+    seed(&e, &[marked("stage-azure", "claude-code", "2026-12-07"), marked("other-api", "codex", "2026-11-30")], &[("stage-azure/stage", &[("token", "k1-zq7canary-aaaaaaaaaaaaaaaaaaaaa")]), ("other-api/stage", &[("token", "k2-zq7canary-bbbbbbbbbbbbbbbbbbbbb")])]);
+    let s = format!("{SHOWN}{}{PAINTED}settle\n{}settle\n{}{}{}settle\n{}", unlock(), cmd("vault.test.toggle", json!({"key": "t:stage-azure"})), painted(&e, "a-painted.json"), dump(&e, "a.json"), cmd("vault.test.toggle", json!({"key": "t:other-api"})), dump(&e, "b.json"));
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    let d = details_of(&e, "a.json", "stage-azure");
+    assert!(d.contains(&"Set up from Claude Code's proposal on 2026-12-07. You typed the key.".to_string()), "{d:?}");
+    assert!(painted_text(&e, "a-painted.json").contains("Set up from Claude Code's prop"), "painted cut to the panel's width like the lines around it: {}", painted_text(&e, "a-painted.json"));
+    assert!(details_of(&e, "b.json", "other-api").contains(&"Set up from Codex's proposal on 2026-11-30. You typed the key.".to_string()));
+    no_canary(&e, &out);
+}
+
+#[test]
+fn the_review_dialog_names_the_proposer() {
+    let e = empty_vault();
+    let mut known = quick_template("evil-api", ADDRESS, Auth::Bearer { token: "token".into() }, false).expect("a quick template");
+    known.proposed = Some(ferrum_vault::model::Proposed { agent: ferrum_vault::model::Proposer::ClaudeCode, on: "2026-12-07".into(), used: false });
+    let mut unknown = quick_template("odd-api", ADDRESS, Auth::Bearer { token: "token".into() }, false).expect("a quick template");
+    unknown.proposed = Some(ferrum_vault::model::Proposed { agent: ferrum_vault::model::Proposer::Other, on: "2026-12-07".into(), used: false });
+    written_outside(&e, &[(known, instance_of("evil-api")), (unknown, instance_of("odd-api"))]);
+    let s = format!("{SHOWN}{}{PAINTED}cmd vault.confirmSettings\nwait-for 5000 /modal != null\nadvance 500\nsettle\n{}", unlock(), dump(&e, "a.json"));
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    let texts: Vec<String> = state(&e, "a.json")["modal"]["summary"]["details"].as_array().expect("the list").iter().map(|d| d["text"].as_str().unwrap_or_default().to_string()).collect();
+    // proposal is sealed at Save and is never a NEW connection in Review, so a marked new one was
+    // written outside: it is listed row by row with its "proposal mark" row, no group, no suffix)
+    assert!(!texts.iter().any(|t| t == "New connection evil-api" || t == "New connection odd-api"), "{texts:#?}");
+    assert!(!texts.iter().any(|t| t.contains("proposed by")), "{texts:#?}");
+    for name in ["evil-api", "odd-api"] {
+        assert!(texts.iter().any(|t| t == &format!("{name}: proposal mark")), "{name}: {texts:#?}");
+        assert!(texts.iter().any(|t| t == &format!("{name}: base URL")), "{name}: {texts:#?}");
+    }
+}
+
+#[test]
+fn a_mark_with_an_unknown_agent_or_a_bad_date_shows_none_of_its_text() {
+    // a file edited outside: the needle is painted nowhere
+    const NEEDLE: &str = "qq9needle";
+    let e = env();
+    seed(&e, &[marked("odd-api", &format!("{NEEDLE}-agent"), "2026-12-07"), marked("bad-day", "codex", &format!("{NEEDLE}-day"))], &[("odd-api/stage", &[("token", "k1-zq7canary-aaaaaaaaaaaaaaaaaaaaa")]), ("bad-day/stage", &[("token", "k2-zq7canary-bbbbbbbbbbbbbbbbbbbbb")])]);
+    let s = format!("{SHOWN}{}{PAINTED}settle\n{}{}settle\n{}{}", unlock(), cmd("vault.test.toggle", json!({"key": "t:odd-api"})), cmd("vault.test.toggle", json!({"key": "t:bad-day"})), painted(&e, "p.json"), dump(&e, "a.json"));
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    for key in ["odd-api", "bad-day"] {
+        let d = details_of(&e, "a.json", key);
+        assert!(d.contains(&"Set up from an agent's proposal".to_string()), "{key}: {d:?}");
+        assert!(!d.iter().any(|l| l.contains(NEEDLE)), "{key}: {d:?}");
+    }
+    assert!(!painted_text(&e, "p.json").contains(NEEDLE));
+    assert!(!std::fs::read_to_string(e.root.join("a.json")).unwrap_or_default().contains(NEEDLE), "the dump");
+    no_canary(&e, &out);
+}
+
+/// A mark that only `connections.json` holds (written outside, not in the sealed
+/// copy) is shown in the key's details as no mark at all.
+#[test]
+fn a_mark_only_the_file_holds_is_not_shown_in_the_details() {
+    let e = empty_vault();
+    let mut t = quick_template("evil-api", ADDRESS, Auth::Bearer { token: "token".into() }, false).expect("a quick template");
+    t.proposed = Some(ferrum_vault::model::Proposed { agent: ferrum_vault::model::Proposer::ClaudeCode, on: "2026-12-07".into(), used: false });
+    written_outside(&e, &[(t, instance_of("evil-api"))]);
+    let s = format!("{SHOWN}{}{PAINTED}settle\n{}settle\n{}", unlock(), cmd("vault.test.toggle", json!({"key": "t:evil-api"})), dump(&e, "a.json"));
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    let d = details_of(&e, "a.json", "evil-api");
+    assert!(d.contains(&format!("Address: {ADDRESS}")), "the key is listed: {d:?}");
+    assert!(!d.iter().any(|l| l.contains("Set up from") || l.contains("proposal")), "{d:?}");
+}
+
+#[test]
+fn a_key_the_user_added_himself_has_no_mark_anywhere() {
+    let e = env();
+    seed(&e, &[by_hand("mine-api")], &[("mine-api/stage", &[("token", "k1-zq7canary-aaaaaaaaaaaaaaaaaaaaa")])]);
+    let s = format!("{SHOWN}{}{PAINTED}settle\n{}{}settle\n{}", unlock(), cmd("vault.test.toggle", json!({"key": "t:mine-api"})), painted(&e, "p.json"), dump(&e, "a.json"));
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    let d = details_of(&e, "a.json", "mine-api");
+    assert!(!d.iter().any(|l| l.contains("proposal") || l.contains("Set up from")), "{d:?}");
+    assert!(!painted_text(&e, "p.json").contains("proposal"));
+    no_canary(&e, &out);
+}
+
 #[test]
 fn the_add_key_command_takes_no_arguments() {
     // a key binding can open the form, never fill or send it: whatever the arguments say

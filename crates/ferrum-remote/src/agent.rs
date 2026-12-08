@@ -280,7 +280,7 @@ impl RemoteAgentHost {
     }
 
     /// The remote `@` (protocol 15, `agent-paths`): files of the channel's folder matching
-    /// `query`, relative with `/`, best first, at most `limit` (the server caps it at 400);
+    /// `query`, relative with `/`, best first, at most `limit` (the server caps it at 20 000);
     /// `more`: further files matched. Blocking: call it from a background thread.
     pub fn paths(&self, query: &str, limit: u32) -> Result<(Vec<String>, bool), String> {
         match self.call(|id| msg::AgentPaths { id, query: query.to_string(), limit }.into(), Duration::from_secs(30))? {

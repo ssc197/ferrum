@@ -61,6 +61,9 @@ pub const TIMER_LANE_STATUS: u64 = 9;
 /// One shot, armed only while the pointer rests on an item that has a tooltip
 /// (`workbench.hover.delay`, see `tooltip.rs`).
 pub const TIMER_TOOLTIP: u64 = 10;
+/// One shot, armed only while an open passphrase vault has Lock When Idle set: at the service's
+/// deadline, re-armed only when a snapshot moves it (`vault::idle_lock_fired` sends `LockIfIdle`).
+pub const TIMER_VAULT_IDLE_LOCK: u64 = 11;
 /// First timer id available to extensions / views.
 pub const TIMER_USER_BASE: u64 = 1000;
 /// The "Unable to watch for file changes" notification.
@@ -1742,6 +1745,7 @@ impl Workbench {
             }
             TIMER_QUIT_WAIT => self.quit_wait_expired(cx),
             TIMER_TOOLTIP => self.tooltip_fired(cx),
+            TIMER_VAULT_IDLE_LOCK => crate::vault::idle_lock_fired(self, cx),
             crate::collab::presence::TIMER_FLAG => crate::collab::presence::flag_timer(self, cx),
             TIMER_LANE_STATUS => {
                 self.lane_status(cx, true);

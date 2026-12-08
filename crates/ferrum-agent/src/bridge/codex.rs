@@ -11,8 +11,11 @@
 //!   login`") -> `thread/start {cwd, approvalPolicy, sandbox, approvalsReviewer: user}`;
 //!   the ACP session id is the thread id. Three modes ([`Mode`]); never full access.
 //!   The `systemPrompt` append of `session/new` is Codex's `developerInstructions`
-//!   ([`developer_instructions`]): the Vault note and, when Codex is
-//!   the inline agent, the inline-edit note (`crate::inline_edit::SYSTEM_NOTE`). The buffer
+//!   ([`developer_instructions`]): the Vault note (ending with
+//!   [`crate::runtime::VAULT_NOTE_PROPOSE`] when the app's extras carry it: the bridge
+//!   passes on what it is given, and the runtime sends a note only to a connection whose process
+//!   got the address) and, when Codex is the inline agent, the inline-edit note
+//!   (`crate::inline_edit::SYSTEM_NOTE`). The buffer
 //!   note never comes: the registry's Codex entry has `uses_client_fs: false`, pinned by
 //!   `the_registry_s_codex_entry_gets_no_buffer_note` (`tests/codex_bridge.rs`).
 //!   `session/resume` sends none (`thread/resume`'s schema is not in the fixtures; pinned by

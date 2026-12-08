@@ -1030,6 +1030,8 @@ pub fn delete_now(wb: &mut Workbench, s: &Summary, agent_too: bool) {
         // a deleted chat ends for the vault hub (its process may still run)
         crate::vault::hub::end_session(wb, &s.agent, &s.id);
     }
+    // its key proposals' rows and notice go with it (they live in memory only)
+    crate::vault::propose::chat_gone(wb, &s.agent, &s.id);
     if !agent_too {
         return;
     }

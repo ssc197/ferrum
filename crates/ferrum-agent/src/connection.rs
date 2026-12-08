@@ -269,14 +269,9 @@ impl AgentConnection {
             // channel closed: dropping `writer` closes the agent's stdin
         })?;
         if let Some(err) = stderr {
-            std::thread::Builder::new().name("acp-stderr".into()).spawn(move || {
-                let mut r = LineReader::new(err, 8 * 1024);
-                while let Ok(Some(l)) = r.next_line() {
-                    if let Line::Message(b) = l {
-                        log::debug!("agent stderr: {}", String::from_utf8_lossy(&b));
-                    }
-                }
-            })?;
+            // as the bridges: a byte count at debug; the text only at trace and only with
+            // FERRUM_AGENT_STDERR=1 (an agent's stderr can carry account details or keys)
+            crate::bridge::drain_stderr("acp-stderr", "agent", err);
         }
         // The inspection stage (see `ConnectionConfig::inspect`): a bounded queue and one
         // thread that blocks on it when idle (no wakeups).

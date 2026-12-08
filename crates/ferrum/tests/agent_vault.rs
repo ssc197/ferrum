@@ -329,6 +329,34 @@ fn a_read_by_rule_answers_how_many_today() {
     no_canary(&e, &out, auth.as_deref());
 }
 
+/// With FERRUM_LOG=trace the app's log (its stderr, and the
+/// Output panel's ring, which holds the same lines) has no form of the key pair a fetch sent. The
+/// HTTP client's protocol crate logs the bytes it sends at TRACE; the app's logger keeps every
+/// library but Ferrum's own at Warn.
+#[test]
+fn a_fetch_at_the_trace_log_level_logs_no_key() {
+    let srv = server();
+    let fetch = call("fetch", json!({"connection": "catalogs/catalog/stage", "method": "GET", "path": "/prompts"}), 41);
+    let e = claude_and_vault(json!([[fetch]]), &srv.origin());
+    let (code, out) = run_vault_env(&e, &one_turn(&e), &[("FERRUM_LOG", "trace")]);
+    assert_eq!(code, 0, "{}", out.len());
+    assert_eq!(ok_answer(&e, 41)["status"], 200);
+    let got = srv.requests();
+    assert_eq!(got.len(), 1, "the key pair was sent");
+    let auth = got[0].header("authorization").map(str::to_string);
+    assert!(out.contains("TRACE") || out.contains("DEBUG"), "the run logged below info: {} bytes of output", out.len());
+    // the app's stderr (every log line; the ring gets the same lines) and the dump (the ring's
+    // tail included)
+    no_canary(&e, &out, auth.as_deref());
+    // a hex dump in rows (16 bytes a row, as an HTTP library's TRACE lines print what it sent)
+    // cuts every long form of the key; the hex groups of all lines joined in order undo the cut
+    let hex: String = out.split_whitespace().filter(|w| (w.len() == 2 || w.len() == 4) && w.bytes().all(|b| b.is_ascii_hexdigit())).collect();
+    assert_eq!(found(hex.as_bytes(), &needles(1, auth.as_deref())), None, "the log holds a hex dump of the key");
+    // the encoding-independent check (the hex join above can be broken by interleaved lines):
+    // no line of the HTTP library at all
+    assert!(!out.contains("ureq"), "a library logged below warn");
+}
+
 // ------------------------------------------------------------------ refusals, states, ends
 
 /// A server name that only looks like the hub's (the reserved prefix) never reaches it.
@@ -523,4 +551,42 @@ fn the_bridges_handshake_equals_the_hubs() {
         };
         assert_eq!(bridge, Some(hub), "{m}");
     }
+}
+
+// ------------------------------------------------------------------ Lock When Idle
+
+/// Mutation's second form ("armed on every routed hub call"): ten `list_connections` of the
+/// agent go through the hub while Lock When Idle is set: the app's deadline stays as armed (the
+/// same value, the same delay, one arming); its firing then locks.
+#[test]
+fn a_stream_of_agent_calls_does_not_move_the_apps_deadline() {
+    let srv = server();
+    let calls: Vec<Value> = (0..10).map(|i| call("list_connections", json!({}), 41 + i)).collect();
+    let e = claude_and_vault(json!([calls]), &srv.origin());
+    let s = format!(
+        "{}cmd vault.test.confirmed {}\nwait-for 15000 /vault/idleLock/arms == 1\nsettle\n{}{OPEN_CLAUDE}{SUBMIT}{}{}fire-timer 11\nwait-for 15000 /vault/file/state == \"locked\"\nsettle\n{}",
+        unlock_lines(),
+        json!({"command": "vault.lockWhenIdle", "args": {"minutes": 5}}),
+        dump(&e, "before.json"),
+        turn_done(0),
+        dump(&e, "a.json"),
+        dump(&e, "locked.json")
+    );
+    let (code, out) = run_vault(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    for i in 0..10 {
+        ok_answer(&e, 41 + i);
+    }
+    let (b, a) = (state(&e, "before.json"), state(&e, "a.json"));
+    assert!(hub_of(&a)["sent"].as_u64().unwrap_or(0) >= 10, "the calls went through the hub: {}", hub_of(&a));
+    let idle = &b["vault"]["idleLock"];
+    assert!(idle["at"].as_u64().is_some() && idle["arms"] == 1, "{idle}");
+    let delay = idle["delayMs"].as_u64().unwrap();
+    assert!(delay <= 300_000 && delay > 280_000, "{idle}");
+    assert_eq!(&a["vault"]["idleLock"], idle, "the agent's calls moved nothing");
+    assert!(a["timers"].as_array().is_some_and(|t| t.contains(&json!(11))));
+    let l = state(&e, "locked.json");
+    assert_eq!(l["vault"]["file"]["state"], "locked");
+    assert!(!l["timers"].as_array().is_some_and(|t| t.contains(&json!(11))), "fired once");
+    no_canary(&e, &out, None);
 }

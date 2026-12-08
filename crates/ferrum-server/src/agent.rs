@@ -104,8 +104,130 @@ pub fn agent_find(q: &msg::AgentFind) -> msg::AgentFound {
     msg::AgentFound { id: q.id, found: q.programs.iter().take(64).map(|p| resolve_program(p, &[]).is_ok()).collect() }
 }
 
-/// Most paths one `AgentPaths` answers (the client's pick shows 400).
-const MAX_PATHS: usize = 400;
+/// Most paths one `AgentPaths` answers (the client asks for 400 per query, or for the whole
+/// list (up to this many) once, to narrow it itself).
+const MAX_PATHS: usize = 20_000;
+
+type Listed = Arc<(Vec<String>, bool)>;
+
+/// Seconds a listing is shared: while it is younger the folder is not walked again; an older one
+/// is replaced by the next question (an age check on demand, no timer).
+const LISTING_FRESH: Duration = Duration::from_secs(5);
+
+/// The listings `AgentPaths` answers from, one walk at a time per folder: a question that finds
+/// a fresh listing takes it; one that finds an older listing takes it AT ONCE and a walk on its
+/// own thread replaces it for the next question (nobody waits for a walk who has a list); only the
+/// first question ever for a folder waits for the walk (bounded by the walk's own limit). So a
+/// popup asking at every keystroke, or several windows, never run walks side by side, never freeze
+/// on one, and never fill the channel's request slots waiting.
+struct Listings {
+    folders: Arc<Mutex<HashMap<PathBuf, Listing>>>,
+    done: Arc<Condvar>,
+}
+
+#[derive(Default)]
+struct Listing {
+    at: Option<std::time::Instant>,
+    last: Option<Listed>,
+    walking: bool,
+}
+
+/// Folders whose last listing is kept (the oldest idle ones go).
+const LISTING_FOLDERS: usize = 4;
+
+type Walk = Arc<dyn Fn() -> Listed + Send + Sync>;
+
+impl Listings {
+    fn new() -> Listings {
+        Listings { folders: Arc::new(Mutex::new(HashMap::new())), done: Arc::new(Condvar::new()) }
+    }
+
+    /// The walk is over (or died): the folder is not "walking" any more, `made` is its listing.
+    fn finish(folders: &Mutex<HashMap<PathBuf, Listing>>, done: &Condvar, root: &Path, made: Option<Listed>) {
+        let mut g = lock(folders);
+        if let Some(e) = g.get_mut(root) {
+            e.walking = false;
+            if let Some(l) = made {
+                e.last = Some(l);
+                e.at = Some(std::time::Instant::now());
+            }
+        }
+        while g.len() > LISTING_FOLDERS {
+            let Some(old) = g.iter().filter(|(_, e)| !e.walking).min_by_key(|(_, e)| e.at).map(|(k, _)| k.clone()) else { break };
+            g.remove(&old);
+        }
+        done.notify_all();
+    }
+
+    /// The listing of `root`; `walk` makes a new one (at most one runs at a time per folder).
+    fn get(&self, root: &Path, fresh: Duration, walk: Walk) -> Listed {
+        let mut g = lock(&self.folders);
+        let old = loop {
+            let e = g.entry(root.to_path_buf()).or_default();
+            if let (Some(l), Some(at)) = (&e.last, e.at)
+                && at.elapsed() < fresh
+            {
+                return l.clone();
+            }
+            if e.walking {
+                if let Some(l) = &e.last {
+                    return l.clone();
+                }
+                g = self.done.wait(g).unwrap_or_else(|e| e.into_inner());
+                continue;
+            }
+            e.walking = true;
+            break e.last.clone();
+        };
+        drop(g);
+        // a walk that panics must not leave the folder "walking" for ever
+        struct Done(Arc<Mutex<HashMap<PathBuf, Listing>>>, Arc<Condvar>, PathBuf, Option<Listed>);
+        impl Drop for Done {
+            fn drop(&mut self) {
+                Listings::finish(&self.0, &self.1, &self.2, self.3.take());
+            }
+        }
+        let mut done = Done(self.folders.clone(), self.done.clone(), root.to_path_buf(), None);
+        match old {
+            // an older list exists: it answers now, the walk replaces it for the next question
+            Some(old) => {
+                // (a failed spawn drops the closure and its guard: "walking" is cleared, the old list stays)
+                let _ = std::thread::Builder::new().name("ferrum-agent-listing".into()).spawn(move || {
+                    let v = walk();
+                    done.3 = Some(v);
+                    drop(done);
+                });
+                old
+            }
+            // the first question ever: it waits for the walk
+            None => {
+                let v = walk();
+                done.3 = Some(v.clone());
+                v
+            }
+        }
+    }
+}
+
+/// The relative files of `root` for `AgentPaths` (and whether the walk was cut short), from the
+/// shared [`Listings`].
+fn listed_files(root: &Path) -> Listed {
+    use std::sync::LazyLock;
+    use std::time::Instant;
+    static LISTINGS: LazyLock<Listings> = LazyLock::new(Listings::new);
+    const WALK: Duration = Duration::from_secs(10);
+    const ENTRIES: usize = 200_000;
+    let r = root.to_path_buf();
+    LISTINGS.get(
+        root,
+        LISTING_FRESH,
+        Arc::new(move || {
+            let tree = ferrum_workspace::finder::list_tree(&r, ENTRIES, Instant::now() + WALK, &|| false);
+            let rels: Vec<String> = tree.files.iter().filter_map(|p| p.strip_prefix(&r).ok()).map(|p| p.to_string_lossy().replace('\\', "/")).filter(|p| !p.is_empty()).collect();
+            Arc::new((rels, tree.truncated))
+        }),
+    )
+}
 
 /// A program of the distro found by the program policy.
 pub struct Found {
@@ -311,12 +433,13 @@ fn answer(sh: &HostShared, m: Msg) -> Msg {
             }
         }
         Msg::AgentPaths(q) => {
-            // the regular files of the folder from its tracker (one walk, then updates)
-            let m = lock(&sh.tracker).snapshot().manifest;
-            let rels: Vec<String> = m.entries.iter().filter(|(_, s)| s.kind == 'f').map(|(p, _)| p.strip_prefix(&sh.root).unwrap_or(p)).filter(|r| r.is_relative()).map(|r| r.to_string_lossy().replace('\\', "/")).filter(|r| !r.is_empty()).collect();
+            // the regular files of the folder, with the file finder's ignore rules (`.gitignore`
+            // files are read by the walker, Git is never run; `.git` is skipped, links are not
+            // followed), from one recent walk
+            let (rels, truncated) = &*listed_files(&sh.root);
             let limit = (q.limit as usize).min(MAX_PATHS);
             let (paths, more) = ferrum_agent::fuzzy::rank(rels.iter().map(String::as_str), &q.query, limit);
-            msg::AgentPathsDone { id: q.id, paths, more: more || m.truncated }.into()
+            msg::AgentPathsDone { id: q.id, paths, more: more || *truncated }.into()
         }
         Msg::AgentScan(q) => {
             let c = sh.walks.scan(&sh.root, &LaunchProfile { tag: q.tag });
@@ -673,7 +796,7 @@ fn pass_gate(sh: &HostShared, g: &msg::AgentGateW) -> Result<bool, String> {
     Ok(used_once)
 }
 
-// ---------------------------------------------------------------- a terminal agent (protocol 18)
+// ---------------------------------------------------------------- a terminal agent (protocol 19)
 
 /// The refusal of a terminal agent whose program, as the server resolves it now, is not
 /// exactly what the user was shown (`OpenTerminal.expect` / `expect_launch`). Fixed: no
@@ -1051,5 +1174,86 @@ mod routine_tests {
         let t = format!("{strict} instr=on ps=on");
         assert_eq!(routine_profile_for(AgentKind::Claude, &t, true).tag, t);
         assert_eq!(routine_profile_for(AgentKind::Claude, &t, false).tag, strict);
+    }
+}
+
+#[cfg(test)]
+mod listing_tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    fn walk_of(walks: &Arc<AtomicUsize>, release: Option<Arc<AtomicBool>>, nap: u64) -> Walk {
+        let walks = walks.clone();
+        Arc::new(move || {
+            let k = walks.fetch_add(1, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(nap));
+            // the second walk runs until the test lets it end (no clock)
+            while let (1, Some(r)) = (k, &release) {
+                if r.load(Ordering::SeqCst) {
+                    break;
+                }
+                std::thread::yield_now();
+            }
+            Arc::new((vec![format!("v{k}")], false))
+        })
+    }
+
+    /// Many questions at once, and then more, make one walk: the others take the walk's answer.
+    #[test]
+    fn one_walk_serves_every_question_while_it_is_fresh() {
+        let l = Listings::new();
+        let walks = Arc::new(AtomicUsize::new(0));
+        let walk = walk_of(&walks, None, 150);
+        std::thread::scope(|s| {
+            for _ in 0..16 {
+                s.spawn(|| assert_eq!(l.get(Path::new("/r"), Duration::from_secs(60), walk.clone()).0, vec!["v0".to_string()]));
+            }
+        });
+        assert_eq!(walks.load(Ordering::SeqCst), 1, "sixteen questions at once, one walk");
+        l.get(Path::new("/r"), Duration::from_secs(60), walk);
+        assert_eq!(walks.load(Ordering::SeqCst), 1, "fresh: no walk");
+    }
+
+    /// The question that finds an OLD listing does not walk and does not wait: it gets the old list
+    /// at once, the walk runs on its own thread (the sort of folder that takes seconds), and the next
+    /// question after it ends gets the new one. No clock: if a question waited for the held walk,
+    /// this test would never end.
+    #[test]
+    fn a_question_that_finds_an_old_listing_answers_at_once_and_the_walk_runs_beside_it() {
+        let l = Listings::new();
+        let walks = Arc::new(AtomicUsize::new(0));
+        let release = Arc::new(AtomicBool::new(false));
+        let walk = walk_of(&walks, Some(release.clone()), 0);
+        assert_eq!(l.get(Path::new("/r"), Duration::ZERO, walk.clone()).0, vec!["v0".to_string()], "the first question waits for the first walk");
+        // old (fresh = 0): the very question that finds it old does not wait for the new walk (held)
+        assert_eq!(l.get(Path::new("/r"), Duration::ZERO, walk.clone()).0, vec!["v0".to_string()], "the old list, at once");
+        while walks.load(Ordering::SeqCst) < 2 {
+            std::thread::yield_now();
+        }
+        for _ in 0..8 {
+            assert_eq!(l.get(Path::new("/r"), Duration::ZERO, walk.clone()).0, vec!["v0".to_string()], "still the old list, at once");
+        }
+        release.store(true, Ordering::SeqCst);
+        // the walk ends: the next question gets the new list
+        let got = loop {
+            let g = l.get(Path::new("/r"), Duration::from_secs(60), walk.clone());
+            if g.0 != vec!["v0".to_string()] {
+                break g;
+            }
+            std::thread::yield_now();
+        };
+        assert_eq!(got.0, vec!["v1".to_string()]);
+        assert_eq!(walks.load(Ordering::SeqCst), 2, "one extra walk");
+    }
+
+    /// Only the last few folders are kept.
+    #[test]
+    fn only_a_few_folders_are_kept() {
+        let l = Listings::new();
+        let walks = Arc::new(AtomicUsize::new(0));
+        for i in 0..10 {
+            l.get(Path::new(&format!("/r{i}")), Duration::from_secs(60), walk_of(&walks, None, 0));
+        }
+        assert!(lock(&l.folders).len() <= LISTING_FOLDERS);
     }
 }

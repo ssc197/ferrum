@@ -106,7 +106,7 @@ pub fn default_settings() -> Value {
         "git.rebaseWhenSync": false,
         "git.autofetch": false,
         "git.autofetchPeriod": 180,
-        "git.agentWorktrees.sizeReminder": 20,
+        "git.agentWorktrees.sizeReminder": 15,
         "git.showActionButton": { "commit": true, "publish": true, "sync": true },
         "editor.fontFamily": "'JetBrains Mono', monospace",
         "editor.fontWeight": "normal",
@@ -203,6 +203,8 @@ pub fn default_settings() -> Value {
     // The built-in feature switches (user layer only; `ferrum::features` reads them). Added
     // here because the `json!` above is at the macro recursion limit.
     if let Value::Object(m) = &mut defaults {
+        // user layer only; the same default as `ferrum::vault::propose::PROPOSE_DEFAULT`
+        m.insert("ferrum.vault.agentsProposeKeys".to_string(), Value::Bool(true));
         for key in ["agents", "collaboration", "vault", "remote", "languageServers"] {
             m.insert(format!("ferrum.features.{key}"), Value::Bool(true));
         }
@@ -1071,6 +1073,11 @@ mod tests {
     }
 
     /// The Forge defaults.
+    #[test]
+    fn the_agent_worktrees_size_limit_defaults_to_15_gb() {
+        assert_eq!(default_settings()["git.agentWorktrees.sizeReminder"], 15);
+    }
+
     #[test]
     fn forge_defaults() {
         let d = default_settings();

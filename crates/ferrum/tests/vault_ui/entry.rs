@@ -56,7 +56,13 @@ fn the_status_item_follows_the_vault_state_and_a_click_opens_the_vault() {
     assert_eq!(tip, "Open the Vault.");
     // on Windows the test vault's key is in Credential Manager, and the
     // tooltip then also says what Lock does not protect
-    let note = |t: &str| if cfg!(windows) { format!("{t} Lock stops Ferrum's agents and commands from using the keys. It does not protect them from other programs running as you: Windows Credential Manager gives them the vault's key without asking. A passphrase option is planned.") } else { t.to_string() };
+    // Where the switch is offered, the status row's sentence
+    // comes after the text, before the Lock note
+    // the Lock note's last sentence points at Require a Passphrase
+    let note = |t: &str| {
+        let t = with_form(t, seeded_form());
+        if cfg!(windows) { format!("{t} Lock stops Ferrum's agents and commands from using the keys. It does not protect them from other programs running as you: Windows Credential Manager gives them the vault's key without asking. To change that, choose Require a Passphrase in the Vault view's menu.") } else { t }
+    };
     let (t, tip) = status(&e, "locked.json");
     assert_eq!((t.as_str(), tip.as_str()), (Some("Vault locked"), Some(note("The vault is locked. Click to open the Vault.").as_str()))); // note() on Windows
     let (t, tip) = status(&e, "open.json");
@@ -71,7 +77,8 @@ fn without_a_vault_the_item_says_so() {
     let (code, out) = run_isolated(&e, &format!("{REFRESH}settle\n{}", dump(&e, "a.json")));
     assert_eq!(code, 0, "{out}");
     let (t, tip) = status(&e, "a.json");
-    assert_eq!((t.as_str(), tip.as_str()), (Some("Vault"), Some("There is no vault yet. Click to open the Vault.")));
+    // The status row's sentence where the switch is offered
+    assert_eq!((t.as_str(), tip.as_str()), (Some("Vault"), Some(with_form("There is no vault yet. Click to open the Vault.", new_vault_form()).as_str())));
 }
 
 #[test]

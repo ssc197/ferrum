@@ -22,7 +22,8 @@ use ferrum_vault::seal::{self, Drift, Sealed};
 use ferrum_vault::secret::{SecretId, SecretSource, SecretValue};
 use ferrum_vault::service::*;
 use ferrum_vault::store::VaultDir;
-use ferrum_vault::vault_file::{KdfParams, Unlock, VaultFile};
+use ferrum_vault::engine::FakeClock;
+use ferrum_vault::vault_file::{KdfParams, KeyKind, Leftover, NewKey, Switched, Unlock, VaultFile, test_hooks};
 use serde_json::{Value, json};
 
 const PASS: &str = "correct horse battery staple";
@@ -117,11 +118,26 @@ impl Fx {
         let cfg = d.path().join("config");
         std::fs::create_dir_all(&cfg).unwrap();
         let ks = Arc::new(MemoryKeyStore::unavailable("no keyring"));
-        let cfgc = ServiceConfig { config_dir: cfg.clone(), keystore: ks, clock: Arc::new(SystemClock::new()), kdf: KDF, os_roots: false, version: "test".into() };
+        let cfgc = ServiceConfig { config_dir: cfg.clone(), keystore: ks, clock: Arc::new(SystemClock::new()), wall: Arc::new(std::time::SystemTime::now), kdf: KDF, protection_switch: false, os_roots: false, version: "test".into() }; // (the new ServiceConfig member; no switch here) (the new ServiceConfig member wall)
         let (s, rx) = Service::start(cfgc, Arc::new(|| {}));
         let mut f = Fx { _g: g, d, cfg, server, s, rx, last: None, said: Vec::new() };
         f.run(Command::Load).unwrap();
         f.run(Command::SetPassphrase { new: sv(PASS) }).unwrap();
+        f
+    }
+
+    /// No vault yet, and a key store that answers (`ks`): the default form, a key-store vault
+    /// made by the first save that has a key (the merge with the passphrase lane).
+    fn with_store(ks: Arc<MemoryKeyStore>) -> Fx {
+        let g = serial();
+        let server = FakeServer::start(Script::default()).unwrap();
+        let d = tempfile::tempdir().unwrap();
+        let cfg = d.path().join("config");
+        std::fs::create_dir_all(&cfg).unwrap();
+        let cfgc = ServiceConfig { config_dir: cfg.clone(), keystore: ks, clock: Arc::new(SystemClock::new()), wall: Arc::new(std::time::SystemTime::now), kdf: KDF, protection_switch: false, os_roots: false, version: "test".into() }; // (the new ServiceConfig member; no switch here) (the new ServiceConfig member wall)
+        let (s, rx) = Service::start(cfgc, Arc::new(|| {}));
+        let mut f = Fx { _g: g, d, cfg, server, s, rx, last: None, said: Vec::new() };
+        f.run(Command::Load).unwrap();
         f
     }
 
@@ -1048,4 +1064,211 @@ fn basic_sent_forms_in_list_and_describe_headers_are_refused_and_spend_the_turn(
         assert!(f.server.requests().is_empty(), "nothing was sent");
         f.assert_no_key_anywhere();
     }
+}
+
+// ------------------------------------------------- the key's forms (the passphrase lane's merge)
+
+const PASS2: &str = "another correct horse battery staple";
+
+/// The key of `stage-azure/default`'s field `field` in `v`.
+fn quick_key(v: &VaultFile, field: &str) -> Option<String> {
+    v.get(&SecretId::conn(&Reference::parse("stage-azure/default").unwrap(), field)).map(|k| k.expose().to_string())
+}
+
+/// QuickAdd in a key-store vault (the default form): the save makes the vault when there is
+/// none, and writes into the one there is; the key is in a file the store's key opens and no
+/// passphrase does. Deleting the quick key takes its key out of that vault again.
+#[test]
+fn quick_add_in_a_key_store_vault_made_by_the_save_and_in_one_that_exists() {
+    let ks = Arc::new(MemoryKeyStore::new());
+    let mut f = Fx::with_store(ks.clone());
+    assert!(!f.root().join("vault.bin").exists());
+    assert!(matches!(f.quick(Some("/w")), Ok(Outcome::Done)));
+    let v = VaultFile::open(&f.root(), Unlock::KeyStore(&*ks)).unwrap();
+    assert_eq!(v.kind(), KeyKind::KeyStore);
+    assert_eq!(quick_key(&v, "token").as_deref(), Some(KEY));
+    let copy = v.sealed().cloned().unwrap();
+    assert!(copy.templates.contains_key(NAME) && copy.instances.contains_key("stage-azure/default"));
+    assert!(copy.folders.get("/w").is_some_and(|s| s.on.iter().any(|n| n == NAME)));
+    assert!(VaultFile::open(&f.root(), Unlock::Passphrase(&sv(PASS))).is_err(), "no passphrase opens it");
+    assert!(f.drift().is_empty(), "{:?}", f.drift());
+    // A second quick key, into the vault that exists: one vault write.
+    let generation = v.generation();
+    drop(v);
+    let t = model::quick_template("second-key", &f.base(), bearer(), true).unwrap();
+    assert!(matches!(f.run(quick_cmd(t, KEY2, Some("/w"))), Ok(Outcome::Done)));
+    let v = VaultFile::open(&f.root(), Unlock::KeyStore(&*ks)).unwrap();
+    assert_eq!(v.generation(), generation + 1, "one vault write");
+    assert_eq!(v.get(&SecretId::conn(&Reference::parse("second-key/default").unwrap(), "token")).map(|k| k.expose().to_string()).as_deref(), Some(KEY2));
+    drop(v);
+    // Deleting the first takes its key, template, instance and switch out of the copy.
+    f.run(Command::DeleteTemplate { name: NAME.into() }).unwrap();
+    let v = VaultFile::open(&f.root(), Unlock::KeyStore(&*ks)).unwrap();
+    assert_eq!(quick_key(&v, "token"), None);
+    let copy = v.sealed().cloned().unwrap();
+    assert!(!copy.templates.contains_key(NAME) && !copy.instances.contains_key("stage-azure/default"));
+    assert!(!copy.folders.get("/w").is_some_and(|s| s.on.iter().any(|n| n == NAME)));
+    assert!(f.drift().is_empty(), "{:?}", f.drift());
+    f.assert_no_key_anywhere();
+}
+
+/// Another window turns the passphrase on (the passphrase lane's `require_passphrase`) while
+/// this one holds the key-store vault open, with a quick key sent as the Basic user name in it.
+/// This window's next QuickAdd writes nothing under the key it held: it asks for the unlock
+/// (the files as they were, no key item made again), and once unlocked writes into the
+/// passphrase vault. The Basic key survived the switch.
+#[test]
+fn quick_add_after_another_window_turned_the_passphrase_on() {
+    let ks = Arc::new(MemoryKeyStore::new());
+    let mut f = Fx::with_store(ks.clone());
+    f.run(lone_quick(&f, &[], &[("username", KEY)])).unwrap();
+    let mut other = VaultFile::open(&f.root(), Unlock::KeyStore(&*ks)).unwrap();
+    assert_eq!(other.require_passphrase(&sv(PASS), KDF, &*ks, &FakeClock::new()).unwrap(), Switched::Done(Leftover::Removed));
+    drop(other);
+    assert!(ks.raw().is_none(), "the switch removed the key item");
+    let before = f.bytes();
+    let t = model::quick_template("second-key", &f.base(), bearer(), true).unwrap();
+    assert_eq!(refused(f.run(quick_cmd(t.clone(), KEY2, Some("/w")))).message, UNLOCK_TO_CHANGE);
+    assert_eq!(f.bytes(), before, "nothing written");
+    assert!(ks.raw().is_none(), "no key item came back");
+    f.run(Command::Unlock { passphrase: sv(PASS) }).unwrap();
+    assert!(matches!(f.run(quick_cmd(t, KEY2, Some("/w"))), Ok(Outcome::Done)));
+    let v = f.vault();
+    assert_eq!(v.kind(), KeyKind::Passphrase);
+    assert_eq!(quick_key(&v, "username").as_deref(), Some(KEY), "the Basic key survived the switch");
+    assert_eq!(v.get(&SecretId::conn(&Reference::parse("second-key/default").unwrap(), "token")).map(|k| k.expose().to_string()).as_deref(), Some(KEY2));
+    assert!(ks.raw().is_none(), "the save made no key item");
+    assert!(f.drift().is_empty(), "{:?}", f.drift());
+    f.assert_no_key_anywhere();
+}
+
+/// Another window changes the passphrase (a rekey) while this one holds the vault open: the
+/// next QuickAdd asks for the unlock and writes nothing; the old passphrase no longer opens it;
+/// the new one does, and the quick key is written under it.
+#[test]
+fn quick_add_after_another_window_changed_the_passphrase() {
+    let mut f = Fx::new();
+    f.orders();
+    let mut other = f.vault();
+    other.rekey(NewKey::Passphrase(&sv(PASS2), KDF)).unwrap();
+    drop(other);
+    let before = f.bytes();
+    assert_eq!(refused(f.quick(Some("/w"))).message, UNLOCK_TO_CHANGE);
+    assert_eq!(f.bytes(), before, "nothing written");
+    assert_eq!(refused(f.run(Command::Unlock { passphrase: sv(PASS) })).code, FailureCode::WrongPassphrase);
+    f.run(Command::Unlock { passphrase: sv(PASS2) }).unwrap();
+    f.quick(Some("/w")).unwrap();
+    let v = VaultFile::open(&f.root(), Unlock::Passphrase(&sv(PASS2))).unwrap();
+    assert_eq!(quick_key(&v, "token").as_deref(), Some(KEY));
+    assert!(f.drift().is_empty(), "{:?}", f.drift());
+    f.assert_no_key_anywhere();
+}
+
+/// Another window's turning on stopped after its pending file was written and verified (a
+/// crash there): `vault.bin` is still the key-store vault, which this window's QuickAdd writes
+/// as always. The older pending copy (without the quick key) never replaces it: recovery by
+/// passphrase is refused while the store opens `vault.bin`, and the store's next open removes
+/// the pending file.
+#[test]
+fn quick_add_beside_a_turning_on_that_stopped_halfway_is_never_lost() {
+    let ks = Arc::new(MemoryKeyStore::new());
+    let mut f = Fx::with_store(ks.clone());
+    f.orders();
+    let mut other = VaultFile::open(&f.root(), Unlock::KeyStore(&*ks)).unwrap();
+    test_hooks::stop_at(Some(test_hooks::Stop::OnVerified));
+    let r = other.require_passphrase(&sv(PASS), KDF, &*ks, &FakeClock::new());
+    assert!(matches!(&r, Err(ferrum_vault::vault_file::VaultFileError::Refused(s)) if s == "stopped by the test"), "{r:?}");
+    drop(other);
+    assert!(f.root().join("vault.bin.rekey").exists(), "the pending file is there");
+    assert!(matches!(f.quick(Some("/w")), Ok(Outcome::Done)));
+    let after = std::fs::read(f.root().join("vault.bin")).unwrap();
+    assert!(VaultFile::recover_with_passphrase(&f.root(), &sv(PASS), &*ks, "2026-12-07", &|_, _, _, _| true).is_err(), "recovery is refused beside a vault the store opens");
+    assert_eq!(std::fs::read(f.root().join("vault.bin")).unwrap(), after, "vault.bin untouched");
+    let v = VaultFile::open(&f.root(), Unlock::KeyStore(&*ks)).unwrap();
+    assert_eq!(quick_key(&v, "token").as_deref(), Some(KEY));
+    assert!(!f.root().join("vault.bin.rekey").exists(), "the store's open removed the pending file");
+    drop(v);
+    assert!(f.drift().is_empty(), "{:?}", f.drift());
+    f.assert_no_key_anywhere();
+}
+
+// ------------------------------------------------------------------- Propose key
+
+/// A proposal's arguments: a typical key.
+fn proposal_args() -> serde_json::Map<String, Value> {
+    json!({
+        "name": NAME,
+        "address": "https://api.example.com/public/v1",
+        "sent_as": "header",
+        "header_name": "api-key",
+        "version_headers": {"api-version": "2024-02-01"},
+        "example": {"method": "GET", "path": "/runs"}
+    })
+    .as_object()
+    .cloned()
+    .unwrap()
+}
+
+/// A proposal never reaches the vault: the app never sends one; a `HubCall` that holds
+/// one anyway is refused with a fixed sentence, writes no file, seals nothing, starts no request
+/// and makes no record.
+#[test]
+fn the_service_refuses_a_proposal_call_and_writes_nothing() {
+    let mut f = Fx::new();
+    let checked = ferrum_vault::propose::check(&proposal_args()).expect("the fixture is checked");
+    for (folder, call) in [
+        (Some("/w"), ToolCall::Propose(Ok(Box::new(checked.clone())))),
+        (Some("/w"), ToolCall::Propose(Err(ferrum_vault::propose::Refused::Name))),
+        (None, ToolCall::Propose(Ok(Box::new(checked.clone())))),
+    ] {
+        let before = f.bytes();
+        let generation = f.vault().generation();
+        let served = f.server.requests().len();
+        let said = f.said.len();
+        let hc = HubCall { chat: "chat-1".into(), who: "Claude Code · chat \"t\"".into(), turn: next_turn(), folder: folder.map(str::to_string), window: HubWindow::Editor, mode: ChatMode::Asking, tool: call };
+        let r = match f.run(Command::HubCall(Box::new(hc))) {
+            Ok(Outcome::Hub(r)) => r,
+            other => panic!("a hub call answers with Outcome::Hub, got {other:?}"),
+        };
+        assert_eq!(err(r), ("bad_request".to_string(), "proposals are not handled by the vault".to_string()));
+        assert_eq!(f.bytes(), before, "no file written");
+        assert_eq!(f.vault().generation(), generation, "nothing sealed");
+        assert_eq!(f.server.requests().len(), served, "no request");
+        assert!(f.said[said..].iter().all(|e| !e.contains("HubRecord")), "no record: {:?}", &f.said[said..]);
+    }
+    assert!(f.files().template(NAME).is_none());
+    assert!(!f.copy().templates.contains_key(NAME));
+    // and with an existing quick key of that name, it is not touched either
+    f.quick(Some("/w")).unwrap();
+    let before = f.bytes();
+    let r = f.hub("chat-1", next_turn(), ChatMode::Asking, ToolCall::Propose(Ok(Box::new(checked))));
+    assert_eq!(err(r).1, "proposals are not handled by the vault");
+    assert_eq!(f.bytes(), before);
+    f.assert_no_key_anywhere();
+}
+
+/// The mark is a member of the template: Add key's save keeps it in the file and in
+/// the sealed copy, and a later Load finds nothing to review.
+#[test]
+fn quick_add_keeps_the_mark_in_the_template_and_the_sealed_copy() {
+    let mut f = Fx::new();
+    let mark = model::Proposed { agent: model::Proposer::Codex, on: "2026-12-07".into(), used: false };
+    let mut t = model::quick_template(NAME, &f.base(), bearer(), false).expect("a quick template");
+    t.proposed = Some(mark.clone());
+    assert!(matches!(f.run(quick_cmd(t, KEY, Some("/w"))), Ok(Outcome::Done)));
+    let file = f.files();
+    let saved = file.template(NAME).expect("the template");
+    assert_eq!(saved.proposed.as_ref(), Some(&mark));
+    assert_eq!(saved.environments[0].reads, Reads::Ask);
+    assert_eq!(f.copy().templates.get(NAME).and_then(|t| t.proposed.as_ref()), Some(&mark));
+    let raw: Value = serde_json::from_slice(f.bytes()[0].as_deref().unwrap()).unwrap();
+    let t = raw["templates"].as_array().unwrap().iter().find(|t| t["name"] == NAME).unwrap();
+    assert_eq!(t["proposed"], json!({"agent": "codex", "on": "2026-12-07", "used": false}));
+    assert!(f.drift().is_empty(), "{:?}", f.drift());
+    // a key added without a proposal has no mark, and the file has no member for it
+    f.orders();
+    let raw: Value = serde_json::from_slice(f.bytes()[0].as_deref().unwrap()).unwrap();
+    let orders = raw["templates"].as_array().unwrap().iter().find(|t| t["name"] == "orders").unwrap();
+    assert!(orders.get("proposed").is_none(), "{orders}");
+    f.assert_no_key_anywhere();
 }

@@ -303,6 +303,9 @@ pub static SCHEMA: &[SettingDef] = &[
     d("ferrum.features.agents", Agents, "Agents. Also in the Extensions view, Built-in section.", Bool).user_only(),
     d("ferrum.features.terminalAgents", Agents, "Terminal agents (needs Agents). Also in the Extensions view, Built-in section.", Bool).user_only(),
     d("ferrum.features.vault", Agents, "Vault. Also in the Extensions view, Built-in section.", Bool).user_only(),
+    // (the user's switch for an agent's key proposals; user layer only, so a
+    // workspace file an agent can write never turns it on or off)
+    d("ferrum.vault.agentsProposeKeys", Agents, "An agent can propose a key setup in the chat. You check it and type the key yourself; the agent never sees it.", Bool).titled("Agents may propose keys").user_only(),
     d("ferrum.features.collaboration", Collaboration, "Collaboration. Also in the Extensions view, Built-in section.", Bool).user_only(),
     d("ferrum.features.remote", Remote, "Remote development. Also in the Extensions view, Built-in section.", Bool).user_only(),
     d("ferrum.features.languageServers", Editor, "Language servers. Also in the Extensions view, Built-in section.", Bool).user_only(),
@@ -376,7 +379,7 @@ pub static SCHEMA: &[SettingDef] = &[
     d("git.rebaseWhenSync", SourceControl, "Rebase instead of merging when synchronising.", Bool),
     d("git.autofetch", SourceControl, "Fetch from the remote periodically.", Bool),
     d("git.autofetchPeriod", SourceControl, "Seconds between automatic fetches.", Number { min: 1.0, max: 86400.0, step: 1.0 }),
-    d("git.agentWorktrees.sizeReminder", SourceControl, "Show a reminder in the status bar when agent worktrees use more than this many gigabytes (0 turns it off).", Number { min: 0.0, max: 100000.0, step: 0.1 }),
+    d("git.agentWorktrees.sizeReminder", SourceControl, "Show a status bar reminder and send a notification when agent worktrees use more than this many gigabytes (0 turns it off).", Number { min: 0.0, max: 100000.0, step: 0.1 }),
     d("git.showActionButton", SourceControl, "Which action buttons the Source Control view shows.", Json),
     // ---- Remote
     d("ferrum.dialogs.wslWindowsPicker", Remote, "In WSL, use the Windows file dialogs.", Bool),

@@ -433,6 +433,7 @@ vault.form.save vault
 vault.form.set vault
 vault.importKeys vault
 vault.lock vault
+vault.lockWhenIdle vault
 vault.moveFileToTrash vault
 vault.open vault
 vault.openApi.chooseFile vault
@@ -442,17 +443,21 @@ vault.openApi.remove vault
 vault.openFolder vault
 vault.openNotes vault
 vault.openRequest vault
+vault.recoverWithPassphrase vault
 vault.refresh vault
 vault.removeKey vault
 vault.removeKeys vault
+vault.removeLeftoverKey vault
 vault.rename vault
 vault.replaceKeys vault
+vault.requirePassphrase vault
 vault.restorePrevious vault
 vault.restoreSettings vault
 vault.setAgentMode vault
 vault.setPassphrase vault
 vault.showLog vault
 vault.startOver vault
+vault.stopRequiringPassphrase vault
 vault.test vault
 vault.test.confirmSettings vault
 vault.test.confirmed vault
@@ -463,6 +468,7 @@ vault.test.select vault
 vault.test.toggle vault
 vault.turnOnForFolder vault
 vault.unlock vault
+vault.useKeyStoreVault vault
 workbench.action.chat.addAgent agents
 workbench.action.chat.attachFile agents
 workbench.action.chat.attachSelection agents

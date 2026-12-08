@@ -51,18 +51,13 @@ struct StderrLog {
     level: log::LevelFilter,
 }
 
-/// Targets capped at Warn whatever the level: the terminal parser logs an unknown OSC with
-/// its payload at debug level, and a program's text never reaches the log.
-fn capped(target: &str) -> bool {
-    ["vte", "alacritty_terminal"].iter().any(|p| target.starts_with(p))
-}
-
 impl log::Log for StderrLog {
+    /// The app's rule (`ferrum_platform::logfilter`): only Ferrum's own targets follow
+    /// FERRUM_SERVER_LOG; every other library stays at Warn (one could log the bytes it relays;
+    /// the terminal parser `vte` / `alacritty_terminal` logs an unknown OSC with its payload at
+    /// debug level, so a terminal agent's text never reaches the log).
     fn enabled(&self, m: &log::Metadata) -> bool {
-        if capped(m.target()) {
-            return m.level() <= log::Level::Warn;
-        }
-        m.level() <= self.level
+        ferrum_platform::logfilter::allowed(m.target(), m.level(), self.level)
     }
     fn log(&self, r: &log::Record) {
         if self.enabled(r.metadata()) {

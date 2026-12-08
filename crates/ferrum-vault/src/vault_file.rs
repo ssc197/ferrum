@@ -33,6 +33,18 @@
 //!   vault. A crash between the last two steps is finished by the next [`VaultFile::open`]: the
 //!   store's key no longer opens `vault.bin` but opens the pending file, which then replaces
 //!   it.
+//! * The plaintext may also hold `store_leftover` (the leftover mark: fingerprints of old store
+//!   items this vault is responsible for deleting, [`Leftover`]),
+//!   `auto_lock_minutes` (Lock When Idle, [`VaultFile::auto_lock_minutes`]) and members this
+//!   build does not know (written back unchanged and never interpreted: a later build's, so
+//!   they survive this build's writes); every write, rekey and conversion keeps all of them.
+//!   None is written when empty, so an older build reads the file as before; one that writes
+//!   it drops them. Residual, stated: an unknown member's value passes through
+//!   `serde_json::Value`, which is not wiped, so a later build puts no secret material in a
+//!   new top-level member; and a number outside the exact range of i64, u64 or f64 is not
+//!   kept byte for byte (a later build keeps such values in strings). Stale temporary files of a write are removed
+//!   only by name (`.vault.bin*.tmp-<pid>-<hex>`, `~RF<hex>.TMP`) and content (the vault
+//!   file's magic), regular files only.
 //! * The key's item of before the rename to Vault ([`crate::keystore::MigratingKeyStore`]):
 //!   [`VaultFile::open`] tries it when the current item is missing or does not open the
 //!   vault, and moves it to the current item once it opened the vault.
@@ -56,6 +68,13 @@ use zeroize::{Zeroize, Zeroizing};
 use crate::keystore::{KeyStore, KeyStoreError};
 use crate::seal::Sealed;
 use crate::secret::{Bound, SecretId, SecretSource, SecretValue, check_secret_value};
+
+mod protect;
+
+pub use protect::{KEPT_PASSPHRASE_FILE, Leftover, Recovered, RecoveredFrom, RecoveryFloor, Switched, Unfinished};
+pub(crate) use protect::store_key_item_for;
+#[cfg(feature = "test-hooks")]
+pub use protect::test_hooks;
 
 pub const VAULT_FILE: &str = "vault.bin";
 pub const LOCK_FILE: &str = "vault.lock";
@@ -138,6 +157,10 @@ pub enum VaultFileError {
     /// The key does not open the vault: a wrong passphrase, a replaced store item, or a
     /// damaged file (the cipher cannot tell these apart).
     WrongKey,
+    /// Turning the passphrase off: the key store holds an item that is not this vault's
+    /// (it matches no fingerprint of the mark), under the current name or, `legacy`, under
+    /// the name of before the rename. Nothing was written; the item is left as it is.
+    ForeignItem { legacy: bool },
     /// The file is not a vault of this version, is cut short, or has impossible values.
     Damaged(String),
     /// The file on disk has a lower generation than the one this handle holds: an older
@@ -156,6 +179,7 @@ impl fmt::Display for VaultFileError {
             VaultFileError::NoKey => f.write_str("the vault key is not in the system keyring"),
             VaultFileError::WrongKind => f.write_str("the vault is protected another way"),
             VaultFileError::WrongKey => f.write_str("the key does not open the vault (a wrong passphrase or key, or a damaged file)"),
+            VaultFileError::ForeignItem { .. } => f.write_str("the system keyring holds an entry that is not this vault's"),
             VaultFileError::Damaged(s) => write!(f, "the vault file is damaged: {s}"),
             VaultFileError::Replaced => f.write_str("vault.bin was replaced by an older copy"),
             VaultFileError::KeyStore(e) => write!(f, "{e}"),
@@ -228,11 +252,29 @@ struct Plain {
     /// with other ids, the one made later is the newer; a vault without it is the oldest.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     created: Option<u64>,
+    /// The mark: hex SHA-256 fingerprints of the store items this vault
+    /// is responsible for deleting, at most [`protect::MAX_MARKS`]. Absent when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    store_leftover: Vec<String>,
+    /// Lock When Idle: the minutes without a use of the user's after which the
+    /// service locks a passphrase vault; None: never (the default). Kept by every write, rekey,
+    /// conversion and recovery; read nowhere else (no settings key, no plain file). Absent when
+    /// None.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    auto_lock_minutes: Option<u32>,
     /// The copy of the security model; None: written before the sealed copy existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     sealed: Option<Sealed>,
+    /// Members this build does not know (a later build's), written back unchanged by every
+    /// write, rekey and conversion and never interpreted. Absent when empty.
+    #[serde(flatten)]
+    other: BTreeMap<String, serde_json::Value>,
     secrets: BTreeMap<String, Entry>,
 }
+
+/// `Plain`'s own member names: never a key of `Plain::other` (a name twice in the file makes
+/// it open by no means).
+const KNOWN_MEMBERS: [&str; 7] = ["generation", "id", "created", "store_leftover", "auto_lock_minutes", "sealed", "secrets"];
 
 /// A byte buffer that is wiped on drop and wipes its old allocation whenever it grows.
 struct ZBuf(Vec<u8>);
@@ -333,6 +375,8 @@ fn random<const N: usize>() -> Result<[u8; N], VaultFileError> {
 
 fn derive(pass: &SecretValue, salt: &[u8; SALT_LEN], p: KdfParams) -> Result<Key, VaultFileError> {
     p.check()?;
+    #[cfg(feature = "test-hooks")]
+    protect::test_hooks::count_derivation();
     let params = argon2::Params::new(p.m_kib, p.t, p.p, Some(32)).map_err(|e| VaultFileError::Damaged(format!("key derivation parameters: {e}")))?;
     let a = argon2::Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, params);
     let mut key: Key = Zeroizing::new([0u8; 32]);
@@ -360,6 +404,7 @@ fn key_from_item(item: &[u8]) -> Result<Key, VaultFileError> {
 
 /// Encrypt `plain` under `key` with `header`: the whole file's bytes.
 fn seal(key: &Key, header: &Header, plain: &Plain) -> Result<Vec<u8>, VaultFileError> {
+    debug_assert!(!KNOWN_MEMBERS.iter().any(|k| plain.other.contains_key(*k)), "an unknown member with a known name");
     let est = 64 + plain.secrets.iter().map(|(k, e)| k.len() + 2 * (e.v.len() + e.prev.as_ref().map_or(0, |p| p.len())) + 64).sum::<usize>();
     let mut buf = ZBuf::with_capacity(est + TAG_LEN);
     serde_json::to_writer(&mut buf, plain).map_err(|e| VaultFileError::Refused(format!("could not encode the vault file: {e}")))?;
@@ -411,12 +456,13 @@ const UNKNOWN_STAMP: Stamp = Stamp { len: u64::MAX, modified: None, id: None };
 pub enum AfterLanding {
     /// The stamp of the new file cannot be read.
     StampUnreadable,
-    /// The write reports a failure (this handle keeps what it had before the write).
+    /// The write reports a failure (this handle keeps what it had before the write). A write
+    /// of the vault's entries only: [`VaultFile::rekey`] takes the hook and ignores this.
     ReportFailure,
 }
 
 /// Tests (`test-hooks` only): set what the next write in the vault folder `dir` meets once its
-/// file has landed, or nothing (`None`).
+/// file has landed, or nothing (`None`). A rekey is such a write too.
 #[cfg(feature = "test-hooks")]
 #[doc(hidden)]
 pub fn test_after_landing(dir: &Path, what: Option<AfterLanding>) {
@@ -469,11 +515,29 @@ pub(crate) fn write_atomic(dir: &Path, name: &str, bytes: &[u8]) -> io::Result<(
     res
 }
 
-/// The advisory lock taken around every write (`vault.lock`), released on drop.
-struct WriteLock(File);
+/// The advisory lock taken around every write (`vault.lock`), released on drop. A function
+/// that must run under it takes `&WriteLock` (a proof the caller holds it). Taking it again
+/// on the thread that holds it would block for ever (a second open file of one process):
+/// debug builds panic instead ([`WriteLock::take`]). So, while holding it, never call
+/// [`VaultFile::open`], `open_with_legacy`, [`VaultFile::settle_leftover`] or anything else
+/// that takes it; the conversions verify a pending
+/// file by `read_file`, `Header::parse` and `unseal`, not by opening it.
+pub(crate) struct WriteLock {
+    file: File,
+    #[cfg(debug_assertions)]
+    dir: PathBuf,
+}
+
+#[cfg(debug_assertions)]
+thread_local! {
+    /// The directories whose `vault.lock` this thread holds (debug builds: the guard above).
+    static HELD: std::cell::RefCell<Vec<PathBuf>> = const { std::cell::RefCell::new(Vec::new()) };
+}
 
 impl WriteLock {
     fn take(dir: &Path) -> io::Result<WriteLock> {
+        #[cfg(debug_assertions)]
+        assert!(!HELD.with(|h| h.borrow().iter().any(|d| d == dir)), "vault.lock taken twice on one thread: it would block for ever");
         let mut o = std::fs::OpenOptions::new();
         o.read(true).write(true).create(true).truncate(false);
         #[cfg(unix)]
@@ -490,7 +554,13 @@ impl WriteLock {
             let f = o.open(&path)?;
             f.lock()?;
             if names_same_file(&f, &path) {
-                return Ok(WriteLock(f));
+                #[cfg(debug_assertions)]
+                HELD.with(|h| h.borrow_mut().push(dir.to_path_buf()));
+                return Ok(WriteLock {
+                    file: f,
+                    #[cfg(debug_assertions)]
+                    dir: dir.to_path_buf(),
+                });
             }
         }
         Err(io::Error::other("the vault lock file keeps being replaced"))
@@ -527,7 +597,14 @@ pub(crate) fn names_same_file(f: &File, path: &Path) -> bool {
 
 impl Drop for WriteLock {
     fn drop(&mut self) {
-        let _ = self.0.unlock();
+        let _ = self.file.unlock();
+        #[cfg(debug_assertions)]
+        HELD.with(|h| {
+            let mut h = h.borrow_mut();
+            if let Some(i) = h.iter().position(|d| *d == self.dir) {
+                h.swap_remove(i);
+            }
+        });
     }
 }
 
@@ -560,6 +637,16 @@ pub enum LegacyKey {
     Mismatch,
 }
 
+/// [`VaultFile::on_disk_now`]'s answer.
+enum OnDisk {
+    /// The file this handle loaded.
+    Same,
+    /// Written since, still a key-store vault.
+    Written,
+    /// Another kind, gone, or unreadable.
+    Other,
+}
+
 /// A vault file as read by [`VaultFile::open`]: its bytes, parsed header and stamp.
 struct Loaded<'a> {
     bytes: &'a [u8],
@@ -577,6 +664,9 @@ pub struct VaultFile {
     plain: Plain,
     stamp: Stamp,
     writes: u64,
+    /// A conversion committed a new form that could not be read back ([`Switched::Reopen`]):
+    /// this handle's key is not the file's any more; every write refuses.
+    stale: bool,
     legacy: Option<LegacyKey>,
 }
 
@@ -622,6 +712,12 @@ impl VaultFile {
         if dir.join(VAULT_FILE).exists() {
             return Err(VaultFileError::Refused("a vault file exists already".into()));
         }
+        // A pending or kept passphrase file may be the only copy that opens:
+        // 5.6): no new vault beside it; a new vault's first open would remove it.
+        let u = Self::unfinished(dir)?;
+        if u.pending_passphrase || u.kept {
+            return Err(VaultFileError::Refused(protect::UNFINISHED.into()));
+        }
         let mut stored: Option<&dyn KeyStore> = None;
         let (k, header) = match key {
             NewKey::KeyStore(ks) => {
@@ -646,7 +742,7 @@ impl VaultFile {
             return Err(e);
         }
         let (_, stamp) = read_file(&dir.join(VAULT_FILE))?;
-        Ok(VaultFile { dir: dir.to_path_buf(), key: k, header, plain, stamp, writes: 1, legacy: None })
+        Ok(VaultFile { dir: dir.to_path_buf(), key: k, header, plain, stamp, writes: 1, stale: false, legacy: None })
     }
 
     /// Open the vault in `dir`. With the key store: the current item's key, then (when it
@@ -668,6 +764,16 @@ impl VaultFile {
             r => r?,
         };
         let (header, hlen) = Header::parse(&bytes)?;
+        if header.kind == KeyKind::Passphrase && std::fs::symlink_metadata(dir.join(PENDING_REKEY_FILE)).is_ok() {
+            // The load rule: a key-store pending file beside a passphrase
+            // vault goes at any load, whatever the key offered; the header is read again under
+            // the lock. Without a pending file no lock is taken (an open never needs one). The
+            // cleanup is optional here: when it cannot run (a lock that cannot be taken), the
+            // open goes on and a later load tries again.
+            if let Err(e) = Self::clear_pending_beside_passphrase(dir) {
+                log::warn!("vault: the pending file beside the passphrase vault was left for a later load ({e})");
+            }
+        }
         let file = Loaded { bytes: &bytes, header, hlen, stamp };
         match (&unlock, header.kdf) {
             (Unlock::KeyStore(ks), None) => Self::open_keystore(dir, *ks, &file, keep_legacy),
@@ -717,14 +823,39 @@ impl VaultFile {
         };
         match key_from_item(&old).and_then(|key| Self::open_with(dir, key, file)) {
             Ok(mut v) => {
-                v.legacy = Some(if current.is_some() {
+                if current.is_some() {
                     log::warn!(
                         "vault: the keyring item \"{}\" does not open the vault and \"{}\" does: it is used, and both are kept",
                         crate::keystore::SERVICE,
                         crate::keystore::LEGACY_SERVICE
                     );
-                    LegacyKey::Mismatch
-                } else if crate::keystore::move_legacy(ks, legacy, &old, !keep_legacy) {
+                    v.legacy = Some(LegacyKey::Mismatch);
+                    return Ok(v);
+                }
+                // Under the lock, the file and the current item read again:
+                // another process may have turned this vault into a passphrase vault (and
+                // deleted the old items) since it was read: fail closed. Another write that
+                // left it a key-store vault, or an item now under the current name (the folder
+                // move writes it without this lock): open, copy nothing; a later open moves it.
+                let _lock = WriteLock::take(dir)?;
+                match v.on_disk_now() {
+                    OnDisk::Same => {}
+                    OnDisk::Written => {
+                        log::info!("vault: the vault file was written by another process while it was opened with the keyring item \"{}\"; the key is copied at a later open", crate::keystore::LEGACY_SERVICE);
+                        v.legacy = Some(LegacyKey::NotCopied);
+                        return Ok(v);
+                    }
+                    OnDisk::Other => {
+                        log::info!("vault: the vault file changed while it was opened with the keyring item \"{}\"; nothing is copied", crate::keystore::LEGACY_SERVICE);
+                        return Err(VaultFileError::WrongKey);
+                    }
+                }
+                if !matches!(ks.load(), Ok(None)) {
+                    log::info!("vault: the keyring item \"{}\" was written or could not be read while the vault was opened with \"{}\"; nothing is copied", crate::keystore::SERVICE, crate::keystore::LEGACY_SERVICE);
+                    v.legacy = Some(LegacyKey::NotCopied);
+                    return Ok(v);
+                }
+                v.legacy = Some(if crate::keystore::move_legacy(ks, legacy, &old, !keep_legacy) {
                     if keep_legacy { LegacyKey::Copied } else { LegacyKey::Moved }
                 } else {
                     LegacyKey::NotCopied
@@ -732,6 +863,23 @@ impl VaultFile {
                 Ok(v)
             }
             Err(e) => Err(first.unwrap_or(e)),
+        }
+    }
+
+    /// `vault.bin` now, against what this key-store handle loaded. Any doubt (gone,
+    /// unreadable, another header) is [`OnDisk::Other`].
+    fn on_disk_now(&self) -> OnDisk {
+        let Ok(mut f) = ferrum_platform::private::open_private_read(&self.dir.join(VAULT_FILE)) else { return OnDisk::Other };
+        let Ok(stamp) = stamp_of(&f) else { return OnDisk::Other };
+        let mut b = Vec::with_capacity(64);
+        if (&mut f).take(6 + SALT_LEN as u64 + 12).read_to_end(&mut b).is_err() {
+            return OnDisk::Other;
+        }
+        match Header::parse(&b) {
+            Ok((h, _)) if h.kind == KeyKind::KeyStore && h == self.header => {
+                if stamp == self.stamp { OnDisk::Same } else { OnDisk::Written }
+            }
+            _ => OnDisk::Other,
         }
     }
 
@@ -768,11 +916,23 @@ impl VaultFile {
         match unseal(&key, file.bytes, file.hlen) {
             Ok(plain) => {
                 if pending.exists() {
-                    // A rotation that stopped before its key reached the store.
-                    let _lock = WriteLock::take(dir)?;
-                    let _ = std::fs::remove_file(&pending);
+                    // A rotation that stopped before its key reached the store. Optional at
+                    // open: a lock that cannot be taken leaves it for a later open.
+                    match WriteLock::take(dir) {
+                        Ok(_lock) => {
+                            let _ = std::fs::remove_file(&pending);
+                        }
+                        Err(e) => log::warn!("vault: the pending file was left for a later open; vault.lock could not be taken ({e})"),
+                    }
                 }
-                Ok(VaultFile { dir: dir.to_path_buf(), key, header, plain, stamp, writes: 0, legacy: None })
+                let v = VaultFile { dir: dir.to_path_buf(), key, header, plain, stamp, writes: 0, stale: false, legacy: None };
+                if header.kind == KeyKind::Passphrase && std::fs::symlink_metadata(dir.join(protect::KEPT_PASSPHRASE_FILE)).is_ok() {
+                    match WriteLock::take(dir) {
+                        Ok(held) => v.remove_stale_kept(&held),
+                        Err(e) => log::warn!("vault: the kept file was left for a later open; vault.lock could not be taken ({e})"),
+                    }
+                }
+                Ok(v)
             }
             Err(VaultFileError::WrongKey) if header.kind == KeyKind::KeyStore && pending.exists() => {
                 // A rotation that stopped after the store got the new key: finish it.
@@ -787,31 +947,27 @@ impl VaultFile {
                 ferrum_platform::private::sync_dir(dir);
                 log::info!("vault: finished an interrupted key rotation");
                 let (_, stamp) = read_file(&path)?;
-                Ok(VaultFile { dir: dir.to_path_buf(), key, header: ph, plain, stamp, writes: 0, legacy: None })
+                Ok(VaultFile { dir: dir.to_path_buf(), key, header: ph, plain, stamp, writes: 0, stale: false, legacy: None })
             }
             Err(e) => Err(e),
         }
     }
 
-    /// Start Over...: move `vault.bin` aside as `vault.bin.damaged-<date>` (a
-    /// counter is added when that name exists). Returns the new path.
+    /// Start Over...: move `vault.bin`, and a pending (`vault.bin.rekey`) or kept
+    /// (`vault.bin.passphrase-kept`) file of an unfinished switch, aside as
+    /// `<name>.damaged-<date>` (one counter for all, added when a name exists). None of them is
+    /// deleted or read: a pending or kept file may be the only copy the passphrase opens
+    /// and the caller offers recovery first ([`VaultFile::unfinished`]).
+    /// Works when only a pending or kept file is there. Returns the new path of `vault.bin`, or
+    /// of the first file moved when there was none.
     pub fn start_new(dir: &Path, today: &str) -> Result<PathBuf, VaultFileError> {
-        let _lock = WriteLock::take(dir)?;
-        let from = dir.join(VAULT_FILE);
-        for n in 1..1000 {
-            let name = if n == 1 { format!("{VAULT_FILE}.damaged-{today}") } else { format!("{VAULT_FILE}.damaged-{today}-{n}") };
-            let to = dir.join(name);
-            match ferrum_platform::fsx::rename_noreplace(&from, &to) {
-                Ok(()) => {
-                    let _ = std::fs::remove_file(dir.join(PENDING_REKEY_FILE));
-                    ferrum_platform::private::sync_dir(dir);
-                    return Ok(to);
-                }
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
-                Err(e) => return Err(e.into()),
-            }
+        let held = WriteLock::take(dir)?;
+        let present: Vec<&str> = [VAULT_FILE, PENDING_REKEY_FILE, protect::KEPT_PASSPHRASE_FILE].into_iter().filter(|f| std::fs::symlink_metadata(dir.join(f)).is_ok()).collect();
+        if present.is_empty() {
+            return Err(VaultFileError::Io(io::Error::new(io::ErrorKind::NotFound, "there is no vault file to move aside")));
         }
-        Err(VaultFileError::Refused("too many damaged vault files are kept; remove some".into()))
+        let moved = protect::move_aside(dir, &present, today, &held)?;
+        Ok(moved[0].clone())
     }
 
     /// Whether, and how, this vault was opened with the key of before the rename.
@@ -860,6 +1016,10 @@ impl VaultFile {
     /// Reload when another process wrote the file since this handle loaded it. A file
     /// that no longer opens with this handle's key is an error and changes nothing.
     pub fn reload_if_changed(&mut self) -> Result<bool, VaultFileError> {
+        if self.stale {
+            // A conversion's commit is in place but was not read back: open the vault again.
+            return Err(VaultFileError::WrongKey);
+        }
         let path = self.dir.join(VAULT_FILE);
         let f = ferrum_platform::private::open_private_read(&path)?;
         if stamp_of(&f)? == self.stamp {
@@ -901,6 +1061,25 @@ impl VaultFile {
     /// recorded it (the oldest).
     pub fn created(&self) -> Option<u64> {
         self.plain.created
+    }
+
+    /// Lock When Idle as this vault holds it (minutes; None: never). The service uses it for a
+    /// passphrase vault only.
+    pub fn auto_lock_minutes(&self) -> Option<u32> {
+        self.plain.auto_lock_minutes
+    }
+
+    /// Set Lock When Idle: one write under the lock, after reading back what another window wrote
+    /// (none when the file holds this value already). The caller checks the value and the form.
+    pub fn set_auto_lock_minutes(&mut self, minutes: Option<u32>) -> Result<(), VaultFileError> {
+        let _lock = WriteLock::take(&self.dir)?;
+        self.reload_if_changed()?;
+        if self.plain.auto_lock_minutes == minutes {
+            return Ok(());
+        }
+        let mut next = self.plain.clone();
+        next.auto_lock_minutes = minutes;
+        self.write_next(next)
     }
 
     /// Replace the copy: written like [`VaultFile::apply`] (a new generation, the same AEAD).
@@ -978,12 +1157,7 @@ impl VaultFile {
         let bytes = seal(&self.key, &self.header, &next)?;
         write_atomic(&self.dir, VAULT_FILE, &bytes)?;
         #[cfg(feature = "test-hooks")]
-        let hook = {
-            let mut g = AFTER_LANDING.lock().unwrap_or_else(|e| e.into_inner());
-            let w = g.iter().find(|(d, _)| *d == self.dir).map(|(_, w)| *w);
-            g.retain(|(d, _)| *d != self.dir);
-            w
-        };
+        let hook = take_after_landing(&self.dir);
         #[cfg(feature = "test-hooks")]
         if hook == Some(AfterLanding::ReportFailure) {
             return Err(VaultFileError::Io(io::Error::other("refused by the test after the write landed")));
@@ -1043,11 +1217,28 @@ impl VaultFile {
                 self.header = header;
             }
         }
-        self.stamp = read_file(&self.dir.join(VAULT_FILE))?.1;
+        // The new file landed and this handle's key and header are the new ones: the rekey
+        // succeeded. As in `write_next`, a stamp that cannot be read is
+        // unknown, so the next use reads the file again; an error here would report a landed
+        // change of key as failed (the caller would keep the old passphrase in mind).
+        let stamp = read_file(&self.dir.join(VAULT_FILE)).map(|r| r.1);
+        #[cfg(feature = "test-hooks")]
+        let stamp = if take_after_landing(&self.dir) == Some(AfterLanding::StampUnreadable) { Err(VaultFileError::Io(io::Error::other("refused by the test"))) } else { stamp };
+        self.stamp = stamp.unwrap_or(UNKNOWN_STAMP);
         self.plain = next;
         self.writes += 1;
         Ok(())
     }
+}
+
+/// Tests (`test-hooks` only): what the write that just landed in `dir` meets, taken once
+/// ([`test_after_landing`]).
+#[cfg(feature = "test-hooks")]
+fn take_after_landing(dir: &Path) -> Option<AfterLanding> {
+    let mut g = AFTER_LANDING.lock().unwrap_or_else(|e| e.into_inner());
+    let w = g.iter().find(|(d, _)| d == dir).map(|(_, w)| *w);
+    g.retain(|(d, _)| d != dir);
+    w
 }
 
 /// Now, in nanoseconds since the Unix epoch (0 before it).
@@ -1106,7 +1297,7 @@ mod tests {
         let dir = d.path().to_path_buf();
         let waiter = std::thread::spawn(move || {
             let l = WriteLock::take(&dir).unwrap();
-            let held = l.0.metadata().unwrap();
+            let held = l.file.metadata().unwrap(); // The field is named now
             let now = std::fs::symlink_metadata(dir.join(LOCK_FILE));
             now.is_ok_and(|m| (m.dev(), m.ino()) == (held.dev(), held.ino()))
         });
@@ -1153,5 +1344,24 @@ mod abandon_tests {
         std::fs::write(d.path().join(VAULT_FILE), b"x").unwrap();
         abandon_if_absent(d.path(), &ks);
         assert!(!ks.0.load(Ordering::SeqCst), "there: kept");
+    }
+
+    /// Taking `vault.lock` a second time on one thread (which would block for
+    /// ever) is caught in debug builds instead.
+    #[cfg(debug_assertions)]
+    #[test]
+    fn taking_the_vault_lock_twice_on_one_thread_is_caught() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path().to_path_buf();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _held = WriteLock::take(&dir).unwrap();
+            let second = std::panic::catch_unwind(|| WriteLock::take(&dir).map(drop));
+            let _ = tx.send(second.is_err());
+        });
+        let caught = rx.recv_timeout(std::time::Duration::from_secs(5));
+        assert_eq!(caught, Ok(true), "a second take panics instead of blocking");
+        // Another thread (another window, in tests) still takes it once the first is dropped.
+        let _again = WriteLock::take(d.path()).unwrap();
     }
 }

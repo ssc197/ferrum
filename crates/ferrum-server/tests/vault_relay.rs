@@ -496,7 +496,7 @@ fn spawn_env(t: &T, env: Vec<(String, String)>, expected: &str) -> String {
     );
     let h = RemoteAgentHost::open(&t.e.conn, &rp_of(&t.ws), true);
     let o = OpenAgentChild {
-        // `terminal: false`: the field came with terminal agents (protocol 18), added when `main` (this
+        // `terminal: false`: the field came with terminal agents (protocol 19), added when `main` (this
         // test) was merged into that branch; this spawn is an ordinary agent, as before.
         program: AgentProgramW { name: "/bin/sh".into(), user_defined: true, terminal: false },
         expect: None,

@@ -243,7 +243,8 @@ impl fmt::Debug for Response {
     }
 }
 
-/// `/k/<token>[/<name>[<rest>]][?<raw_query>]`, split; nothing decoded.
+/// `/k/<token>[/<name>[<rest>]][?<raw_query>]`, split; nothing decoded. `name` is
+/// [`crate::propose::SEGMENT`] for the proposal's route (never with a rest).
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Target<'a> {
     pub token: &'a str,
@@ -444,7 +445,9 @@ fn is_tchar(b: u8) -> bool {
 
 /// Splits an origin-form target that passed [`read_head`]: `/k/<token>`, then nothing (or
 /// a lone `/`: the same list address), `/<name>` (`[a-z][a-z0-9-]{0,31}`) or
-/// `/<name>/<rest…>`; the query is what follows the first `?`. `None` for any other shape.
+/// `/<name>/<rest…>`, or `/_propose` alone (the proposal's route:
+/// nothing after it, no connection's name, since a name starts with a letter); the query is
+/// what follows the first `?`. `None` for any other shape.
 ///
 /// This checks syntax only (43 base64url characters): it does not compare the token with
 /// anything, so where it stops on a bad character says something about the caller's input
@@ -473,6 +476,10 @@ pub fn split_target(target: &str) -> Option<Target<'_>> {
         Some(i) => (after.get(..i)?, Some(after.get(i..)?)),
         None => (after, None),
     };
+    // the proposal's route: the segment alone, a query kept for the translator to refuse
+    if name == crate::propose::SEGMENT {
+        return rest.is_none().then_some(Target { token, name: Some(crate::propose::SEGMENT), rest: None, raw_query });
+    }
     let mut b = name.bytes();
     let first_ok = b.next().is_some_and(|c| c.is_ascii_lowercase());
     if !first_ok || name.len() > 32 || !b.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-') {

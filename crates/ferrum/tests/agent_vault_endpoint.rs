@@ -691,7 +691,9 @@ fn seed_agent_mode_on(e: &agent_env::Env) {
         config_dir: e.cfg.clone(),
         keystore: std::sync::Arc::new(ferrum_vault::keystore::MemoryKeyStore::unavailable("no keyring in the tests")),
         clock: std::sync::Arc::new(ferrum_vault::engine::SystemClock::new()),
+        wall: std::sync::Arc::new(std::time::SystemTime::now), // (the new ServiceConfig member wall)
         kdf: ferrum_vault::vault_file::KdfParams { m_kib: 64, t: 1, p: 1 },
+        protection_switch: false, // (the new ServiceConfig member; no switch here)
         os_roots: false,
         version: "test".into(),
     };
@@ -2379,7 +2381,8 @@ fn the_note_codex_gets_has_no_hub_sentence_no_token_and_no_address() {
     let starts = thread_starts(&e);
     assert_eq!(starts.len(), 1, "{starts:?}");
     let note = starts[0]["developerInstructions"].as_str().expect("the note").to_string();
-    assert_eq!(note, format!("{}\n\n{}stage-azure.", ferrum::vault::endpoint::NOTE, ferrum::vault::endpoint::NAMES_LINE));
+    // (the address-only note ends with the propose sentence)
+    assert_eq!(note, format!("{}\n\n{}stage-azure.\n\n{}", ferrum::vault::endpoint::NOTE, ferrum::vault::endpoint::NAMES_LINE, ferrum::vault::endpoint::NOTE_PROPOSE));
     assert!(!note.contains(ferrum::vault::endpoint::NOTE_PREFER_TOOLS) && !note.contains("`ferrum` tools"), "{note}");
     assert!(note.contains("stays open until the user approves it in Ferrum") && note.contains("timeout of 10 minutes"), "{note}");
     assert!(!note.contains("127.0.0.1") && !note.contains("/k/") && note.len() < 64 * 1024, "{note}");

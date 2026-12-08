@@ -6,7 +6,7 @@ use crate::Waker;
 use ferrum_remote_proto::msg::{self, GitKindW, GitOpKind, Msg};
 use ferrum_remote_proto::RemotePath;
 use ferrum_workspace::git::net::{NetError, NetErrorKind, NetOp, NetOutcome};
-use ferrum_workspace::git::{BranchEntry, BranchInfo, GitOp, GitStatusKind, UntrackedPolicy};
+use ferrum_workspace::git::{BranchEntry, BranchInfo, GitOp, GitStatusKind, RepoProblem, UntrackedPolicy};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -78,9 +78,45 @@ pub enum RemoteGitEvent {
     InitDone { result: Result<(), String> },
     /// A network operation ended (protocol 7, [`RemoteGit::net`]).
     NetDone { id: u64, outcome: NetOutcome },
+    /// Why the repository could not be read (protocol 18, capability `git-problem`); `None`
+    /// when it can be read again. Texts are one short line without URL credentials.
+    Problem(Option<RepoProblem>),
+    /// The first read of the repository is slow (`true`) or ended (`false`; protocol 18).
+    Slow(bool),
     /// A worktree request ended (protocol 16, [`RemoteGit::worktrees`]): `json` is the
     /// server's `ferrum_workspace::git::worktrees::ops::Response`.
     WorktreesDone { id: u64, json: String },
+}
+
+/// Longest problem text the client keeps (a line of the view; the wire allows 32 MiB).
+const MAX_PROBLEM_TEXT: usize = 300;
+
+/// `text` as one short, printable line: the first line, control characters dropped, capped on
+/// a char boundary.
+fn one_line(text: &str) -> String {
+    text.lines().next().unwrap_or("").chars().filter(|c| !c.is_control()).take(MAX_PROBLEM_TEXT).collect()
+}
+
+/// The problem as the client shows it. Whatever the server sends is untrusted text: a failure
+/// shows its first line without credentials in URLs, without control characters, capped; an
+/// ownership refusal keeps its path only when it is a plain absolute path (the view prints a
+/// command with it), else it is a plain failure.
+fn problem_in(p: msg::RepoProblemW) -> RepoProblem {
+    let strip = ferrum_workspace::git::net::strip_credentials;
+    match p.kind {
+        msg::GitProblemKindW::Unsafe => {
+            let t = &p.text;
+            if t.starts_with('/') && t != "*" && t.chars().count() <= MAX_PROBLEM_TEXT && !t.chars().any(char::is_control) {
+                RepoProblem::Unsafe { path: p.text }
+            } else {
+                RepoProblem::Failed { message: "Git refused to open this repository (folder owned by someone else)".into() }
+            }
+        }
+        msg::GitProblemKindW::GitMissing => RepoProblem::GitMissing,
+        msg::GitProblemKindW::Cancelled => RepoProblem::Cancelled,
+        // First line, then credentials out of it, only then the cap (a cut could split a URL).
+        msg::GitProblemKindW::Failed => RepoProblem::Failed { message: one_line(&strip(p.text.lines().next().unwrap_or(""))) },
+    }
 }
 
 /// The wire form of a network operation.
@@ -148,6 +184,8 @@ pub struct RemoteGit {
     trusted: bool,
     state: Option<Arc<RemoteRepoState>>,
     repo: Option<RemoteRepoInfo>,
+    /// The server reports problems and honours `GitCancelLoad` (capability `git-problem`).
+    problems: bool,
     server_events: bool,
 }
 
@@ -169,7 +207,22 @@ impl RemoteGit {
 
     fn open(conn: &Connection, dir: RemotePath, waker: Waker, watch: bool, server_events: bool) -> RemoteGit {
         let chan = Chan::open(conn, Msg::OpenGit(msg::OpenGit { dir, trusted: false, watch, server_events }), waker, None);
-        RemoteGit { chan, trusted: false, state: None, repo: None, server_events }
+        RemoteGit { chan, trusted: false, state: None, repo: None, problems: conn.server_has(ferrum_remote_proto::version::CAP_GIT_PROBLEM), server_events }
+    }
+
+    /// The server reports why a repository cannot be read, slow reads and honours
+    /// [`RemoteGit::cancel_load`] (protocol 18). An older server does none of it: the view
+    /// of that window behaves as it always did.
+    pub fn reports_problems(&self) -> bool {
+        self.problems
+    }
+
+    /// End the first read of the repository now (the view's Cancel). A no-op on a server
+    /// without `git-problem` (it never reports a slow read, so there is nothing to cancel).
+    pub fn cancel_load(&self) {
+        if self.problems {
+            self.chan.send(msg::GitCancelLoad {});
+        }
     }
 
     /// The server feeds this repository its watcher events (see
@@ -257,6 +310,8 @@ impl RemoteGit {
                     let (id, outcome) = net_done_in(d);
                     v.push(RemoteGitEvent::NetDone { id, outcome });
                 }
+                Msg::GitProblem(p) => v.push(RemoteGitEvent::Problem(p.problem.map(problem_in))),
+                Msg::GitSlow(s) => v.push(RemoteGitEvent::Slow(s.slow)),
                 Msg::GitWorktreesDone(d) => v.push(RemoteGitEvent::WorktreesDone { id: d.id, json: d.json }),
                 Msg::GitOpDone(d) => {
                     let result = d.error.map_or(Ok(()), Err);
@@ -340,5 +395,57 @@ impl RemoteGit {
         if !self.server_events && !events.is_empty() {
             self.chan.send(msg::GitFsEvents { events: events_out(events) });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn w(kind: msg::GitProblemKindW, text: &str) -> msg::RepoProblemW {
+        msg::RepoProblemW { kind, text: text.to_string() }
+    }
+
+    fn refused() -> RepoProblem {
+        RepoProblem::Failed { message: "Git refused to open this repository (folder owned by someone else)".into() }
+    }
+
+    #[test]
+    fn a_huge_failure_text_is_one_short_line() {
+        let big = format!("fatal: first line\n{}", "x ".repeat(5_000_000));
+        assert_eq!(problem_in(w(msg::GitProblemKindW::Failed, &big)), RepoProblem::Failed { message: "fatal: first line".into() });
+        let long_line = "word ".repeat(100_000);
+        match problem_in(w(msg::GitProblemKindW::Failed, &long_line)) {
+            RepoProblem::Failed { message } => assert!(message.chars().count() <= 300, "{}", message.len()),
+            other => panic!("{other:?}"),
+        }
+        // the cap falls on a char boundary
+        match problem_in(w(msg::GitProblemKindW::Failed, &"\u{e9}".repeat(1000))) {
+            RepoProblem::Failed { message } => assert_eq!(message.chars().count(), 300),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn control_characters_are_dropped_from_a_failure_text() {
+        let p = problem_in(w(msg::GitProblemKindW::Failed, "fatal:\u{1b}[31m bad\u{7} thing\r\nsecond"));
+        assert_eq!(p, RepoProblem::Failed { message: "fatal:[31m bad thing".into() });
+    }
+
+    #[test]
+    fn credentials_are_cut_before_the_cap() {
+        let url = format!("fatal: unable to read 'https://alice:{}@example.com/r.git'", "s3cret".repeat(100));
+        match problem_in(w(msg::GitProblemKindW::Failed, &url)) {
+            RepoProblem::Failed { message } => assert!(!message.contains("s3cret") && message.contains("example.com"), "{message}"),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_bad_ownership_path_shows_no_command() {
+        for bad in ["", "*", "/srv/a\nb", "/srv/a\u{1b}b", "relative/dir", "-x", &format!("/{}", "a".repeat(400))] {
+            assert_eq!(problem_in(w(msg::GitProblemKindW::Unsafe, bad)), refused(), "{bad:?}");
+        }
+        assert_eq!(problem_in(w(msg::GitProblemKindW::Unsafe, "/srv/my repo")), RepoProblem::Unsafe { path: "/srv/my repo".into() });
     }
 }

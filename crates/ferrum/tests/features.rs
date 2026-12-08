@@ -1681,7 +1681,7 @@ fn vault_on_registers_its_commands() {
     assert!(registered >= 49, "the 49 vault commands (and the test-only ones): {registered}"); // 41 -> 42 -> 46 -> 47 -> 48 (vault.restoreSettings) -> 49 (vault.setAgentMode)
     assert_eq!(st["features"]["vault"]["commands"], registered);
     let pinned = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/commands.txt")).unwrap();
-    assert_eq!(pinned.lines().filter(|l| l.starts_with("vault.") && l.ends_with(" vault")).count(), 52); // 41 -> 42 -> 46 -> 47 -> 48 -> 49 -> 52
+    assert_eq!(pinned.lines().filter(|l| l.starts_with("vault.") && l.ends_with(" vault")).count(), 58); // 41 -> 42 -> 46 -> 47 -> 48 (vault.restoreSettings) -> 49 (vault.setAgentMode) -> 52 (vault.addKey, vault.changeKey, vault.removeKey) -> 54 (vault.test.propose; vault.test.proposalRow) -> 52 (both test-only commands removed, the row's buttons replace them) -> 54 (vault.requirePassphrase, vault.removeLeftoverKey) -> 57 (vault.stopRequiringPassphrase, vault.useKeyStoreVault, vault.recoverWithPassphrase) -> 58 (vault.lockWhenIdle)
     assert!(!pinned.lines().any(|l| l.starts_with("vault.") && !l.ends_with(" vault")), "every vault command is tagged vault");
 }
 

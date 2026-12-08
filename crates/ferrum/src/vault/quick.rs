@@ -26,6 +26,13 @@
 //!   headers (each with Remove), the example line (the Notes box) and the plain user name are
 //!   in view before Save. A paste that cannot be read leaves nothing of it in any box. A
 //!   pasted `GET` gives a test request: Save is "Save and test" (the `test_first` flow).
+//! * **A form opened from an agent's proposal** ([`open_proposed`]): the
+//!   plain boxes filled from a [`propose::Checked`] and nothing else of the agent's, the Key box
+//!   never touched (a typed key is never carried into it: an open form with typed text asks
+//!   first), a banner naming the agent's kind only, the address block under the Address box
+//!   (the host whole, in the monospace font, read from the box as the base URL rule reads it) with the
+//!   host facts of the user's own keys, no reads switch (the template always asks before reads),
+//!   no test request, and the mark `proposed` on the saved template.
 //! * Nothing here runs a timer: the caret is the controls' own, and the form repaints on events.
 
 use super::form_view::FHit;
@@ -37,7 +44,9 @@ use crate::view_kit::{self, Glyph};
 use crate::workbench::{Metrics, Workbench};
 use ferrum_gfx::ui::TextInput;
 use ferrum_vault::curl;
-use ferrum_vault::model::{self, Auth, LastTest, Reads, TestRequest};
+use ferrum_vault::engine::url::parse_base;
+use ferrum_vault::model::{self, Auth, LastTest, Proposed, Proposer, Reads, TestRequest};
+use ferrum_vault::propose;
 use ferrum_vault::secret::SecretValue;
 use ferrum_vault::service::{Command, Failure, Outcome, Snapshot};
 use ferrum_gfx::{Cx, Event, FontId, Key, Point, Rect, RectStyle, Scene};
@@ -99,6 +108,59 @@ pub const ADDRESS_NOT_CARRIED: &str = "The address was not carried over: it hold
 pub const MASK: &str = "<looks like a key>";
 /// A save that needs the files reviewed first.
 pub const REVIEW_FIRST: &str = "The vault's files were changed outside Ferrum. Review them first.";
+/// The banner of a form opened from a proposal: the agent's kind only.
+pub const PROPOSED_BY: &str = "Proposed by {agent}";
+/// The banner for a kind Ferrum does not know.
+pub const PROPOSED_BY_UNKNOWN: &str = "Proposed by an agent";
+/// Under the banner.
+pub const PROPOSED_HINT: &str = "The agent wrote the name, the address and how the key is sent. Check the address, then type the key yourself. The agent never sees it.";
+/// The address block's first line.
+pub const SENT_TO: &str = "Your key will be sent to";
+/// Under the host.
+pub const HOST_HINT: &str = "Read the host from its end: the last parts say who owns it.";
+/// A host under an ending where a provider gives names to anyone (warning colour).
+pub const SHARED_HOST: &str = "Anyone can create an address ending in {suffix}.";
+/// No key of the user's goes to this host or one like it.
+pub const NEW_HOST: &str = "None of your keys is sent to this host yet.";
+/// A key of the user's goes to this very host.
+pub const KNOWN_HOST: &str = "Your key {name} is sent to this host too.";
+/// A look-alike of a host a key of the user's goes to (warning colour).
+pub const CLOSE_HOST: &str = "This host looks like {host}, where your key {name} is sent, but it is not the same host.";
+/// Another host with the same ending.
+pub const SAME_ENDING: &str = "Your key {name} is sent to another host with the same ending: {host}.";
+/// The name is close to a key's whose host is another.
+pub const CLOSE_NAME: &str = "The name looks like your key {name}, which is sent to {host}.";
+/// Under the refusal of a name that exists.
+pub const NAME_TAKEN_HINT: &str = "Choose another name. A proposal cannot change a key you have.";
+/// In place of the reads switch.
+pub const PROPOSED_READS: &str = "Reads ask first";
+/// Under [`PROPOSED_READS`].
+pub const PROPOSED_READS_HINT: &str = "The first request shows you a card with the real address. You can allow reads there.";
+/// The question before a proposal replaces a form with typed text.
+pub const REPLACE_TITLE: &str = "Replace what you typed in Add key?";
+pub const REPLACE_DETAIL: &str = "The form holds text you typed. Opening the proposal clears it, the key included.";
+/// Under the header name when the key is sent after a word (`Authorization: Basic <key>`).
+pub const PREFIX_LINE: &str = "Sent after the word {prefix}";
+/// The address of a proposed form moved to another host: the proposal's headers went.
+pub const PROPOSED_DROPPED: &str = "The host changed, so the proposed headers were dropped.";
+/// Replace was pressed while a form was saving: nothing was replaced.
+pub const REPLACE_SAVING: &str = "Add key is saving. Open the proposal again when the save is done.";
+/// After the Save of a proposed form, once.
+pub const PROPOSED_SAVED: &str = "Saved. Tell the agent: use {name}.";
+/// In the details of a key set up from an agent's proposal.
+pub const MARK: &str = "Set up from {agent}'s proposal on {date}. You typed the key.";
+/// The same when the mark names no agent Ferrum knows or holds no date of the shape `YYYY-MM-DD`
+/// (a file edited outside): none of its text is shown.
+pub const MARK_UNKNOWN: &str = "Set up from an agent's proposal";
+/// The details line of a mark. Built from fixed texts, the label of a known agent and a date of
+/// digits only; the mark's own text is never painted (it may have been edited outside).
+pub fn mark_line(p: &Proposed) -> String {
+    match (p.agent.label(), p.date()) {
+        (Some(agent), Some(date)) => MARK.replace("{agent}", agent).replace("{date}", date),
+        _ => MARK_UNKNOWN.to_string(),
+    }
+}
+
 /// The first box of the form, what the Name box is for.
 const NAME_HINT: &str = "A short name you will say to the agent, like stage-azure.";
 const ADDRESS_HINT: &str = "The base address, like https://api.example.com/v1. Requests go only there.";
@@ -220,6 +282,18 @@ fn field_of(h: &FHit) -> Option<Field> {
 /// The id of the next form.
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
+/// What a form opened from a proposal keeps of it: the agent's kind (never a chat's title), the
+/// day, the row it came from, and the name, address and second box as filled (to know whether
+/// the user touched it).
+struct ProposedForm {
+    agent: Proposer,
+    on: String,
+    row: u64,
+    /// The proposal's host (lower case): its headers go when the address leaves it.
+    host: String,
+    filled: (String, String, String),
+}
+
 /// An open Add key form.
 pub struct QuickForm {
     id: u64,
@@ -247,6 +321,10 @@ pub struct QuickForm {
     latch: Option<Latch>,
     /// The origin (lower case) the last paste read: the pasted headers and test belong to it.
     pasted_base: Option<String>,
+    /// Opened from an agent's proposal: no reads switch, no test request, the mark on Save.
+    proposed: Option<ProposedForm>,
+    /// The host's rows as the last paint cut them by measured width: (host, room, rows).
+    host_cut: Option<(String, f32, Vec<String>)>,
     /// After a paste that kept an example or headers: Save waits until the block of what
     /// agents can see was painted in view once.
     unseen: bool,
@@ -299,6 +377,8 @@ impl QuickForm {
             address_line: None,
             latch: None,
             pasted_base: None,
+            proposed: None,
+            host_cut: None,
             unseen: false,
             scroll_to_block: false,
             views: Vec::new(),
@@ -328,6 +408,78 @@ impl QuickForm {
 
     pub fn id(&self) -> u64 {
         self.id
+    }
+
+    /// A new form filled from a checked proposal: the plain boxes, "Sent as", the fixed headers
+    /// (each with Remove) and the example as the Notes box's first line. The Key box stays empty;
+    /// no test request; the focus on the Address box (the first thing to check).
+    fn from_proposal(p: &propose::Checked, agent: Proposer, row: u64) -> QuickForm {
+        let mut q = QuickForm::new();
+        q.name.set_text(p.name());
+        q.address.set_text(p.base_url());
+        let (sent, second) = match p.auth() {
+            Auth::Basic { username_is_secret: true, .. } => (Sent::BasicUser, ""),
+            Auth::Basic { .. } => (Sent::Basic, p.user_name().unwrap_or("")),
+            Auth::Header { header, .. } => (Sent::Header, header.as_str()),
+            Auth::Query { param, .. } => (Sent::Query, param.as_str()),
+            Auth::Bearer { .. } | Auth::None => (Sent::Bearer, ""),
+        };
+        q.sent = sent;
+        q.extra.set_text(second);
+        q.extra.placeholder = if sent == Sent::Basic { "user".into() } else { String::new() };
+        q.pasted = Some(p.auth().clone());
+        q.headers = p.fixed_headers().to_vec();
+        if let Some(ex) = p.example().and_then(example_line) {
+            q.notes.set_text(ex.as_str());
+            q.notes.set_selection(0, 0);
+            q.example = Some(ex);
+        }
+        q.test = None;
+        let filled = (q.name.text().to_string(), q.address.text().to_string(), q.extra.text().to_string());
+        q.proposed = Some(ProposedForm { agent, on: ferrum_vault::today_utc(), row, host: p.host().to_ascii_lowercase(), filled });
+        // reads ask (a second guard: the switch is not shown, and `template` writes ask too)
+        q.reads = false;
+        q.unseen = true;
+        q.set_focus(Some(Field::Address));
+        q
+    }
+
+    /// A proposed form the user has not touched: its plain boxes as filled (the notes its
+    /// example line or empty) and the Key box empty.
+    fn untouched(&self) -> bool {
+        let Some(p) = &self.proposed else { return false };
+        let notes = self.notes.text();
+        let notes_as_filled = self.example.as_deref().map_or(notes.is_empty(), |ex| ex == notes);
+        (self.name.text(), self.address.text(), self.extra.text()) == (p.filled.0.as_str(), p.filled.1.as_str(), p.filled.2.as_str()) && notes_as_filled && self.key.is_empty()
+    }
+
+    /// The word the key is sent after (a header's prefix), while "Sent as" and the second box
+    /// still say the header it came with: what Save writes.
+    fn prefix_word(&self) -> Option<&str> {
+        match (&self.pasted, self.sent) {
+            (Some(Auth::Header { header, prefix: Some(p), .. }), Sent::Header) if header == self.extra.text().trim() && !p.trim().is_empty() => Some(p.trim()),
+            _ => None,
+        }
+    }
+
+    /// A proposed form whose address left the proposal's host: the proposal's headers go (they
+    /// belonged to that host), and the line says so.
+    fn check_proposed_host(&mut self) {
+        let Some(p) = &self.proposed else { return };
+        if self.headers.is_empty() {
+            return;
+        }
+        let host = parse_base(self.address.text().trim(), false).ok().map(|b| b.host().to_ascii_lowercase());
+        if host.as_deref() != Some(p.host.as_str()) {
+            self.headers.clear();
+            self.views.clear();
+            self.address_line = Some((PROPOSED_DROPPED.to_string(), false));
+        }
+    }
+
+    /// Save tests first: a pasted `GET` gave a test request, and the form is no proposed one.
+    fn tests_first(&self) -> bool {
+        self.test.is_some() && self.proposed.is_none()
     }
 
     /// Something was typed (closing then loses it).
@@ -382,7 +534,11 @@ impl QuickForm {
         if folder {
             v.push(Field::Folder);
         }
-        v.extend([Field::Reads, Field::Save, Field::Advanced, Field::Cancel]);
+        // a proposed form has no reads switch: no stop for it
+        if self.proposed.is_none() {
+            v.push(Field::Reads);
+        }
+        v.extend([Field::Save, Field::Advanced, Field::Cancel]);
         v
     }
 
@@ -474,10 +630,11 @@ impl QuickForm {
         self.failure = None;
         if f == Field::Address {
             // (the line that pasted parts were dropped stays while the address is edited)
-            if self.address_line.as_ref().is_some_and(|(t, _)| t != PASTED_DROPPED) {
+            if self.address_line.as_ref().is_some_and(|(t, _)| t != PASTED_DROPPED && t != PROPOSED_DROPPED) {
                 self.address_line = None;
             }
             self.check_origin();
+            self.check_proposed_host();
             let t = self.address.text();
             if t.trim().contains(char::is_whitespace) || curl::looks_like_curl(t) {
                 self.address.wipe();
@@ -738,7 +895,7 @@ impl QuickForm {
             1 => parts.push("1 header".into()),
             n => parts.push(format!("{n} headers")),
         }
-        if self.test.is_some() {
+        if self.tests_first() {
             parts.push("the test request".into());
         }
         (!parts.is_empty()).then(|| format!("Agents can see: {}.", parts.join(", ")))
@@ -797,8 +954,15 @@ impl QuickForm {
     fn template(&mut self, reads: bool) -> Result<Built, String> {
         let extra = self.extra.text().trim().to_string();
         let auth = self.auth(&extra);
+        // a proposed key always asks before reads: its first request shows a card
+        let reads = reads && self.proposed.is_none();
         let mut t = model::quick_template(&self.final_name(), self.address.text().trim(), auth, reads)?;
         self.add_pasted(&mut t);
+        if let Some(p) = &self.proposed {
+            t.proposed = Some(Proposed { agent: p.agent, on: p.on.clone(), used: false });
+            // no test request: it would send the new key at once, without a card
+            t.test = None;
+        }
         t.validate().map_err(|e| e.0)?;
         let mut plain = BTreeMap::new();
         if self.sent == Sent::Basic {
@@ -922,6 +1086,109 @@ impl Facts {
     }
 }
 
+// -------------------------------------------------------------------- the address block
+
+/// The address block of a proposed form, from the Address box's text as the base URL rule reads it: the
+/// host whole, the "over https" line (and whether a port is named), or the rule's sentence; and
+/// the host facts of the user's own keys (none while there is no snapshot).
+struct Block {
+    host: Option<String>,
+    over: Option<(String, bool)>,
+    error: Option<String>,
+    facts: Vec<(String, bool)>,
+}
+
+fn block_of(q: &QuickForm, snap: Option<&Snapshot>) -> Block {
+    let a = q.address.text().trim();
+    let refused = |e: String| Block { host: None, over: None, error: Some(e), facts: Vec::new() };
+    if a.is_empty() {
+        return refused("Type the address.".into());
+    }
+    if let Err(e) = model::check_quick_address(a, false) {
+        return refused(sentence(&e));
+    }
+    let base = match parse_base(a, false) {
+        Ok(b) => b,
+        Err(e) => return refused(sentence(e.reason())),
+    };
+    let host = base.host().to_string();
+    let mut over = String::from("over https");
+    if let Some(port) = base.port() {
+        over.push_str(&format!(", port {port}"));
+    }
+    if !base.prefix().is_empty() {
+        over.push_str(&format!(", under {}", base.prefix()));
+    }
+    let facts = snap.map(|s| host_facts(&host, &q.final_name(), s)).unwrap_or_default();
+    Block { host: Some(host), over: Some((over, base.port().is_some())), error: None, facts }
+}
+
+/// The host facts, each a fixed sentence and whether it warns: the shared
+/// ending; then one of the same host, a look-alike, the same ending, or none (within a kind the
+/// first key in name order); and a name close to a key's whose host is another. From the user's
+/// own keys, for the form's paint and dump only.
+fn host_facts(host: &str, name: &str, snap: &Snapshot) -> Vec<(String, bool)> {
+    let mut keys: Vec<(&str, String)> = snap.connections.templates.iter().filter_map(|t| parse_base(&t.base_url, true).ok().map(|b| (t.name.as_str(), b.host().to_string()))).collect();
+    keys.sort_by(|a, b| a.0.cmp(b.0));
+    let mut out = Vec::new();
+    if let Some(suffix) = propose::shared_suffix(host) {
+        out.push((SHARED_HOST.replace("{suffix}", suffix), true));
+    }
+    let say = |t: &str, n: &str, h: &str| t.replace("{name}", n).replace("{host}", h);
+    if let Some((n, h)) = keys.iter().find(|(_, h)| h == host) {
+        out.push((say(KNOWN_HOST, n, h), false));
+    } else if let Some((n, h)) = keys.iter().find(|(_, h)| propose::close_host(host, h)) {
+        out.push((say(CLOSE_HOST, n, h), true));
+    } else if let Some((n, h)) = keys.iter().find(|(_, h)| propose::same_ending(host, h)) {
+        out.push((say(SAME_ENDING, n, h), false));
+    } else {
+        out.push((NEW_HOST.to_string(), false));
+    }
+    if let Some((n, h)) = keys.iter().find(|(n, h)| h != host && propose::close_name(name, n)) {
+        out.push((say(CLOSE_NAME, n, h), false));
+    }
+    out
+}
+
+/// The host cut into rows of `n` characters (by character, never elided): the estimate used
+/// before a paint measured it.
+fn host_rows(host: &str, n: usize) -> Vec<String> {
+    let chars: Vec<char> = host.chars().collect();
+    chars.chunks(n.max(1)).map(|c| c.iter().collect()).collect()
+}
+
+/// The room of a host row in a form `width` wide.
+fn host_room(m: &Metrics, width: f32) -> f32 {
+    let w = (width - m.px(8.0) * 2.0).max(m.px(80.0));
+    (w - m.px(12.0)).max(1.0)
+}
+
+/// The host cut into rows by the measured width of the font it is painted in, so no row is
+/// wider than `room` (a row holds at least one character).
+pub(crate) fn measured_host_rows(cx: &mut Cx, host: &str, size: f32, room: f32) -> Vec<String> {
+    let mut rows = Vec::new();
+    let mut row = String::new();
+    for c in host.chars() {
+        let mut next = row.clone();
+        next.push(c);
+        if !row.is_empty() && cx.text().shape(&next, FontId::MONO, size, ferrum_gfx::Color::WHITE).width() > room {
+            rows.push(std::mem::take(&mut row));
+            row.push(c);
+        } else {
+            row = next;
+        }
+    }
+    if !row.is_empty() {
+        rows.push(row);
+    }
+    rows
+}
+
+/// The banner's first line: the agent's kind, never a chat's title.
+fn proposed_by(agent: Proposer) -> String {
+    agent.label().map_or_else(|| PROPOSED_BY_UNKNOWN.to_string(), |a| PROPOSED_BY.replace("{agent}", a))
+}
+
 // -------------------------------------------------------------------- layout
 
 #[derive(Clone, Debug)]
@@ -933,6 +1200,12 @@ enum Piece {
     Input(Field),
     /// A kept fixed header: "name: value".
     Header(String),
+    /// A row of the host of a proposed form (monospace, never elided).
+    Host(String),
+    /// A line in the warning colour (a host fact).
+    Warn(String),
+    /// "Reads ask first" in place of the switch (no hit).
+    ReadsAsk,
     Pick,
     Check,
     Switch,
@@ -985,6 +1258,13 @@ fn layout(q: &QuickForm, f: &Facts, snap: Option<&Snapshot>, m: &Metrics, width:
     let mut l = Lay { m, out: Vec::new(), y: 0.0, x0: pad, w, chars, footer: false, block: (0.0, 0.0) };
     l.put(Rect::new(0.0, 0.0, width, m.px(22.0)), Piece::Title("Add key".into()), None);
     l.y = m.px(22.0) + gap;
+    // a proposed form: the banner (the agent's kind, never a chat's title)
+    if let Some(p) = &q.proposed {
+        l.put(Rect::new(pad, l.y, w, label_h), Piece::Header(proposed_by(p.agent)), None);
+        l.y += label_h;
+        l.lines(PROPOSED_HINT, false);
+        l.y += gap;
+    }
     // a labelled box, its refusal or hint under it
     let boxed = |l: &mut Lay, field: Field, label: &str, hint: Option<String>, error: Option<String>| {
         l.put(Rect::new(pad, l.y, w, label_h), Piece::Label(label.into()), None);
@@ -1010,13 +1290,64 @@ fn layout(q: &QuickForm, f: &Facts, snap: Option<&Snapshot>, m: &Metrics, width:
     } else {
         None
     };
+    let taken = q.proposed.is_some() && name_error.is_some() && snap.is_some_and(|s| s.connections.template(&q.final_name()).is_some());
     boxed(&mut l, Field::Name, "Name", name_hint, name_error);
+    if taken {
+        l.y -= gap;
+        l.lines(NAME_TAKEN_HINT, false);
+        l.y += gap;
+    }
     let (address_hint, address_error) = match &q.address_line {
         Some((t, true)) => (None, Some(t.clone())),
         Some((t, false)) => (Some(t.clone()), q.field_error(Field::Address, snap)),
+        // a proposed form: the address block under the box says it
+        None if q.proposed.is_some() => (None, None),
         None => (Some(ADDRESS_HINT.to_string()), q.field_error(Field::Address, snap)),
     };
     boxed(&mut l, Field::Address, "Address or curl command", address_hint, address_error);
+    // a proposed form: the address block, then everything to "Agents can see these" is the
+    // one range Save waits for
+    let mut block_top = None;
+    if q.proposed.is_some() {
+        block_top = Some(l.y);
+        let b = block_of(q, snap);
+        l.put(Rect::new(pad, l.y, w, label_h), Piece::Label(SENT_TO.into()), None);
+        l.y += label_h;
+        if let Some(host) = &b.host {
+            // monospace, by character: a cell is at most 0.65 of the size (no shaping here)
+            let indent = m.px(12.0);
+            // the rows the last paint cut by measured width; before one, an estimate
+            let room = host_room(m, width);
+            let rows = match &q.host_cut {
+                Some((h, r, rows)) if h == host && (*r - room).abs() < 0.5 => rows.clone(),
+                _ => host_rows(host, ((room / (m.ui_small * 0.65)).floor() as usize).max(8)),
+            };
+            for t in rows {
+                l.put(Rect::new(pad + indent, l.y, w - indent, label_h), Piece::Host(t), None);
+                l.y += label_h;
+            }
+        }
+        if let Some((over, port)) = &b.over {
+            for t in super::form_view::wrap(over, chars) {
+                let r = Rect::new(pad + m.px(12.0), l.y, w - m.px(12.0), m.px(16.0));
+                l.put(r, if *port { Piece::Warn(t) } else { Piece::Hint(t) }, None);
+                l.y += m.px(16.0);
+            }
+        }
+        if let Some(e) = &b.error {
+            l.lines(e, true);
+        } else {
+            l.lines(HOST_HINT, false);
+        }
+        for (t, warn) in &b.facts {
+            for t in super::form_view::wrap(t, chars) {
+                let r = Rect::new(pad, l.y, w, m.px(16.0));
+                l.put(r, if *warn { Piece::Warn(t) } else { Piece::Hint(t) }, None);
+                l.y += m.px(16.0);
+            }
+        }
+        l.y += gap;
+    }
     // Key: the line of a moved key is under it
     l.put(Rect::new(pad, l.y, w, label_h), Piece::Label("Key".into()), None);
     l.y += label_h;
@@ -1035,10 +1366,11 @@ fn layout(q: &QuickForm, f: &Facts, snap: Option<&Snapshot>, m: &Metrics, width:
     l.put(pr, Piece::Pick, Some((Rect::new(pad, l.y - label_h, w, lh + label_h), Field::Sent.hit())));
     l.y += lh + gap;
     if let Some(label) = q.sent.extra_label() {
-        boxed(&mut l, Field::Extra, label, None, q.field_error(Field::Extra, snap));
+        let prefix = q.prefix_word().map(|p| PREFIX_LINE.replace("{prefix}", p));
+        boxed(&mut l, Field::Extra, label, prefix, q.field_error(Field::Extra, snap));
     }
     // what agents can read, in view before Save: the notes, the kept headers, the test
-    let block_top = l.y;
+    let block_top = block_top.unwrap_or(l.y);
     boxed(&mut l, Field::Notes, "Notes for the agent", Some(NOTES_HINT.into()), None);
     if !q.headers.is_empty() {
         l.put(Rect::new(pad, l.y, w, label_h), Piece::Label("Headers".into()), None);
@@ -1063,7 +1395,7 @@ fn layout(q: &QuickForm, f: &Facts, snap: Option<&Snapshot>, m: &Metrics, width:
         }
         l.y += gap;
     }
-    if let Some((method, path)) = &q.test {
+    if let Some((method, path)) = q.test.as_ref().filter(|_| q.tests_first()) {
         l.lines(&format!("Save tests {method} {path} first."), false);
         l.y += gap;
     }
@@ -1077,9 +1409,16 @@ fn layout(q: &QuickForm, f: &Facts, snap: Option<&Snapshot>, m: &Metrics, width:
     }
     l.y += gap;
     let sr = Rect::new(pad, l.y, w, line_h);
-    l.put(sr, Piece::Switch, Some((sr, Field::Reads.hit())));
-    l.y += line_h;
-    l.lines(READS_HINT, false);
+    if q.proposed.is_some() {
+        // no switch and no hit: a proposed key always asks before reads
+        l.put(sr, Piece::ReadsAsk, None);
+        l.y += line_h;
+        l.lines(PROPOSED_READS_HINT, false);
+    } else {
+        l.put(sr, Piece::Switch, Some((sr, Field::Reads.hit())));
+        l.y += line_h;
+        l.lines(READS_HINT, false);
+    }
     l.y += gap;
     // the footer: why Save is off, a refusal, the buttons
     let body_h = l.y;
@@ -1104,7 +1443,7 @@ fn layout(q: &QuickForm, f: &Facts, snap: Option<&Snapshot>, m: &Metrics, width:
     // each button as wide as its label needs (estimated: no shaping in the layout); when the
     // three do not fit in one row, Save takes a row of its own
     let need = |label: &str| label.chars().count() as f32 * m.ui * 0.6 + m.px(24.0);
-    let save_w = need(save_label(q.saving, q.test.is_some()));
+    let save_w = need(save_label(q.saving, q.tests_first()));
     let (adv_w, cancel_w) = (need("Advanced..."), need("Cancel"));
     let rows: Vec<Vec<(Field, f32)>> = if save_w + adv_w + cancel_w + gap * 2.0 <= w {
         vec![vec![(Field::Save, save_w), (Field::Advanced, adv_w), (Field::Cancel, cancel_w)]]
@@ -1199,6 +1538,21 @@ pub fn paint(wb: &mut Workbench, scene: &mut Scene, cx: &mut Cx, area: Rect, foc
     q.width = area.w;
     q.painted = frame;
     q.sync_controls(focused);
+    // a proposed form's host: cut by the measured width of the font it is painted in (the
+    // editor's font may be wide or proportional), never clipped
+    q.host_cut = match q.proposed.as_ref().and_then(|_| block_of(q, snap.as_deref()).host) {
+        Some(host) => {
+            let room = host_room(&m, area.w);
+            match q.host_cut.take() {
+                Some(c) if c.0 == host && (c.1 - room).abs() < 0.5 => Some(c),
+                _ => {
+                    let rows = measured_host_rows(cx, &host, m.ui_small, room);
+                    Some((host, room, rows))
+                }
+            }
+        }
+        None => None,
+    };
     let (pieces, content_h, footer_h, block) = layout(q, &f, snap.as_deref(), &m, area.w);
     let body = Rect::new(area.x, area.y, area.w, (area.h - footer_h).max(0.0));
     let foot = Rect::new(area.x, body.bottom(), area.w, area.bottom() - body.bottom());
@@ -1269,6 +1623,15 @@ pub fn paint(wb: &mut Workbench, scene: &mut Scene, cx: &mut Cx, area: Rect, foc
             Piece::Label(t) | Piece::Hint(t) => line(scene, cx, t, m.ui_small, th.desc_fg, r),
             Piece::Error(t) => line(scene, cx, t, m.ui_small, th.error_fg, r),
             Piece::Header(t) => line(scene, cx, t, m.ui_small, th.fg, r),
+            Piece::Host(t) => {
+                // whole: no ellipsis (the row was cut by character to fit)
+                let l = cx.text().shape(t, FontId::MONO, m.ui_small, th.fg);
+                scene.push_clip(r);
+                scene.draw_text_line(&l, Point::new(r.x, r.y), r.h);
+                scene.pop_clip();
+            }
+            Piece::Warn(t) => line(scene, cx, t, m.ui_small, th.state_warning, r),
+            Piece::ReadsAsk => line(scene, cx, PROPOSED_READS, m.ui_small, th.fg, r),
             Piece::Input(Field::Key) => {
                 let Some(q) = form_mut(wb) else { continue };
                 q.key.style = input_st;
@@ -1320,7 +1683,7 @@ pub fn paint(wb: &mut Workbench, scene: &mut Scene, cx: &mut Cx, area: Rect, foc
                 }
             }
             Piece::Button(b) => {
-                let has_test = form(wb).is_some_and(|q| q.test.is_some());
+                let has_test = form(wb).is_some_and(|q| q.tests_first());
                 let (label, enabled) = match b {
                     Field::Save => (save_label(saving, has_test), !problem && !saving),
                     Field::Remove(_) => ("Remove", !saving),
@@ -1439,7 +1802,7 @@ pub fn event(wb: &mut Workbench, ev: &Event, cx: &mut Cx) -> bool {
             done(cx)
         }
         (Field::Reads, Key::Space) => {
-            if let Some(q) = form_mut(wb).filter(|q| !q.saving) {
+            if let Some(q) = form_mut(wb).filter(|q| !q.saving && q.proposed.is_none()) {
                 q.reads = !q.reads;
             }
             done(cx)
@@ -1598,7 +1961,7 @@ pub fn click(wb: &mut Workbench, cx: &mut Cx, h: &FHit) {
             }
         }
         Field::Reads => {
-            if let Some(q) = form_mut(wb) {
+            if let Some(q) = form_mut(wb).filter(|q| q.proposed.is_none()) {
                 q.reads = !q.reads;
             }
         }
@@ -1676,6 +2039,64 @@ pub fn open(wb: &mut Workbench, cx: &mut Cx) {
     });
 }
 
+/// The click of a proposal's row:
+/// Add key filled from the checked proposal `p`, with an empty Key box and the focus on the
+/// Address box. In this order: the open form is this row's own: it is only shown (nothing is
+/// replaced or wiped); a form holds typed text (Add key, unless it is a proposed form the user
+/// has not touched, or the template form with changes): [`REPLACE_TITLE`] first, Cancel the
+/// default; else the old form is closed (its boxes wiped) and a new one opens at once.
+pub fn open_proposed(wb: &mut Workbench, cx: &mut Cx, p: &propose::Checked, agent: Proposer, row: u64) {
+    if super::unlock::guest(wb) {
+        wb.notify(Level::Info, super::unlock::GUEST);
+        return;
+    }
+    super::ensure_started(wb);
+    if let Some(q) = form_mut(wb).filter(|q| q.proposed.as_ref().is_some_and(|x| x.row == row)) {
+        if q.focus.is_none() {
+            q.set_focus(Some(Field::Address));
+        }
+        super::show(wb, cx);
+        super::propose::opened(wb, row);
+        return;
+    }
+    let p = p.clone();
+    let fill = move |wb: &mut Workbench, cx: &mut Cx| {
+        // the door again, and the row still holds its proposal (after a question the user may
+        // have dismissed it, or the window may have lost the door): else nothing is wiped
+        if !super::propose::may_open(wb, row) {
+            cx.request_redraw();
+            return;
+        }
+        close(wb);
+        let c = st(wb);
+        c.form = None;
+        c.quick = Some(QuickForm::from_proposal(&p, agent, row));
+        wb.agent.custom.form = None;
+        super::show(wb, cx);
+        // the row says Opened now that the form opened (never at a cancelled question)
+        super::propose::opened(wb, row);
+        cx.request_redraw();
+    };
+    let typed = form(wb).is_some_and(|q| q.changed() && !q.untouched());
+    let template = st(wb).form.as_ref().is_some_and(|f| f.changed());
+    if !typed && !template {
+        fill(wb, cx);
+        return;
+    }
+    let old = form(wb).map(|q| q.id);
+    let m = crate::modal::Modal::new(REPLACE_TITLE, REPLACE_DETAIL, &["Replace", "Cancel"], 1, move |wb, cx, c| {
+        // the forms the question was about, and no save of them in flight
+        let saving = form(wb).is_some_and(|q| q.saving) || st(wb).form.as_ref().is_some_and(|f| f.saving);
+        let same = form(wb).map(|q| q.id) == old;
+        if c == 0 && same && !saving {
+            fill(wb, cx);
+        } else if c == 0 && saving {
+            wb.notify(Level::Info, REPLACE_SAVING);
+        }
+    });
+    super::show_modal(wb, m);
+}
+
 /// Close the form: the key is wiped as the form drops.
 pub fn close(wb: &mut Workbench) {
     if let Some(q) = st(wb).quick.as_mut() {
@@ -1742,6 +2163,7 @@ fn send_add(wb: &mut Workbench, cx: &mut Cx, id: u64) {
 fn finished(wb: &mut Workbench, cx: &mut Cx, id: u64, name: &str, r: Result<Outcome, Failure>) {
     let Some(q) = form_mut(wb).filter(|q| q.id == id) else { return };
     q.saving = false;
+    let proposed = q.proposed.is_some();
     match r {
         Ok(Outcome::NeedsReview { .. }) => {
             q.failure = Some(REVIEW_FIRST.to_string());
@@ -1751,7 +2173,7 @@ fn finished(wb: &mut Workbench, cx: &mut Cx, id: u64, name: &str, r: Result<Outc
         Ok(_) => {
             close(wb);
             st(wb).tree.select_request = Some(format!("t:{name}"));
-            wb.notify(Level::Info, &SAVED.replace("{name}", name));
+            wb.notify(Level::Info, &if proposed { PROPOSED_SAVED } else { SAVED }.replace("{name}", name));
         }
         Err(f) => {
             q.failure = Some(sentence(&f.message));
@@ -1811,8 +2233,10 @@ fn advanced(wb: &mut Workbench, cx: &mut Cx) {
     }
     t.draft.has_projects = false;
     let mut env = model::Environment::new("default");
-    env.reads = if q.reads { Reads::Allow } else { Reads::Ask };
+    // a proposed form: reads ask, and the mark goes with the draft
+    env.reads = if q.reads && q.proposed.is_none() { Reads::Allow } else { Reads::Ask };
     t.draft.environments = vec![env];
+    t.draft.proposed = q.proposed.as_ref().map(|p| Proposed { agent: p.agent, on: p.on.clone(), used: false });
     let extra = q.extra.text().trim().to_string();
     t.draft.auth = match q.sent {
         Sent::Bearer | Sent::Basic | Sent::BasicUser => q.auth(&extra),
@@ -1823,6 +2247,9 @@ fn advanced(wb: &mut Workbench, cx: &mut Cx) {
     };
     // the pasted parts in view (a key-shaped note was wiped when the box was left)
     q.add_pasted(&mut t.draft);
+    if q.proposed.is_some() {
+        t.draft.test = None;
+    }
     t.rev += 1;
     let had_key = !q.key.is_empty();
     let held_key = dropped && q.field_error(Field::Address, wb.agent.custom.vault.snap.as_deref()).is_some_and(|e| e == model::KEY_SHAPED || e == model::ADDRESS_PATH_KEY);
@@ -1930,11 +2357,37 @@ pub fn dump(wb: &Workbench) -> Value {
         "key": {"filled": !q.key.is_empty(), "rect": rect(Field::Key)},
         "sent": {"value": q.sent.word(), "label": q.sent.label(), "rect": rect(Field::Sent)},
         "extra": q.sent.extra_label().map(|l| json!({"label": l, "value": shown(Field::Extra, q.extra.text()), "error": q.field_error(Field::Extra, snap), "rect": rect(Field::Extra)})),
+        "prefix": q.prefix_word().map(|p| PREFIX_LINE.replace("{prefix}", p)),
         "folder": {"checked": q.folder && f.folder_usable(), "enabled": f.folder_usable(), "reason": f.switch.reason(), "rect": rect(Field::Folder)},
-        "reads": {"on": q.reads, "hint": READS_HINT, "rect": rect(Field::Reads)},
+        "reads": if q.proposed.is_some() {
+            json!({"on": false, "switch": false, "label": PROPOSED_READS, "hint": PROPOSED_READS_HINT, "rect": Value::Null})
+        } else {
+            json!({"on": q.reads, "switch": true, "hint": READS_HINT, "rect": rect(Field::Reads)})
+        },
+        "proposed": q.proposed.is_some(),
+        "proposal": q.proposed.as_ref().map(|p| {
+            let b = block_of(q, snap);
+            let mut lines = vec![SENT_TO.to_string()];
+            lines.extend(b.host.clone());
+            lines.extend(b.over.as_ref().map(|(o, _)| o.clone()));
+            lines.push(b.error.clone().unwrap_or_else(|| HOST_HINT.to_string()));
+            let taken = snap.is_some_and(|s| s.connections.template(&q.final_name()).is_some());
+            json!({
+                "banner": [proposed_by(p.agent), PROPOSED_HINT],
+                "row": p.row,
+                "on": p.on,
+                "untouched": q.untouched(),
+                "host_rows": q.host_cut.as_ref().filter(|c| b.host.as_deref() == Some(c.0.as_str())).map(|c| c.2.clone()),
+                "over": b.over.as_ref().map(|(t, port)| json!({"text": t, "warning": port})),
+                "host": b.host,
+                "lines": lines,
+                "facts": b.facts.iter().map(|(t, w)| json!({"text": t, "warning": w})).collect::<Vec<_>>(),
+                "name_hint": taken.then_some(NAME_TAKEN_HINT),
+            })
+        }),
         "line": q.line,
         "failure": q.failure,
-        "save": {"enabled": problem.is_none() && !q.saving, "why": problem.map(|(_, w)| w), "label": save_label(q.saving, q.test.is_some()), "rect": rect(Field::Save)},
+        "save": {"enabled": problem.is_none() && !q.saving, "why": problem.map(|(_, w)| w), "label": save_label(q.saving, q.tests_first()), "rect": rect(Field::Save)},
         "advanced": {"rect": rect(Field::Advanced)},
         "cancel": {"rect": rect(Field::Cancel)},
         "body": rj(&q.body),
@@ -1947,6 +2400,15 @@ pub fn dump(wb: &Workbench) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The banner names only an agent Ferrum knows; any other kind is "an agent" (propose key
+    /// kind Ferrum does not know has no row in a chat, so it is tested here).
+    #[test]
+    fn the_banner_of_an_unknown_kind_says_an_agent() {
+        assert_eq!(proposed_by(Proposer::ClaudeCode), "Proposed by Claude Code");
+        assert_eq!(proposed_by(Proposer::Codex), "Proposed by Codex");
+        assert_eq!(proposed_by(Proposer::Other), "Proposed by an agent");
+    }
 
     /// The form's own guard (the parser has another): with a key in the path, no example and
     /// no test are taken, whatever the parsed command carries.

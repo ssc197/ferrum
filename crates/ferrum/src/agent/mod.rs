@@ -178,6 +178,9 @@ pub enum Extra {
     /// chat has its id, or that id holds a record already): a row of its own, Ferrum's
     /// Shared, so a paint copies no record.
     VaultCall(std::sync::Arc<crate::vault::hub::Record>),
+    /// A key an agent proposed: an id into `vault::propose`'s rows, which
+    /// live in memory only (never in the chat's history or an export).
+    KeyProposal(u64),
     Card(CardId),
     /// The card a Ferrum slash command shows (`/usage`, `/status`:).
     Command(Box<ferrum_agent::slash::Card>),

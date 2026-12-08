@@ -60,7 +60,7 @@ fn initialize_answers_with_the_instructions_and_a_known_version() {
         assert_eq!(r["protocolVersion"], json!(answered));
         assert_eq!(r["capabilities"], json!({"tools": {}}));
         assert_eq!(r["serverInfo"], json!({"name": "ferrum", "version": env!("CARGO_PKG_VERSION")}));
-        assert_eq!(r["instructions"], json!(INSTRUCTIONS));
+        assert_eq!(r["instructions"], json!(format!("{INSTRUCTIONS} {INSTRUCTIONS_PROPOSE}"))); // (the propose sentence is served after the instructions)
     }
     // No version, a wrong type, no params at all: the newest known one.
     for params in [json!({}), json!({"protocolVersion": 5}), json!(null), json!([])] {
@@ -653,15 +653,18 @@ fn fuzzed_messages_never_panic_and_never_call() {
         call("fetch", json!({"connection": "a/b/c", "method": "PUT", "path": "/x", "body_text": "t"})),
         call("list_connections", json!({"template": "t", "project": "p*", "environment": "e", "query": "q", "limit": 10, "cursor": "c"})),
         call("describe_connection", json!({"template": "t", "search": "s", "operation": "GET /a", "cursor": "c"})),
+        // (the fourth tool is fuzzed too)
+        call("propose_connection", json!({"name": "zq7canary", "address": "https://api.example.com/public/v1", "sent_as": "header", "header_name": "api-key", "version_headers": {"api-version": "2024-02-01"}, "example": {"method": "GET", "path": "/runs", "query_names": ["limit"]}})),
     ];
     let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
     let (mut calls, mut refusals) = (0, 0);
+    let mut proposals = 0;
     for i in 0..20_000 {
         let mut msg = bases[i % bases.len()].clone();
         for _ in 0..1 + rng.below(3) {
             match rng.below(8) {
                 0 => msg["id"] = random_value(&mut rng, 1),
-                1 => msg["params"]["name"] = json!(["fetch", "list_connections", "describe_connection", "propose_plan", "", "x"][rng.below(6)]),
+                1 => msg["params"]["name"] = json!(["fetch", "list_connections", "describe_connection", "propose_plan", "", "x", "propose_connection"][rng.below(7)]), // (and the fourth tool's name)
                 2 => {
                     msg.as_object_mut().unwrap().remove(["id", "jsonrpc", "method", "params"][rng.below(4)]);
                 }
@@ -670,9 +673,19 @@ fn fuzzed_messages_never_panic_and_never_call() {
             }
         }
         let routed = route(&msg); // must not panic
-        let expected = oracle(&tools, &msg);
+        // (a proposal is a call whenever its envelope is one, its refusal
+        // inside it; was `oracle(&tools, &msg)` for every message)
+        let proposal = msg.pointer("/params/name") == Some(&json!("propose_connection"));
+        let expected = if proposal { propose_envelope(&msg) } else { oracle(&tools, &msg) };
         match &routed {
-            Route::Call { id, .. } => {
+            Route::Call { id, call } => {
+                if let ToolCall::Propose(p) = call {
+                    // a taken proposal always meets the published schema; nothing of it is in
+                    // any Debug output, taken or refused
+                    assert!(p.is_err() || oracle(&tools, &msg), "a proposal was taken that the schema refuses: {msg}");
+                    assert!(!format!("{routed:?}").contains("zq7canary"), "a proposal's text in its route");
+                    proposals += 1;
+                }
                 assert!(expected, "a call was routed that the schema refuses: {msg}");
                 assert_eq!(Some(id), msg.get("id"));
                 calls += 1;
@@ -689,6 +702,24 @@ fn fuzzed_messages_never_panic_and_never_call() {
         }
     }
     assert!(calls > 1000 && refusals > 5000, "the fuzz should hit both sides: {calls} calls, {refusals} others");
+    assert!(proposals > 1000, "the fuzz should reach the fourth tool: {proposals} proposals");
+}
+
+/// The envelope of a `tools/call` as [`oracle`] reads it, with arguments that are absent or an
+/// object: what makes a `propose_connection` message a call (its members are judged inside it,
+/// by `propose::check`, and a refusal is a call holding the refusal).
+fn propose_envelope(msg: &Value) -> bool {
+    let Some(m) = msg.as_object() else { return false };
+    if m.get("jsonrpc") != Some(&json!("2.0")) || m.get("method") != Some(&json!("tools/call")) {
+        return false;
+    }
+    match m.get("id") {
+        Some(Value::String(s)) if s.len() <= 128 => {}
+        Some(Value::Number(n)) if n.is_i64() || n.is_u64() => {}
+        _ => return false,
+    }
+    let Some(p) = m.get("params").and_then(Value::as_object) else { return false };
+    p.get("name").and_then(Value::as_str).is_some() && p.get("arguments").is_none_or(Value::is_object)
 }
 
 #[test]
@@ -737,6 +768,110 @@ fn tools_list_is_the_document_verbatim() {
     let c6 = " For several related changes use propose_plan instead.";
     assert!(d.ends_with(c6), "{d}");
     fetch["description"] = json!(d.trim_end_matches(c6));
-    let documented = json!({"tools": [block("### 8.1 `list_connections`"), block("### 8.2 `describe_connection`"), fetch]});
+    let documented = json!({"tools": [block("### 8.1 `list_connections`"), block("### 8.2 `describe_connection`"), fetch, block("##### The tool `propose_connection`")]}); // (a fourth block, read under "##### The tool `propose_connection`")
     assert_eq!(tools_list(), documented);
+}
+
+
+// ---------------------------------------------------------------- Propose key
+
+/// A typical proposal: a header key with one version header
+/// and an example.
+fn proposal() -> Value {
+    json!({
+        "name": "stage-azure",
+        "address": "https://api.example.com/public/v1",
+        "sent_as": "header",
+        "header_name": "api-key",
+        "version_headers": {"api-version": "2024-02-01"},
+        "example": {"method": "GET", "path": "/runs", "query_names": ["changed_since", "limit"]}
+    })
+}
+
+#[test]
+fn the_instructions_gain_the_propose_sentence_and_keep_their_first_bytes() {
+    let served = initialize_result(None)["instructions"].as_str().unwrap().to_string();
+    assert!(served.starts_with(INSTRUCTIONS), "{served}");
+    assert_eq!(served, format!("{INSTRUCTIONS} {INSTRUCTIONS_PROPOSE}"));
+    // the first bytes are still the instructions without the `propose_plan` sentence, read from the document
+    assert_eq!(INSTRUCTIONS, include_str!("fixtures/hub-instructions.txt"));
+    // word for word from the document
+    assert_eq!(
+        INSTRUCTIONS_PROPOSE,
+        "To set up a connection the user does not have yet, call `propose_connection` with its name, its address and how the key is sent, never with the key: the user checks it and types the key in Ferrum, and you are not told what they did."
+    );
+    let doc = include_str!("../../../docs/VAULT.md");
+    assert!(doc.replace('\n', " ").contains(INSTRUCTIONS_PROPOSE), "the sentence is the document's");
+    // every version is answered with the same instructions
+    for v in PROTOCOL_VERSIONS {
+        assert_eq!(initialize_result(Some(v))["instructions"], json!(served));
+    }
+    assert_eq!(TOOLS, ["list_connections", "describe_connection", "fetch", "propose_connection"]);
+}
+
+#[test]
+fn a_proposal_becomes_a_checked_call() {
+    let args = proposal();
+    let got = accepted(&call("propose_connection", args.clone()));
+    let expected = ferrum_vault::propose::check(args.as_object().unwrap()).expect("the fixture is checked");
+    match got {
+        ToolCall::Propose(Ok(c)) => {
+            assert_eq!(*c, expected);
+            assert_eq!(c.name(), "stage-azure");
+            assert_eq!(c.host(), "api.example.com");
+            assert_eq!(c.base_url(), "https://api.example.com/public/v1");
+        }
+        other => panic!("a checked proposal: {other:?}"),
+    }
+    // the id is kept as for any call
+    match route(&call("propose_connection", proposal())) {
+        Route::Call { id, .. } => assert_eq!(id, json!(1)),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn a_refused_proposal_is_a_call_with_its_refusal_and_none_of_its_text() {
+    let needles = ["needlehost", "Needle Name", "needlepath", "needleheader", "needlemember", "needleversion"];
+    let refused_args = [
+        with(proposal(), "name", json!("Needle Name")),
+        with(proposal(), "address", json!("https://user@needlehost.example.com/x")),
+        with(proposal(), "needlemember", json!("x")),
+        with(proposal(), "header_name", json!("needleheader needleheader")),
+        with(proposal(), "version_headers", json!({"needleversion": "free text"})),
+        with(proposal(), "example", json!({"method": "GET", "path": "needlepath"})),
+        with(proposal(), "address", json!("https://127.0.0.1/needlepath")),
+        with(proposal(), "sent_as", json!("needlemember")),
+    ];
+    for args in refused_args {
+        let r = route(&call("propose_connection", args.clone()));
+        let Route::Call { call: ToolCall::Propose(Err(why)), .. } = &r else { panic!("a refused proposal is a call with its refusal: {r:?} for {args}") };
+        assert!(!why.sentence().is_empty());
+        let shown = format!("{r:?} {why} {}", why.sentence());
+        for n in needles {
+            assert!(!shown.contains(n), "{n} in {shown}");
+        }
+    }
+    // an accepted one prints none of its facts either
+    let shown = format!("{:?}", route(&call("propose_connection", proposal())));
+    for fact in ["stage-azure", "api.example.com", "api-key", "2024-02-01", "changed_since"] {
+        assert!(!shown.contains(fact), "{fact} in {shown}");
+    }
+}
+
+#[test]
+fn proposal_arguments_that_are_no_object_are_refused() {
+    for args in [json!([]), json!("stage-azure"), json!(5), json!(null), json!(true)] {
+        let (code, message) = refused(&call("propose_connection", args.clone()));
+        assert_eq!(code, "bad_request", "{args}");
+        assert_eq!(message, "arguments: must be an object", "{args}");
+    }
+    // no arguments at all: an empty proposal, refused by the check (never a reply with text)
+    let msg = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "propose_connection"}});
+    assert!(matches!(accepted(&msg), ToolCall::Propose(Err(_))));
+    // the tool's name is exact
+    for name in ["Propose_connection", "propose_connection ", "propose", "propose_connections"] {
+        let (_, message) = refused(&call(name, proposal()));
+        assert!(message.contains("not a tool"), "{name}: {message}");
+    }
 }

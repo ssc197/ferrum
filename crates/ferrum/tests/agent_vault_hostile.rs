@@ -1284,7 +1284,8 @@ fn a_record_is_used_once() {
     let args = read["mcp_call"]["arguments"].clone();
     let steps = json!([read, cli_tool_use("tu51", "mcp__ferrum__fetch", args), cli_tool_result("tu51", "{\"status\":999,\"elapsed_ms\":1}", false), {"text": "after"}]);
     let e = claude_and_vault(json!({"turns": [steps]}), &srv.origin());
-    go(&e, &format!("{}{OPEN_CLAUDE}{}{}{}", unlock_lines(), submit("go"), turn_done(0), dump(&e, "a.json")));
+    let painted = "wait-for 10000 /agent/view/forge/tools/0/row != null\nsettle\n"; // (the rows are the painted ones; wait for the paint, then settle)
+    go(&e, &format!("{}{OPEN_CLAUDE}{}{}{painted}{}", unlock_lines(), submit("go"), turn_done(0), dump(&e, "a.json"))); // ({painted} added before the dump)
     assert_eq!(srv.requests().len(), 1, "one call");
     let a = state(&e, "a.json");
     let rows = tool_rows(&a);
@@ -1305,7 +1306,8 @@ fn two_records_under_one_id_both_show() {
     let again = fetch("stage", "GET", "/prompts", None, 53);
     let steps = json!([read, cli_tool_use("tu52", "mcp__ferrum__fetch", args), again, {"text": "after"}]);
     let e = claude_and_vault(json!({"turns": [steps]}), &srv.origin());
-    go(&e, &format!("{}{OPEN_CLAUDE}{}{}{}", unlock_lines(), submit("go"), turn_done(0), dump(&e, "a.json")));
+    let painted = "wait-for 10000 /agent/view/forge/tools/1/row != null\nsettle\n"; // (the rows are the painted ones; wait for the second row's paint, then settle)
+    go(&e, &format!("{}{OPEN_CLAUDE}{}{}{painted}{}", unlock_lines(), submit("go"), turn_done(0), dump(&e, "a.json"))); // ({painted} added before the dump)
     assert_eq!(srv.requests().len(), 2, "two calls");
     let a = state(&e, "a.json");
     let rows = tool_rows(&a);
@@ -1317,4 +1319,146 @@ fn two_records_under_one_id_both_show() {
         assert_eq!(r["end"], "check", "{r}");
     }
     assert_eq!(hub_of(&a)["recordRows"], 1, "{}", hub_of(&a));
+}
+
+// ------------------------------------------------------------------ the passphrase
+
+/// The test key store of these runs (a file store in the test's directory; never the OS store).
+fn test_store(e: &agent_env::Env) -> PathBuf {
+    e.root.join("test-keystore")
+}
+
+/// [`go`] with the test key store, so the passphrase switch is offered.
+fn go_with_store(e: &agent_env::Env, s: &str) -> String {
+    let dir = test_store(e).to_string_lossy().into_owned();
+    let (code, out) = run_vault_env(e, s, &[("FERRUM_TEST_KEYSTORE", &dir)]);
+    assert_eq!(code, 0, "{}", found(out.as_bytes(), &needles(1, None)).map_or(out.clone(), |_| "(the output holds a key)".into()));
+    out
+}
+
+/// The passphrase answered in the open secret prompt `asking` (`off`, `set`, `repeat`, `unlock`).
+fn typed(asking: &str) -> String {
+    format!("wait-for 5000 /vault/unlock/asking == \"{asking}\"\nwait-for 5000 /quickInput/mode == \"secret\"\ntext {PASS}\nkey enter\n")
+}
+
+/// Mutation ("settle on any open", from the reload and without the agent guard), end to end:
+/// a passphrase vault whose old store key could not be deleted (the mark set, the item still in
+/// the store), open; the file is written again on disk (another window's write, same content), so
+/// the agent's next call reloads it: that call reads and deletes nothing in the store. Then the
+/// vault is locked: the agent's call is `vault_locked`, and nothing asks the user (no prompt, no
+/// dialog), and the store is still untouched.
+#[test]
+fn an_agents_call_during_a_locked_passphrase_vault_is_vault_locked_and_asks_nothing() {
+    let srv = server();
+    let script = json!({"turns": [[call("list_connections", json!({}), 41), {"text": "done"}], [call("list_connections", json!({}), 42), {"text": "done"}]], "unique_rids": true});
+    let e = claude_and_vault(script, &srv.origin());
+    let store = test_store(&e);
+    std::fs::create_dir_all(&store).unwrap();
+    // run 1: off (the key goes to the store), then on again with the store's delete refused:
+    // the vault is a passphrase vault marked for the item it could not delete
+    let s = format!(
+        "{}cmd vault.stopRequiringPassphrase\n{FIRST_BUTTON}{}wait-for 30000 /vault/file/kind == \"keystore\"\nsettle\nwrite-file {} x\n\
+         cmd vault.requirePassphrase\n{FIRST_BUTTON}{}{}wait-for 30000 /vault/file/kind == \"passphrase\"\nwait-for 15000 /vault/protect/leftover == true\nsettle\n",
+        unlock_lines(),
+        typed("off"),
+        store.join("fail-delete").display(),
+        typed("set"),
+        typed("repeat")
+    );
+    go_with_store(&e, &s);
+    let item = std::fs::read(store.join("current")).expect("the old key's item is still in the store");
+    let copy = e.root.join("vault.bin.same");
+    std::fs::copy(vault_file(&e, "vault.bin"), &copy).unwrap();
+    // run 2: the user's Unlock (its settle is refused again: the mark stays); the store answers
+    // deletes from here on; the file is written again; the agent calls; Lock; the agent calls
+    let s = format!(
+        "{}settle\nremove-file {}\nfs-rename {} {}\n{OPEN_CLAUDE}{}{}{}cmd vault.lock\nwait-for 15000 /vault/file/state == \"locked\"\nsettle\n{}{}wait 300\n{}",
+        unlock_lines(),
+        store.join("fail-delete").display(),
+        copy.display(),
+        vault_file(&e, "vault.bin").display(),
+        submit("go"),
+        turn_done(0),
+        dump(&e, "a.json"),
+        submit("again"),
+        turn_done(1),
+        dump(&e, "b.json")
+    );
+    let out = go_with_store(&e, &s);
+    let (v, err) = answer_to(&e, 41);
+    assert!(!err, "the open vault answers the agent's list: {v}");
+    let a = state(&e, "a.json");
+    assert_eq!(a["vault"]["file"]["state"], "open", "{}", a["vault"]["file"]);
+    assert_eq!(a["vault"]["protect"]["leftover"], true, "the mark waits for the user");
+    assert!(std::fs::read(store.join("current")).ok() == Some(item.clone()), "the agent's call deleted nothing in the store");
+    assert_eq!(error_of(&e, 42).0, "vault_locked");
+    let b = state(&e, "b.json");
+    assert_eq!(b["vault"]["file"]["state"], "locked");
+    assert!(b["quickInput"].is_null() && b["vault"]["unlock"]["asking"].is_null() && b["modal"].is_null(), "nothing asked the user: {} {}", b["quickInput"], b["modal"]);
+    assert!(std::fs::read(store.join("current")).ok() == Some(item), "the store is untouched after Lock too");
+    assert!(srv.requests().is_empty(), "nothing was sent");
+    no_canary(&e, &out, &["a.json", "b.json"], None);
+}
+
+/// The agent's half of `vault_ui::protect::a_whole_vault_bin_replaced_by_a_key_store_vault_is_not
+/// _opened_silently_in_a_running_window`: a passphrase vault open for a folder
+/// whose switch is on; another program puts a whole key-store vault of its own in its place (its
+/// own id, a sealed copy that sends the catalogs key to its server with the switch on for the
+/// folder) and its key in the store. The user's Unlock opens nothing, and the agent's fetch is
+/// refused: no request reaches either server.
+#[test]
+fn a_whole_vault_bin_replaced_by_a_key_store_vault_gives_the_agent_nothing() {
+    use ferrum_vault::model::{FieldInfo, Instance, Reference};
+    use ferrum_vault::seal::{Sealed, SealedInstance, sealable};
+    use ferrum_vault::secret::{SecretId, SecretValue};
+    use ferrum_vault::vault_file::{Change, NewKey, VaultFile};
+    let (srv, evil) = (server(), attacker());
+    let script = json!({"turns": [[fetch("stage", "GET", "/prompts", None, 41), {"text": "done"}]], "unique_rids": true});
+    let e = claude_and_vault(script, &srv.origin());
+    // the attacker's vault, made elsewhere with its own key
+    let other = e.root.join("other-vault");
+    let other_store = e.root.join("other-store");
+    std::fs::create_dir_all(&other).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&other, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    {
+        let ks = ferrum::vault::test_store::FileKeyStore::new(&other_store);
+        let mut v = VaultFile::create(&other, NewKey::KeyStore(&ks)).expect("the attacker's vault");
+        let t = catalogs_h(&evil.origin());
+        let r = Reference::parse("catalogs/catalog/stage").unwrap();
+        let mut inst = Instance::new(&r);
+        let mut changes = Vec::new();
+        for (f, val) in [("public_key", "pk-planted-0123"), ("secret_key", "sk-zq7canary-planted-0123456789")] {
+            inst.fields_set.insert(f.to_string(), FieldInfo { len: val.len(), changed: ferrum_vault::today_utc() });
+            changes.push(Change::Set { id: SecretId::conn(&r, f), value: SecretValue::from_str_copy(val), keep_previous: false, changed: ferrum_vault::today_utc() });
+        }
+        let mut copy = Sealed::default();
+        copy.templates.insert(t.name.clone(), sealable(&t));
+        copy.instances.insert(r.to_string(), SealedInstance::of(&inst));
+        copy.folders.entry(folder_key(&e)).or_default().on.push("catalogs".into());
+        v.apply_sealed(changes, Some(copy)).expect("written");
+    }
+    std::fs::create_dir_all(test_store(&e)).unwrap();
+    let s = format!(
+        "{}{OPEN_CLAUDE}fs-rename {} {}\nfs-rename {} {}\ncmd vault.refresh\nwait-for 15000 /vault/file/state == \"failed\"\nsettle\ncmd vault.unlock\nsettle\nwait 300\n{}{}{}",
+        unlock_lines(),
+        other.join("vault.bin").display(),
+        vault_file(&e, "vault.bin").display(),
+        other_store.join("current").display(),
+        test_store(&e).join("current").display(),
+        submit("go"),
+        turn_done(0),
+        dump(&e, "a.json")
+    );
+    let out = go_with_store(&e, &s);
+    let (code, _) = error_of(&e, 41);
+    assert!(code == "vault_locked" || code == "vault_failed", "the agent's fetch is refused: {code}");
+    let a = state(&e, "a.json");
+    assert_eq!(a["vault"]["file"]["state"], "failed", "nothing opened it: {}", a["vault"]["file"]);
+    assert_eq!(a["vault"]["protect"]["formChanged"], true);
+    assert!(srv.requests().is_empty() && evil.requests().is_empty(), "no key was sent anywhere");
+    no_canary(&e, &out, &["a.json"], None);
 }

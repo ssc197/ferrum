@@ -161,7 +161,7 @@ fn card(r: HubReply) -> CardFacts {
 }
 
 fn config(cfg: &Path, ks: Arc<dyn KeyStore>) -> ServiceConfig {
-    ServiceConfig { config_dir: cfg.to_path_buf(), keystore: ks, clock: Arc::new(SystemClock::new()), kdf: KDF, os_roots: false, version: "test".into() }
+    ServiceConfig { config_dir: cfg.to_path_buf(), keystore: ks, clock: Arc::new(SystemClock::new()), wall: Arc::new(std::time::SystemTime::now), kdf: KDF, protection_switch: false, os_roots: false, version: "test".into() } // (the new ServiceConfig member; no switch here) (the new ServiceConfig member wall)
 }
 
 struct Fx {
@@ -1887,4 +1887,339 @@ fn a_grant_without_a_list_covers_nothing() {
     assert_eq!(f.copy().folders["/w"].covered["catalogs/*/tst"], std::collections::BTreeSet::from([TST.to_string()]));
     ok(f.fetch(get(TST, "/prompts")));
     assert_eq!(f.server.requests().len(), sent + 1);
+}
+
+/// A card of a key set up from a proposal
+/// carries its mark, copied from the template; a key the user added himself has none.
+#[test]
+fn a_card_of_a_proposed_key_carries_the_mark() {
+    let mark = json!({"agent": "claude-code", "on": "2026-12-07", "used": false});
+    let mut f = Fx::with(false, |o| {
+        let mut v = catalogs(o);
+        v["proposed"] = mark.clone();
+        v
+    });
+    let want = Some(model::Proposed { agent: model::Proposer::ClaudeCode, on: "2026-12-07".into(), used: false });
+    // a write, and a read that asks
+    let c = card(f.fetch(json!({"connection": TST, "method": "POST", "path": "/items"})));
+    assert_eq!(c.proposed, want);
+    let c = card(f.fetch(get(TST, "/items")));
+    assert_eq!(c.proposed, want);
+    // the mark is the sealed copy's
+    assert_eq!(f.copy().templates.get("catalogs").and_then(|t| t.proposed.clone()), want);
+    drop(f);
+    let mut g = Fx::new();
+    let c = card(g.fetch(json!({"connection": TST, "method": "POST", "path": "/items"})));
+    assert_eq!(c.proposed, None);
+}
+
+/// `catalogs` set up from Claude Code's proposal, not used yet.
+fn proposed_fx() -> Fx {
+    Fx::with(false, |o| proposed(catalogs(o)))
+}
+
+/// The template `v` set up from Claude Code's proposal, not used yet.
+fn proposed(mut v: Value) -> Value {
+    v["proposed"] = json!({"agent": "claude-code", "on": "2026-12-07", "used": false});
+    v
+}
+
+/// The mark is written after the answer went out, before the service
+/// takes its next message. An agent's command that changes nothing (a cancel of no call),
+/// answered, says the mark of every request answered before it was written.
+fn settle(f: &mut Fx) {
+    f.run(Command::HubCancel { call: u64::MAX }).unwrap();
+}
+
+/// Whether the mark says used: in the sealed copy, and in `connections.json`.
+fn marks(f: &Fx) -> (Option<bool>, Option<bool>) {
+    let copy = f.copy().templates.get("catalogs").and_then(|t| t.proposed.as_ref()).map(|p| p.used);
+    let doc: Value = serde_json::from_slice(&std::fs::read(f.file("connections.json")).unwrap()).unwrap();
+    let file = doc["templates"].as_array().unwrap().iter().find(|t| t["name"] == "catalogs").and_then(|t| t.get("proposed")).map(|p| p["used"].as_bool().unwrap_or(false));
+    (copy, file)
+}
+
+/// Until a request of a proposed key was sent,
+/// every read of it shows a card, one of an environment that reads by rule included; nothing
+/// is sent before the click. Once it was used, the environment's own rule holds again.
+#[test]
+fn the_first_request_of_a_proposed_key_always_shows_a_card() {
+    let mut f = proposed_fx();
+    let c = card(f.fetch(get(STAGE, "/prompts")));
+    assert!(!c.write && c.proposed.as_ref().is_some_and(|p| !p.used), "{c:?}");
+    let other = card(f.fetch(get(TST, "/prompts")));
+    assert!(f.server.requests().is_empty(), "nothing is sent without the click");
+    assert_eq!(ok(f.decide(c.call, CardDecision::AllowOnce))["status"], 200);
+    assert_eq!(f.server.requests().len(), 1);
+    ok(f.fetch(get(STAGE, "/prompts")));
+    assert_eq!(f.server.requests().len(), 2, "used once: stage reads by its rule again");
+    assert_eq!(err(f.decide(other.call, CardDecision::Deny)), ("denied".into(), DENIED.into()));
+    // the same template without the mark: stage reads by rule from the first request
+    drop(f);
+    let mut g = Fx::new();
+    ok(g.fetch(get(STAGE, "/prompts")));
+    assert_eq!(g.server.requests().len(), 1);
+}
+
+/// The mark becomes used only when a request
+/// of the key was sent after the user's Allow, in the copy and in `connections.json`; a Deny,
+/// a Stop, a lock, a refusal, or a mark that cannot be written leave it unused (fail closed:
+/// the next card warns again).
+#[test]
+fn the_mark_becomes_used_only_when_a_request_was_sent() {
+    let mut f = proposed_fx();
+    let unused = (Some(false), Some(false));
+    assert_eq!(marks(&f), unused);
+    // Deny
+    let c = card(f.fetch(get(TST, "/prompts")));
+    assert_eq!(err(f.decide(c.call, CardDecision::Deny)), ("denied".into(), DENIED.into()));
+    assert_eq!(marks(&f), unused, "Deny");
+    // Stop (the call cancelled while its card waits)
+    let c = card(f.fetch(get(TST, "/prompts")));
+    assert!(matches!(f.run(Command::HubCancel { call: c.call }), Ok(Outcome::Done)));
+    assert_eq!(err(f.decide(c.call, CardDecision::AllowOnce)), ("cancelled".into(), GONE.into()));
+    assert_eq!(marks(&f), unused, "Stop");
+    // a lock
+    let c = card(f.fetch(get(TST, "/prompts")));
+    f.run(Command::Lock).unwrap();
+    assert_eq!(err(f.decide(c.call, CardDecision::AllowOnce)), ("cancelled".into(), GONE.into()));
+    f.run(Command::Unlock { passphrase: sv(PASS) }).unwrap();
+    assert_eq!(marks(&f), unused, "a lock");
+    // refused at the click: the switch went off after the card
+    let c = card(f.fetch(get(TST, "/prompts")));
+    f.on("/w", "catalogs", false);
+    assert_eq!(err(f.decide(c.call, CardDecision::AllowOnce)).0, "unknown_connection");
+    f.on("/w", "catalogs", true);
+    assert_eq!(marks(&f), unused, "refused");
+    assert!(f.server.requests().is_empty());
+    // sent, but the mark cannot be written: still unused, and the files as they were
+    let root = f.cfg.join(ferrum_vault::store::DIR_NAME);
+    let before = std::fs::read(f.file("connections.json")).unwrap();
+    let c = card(f.fetch(get(TST, "/prompts")));
+    test_fail_vault_writes(&root, true);
+    let sent = f.decide(c.call, CardDecision::AllowOnce);
+    settle(&mut f); // The mark follows the answer; written (here: tried) by now
+    test_fail_vault_writes(&root, false);
+    assert_eq!(ok(sent)["status"], 200, "the user allowed it: it is sent");
+    assert_eq!(f.server.requests().len(), 1);
+    assert_eq!(marks(&f), unused, "a mark that cannot be written stays unused");
+    assert_eq!(std::fs::read(f.file("connections.json")).unwrap(), before, "connections.json put back");
+    let c = card(f.fetch(get(TST, "/prompts")));
+    assert!(c.proposed.as_ref().is_some_and(|p| !p.used), "the next card warns again: {c:?}");
+    // Allow Once: used, in the copy and in the files, nothing else changed
+    let copy = f.copy();
+    assert_eq!(ok(f.decide(c.call, CardDecision::AllowOnce))["status"], 200);
+    settle(&mut f); // The mark follows the answer; written by now
+    assert_eq!(f.server.requests().len(), 2);
+    assert_eq!(marks(&f), (Some(true), Some(true)), "Allow Once");
+    let mut want = copy.templates["catalogs"].clone();
+    want.proposed.as_mut().unwrap().used = true;
+    assert_eq!(f.copy().templates["catalogs"], want, "only the mark changed");
+    let files: Connections = serde_json::from_slice(&std::fs::read(f.file("connections.json")).unwrap()).unwrap();
+    assert!(seal::same_as_sealed(files.template("catalogs").unwrap(), &f.copy().templates["catalogs"]), "the files and the copy agree");
+    // the next card carries the used mark
+    let c = card(f.fetch(get(TST, "/other")));
+    assert!(c.proposed.as_ref().is_some_and(|p| p.used), "{c:?}");
+    assert_eq!(err(f.decide(c.call, CardDecision::Deny)).0, "denied");
+}
+
+/// The mark is written on an agent's request finishing, so it is an
+/// agent's write: it never records the covered lists of old grants (or applies anything else
+/// deferred) and never writes more than the mark. While old grants wait for their record, the
+/// mark stays unused; the user's next command records them, and the next allowed and answered
+/// request writes the mark.
+#[test]
+fn the_mark_of_an_agents_request_writes_nothing_else() {
+    let mut f = proposed_fx();
+    let root = f.cfg.join(ferrum_vault::store::DIR_NAME);
+    // a copy an older build wrote: a read grant (in the files too) whose covered list is not
+    // recorded
+    let mut folders = f.folders();
+    folders.set_read_grant("/w", "catalogs/*/tst").unwrap();
+    std::fs::write(f.file("folders.json"), serde_json::to_vec(&folders).unwrap()).unwrap();
+    f.vault()
+        .edit_sealed(|s| {
+            let w = s.folders.get_mut("/w").unwrap();
+            w.grants.push("catalogs/*/tst".into());
+            w.covered.clear();
+        })
+        .unwrap();
+    assert!(f.copy().has_uncovered_grants());
+    let c = card(f.fetch(get(TST, "/prompts")));
+    let bytes = std::fs::read(root.join("vault.bin")).unwrap();
+    let files = std::fs::read(f.file("connections.json")).unwrap();
+    assert_eq!(ok(f.decide(c.call, CardDecision::AllowOnce))["status"], 200);
+    settle(&mut f);
+    assert_eq!(f.server.requests().len(), 1, "the user allowed it: it is sent");
+    assert!(std::fs::read(root.join("vault.bin")).unwrap() == bytes, "an agent's request wrote vault.bin");
+    assert!(std::fs::read(f.file("connections.json")).unwrap() == files, "an agent's request wrote connections.json");
+    assert!(f.copy().has_uncovered_grants(), "an agent's request recorded the old grants");
+    assert_eq!(marks(&f), (Some(false), Some(false)), "the mark waits");
+    // the user's next command records the grants; the next sent request writes the mark only
+    f.run(Command::Load).unwrap();
+    assert!(!f.copy().has_uncovered_grants(), "the user's command records them");
+    let c = card(f.fetch(get(TST, "/prompts")));
+    assert!(c.proposed.as_ref().is_some_and(|p| !p.used), "{c:?}");
+    let copy = f.copy();
+    assert_eq!(ok(f.decide(c.call, CardDecision::AllowOnce))["status"], 200);
+    settle(&mut f);
+    assert_eq!(marks(&f), (Some(true), Some(true)));
+    let mut want = copy.clone();
+    want.templates.get_mut("catalogs").unwrap().proposed.as_mut().unwrap().used = true;
+    assert_eq!(f.copy(), want, "only the mark changed");
+}
+
+/// The mark never reads the key store. Start Over in another window while
+/// the allowed request runs: the answer arrives, the mark is left unused (a file changed since
+/// the agent's command), and the key store is not read; the user's next command does that.
+#[test]
+fn the_mark_never_reads_the_key_store() {
+    let mut f = Fx::with(true, |o| proposed(catalogs(o)));
+    let c = card(f.fetch(json!({"connection": TST, "method": "GET", "path": "/slow", "query": {"ms": 3000}})));
+    let before = f.ks.loads();
+    let decide = f.s.send(Command::HubDecide { call: c.call, decision: CardDecision::AllowOnce });
+    let t = Instant::now();
+    while f.server.requests().is_empty() {
+        assert!(t.elapsed() < Duration::from_secs(10), "the request never arrived");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let t = Instant::now();
+    // another window (its own key store) starts over and saves a template
+    let ks = Arc::new(MemoryKeyStore::new());
+    let (s, rx) = Fx::service(&f.cfg, &ks, &f.wakes);
+    let other = |c: Command| {
+        let id = s.send(opened::opened(&f.cfg, c));
+        loop {
+            if let Event::Finished { id: got, result } = rx.recv_timeout(Duration::from_secs(30)).unwrap()
+                && got == id
+            {
+                return result;
+            }
+        }
+    };
+    other(Command::Load).unwrap();
+    other(Command::StartOver).unwrap();
+    other(Command::SaveTemplate { based_on: None, template: template({
+            let mut t = catalogs("http://127.0.0.1:9");
+            t["name"] = json!("towns");
+            t
+        }), ca_seen: None, seen: None, replaces: None }).unwrap();
+    // its first key makes its vault (a new key in its own store)
+    let secrets = keys(1).iter().map(|(k, v)| (k.clone(), sv(v))).collect();
+    other(Command::SaveInstance { based_on: None, instance: Instance::new(&reference("towns/catalog/stage")), secrets, keep_previous: false, seen: None, test_first: false }).unwrap();
+    assert!(ks.raw().is_some(), "the other window's vault uses its own key store");
+    assert!(t.elapsed() < Duration::from_millis(2500), "the other window was too slow: {:?}", t.elapsed());
+    match f.wait(decide) {
+        Ok(Outcome::Hub(r)) => assert_eq!(ok(r)["status"], 200),
+        other => panic!("{other:?}"),
+    }
+    settle(&mut f);
+    assert_eq!(f.ks.loads(), before, "an agent's request read the key store");
+}
+
+/// A request the user allowed that got no answer (a refused connection, a
+/// timeout, a connection lost after the request went out) leaves the key unused: the next card
+/// still warns, and a read the environment's rule allows still asks.
+#[test]
+fn an_allowed_request_without_an_answer_leaves_the_key_unused() {
+    let unused = (Some(false), Some(false));
+    let still_asks = |f: &mut Fx, what: &str| {
+        let c = card(f.fetch(get(STAGE, "/prompts")));
+        assert!(c.proposed.as_ref().is_some_and(|p| !p.used), "{what}: {c:?}");
+        assert_eq!(err(f.decide(c.call, CardDecision::Deny)).0, "denied");
+    };
+    // a refused connection
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let mut f = Fx::with(false, |_| proposed(catalogs(&format!("http://127.0.0.1:{port}"))));
+    let c = card(f.fetch(get(TST, "/prompts")));
+    assert_eq!(err(f.decide(c.call, CardDecision::AllowOnce)).0, "connect_failed");
+    settle(&mut f);
+    assert_eq!(marks(&f), unused, "a refused connection");
+    still_asks(&mut f, "a refused connection");
+    drop(f);
+    // a timeout
+    let mut f = Fx::with(false, |o| {
+        let mut t = proposed(catalogs(o));
+        t["limits"]["timeout_secs"] = json!(1);
+        t
+    });
+    let c = card(f.fetch(json!({"connection": TST, "method": "GET", "path": "/slow", "query": {"ms": 3000}})));
+    assert_eq!(err(f.decide(c.call, CardDecision::AllowOnce)).0, "timeout");
+    settle(&mut f);
+    assert_eq!(marks(&f), unused, "a timeout");
+    still_asks(&mut f, "a timeout");
+    drop(f);
+    // the connection lost after the request went out
+    let mut f = proposed_fx();
+    let mut s = script(&f.other);
+    s.faults.insert("catalog".into(), Fault { drop_after_send: true, ..Fault::default() });
+    f.server.set_script(s);
+    let c = card(f.fetch(get(TST, "/prompts")));
+    assert!(matches!(f.decide(c.call, CardDecision::AllowOnce), HubReply::Error { .. }));
+    assert_eq!(f.server.requests().len(), 1, "it went out");
+    settle(&mut f);
+    assert_eq!(marks(&f), unused, "no answer");
+    still_asks(&mut f, "no answer");
+}
+
+/// An allowed request cancelled while it runs leaves the key unused,
+/// also once the worker's late answer came.
+#[test]
+fn an_allowed_request_cancelled_while_it_runs_leaves_the_key_unused() {
+    let mut f = proposed_fx();
+    let c = card(f.fetch(json!({"connection": TST, "method": "GET", "path": "/slow", "query": {"ms": 1500}})));
+    let decide = f.s.send(Command::HubDecide { call: c.call, decision: CardDecision::AllowOnce });
+    let t = Instant::now();
+    while f.server.requests().is_empty() {
+        assert!(t.elapsed() < Duration::from_secs(10), "the request never arrived");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    f.s.send(Command::HubCancel { call: c.call });
+    match f.wait(decide) {
+        Ok(Outcome::Hub(HubReply::Error { code, .. })) => assert_eq!(code, "cancelled"),
+        other => panic!("expected cancelled, got {other:?}"),
+    }
+    std::thread::sleep(Duration::from_millis(1700));
+    settle(&mut f);
+    assert_eq!(marks(&f), (Some(false), Some(false)));
+    let c = card(f.fetch(get(STAGE, "/prompts")));
+    assert!(c.proposed.as_ref().is_some_and(|p| !p.used), "{c:?}");
+}
+
+/// The agent's answer goes out before the mark is written (no time of the
+/// mark's writes in the answer), and the mark is written before the service takes its next
+/// message: a call sent the moment the answer came is decided on the mark as written.
+#[test]
+fn the_answer_goes_first_and_the_next_call_sees_the_mark() {
+    let mut f = proposed_fx();
+    let root = f.cfg.join(ferrum_vault::store::DIR_NAME);
+    let c = card(f.fetch(get(TST, "/prompts")));
+    test_before_vault_write(&root, Box::new(|| std::thread::sleep(Duration::from_millis(1500))));
+    let t = Instant::now();
+    assert_eq!(ok(f.decide(c.call, CardDecision::AllowOnce))["status"], 200);
+    assert!(t.elapsed() < Duration::from_millis(1000), "the answer waited for the mark: {:?}", t.elapsed());
+    // sent at once: a stage read runs by its rule (the mark was written first)
+    ok(f.fetch(get(STAGE, "/prompts")));
+    assert_eq!(f.server.requests().len(), 2);
+    assert_eq!(marks(&f), (Some(true), Some(true)));
+}
+
+/// A mark that could not be written is written by the next request the
+/// user allowed and the server answered.
+#[test]
+fn a_mark_that_could_not_be_written_is_written_by_the_next_answered_request() {
+    let mut f = proposed_fx();
+    let root = f.cfg.join(ferrum_vault::store::DIR_NAME);
+    let c = card(f.fetch(get(TST, "/prompts")));
+    test_fail_connections_write(&root, true);
+    let sent = f.decide(c.call, CardDecision::AllowOnce);
+    settle(&mut f);
+    test_fail_connections_write(&root, false);
+    assert_eq!(ok(sent)["status"], 200);
+    assert_eq!(marks(&f), (Some(false), Some(false)), "not written");
+    let c = card(f.fetch(get(STAGE, "/prompts")));
+    assert!(c.proposed.as_ref().is_some_and(|p| !p.used), "{c:?}");
+    assert_eq!(ok(f.decide(c.call, CardDecision::AllowOnce))["status"], 200);
+    settle(&mut f);
+    assert_eq!(marks(&f), (Some(true), Some(true)), "written by the next answered request");
 }

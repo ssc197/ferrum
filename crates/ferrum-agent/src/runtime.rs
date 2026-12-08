@@ -2460,6 +2460,13 @@ pub const VAULT_NOTE: &str = "The user stored API keys in Ferrum's Vault. You ne
 /// tools.
 pub const VAULT_NOTE_PREFER_TOOLS: &str = "When you have the `ferrum` tools (`list_connections`, `describe_connection`, `fetch`), prefer them; the address below is for scripts and programs you run.";
 
+/// The sentence that ends the note of a chat that has the Vault address and not the hub's tools
+/// (Codex; Claude Code with the hub not attached), so no agent is told two ways to propose a key
+/// (the app decides and appends it
+/// after [`VAULT_NOTE`], whose PowerShell body sentence its "as above" names). Fixed text: no
+/// key, no token, no address; [`note_is_safe`] covers a note that ends with it.
+pub const VAULT_NOTE_PROPOSE: &str = "To set up a key the user does not have in the Vault yet, never ask for the key: send `POST` with a JSON body (`name`, `address`, `sent_as`: `bearer`, `basic`, `basic_user`, `header` or `query`, and `header_name` or `parameter_name` when needed; in PowerShell the body in a file, as above) to the variable's address followed by `/_propose`; the user checks it and types the key in Ferrum, and you are not told what they did.";
+
 /// The longest note of [`SessionExtras`] that is sent (bytes).
 pub const MAX_SESSION_NOTE: usize = 8 << 10;
 

@@ -12,6 +12,16 @@
 //!   WRITE_THROUGH)` when it does not. Sharing violations (the file is open in a program
 //!   that did not allow deletion, or briefly held by an indexer / virus scanner) are retried
 //!   for about 300 ms and then reported as [`ReplaceError::Busy`].
+//! * [`replace_durable`]: the commit of a vault's change of form. The
+//!   new file is flushed (opened without following a link), then Unix `rename(2)` and the
+//!   directory's fsync (a failed fsync is logged; the rename happened, so it is still `Ok`);
+//!   Windows `MoveFileExW(REPLACE_EXISTING | WRITE_THROUGH)` whether or not the target
+//!   exists (not `ReplaceFileW`, which is neither one step nor written through). A sharing
+//!   or lock violation or an access denial (a scanner holding the new file for a moment),
+//!   whether at the open that flushes the new file or at the move, is tried again, both
+//!   steps, up to 4 times, 25, 50, 100 and 200 ms apart (375 ms in all); a failed
+//!   `MoveFileExW` on one volume changes nothing, so the source stays until a try succeeds.
+//!   Anything else, or the last failure, is returned.
 
 use std::fs::File;
 use std::io;
@@ -53,6 +63,34 @@ impl std::fmt::Display for ReplaceError {
 /// Atomically put `tmp` (a fully written file in the same directory) in place of `target`.
 pub fn replace(tmp: &Path, target: &Path) -> Result<(), ReplaceError> {
     imp::replace(tmp, target)
+}
+
+/// Replace `target` by `tmp` and make the change durable: Unix `replace` then the directory's fsync;
+/// Windows `MoveFileExW(MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)` (not `ReplaceFileW`).
+/// `tmp` (a fully written file in the same directory) is flushed first.
+///
+/// Blocking (on Windows up to about 375 ms of retries): call it from a worker thread (the
+/// vault service thread), never a UI thread. After an error `tmp` is left in place for the
+/// caller to remove.
+pub fn replace_durable(tmp: &Path, target: &Path) -> io::Result<()> {
+    imp::replace_durable(tmp, target)
+}
+
+/// Open `tmp` for writing without following a link and flush it to disk.
+fn flush_source(tmp: &Path) -> io::Result<()> {
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        o.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        o.custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    o.open(tmp)?.sync_all()
 }
 
 /// Rename `from` to `to` WITHOUT replacing an existing `to` (fails with
@@ -159,6 +197,16 @@ mod imp {
         std::fs::rename(tmp, target).map_err(ReplaceError::Other)
     }
 
+    pub fn replace_durable(tmp: &Path, target: &Path) -> io::Result<()> {
+        super::flush_source(tmp)?;
+        std::fs::rename(tmp, target)?;
+        let dir = target.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        if let Err(e) = File::open(dir).and_then(|d| d.sync_all()) {
+            log::warn!("{} replaced, but its folder could not be synced to disk ({e}); a power loss now may undo the replacement", target.display());
+        }
+        Ok(())
+    }
+
     pub fn rename_noreplace_native(from: &Path, to: &Path) -> io::Result<()> {
         #[cfg(target_os = "linux")]
         {
@@ -255,6 +303,25 @@ mod imp {
             std::thread::sleep(delay);
             delay *= 2;
         }
+    }
+
+    /// See [`super::replace_durable`]: flush the source, then `MoveFileExW`, written through.
+    /// Each try is both steps (a scanner may hold the new file when it is opened to be
+    /// flushed, too); tried again only on a sharing or lock violation or an access denial, 4
+    /// times at most.
+    pub fn replace_durable(tmp: &Path, target: &Path) -> io::Result<()> {
+        let attempt = || super::flush_source(tmp).and_then(|()| move_replace(tmp, target));
+        let mut delay = Duration::from_millis(25);
+        for _ in 0..4 {
+            match attempt() {
+                // SHARING_VIOLATION, LOCK_VIOLATION, ACCESS_DENIED
+                Err(e) if matches!(e.raw_os_error(), Some(32 | 33 | 5)) => {}
+                r => return r,
+            }
+            std::thread::sleep(delay);
+            delay *= 2;
+        }
+        attempt()
     }
 
     pub fn rename_noreplace_native(from: &Path, to: &Path) -> io::Result<()> {
@@ -384,4 +451,25 @@ mod tests {
         assert!(!same_held_identity(None, Some(FileId { dev: 1, ino: 2 })), "unknown never matches");
     }
 
+    #[test]
+    fn replace_durable_replaces_and_keeps_the_content() {
+        let d = tempfile::tempdir().unwrap();
+        let (t, tmp) = (d.path().join("vault.bin"), d.path().join(".vault.bin.tmp-1-ab"));
+        // A missing target is created.
+        std::fs::write(&tmp, b"first").unwrap();
+        replace_durable(&tmp, &t).unwrap();
+        assert_eq!(std::fs::read(&t).unwrap(), b"first");
+        assert!(!tmp.exists());
+        // An existing one is replaced.
+        std::fs::write(&tmp, b"second, longer").unwrap();
+        replace_durable(&tmp, &t).unwrap();
+        assert_eq!(std::fs::read(&t).unwrap(), b"second, longer");
+        assert!(!tmp.exists());
+        let mut names: Vec<_> = std::fs::read_dir(d.path()).unwrap().map(|e| e.unwrap().file_name()).collect();
+        names.sort();
+        assert_eq!(names, vec![std::ffi::OsString::from("vault.bin")], "nothing else left behind");
+        // A missing source fails and leaves the target.
+        assert!(replace_durable(&tmp, &t).is_err());
+        assert_eq!(std::fs::read(&t).unwrap(), b"second, longer");
+    }
 }

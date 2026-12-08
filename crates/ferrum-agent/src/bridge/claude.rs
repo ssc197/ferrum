@@ -1619,7 +1619,11 @@ impl ClaudeBridge {
             return;
         }
         let reader = tools::Reader { view: &*view, roots: &roots };
-        let mapped = tools::map_tool_use_with(&tool_use_id, &tool_name, &input, &s.cwd, None, Some(&reader));
+        let mut mapped = tools::map_tool_use_with(&tool_use_id, &tool_name, &input, &s.cwd, None, Some(&reader));
+        // a proposal's card, and the row it announces, show no argument
+        if let Mapped::Call { fields, .. } = &mut mapped {
+            hub::hide_input(&tool_name, fields);
+        }
         let mut tool_call = match &mapped {
             Mapped::Call { fields, .. } => fields.clone(),
             Mapped::Plan(_) => json!({ "toolCallId": tool_use_id, "title": "Update the plan", "kind": "other", "rawInput": input }),
@@ -1907,10 +1911,12 @@ impl ClaudeBridge {
     fn announce_tool(&mut self, sid: &str, id: &str, name: &str, input: &Value, parent: Option<&str>, out: &mut Vec<ClaudeOut>) {
         let Some(s) = self.sessions.get(sid) else { return };
         let mut m = map_tool_use(id, name, input, &s.cwd, parent);
-        if let Mapped::Call { fields, .. } = &mut m
-            && let Some(row) = self.hub.row_for(sid, id, name, input)
-        {
-            fields["title"] = json!(row);
+        if let Mapped::Call { fields, .. } = &mut m {
+            if let Some(row) = self.hub.row_for(sid, id, name, input) {
+                fields["title"] = json!(row);
+            }
+            // a proposal's row shows no argument, the hub attached or not
+            hub::hide_input(name, fields);
         }
         self.announce_mapped(sid, id, name, m, out);
     }
@@ -2008,6 +2014,7 @@ impl ClaudeBridge {
             let text = result_text(b.get("content"));
             let mut u = map_tool_result(id, meta.map(|m| m.kind), meta.map(|m| m.name.as_str()), is_error, &text, structured, &s.cwd);
             u["sessionUpdate"] = json!("tool_call_update");
+            hub::hide_result(meta.map(|m| m.name.as_str()), &mut u);
             if let Some(row) = self.hub.row_done(sid, id, &text) {
                 u["title"] = json!(row);
             }

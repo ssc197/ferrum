@@ -947,3 +947,131 @@ fn the_ptywatch_entry_comes_first_and_does_nothing_by_hand() {
     assert_eq!(status.and_then(|s| s.code()), Some(2), "{out}{err}");
     assert_eq!((out.as_str(), err.as_str()), ("", ""));
 }
+
+// ---- a repository git finds but cannot read (protocol 18, capability `git-problem`) ----------
+
+/// A server whose git is a fake one (first on the PATH of the login profile; `HOME` and
+/// `GIT_CONFIG_GLOBAL` in temp folders, never the real ones). Discovery works; `status` does
+/// what the file `mode` in the returned folder says: `unsafe` (git's ownership refusal),
+/// `fail` (another fatal error with credentials in a URL), `sleep` (never ends), anything
+/// else (an empty clean repository). Returns the env, the repository folder and the temp root.
+fn fake_git_server() -> (Env, std::path::PathBuf, tempfile::TempDir, tempfile::TempDir) {
+    use std::os::unix::fs::PermissionsExt;
+    let home = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let r = std::fs::canonicalize(root.path()).unwrap();
+    let ws = r.join("ws");
+    std::fs::create_dir_all(ws.join(".git")).unwrap();
+    let bin = r.join("fake-bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let script = format!(
+        "#!/bin/sh\nwhile [ $# -gt 0 ]; do\n  case \"$1\" in\n    -c|-C) shift 2;;\n    --*) shift;;\n    *) break;;\n  esac\ndone\n\
+         sub=\"$1\"; WS='{ws}'; ROOT='{root}'\n\
+         case \"$sub\" in\n\
+           rev-parse) printf '%s\\n%s\\n' \"$WS\" \"$WS/.git\"; exit 0;;\n\
+           status)\n\
+             echo status >> \"$ROOT/status.calls\"\n\
+             case \"$(cat \"$ROOT/mode\" 2>/dev/null)\" in\n\
+               unsafe) printf \"fatal: detected dubious ownership in repository at '/srv/r'\\nTo add an exception for this directory, call:\\n\\n\\tgit config --global --add safe.directory /srv/r\\n\" >&2; exit 128;;\n\
+               fail) echo \"fatal: unable to read 'https://alice:s3cret@example.com/r.git'\" >&2; exit 128;;\n\
+               sleep) echo $$ > \"$ROOT/status.pid\"; exec sleep 600;;\n\
+             esac\n\
+             printf '# branch.oid 0123456789012345678901234567890123456789\\000# branch.head main\\000'; exit 0;;\n\
+           *) exit 0;;\n\
+         esac\n",
+        ws = ws.display(),
+        root = r.display(),
+    );
+    std::fs::write(bin.join("git"), script).unwrap();
+    std::fs::set_permissions(bin.join("git"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(
+        home.path().join(".bash_profile"),
+        format!("export PATH=\"{}:$PATH\"\nexport GIT_CONFIG_GLOBAL=\"{}/gitconfig\"\n", bin.display(), r.display()),
+    )
+    .unwrap();
+    let (e, x) = env_with(&[("SHELL", "/bin/bash"), ("HOME", home.path().to_str().unwrap())]);
+    // The channel opens only after the login environment is captured (the fake git is on it).
+    e.wait("login env", 30, || {
+        let id = e.conn.next_id();
+        match e.conn.call_blocking(id, Msg::EnvQuery(EnvQuery { id }), Duration::from_secs(5)) {
+            Msg::EnvInfo(i) if i.login_env_error.as_deref() != Some("pending") => Some(i),
+            _ => None,
+        }
+    });
+    drop(x);
+    (e, ws, home, root)
+}
+
+/// Poll `g` until `pick` takes an event.
+fn git_event<T>(e: &Env, g: &mut RemoteGit, what: &str, mut pick: impl FnMut(RemoteGitEvent) -> Option<T>) -> T {
+    e.wait(what, 30, || g.poll().into_iter().find_map(&mut pick))
+}
+
+#[test]
+fn a_refused_repository_is_reported_through_the_server_and_retry_reads_it() {
+    use ferrum_workspace::git::RepoProblem;
+    let (e, ws, _h, root) = fake_git_server();
+    std::fs::write(root.path().join("mode"), "unsafe").unwrap();
+    let mut g = RemoteGit::new(&e.conn, RemotePath::from_native(&ws), e.waker.clone(), false);
+    let p = git_event(&e, &mut g, "problem", |ev| match ev {
+        RemoteGitEvent::Problem(p) => Some(p),
+        _ => None,
+    });
+    assert_eq!(p, Some(RepoProblem::Unsafe { path: "/srv/r".into() }));
+    assert!(g.state().is_none());
+    // Retry: git can read it now; the problem goes away and the state arrives.
+    std::fs::write(root.path().join("mode"), "ok").unwrap();
+    g.refresh();
+    let mut cleared = false;
+    e.wait("state after retry", 30, || {
+        for ev in g.poll() {
+            cleared |= matches!(ev, RemoteGitEvent::Problem(None));
+        }
+        g.state().map(|_| ())
+    });
+    assert!(cleared, "the problem was cleared");
+    drop(g);
+    e.finish();
+}
+
+#[test]
+fn a_failing_status_is_reported_without_url_credentials() {
+    use ferrum_workspace::git::RepoProblem;
+    let (e, ws, _h, root) = fake_git_server();
+    std::fs::write(root.path().join("mode"), "fail").unwrap();
+    let mut g = RemoteGit::new(&e.conn, RemotePath::from_native(&ws), e.waker.clone(), false);
+    let p = git_event(&e, &mut g, "problem", |ev| match ev {
+        RemoteGitEvent::Problem(p) => Some(p),
+        _ => None,
+    });
+    match p {
+        Some(RepoProblem::Failed { message }) => {
+            assert!(message.contains("unable to read"), "{message}");
+            assert!(!message.contains("s3cret"), "{message}");
+        }
+        other => panic!("{other:?}"),
+    }
+    drop(g);
+    e.finish();
+}
+
+#[test]
+fn a_slow_first_read_is_reported_and_cancel_ends_it() {
+    use ferrum_workspace::git::RepoProblem;
+    let (e, ws, _h, root) = fake_git_server();
+    std::fs::write(root.path().join("mode"), "sleep").unwrap();
+    let mut g = RemoteGit::new(&e.conn, RemotePath::from_native(&ws), e.waker.clone(), false);
+    git_event(&e, &mut g, "slow", |ev| matches!(ev, RemoteGitEvent::Slow(true)).then_some(()));
+    g.cancel_load();
+    let p = git_event(&e, &mut g, "cancelled", |ev| match ev {
+        RemoteGitEvent::Problem(p) => Some(p),
+        _ => None,
+    });
+    assert_eq!(p, Some(RepoProblem::Cancelled));
+    // The status process was killed.
+    let pid = std::fs::read_to_string(root.path().join("status.pid")).unwrap().trim().to_string();
+    let alive = || std::process::Command::new("kill").args(["-0", &pid]).output().map(|o| o.status.success()).unwrap_or(false);
+    e.wait("status process killed", 15, || (!alive()).then_some(()));
+    drop(g);
+    e.finish();
+}

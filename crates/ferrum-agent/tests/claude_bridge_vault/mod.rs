@@ -24,7 +24,8 @@ fn server() -> HubServer {
         "tools": {"tools": [
             {"name": "list_connections", "description": "List the connections.", "inputSchema": {"type": "object", "properties": {}}},
             {"name": "describe_connection", "description": "Describe one connection.", "inputSchema": {"type": "object", "properties": {"template": {"type": "string"}}}},
-            {"name": "fetch", "description": "Send one request.", "inputSchema": {"type": "object", "properties": {"connection": {"type": "string"}, "method": {"type": "string"}, "path": {"type": "string"}}}}
+            {"name": "fetch", "description": "Send one request.", "inputSchema": {"type": "object", "properties": {"connection": {"type": "string"}, "method": {"type": "string"}, "path": {"type": "string"}}}},
+            {"name": "propose_connection", "description": "Propose a key setup.", "inputSchema": {"type": "object", "properties": {"name": {"type": "string"}}}} // (HUB_TOOLS has the fourth tool, and the handshake test pins the list to it)
         ]},
         "instructions": INSTRUCTIONS,
         "versions": ["2025-06-18", "2025-03-26"],

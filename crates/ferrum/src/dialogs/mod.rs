@@ -597,27 +597,14 @@ fn wsl_start(wb: &Workbench) -> Option<PathBuf> {
     ferrum_remote_proto::path::wsl_to_windows(&root, &r.distro, &auto).map(PathBuf::from)
 }
 
-/// What the chat's dialog chose, in the chat: each file is attached as one chosen from the
-/// list is (the drop rules). In a WSL window a Windows path becomes the distribution's Linux
-/// path (`ferrum_remote_proto::path`); one that is not in that distribution is refused.
+/// What the chat's dialog chose, in the chat: each file is attached exactly as a dropped one is
+/// (`attach::dropped`), in every window. In a WSL window that means: a file of the distribution
+/// (`\\wsl.localhost\<distro>\...`) becomes its Linux path; any other Windows file (`C:\...`, another
+/// distribution, a share) is not a path the agent can read, so a small text file's content is
+/// attached and anything else is refused with a sentence. (The plus icon used to make a `/mnt/c`
+/// reference of such a file where a drop refused it: both now take the stricter rule.)
 fn attach_chosen(wb: &mut Workbench, paths: Vec<PathBuf>) {
-    let sel = wb.agent.selected.clone();
-    let remote = wb.host.remote().map(|r| (r.distro.clone(), r.env.as_ref().map(|e| e.automount_root.clone()).filter(|a| !a.is_empty()).unwrap_or_else(|| "/mnt/".into()), r.label()));
-    let mut mapped = Vec::new();
-    for p in paths.into_iter().take(64) {
-        let Some((distro, auto, label)) = remote.as_ref() else {
-            mapped.push(p);
-            continue;
-        };
-        match ferrum_remote_proto::path::windows_to_wsl(&p.to_string_lossy(), distro, auto) {
-            Some(l) => mapped.push(crate::agent::remote::from_remote(&l)),
-            None => {
-                let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| p.to_string_lossy().into_owned());
-                crate::agent::push_extra(wb, &sel, crate::agent::Extra::Notice(format!("{name} was not attached: it is not a file of {label}.")));
-            }
-        }
-    }
-    crate::workbench::views::with_aux_of::<crate::agent::chat::ChatView, _>(wb, crate::agent::VIEW_ID, |v, wb| v.attach_paths(wb, &mapped));
+    crate::workbench::views::with_aux_of::<crate::agent::chat::ChatView, _>(wb, crate::agent::VIEW_ID, |v, wb| v.attach_paths(wb, &paths));
 }
 
 /// Register the dialog commands.

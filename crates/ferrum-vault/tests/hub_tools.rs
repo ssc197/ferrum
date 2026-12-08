@@ -128,7 +128,7 @@ fn err(r: HubReply) -> (String, String) {
 }
 
 fn config(cfg: &Path, ks: Arc<dyn KeyStore>) -> ServiceConfig {
-    ServiceConfig { config_dir: cfg.to_path_buf(), keystore: ks, clock: Arc::new(SystemClock::new()), kdf: KDF, os_roots: false, version: "test".into() }
+    ServiceConfig { config_dir: cfg.to_path_buf(), keystore: ks, clock: Arc::new(SystemClock::new()), wall: Arc::new(std::time::SystemTime::now), kdf: KDF, protection_switch: false, os_roots: false, version: "test".into() } // (the new ServiceConfig member; no switch here) (the new ServiceConfig member wall)
 }
 
 /// A service on a temp config directory.
@@ -892,4 +892,37 @@ fn hub_calls_write_nothing() {
     let after: Vec<_> = files.iter().map(|p| file_state(p)).collect();
     assert!(before == after, "a hub call changed a file");
     assert_eq!(names(&root), listing);
+}
+
+/// Agents are not told the mark. `list` and
+/// `describe` build their answers member by member, so a template's `proposed` never reaches
+/// them; this pins it.
+#[test]
+fn list_and_describe_never_show_the_proposed_mark() {
+    let mut f = Fx::bare(Arc::new(MemoryKeyStore::unavailable("no keyring")), |_| {});
+    f.run(Command::Load).unwrap();
+    f.run(Command::SetPassphrase { new: sv(PASS) }).unwrap();
+    let mut t = catalogs();
+    t.proposed = Some(ferrum_vault::model::Proposed { agent: ferrum_vault::model::Proposer::Codex, on: "2026-12-07".into(), used: false });
+    f.run(save_t(t)).unwrap();
+    let r = "catalogs/catalog/stage";
+    f.run(save_i(Instance::new(&reference(r)), &keys(1))).unwrap();
+    f.run(folder("catalogs", true)).unwrap();
+    let stored = f.dir().load_connections().unwrap();
+    assert!(stored.template("catalogs").unwrap().proposed.is_some(), "the fixture has the mark");
+    let answers = [
+        ok(f.list(json!({}))),
+        ok(f.list(json!({"template": "catalogs"}))),
+        ok(f.list(json!({"project": "*"}))),
+        ok(f.describe(json!({"template": "catalogs"}))),
+    ];
+    for v in &answers {
+        let s = text(v);
+        for word in ["proposed", "propos", "codex", "Codex", "2026-12-07", "\"used\"", "\"on\""] {
+            assert!(!s.contains(word), "{word} in {s}");
+        }
+    }
+    assert_eq!(members(&answers[0]["templates"][0]), SUMMARY);
+    assert_eq!(members(&answers[3]), ["notes", "openapi", "rules", "template"]);
+    assert_eq!(members(&answers[3]["rules"]), RULES);
 }

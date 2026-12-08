@@ -123,7 +123,7 @@ impl Fx {
             VaultDir::open(&cfg, &MemoryKeyStore::new()).unwrap().save_connections(c).unwrap();
         }
         let ks = Arc::new(ks);
-        let cfgs = ServiceConfig { config_dir: cfg.clone(), keystore: ks.clone(), clock: Arc::new(SystemClock::new()), kdf: KDF, os_roots: false, version: "test".into() };
+        let cfgs = ServiceConfig { config_dir: cfg.clone(), keystore: ks.clone(), clock: Arc::new(SystemClock::new()), wall: Arc::new(std::time::SystemTime::now), kdf: KDF, protection_switch: false, os_roots: false, version: "test".into() }; // (the new ServiceConfig member; no switch here) (the new ServiceConfig member wall)
         let (s, rx) = Service::start(cfgs, Arc::new(|| {}));
         let mut f = Fx { d: Arc::new(d), cfg, ks, s, rx, last: None };
         f.run(Command::Load).unwrap();
@@ -146,7 +146,7 @@ impl Fx {
 
     /// Another window: a second service on the same directory and key store, after `Load`.
     fn other(&self) -> Fx {
-        let cfgs = ServiceConfig { config_dir: self.cfg.clone(), keystore: self.ks.clone(), clock: Arc::new(SystemClock::new()), kdf: KDF, os_roots: false, version: "test".into() };
+        let cfgs = ServiceConfig { config_dir: self.cfg.clone(), keystore: self.ks.clone(), clock: Arc::new(SystemClock::new()), wall: Arc::new(std::time::SystemTime::now), kdf: KDF, protection_switch: false, os_roots: false, version: "test".into() }; // (the new ServiceConfig member; no switch here) (the new ServiceConfig member wall)
         let (s, rx) = Service::start(cfgs, Arc::new(|| {}));
         let mut f = Fx { d: self.d.clone(), cfg: self.cfg.clone(), ks: self.ks.clone(), s, rx, last: None };
         f.run(Command::Load).unwrap();
@@ -164,7 +164,7 @@ impl Fx {
 
     /// A new run of the app on the same directory and key store (the vault locked again).
     fn restart(&mut self) {
-        let cfgs = ServiceConfig { config_dir: self.cfg.clone(), keystore: self.ks.clone(), clock: Arc::new(SystemClock::new()), kdf: KDF, os_roots: false, version: "test".into() };
+        let cfgs = ServiceConfig { config_dir: self.cfg.clone(), keystore: self.ks.clone(), clock: Arc::new(SystemClock::new()), wall: Arc::new(std::time::SystemTime::now), kdf: KDF, protection_switch: false, os_roots: false, version: "test".into() }; // (the new ServiceConfig member; no switch here) (the new ServiceConfig member wall)
         let (s, rx) = Service::start(cfgs, Arc::new(|| {}));
         (self.s, self.rx, self.last) = (s, rx, None);
         self.run(Command::Load).unwrap();
@@ -1694,4 +1694,35 @@ fn a_copy_without_agent_mode_reads_as_off() {
     assert!(!seal::restored(&on, Some(&file_off), Some(&Folders::default()), &keys).0.agent_mode);
     assert!(!seal::restored(&on, None, None, &keys).0.agent_mode);
     assert!(seal::restored(&on, Some(&file_on), Some(&Folders::default()), &keys).0.agent_mode);
+}
+
+/// A mark changed outside Ferrum is named in
+/// words in the Review dialog, as every other member is.
+#[test]
+fn a_changed_mark_is_named_proposal_mark_in_the_review() {
+    let mut sealed_t = catalogs("https://api.example");
+    sealed_t.proposed = Some(ferrum_vault::model::Proposed { agent: ferrum_vault::model::Proposer::ClaudeCode, on: "2026-12-07".into(), used: false });
+    let mut copy = Sealed::default();
+    copy.templates.insert("catalogs".into(), sealable(&sealed_t));
+    // used set outside, and the mark removed outside: each a row named in words
+    for edit in [Some(true), None] {
+        let mut files = files_with(std::slice::from_ref(&sealed_t));
+        let t = files.template_mut("catalogs").unwrap();
+        match edit {
+            Some(used) => t.proposed.as_mut().unwrap().used = used,
+            None => t.proposed = None,
+        }
+        let d = seal::drift(&files, &Folders::default(), Some(&copy), None, &|_| None);
+        assert_eq!(d.len(), 1, "{d:#?}");
+        let r = row(&d, "catalogs: proposal mark");
+        assert!(r.changed);
+        assert!(!d.iter().any(|r| r.what.contains("proposed")), "{d:#?}");
+    }
+    // a mark added outside to a key the user added himself
+    let plain = catalogs("https://api.example");
+    let mut copy = Sealed::default();
+    copy.templates.insert("catalogs".into(), sealable(&plain));
+    let files = files_with(&[sealed_t]);
+    let d = seal::drift(&files, &Folders::default(), Some(&copy), None, &|_| None);
+    row(&d, "catalogs: proposal mark");
 }

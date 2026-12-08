@@ -32,6 +32,7 @@ pub mod keystore;
 pub mod log;
 pub mod model;
 pub mod openapi;
+pub mod propose;
 pub mod seal;
 pub mod secret;
 pub mod service;

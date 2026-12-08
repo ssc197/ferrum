@@ -14,6 +14,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 pub enum CKind {
     Banner,
     Link,
+    /// The status row (how the vault unlocks): plain text, no link, no accent.
+    Status,
     Progress,
     Template,
     /// A single connection (`model::is_single`): its template and its one instance as ONE row.
@@ -288,7 +290,7 @@ impl Tree {
                 row.expanded = Some(kexp);
                 out.push(row);
                 if kexp {
-                    for (k, l) in key_lines(t, inst, input.folder.is_some(), on_for, inst.is_some_and(|i| input.snap.previous.contains(&i.reference().to_string()))).into_iter().enumerate() {
+                    for (k, l) in key_lines(t, inst, input.folder.is_some(), on_for, inst.is_some_and(|i| input.snap.previous.contains(&i.reference().to_string())), mark_confirmed(input.snap, &t.name)).into_iter().enumerate() {
                         let mut d = CRow::new(CKind::Detail, format!("{tkey}#k{k}"), 1, String::new());
                         d.text = l;
                         out.push(d);
@@ -383,10 +385,19 @@ impl Tree {
     }
 }
 
+/// Whether the files' mark of template `name` is the sealed copy's: the vault is open (the copy can
+/// be compared) and the drift has no row of the mark and none hidden past its bounds.
+fn mark_confirmed(snap: &Snapshot, name: &str) -> bool {
+    let row = format!("{name}: proposal mark");
+    matches!(snap.vault, ferrum_vault::service::VaultState::Open) && !snap.drift.iter().any(|d| d.what.starts_with(&row) || d.what.ends_with(" more differences not shown"))
+}
+
 /// The details of an expanded single connection: where requests go, how the key is sent, whether
 /// agents read without asking, whether agents in this folder may use it. Never a key; the Basic
 /// user name is a plain value the vault keeps as such.
-pub fn key_lines(t: &ferrum_vault::model::Template, inst: Option<&Instance>, folder: bool, on: bool, previous: bool) -> Vec<String> {
+/// `sealed_mark`: the template's mark is the sealed copy's too (the files alone may have
+/// been written by another program, and then no mark is shown).
+pub fn key_lines(t: &ferrum_vault::model::Template, inst: Option<&Instance>, folder: bool, on: bool, previous: bool, sealed_mark: bool) -> Vec<String> {
     use ferrum_vault::model::{Auth, Reads};
     let env = t.environments.first();
     let address = match inst {
@@ -416,6 +427,9 @@ pub fn key_lines(t: &ferrum_vault::model::Template, inst: Option<&Instance>, fol
     }
     if previous {
         out.push("Previous keys are kept".to_string());
+    }
+    if let Some(p) = t.proposed.as_ref().filter(|_| sealed_mark) {
+        out.push(super::quick::mark_line(p));
     }
     if let Some(l) = inst.and_then(|i| i.last_test.as_ref()) {
         out.push(format!("Last test: {}", match (l.status, &l.error) {
@@ -615,7 +629,7 @@ mod tests {
             folders.set_on("/w", t, true);
         }
         let c = ferrum_vault::model::Connections { templates, instances, ..Default::default() };
-        Snapshot { rev, connections: c, folders, covered: Default::default(), vault: VaultState::Locked, kind: None, elsewhere: false, previous: Default::default(), drift: Vec::new(), agent_mode: None, log_error: None, dir: None, notices: Vec::new() } // The new Snapshot field //
+        Snapshot { rev, connections: c, folders, covered: Default::default(), vault: VaultState::Locked, kind: None, elsewhere: false, form_changed: false, key_leftover: None, recoverable: false, idle_lock_at: None, auto_lock: None, previous: Default::default(), drift: Vec::new(), agent_mode: None, log_error: None, dir: None, notices: Vec::new() } // the new Snapshot field (the new Snapshot field agent_mode) // (the new Snapshot member covered) // (the new Snapshot members form_changed and key_leftover) (recoverable) (idle_lock_at and auto_lock)
     }
 
     fn input<'a>(s: &'a Snapshot, f: &'a Filter, folder: Option<&'a str>, now: u64, x: &'a Extra) -> TreeInput<'a> {

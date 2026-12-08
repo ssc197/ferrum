@@ -217,6 +217,16 @@ pub const LOADING_SLOW: &str = "Loading repository… (still reading; this folde
 pub const UNSAFE: &str =
     "Git refused to open this repository because the folder is owned by someone else (common for a WSL folder opened from Windows).";
 
+/// The notice of a refused repository in a remote window (no Trust button: see [`notice`]).
+pub fn unsafe_remote(path: &str) -> String {
+    // Shell-quoted when it has anything but plain path characters (the user pastes it).
+    let plain = !path.is_empty() && path.chars().all(|c| c.is_ascii_alphanumeric() || "/_.-+@:%".contains(c));
+    let arg = if plain { path.to_string() } else { format!("'{}'", path.replace('\'', "'\\''")) };
+    format!(
+        "Git on the remote host refused to open this repository because the folder is owned by someone else. To allow it, run: git config --global --add safe.directory {arg} (on that host), then retry."
+    )
+}
+
 /// The notice for the shared state (`None`: the repository is shown, or the folder has none).
 /// `wsl`: the folder is a WSL folder opened from Windows (Reopen in WSL is offered).
 pub fn notice(sh: &super::ScmShared, wsl: bool) -> Option<Notice> {
@@ -226,12 +236,18 @@ pub fn notice(sh: &super::ScmShared, wsl: bool) -> Option<Notice> {
     }
     let n = |kind, text: String, actions| Some(Notice { kind, text, actions });
     match &sh.problem {
+        // A remote window: the owner check happened on the remote host, so the fix (adding the
+        // folder to Git's safe.directory there) is made there too; the editor does not change
+        // a remote Git configuration. Retry reads again once it is done.
+        Some(RepoProblem::Unsafe { path }) if sh.remote => n("unsafe", unsafe_remote(path), vec![NoticeAct::Retry]),
         Some(RepoProblem::Unsafe { .. }) => {
             let mut a = Vec::new();
             if wsl {
                 a.push(NoticeAct::ReopenWsl);
             }
             a.push(NoticeAct::Trust);
+            // After the user fixed Git's configuration outside Ferrum (nothing else reloads).
+            a.push(NoticeAct::Retry);
             n("unsafe", UNSAFE.into(), a)
         }
         Some(RepoProblem::GitMissing) => n("failed", "Git was not found. Install Git or add it to PATH, then retry.".into(), vec![NoticeAct::Retry]),
@@ -262,10 +278,21 @@ fn wrap(cx: &mut Cx, text: &str, w: f32, size: f32) -> Vec<String> {
     lines
 }
 
+/// The folder "Trust this repository for Git" would add to the LOCAL global Git configuration:
+/// only for a local refusal. A remote window's refusal is fixed on the remote host; a stale
+/// Trust hit of an earlier paint never writes a remote path into this machine's config.
+fn trust_path(problem: Option<&ferrum_workspace::git::RepoProblem>, remote: bool) -> Option<String> {
+    match problem {
+        _ if remote => None,
+        Some(ferrum_workspace::git::RepoProblem::Unsafe { path }) => Some(path.clone()),
+        _ => None,
+    }
+}
+
 /// "Trust this repository for Git": only after the user confirms a dialog that names the path
 /// and says it changes the global Git configuration.
 fn confirm_trust(wb: &mut Workbench, shared: &Shared) {
-    let Some(ferrum_workspace::git::RepoProblem::Unsafe { path }) = shared.borrow().problem.clone() else { return };
+    let Some(path) = trust_path(shared.borrow().problem.as_ref(), shared.borrow().remote) else { return };
     let what = crate::pathfmt::escape(&format!("Trust '{path}' for Git?"));
     let detail = crate::pathfmt::escape(&format!(
         "This runs 'git config --global --add safe.directory {path}', which changes your global Git configuration: Git will then open this repository although the folder is owned by someone else. Only do this for a folder you trust."
@@ -1473,5 +1500,31 @@ mod tests {
         assert_eq!(resolve_wt(&painted, 3, &rows, &Default::default()).unwrap().1, Vec::<WtAct>::new());
         // A list row that was not a painted worktree row.
         assert_eq!(resolve_wt(&painted, 4, &rows, &Default::default()), None);
+    }
+
+    #[test]
+    fn trust_writes_only_a_local_refusal() {
+        use ferrum_workspace::git::RepoProblem::{Failed, Unsafe};
+        let u = Unsafe { path: "/srv/r".into() };
+        assert_eq!(trust_path(Some(&u), false), Some("/srv/r".into()));
+        assert_eq!(trust_path(Some(&u), true), None, "a remote refusal is never written to the local config");
+        assert_eq!(trust_path(Some(&Failed { message: "x".into() }), false), None);
+        assert_eq!(trust_path(None, false), None);
+    }
+
+    #[test]
+    fn the_remote_command_quotes_odd_paths() {
+        let cmd = |p: &str| unsafe_remote(p).split("safe.directory ").nth(1).unwrap().split(" (on that host)").next().unwrap().to_string();
+        assert_eq!(cmd("/srv/r"), "/srv/r");
+        assert_eq!(cmd("/srv/my repo"), "'/srv/my repo'");
+        assert_eq!(cmd("/srv/it's"), r#"'/srv/it'\''s'"#);
+        assert_eq!(cmd("/srv/say \"hi\""), "'/srv/say \"hi\"'");
+        assert_eq!(cmd("/srv/a$b"), "'/srv/a$b'");
+        assert_eq!(cmd("/srv/a`b`"), "'/srv/a`b`'");
+        assert_eq!(cmd("/srv/a\nb"), "'/srv/a\nb'", "a newline in single quotes is literal (the client already refuses such a path)");
+        assert_eq!(cmd("~x"), "'~x'");
+        assert_eq!(cmd("/srv/a*b"), "'/srv/a*b'");
+        assert_eq!(cmd("-x"), "-x", "plain; the client only accepts absolute paths, so a leading dash never reaches here");
+        assert_eq!(cmd(""), "''");
     }
 }

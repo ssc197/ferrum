@@ -9,6 +9,8 @@ use std::sync::{Arc, Mutex};
 use zeroize::{Zeroize, Zeroizing};
 
 pub use ferrum_platform::keystore::Error as KeyStoreError;
+/// This build has an OS store at all (Windows, macOS; Linux only with `keystore-secret-service`).
+pub use ferrum_platform::keystore::HAS_BACKEND;
 
 /// The OS item: service `Ferrum Vault`, account `vault-key-v1`.
 pub const SERVICE: &str = "Ferrum Vault";
@@ -267,6 +269,11 @@ impl KeyStore for BothItems<'_> {
     fn delete(&self) -> Result<bool, KeyStoreError> {
         self.ks.delete()
     }
+    /// The wrapped store's legacy item: a settle through this store reaches both names
+    /// as the wrapped one would.
+    fn legacy(&self) -> Option<&dyn KeyStore> {
+        self.ks.legacy()
+    }
     fn name(&self) -> String {
         self.ks.name()
     }
@@ -293,6 +300,8 @@ pub struct MemoryKeyStore {
     /// `load` calls, answered or not.
     loads: std::sync::atomic::AtomicUsize,
     unavailable: Option<String>,
+    fail_delete: std::sync::atomic::AtomicBool,
+    fail_load: std::sync::atomic::AtomicBool,
     fail_store: std::sync::atomic::AtomicBool,
 }
 
@@ -309,6 +318,16 @@ impl MemoryKeyStore {
     /// Make the next `store` calls fail (`true`) or work again.
     pub fn fail_store(&self, on: bool) {
         self.fail_store.store(on, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Make the next `delete` calls fail (`true`) or work again. The item is kept.
+    pub fn fail_delete(&self, on: bool) {
+        self.fail_delete.store(on, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Make the next `load` calls fail (`true`) or work again (they are still counted).
+    pub fn fail_load(&self, on: bool) {
+        self.fail_load.store(on, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// How many times `load` was called (an agent's call must never add one). A legacy
@@ -340,6 +359,9 @@ impl KeyStore for MemoryKeyStore {
     fn load(&self) -> Result<Option<Zeroizing<Vec<u8>>>, KeyStoreError> {
         self.loads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.check()?;
+        if self.fail_load.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(KeyStoreError::Failed("refused by the test".into()));
+        }
         Ok(self.item.lock().unwrap_or_else(|e| e.into_inner()).clone().map(Zeroizing::new))
     }
     fn store(&self, value: &[u8]) -> Result<(), KeyStoreError> {
@@ -356,6 +378,9 @@ impl KeyStore for MemoryKeyStore {
     }
     fn delete(&self) -> Result<bool, KeyStoreError> {
         self.check()?;
+        if self.fail_delete.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(KeyStoreError::Failed("refused by the test".into()));
+        }
         let mut g = self.item.lock().unwrap_or_else(|e| e.into_inner());
         let had = g.is_some();
         if let Some(old) = g.as_mut() {
