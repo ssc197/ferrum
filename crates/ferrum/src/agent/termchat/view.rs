@@ -236,11 +236,15 @@ impl Ui {
                 // the size follows the body (debounced while it keeps changing; a chat that is
                 // not shown is sized when it is shown, here)
                 // (a size already waiting is not pushed back by every frame: the timer is armed for it)
+                // (m-B) a program that exited or was stopped is told nothing: no
+                // size (no SIGWINCH) and no focus report; its kept screen keeps its size
                 let want = (((self.geo.grid.w / self.geo.cw).floor() as u16).max(2), ((self.geo.grid.h / self.geo.ch).floor() as u16).max(1));
                 let now = Instant::now();
-                if s.pending.is_none_or(|(d, _)| d != want) && s.fit(&self.geo, now).is_some() {
+                if !s.exited && s.pending.is_none_or(|(d, _)| d != want) && s.fit(&self.geo, now).is_some() {
                     wb.timers.request(cx, crate::terminal::surface::RESIZE_DEBOUNCE + Duration::from_millis(5), TIMER_RESIZE);
-                } else if let Some((dims, due)) = s.pending {
+                } else if !s.exited
+                    && let Some((dims, due)) = s.pending
+                {
                     // a size that waited while this chat was not shown (its timer
                     // fired then and found no chat shown): applied now when due, else its timer is
                     // armed again (never pushed back: the same deadline)
@@ -250,7 +254,7 @@ impl Ui {
                         wb.timers.request(cx, due.saturating_duration_since(now) + Duration::from_millis(5), TIMER_RESIZE);
                     }
                 }
-                if told != Some(term_focus) {
+                if told != Some(term_focus) && !s.exited {
                     s.term.focus(term_focus);
                     if let Some(c) = wb.agent.term.chats.iter_mut().find(|c| c.id == id) {
                         c.focus_told = Some(term_focus);
@@ -484,6 +488,10 @@ impl Ui {
             self.send(wb, cx, id, ev);
             return Out::Handled;
         }
+        // (m-A) a held key moves no focus and presses no button: as in a dialog
+        if matches!(ev, Event::KeyDown { repeat: true, .. }) {
+            return Out::Handled;
+        }
         let buttons = if has_continue { 2 } else { 1 };
         match (self.focus, key) {
             // a key for the program that just exited: dropped, but Tab is the focus move that arms the buttons
@@ -496,6 +504,9 @@ impl Ui {
             }
             (Focus::Terminal, Key::Tab) if mods.shift && !mods.ctrl && !mods.alt && guard_passed => return Out::ToHeader { first: false },
             (Focus::Terminal, _) => {}
+            // (m-A) a focus move or a press on an armed button also waits for the guard: the
+            // window's return restarts it, so a key pressed as the window comes back does nothing
+            (Focus::Banner(_), Key::Tab | Key::Enter | Key::Space) if !guard_passed => {}
             (Focus::Banner(i), Key::Tab) if !mods.ctrl && !mods.alt => {
                 let next = if mods.shift { i.checked_sub(1) } else { (i + 1 < buttons).then_some(i + 1) };
                 match next {
@@ -640,7 +651,8 @@ pub fn apply_pending_resize(wb: &mut Workbench) -> bool {
     let now = Instant::now();
     let Some(s) = wb.agent.term.chats.iter_mut().find(|c| c.id == id).and_then(|c| c.surface.as_mut()) else { return false };
     match s.pending {
-        Some((dims, due)) if now >= due && cw > 0.0 => {
+        // (m-B) none for a program that exited or was stopped
+        Some((dims, due)) if now >= due && cw > 0.0 && !s.exited => {
             s.apply_resize(dims, cw, ch);
             true
         }

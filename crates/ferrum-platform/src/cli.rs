@@ -218,6 +218,11 @@ pub fn sanitize_path(p: &OsStr, roots: &[PathBuf]) -> Option<OsString> {
     // names ignore case, in any case
     let inside = |e: &Path| {
         let real = real_place(e);
+        // (m-C) a `..` after a folder that does not exist yet cannot be placed:
+        // a folder made later decides where it leads, so the entry counts as inside (removed)
+        if real.is_none() && e.components().any(|c| c == std::path::Component::ParentDir) {
+            return true;
+        }
         all.iter().any(|r| under(e, r) || real.as_ref().is_some_and(|x| under(x, r)))
     };
     let keep: Vec<PathBuf> = std::env::split_paths(p).filter(|e| !e.as_os_str().is_empty() && e.is_absolute() && !inside(e)).collect();
@@ -226,7 +231,7 @@ pub fn sanitize_path(p: &OsStr, roots: &[PathBuf]) -> Option<OsString> {
 
 /// Where `e` is, or will be once it exists: the longest existing ancestor resolved (links
 /// followed) and the rest put back. `None` when no part resolves, or the rest has a `..` (which
-/// a later folder could turn anywhere).
+/// a later folder could turn anywhere: [`sanitize_path`] removes such an entry).
 fn real_place(e: &Path) -> Option<PathBuf> {
     let mut rest: Vec<&OsStr> = Vec::new();
     let mut at = e;
@@ -408,6 +413,28 @@ mod tests {
         // the root given through the link, the entry through the real folder: removed too
         let path = std::env::join_paths([root.join("node_modules/.bin"), elsewhere.clone()]).unwrap();
         assert_eq!(sanitize_path(&path, &[link.join("proj")]), Some(elsewhere.clone().into_os_string()));
+    }
+
+    /// An entry with a `..` after a folder that does not exist yet cannot
+    /// be placed (a folder made later decides where the `..` leads): it is removed, fail-closed.
+    /// The same entry through a folder that exists is judged by its real place.
+    #[cfg(unix)]
+    #[test]
+    fn an_entry_with_dot_dot_after_a_missing_folder_is_removed() {
+        let d = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(d.path()).unwrap();
+        let (real, link) = (base.join("data/code"), base.join("code"));
+        std::fs::create_dir_all(real.join("proj")).unwrap();
+        std::fs::create_dir_all(base.join("tools")).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let root = real.join("proj");
+        let through_missing = link.join("proj/missing/../bin");
+        let elsewhere_missing = base.join("other/missing/../../code/proj/node_modules/.bin");
+        let resolvable = base.join("tools/../outside/bin");
+        let path = std::env::join_paths([through_missing.as_path(), elsewhere_missing.as_path(), resolvable.as_path(), Path::new("/usr/bin")]).unwrap();
+        let got = sanitize_path(&path, std::slice::from_ref(&root)).unwrap();
+        let kept: Vec<PathBuf> = std::env::split_paths(&got).collect();
+        assert_eq!(kept, vec![resolvable, PathBuf::from("/usr/bin")], "the entries with a `..` after a missing folder are removed");
     }
 
     /// On Windows and macOS (file names that ignore case) an entry spelled

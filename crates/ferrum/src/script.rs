@@ -282,6 +282,16 @@ impl Runner {
                     self.event(Event::ModifiersChanged(Modifiers::NONE));
                 }
             }
+            "key-repeat" => {
+                // key-repeat <chord>...: each an auto-repeated press (a key held down: no release)
+                for k in rest.split_whitespace() {
+                    let ks = Keystroke::parse(k).map_err(|e| anyhow::anyhow!("{e}"))?;
+                    let text = key_text(&ks);
+                    self.event(Event::ModifiersChanged(ks.mods));
+                    self.event(Event::KeyDown { key: ks.key, mods: ks.mods, text, repeat: true });
+                    self.event(Event::ModifiersChanged(Modifiers::NONE));
+                }
+            }
             "type" => {
                 let text = unescape(rest);
                 for ch in text.chars() {

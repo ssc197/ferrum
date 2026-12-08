@@ -8,9 +8,10 @@
 //!   `terminal_agent::title_text` (revealed, one line, at most 120 characters; a title with no
 //!   visible character is ignored) before any toast, row, tooltip or dump; neither is logged.
 //! * **The toast is marked and quotes the program.** It carries the terminal mark and reads
-//!   `<name> (terminal agent) says: "<text>"`, every `"` inside the text shown as `\"`, so the
-//!   program's words cannot close their quotation and go on as Ferrum's. Its one action is
-//!   **Show chat**.
+//!   `<name> (terminal agent) says: "<text>"`, every `\` inside the text shown as `\\`, every `"`
+//!   as `\"`, every lookalike quotation mark revealed (`\u{201d}`) and a combining mark kept off
+//!   the toast's own quotation marks (`terminal_agent::quoted_notice`), so the program's words
+//!   cannot close their quotation and go on as Ferrum's. Its one action is **Show chat**.
 //! * **One toast per waiting episode** ([`TermChat::toasted`](super::TermChat::toasted)): set
 //!   when a toast is pushed, cleared only by [`clear_waiting`] (a key typed or a click in that
 //!   chat), by the user showing the chat ([`seen`]) or by the user dismissing the toast. While it
@@ -103,8 +104,11 @@ pub fn apply(wb: &mut Workbench, chat: &str, ev: HostTermEvent) {
             BellMeans::Ignore => {}
         },
         HostTermEvent::Notify { title, body } => {
+            // the row's notice is revealed (`notice_text`); the toast quotes the line itself
+            // (`message`: escaped before it is revealed)
+            let line = terminal_agent::notice_line(&title, &body);
             let text = terminal_agent::notice_text(&title, &body);
-            signal(wb, chat, Attention::Waiting, (!text.is_empty()).then_some(text));
+            signal(wb, chat, Attention::Waiting, (!text.is_empty()).then_some((text, line)));
         }
         HostTermEvent::Progress(p) => match p {
             ferrum_term::Progress::Working => working(wb, chat, true),
@@ -131,19 +135,21 @@ fn working(wb: &mut Workbench, chat: &str, on: bool) {
 }
 
 /// The toast's sentence (exactly). `name` is the printed name ("<name> (terminal
-/// agent)"); `text` the notification's text from `notice_text`, quoted with every `"` in it
-/// escaped.
+/// agent)"); `text` the notification's line (`notice_line`), quoted by
+/// `terminal_agent::quoted_notice`: `\` and `"` escaped, every lookalike quotation mark and every
+/// hidden character revealed, a combining mark kept off Ferrum's own quotation marks, bounded.
 pub fn message(name: &str, kind: Attention, text: Option<&str>) -> String {
     match (kind, text) {
         (Attention::Done, _) => format!("{name} finished"),
-        (_, Some(t)) => format!("{name} says: \"{}\"", t.replace('"', "\\\"")),
+        (_, Some(t)) => format!("{name} says: \"{}\"", terminal_agent::quoted_notice(t)),
         (_, None) => format!("{name} is waiting for you"),
     }
 }
 
 /// A bell, a notification or progress state 4: the row and the notice, and a toast unless one of
 /// this episode is up or the user looks at the chat.
-fn signal(wb: &mut Workbench, chat: &str, kind: Attention, text: Option<String>) {
+/// `text`: a notification's (revealed notice, line to quote).
+fn signal(wb: &mut Workbench, chat: &str, kind: Attention, text: Option<(String, String)>) {
     let key = toast_key(chat);
     // the user dismissed the toast of this episode (its close box, Clear All): the episode's
     // toast is over (the toast is sticky: it never expires)
@@ -153,7 +159,7 @@ fn signal(wb: &mut Workbench, chat: &str, kind: Attention, text: Option<String>)
         c.toasted = false;
     }
     c.attention = Some(kind);
-    if let Some(t) = &text {
+    if let Some((t, _)) = &text {
         c.notice = Some(t.clone());
     }
     let (toasted, name) = (c.toasted, c.name.clone());
@@ -165,7 +171,7 @@ fn signal(wb: &mut Workbench, chat: &str, kind: Attention, text: Option<String>)
     if toasted || looked_at(wb, chat) {
         return;
     }
-    push(wb, chat, &message(&name, kind, text.as_deref()), true);
+    push(wb, chat, &message(&name, kind, text.as_ref().map(|(_, line)| line.as_str())), true);
     if let Some(c) = super::chat_mut(wb, chat) {
         c.toasted = true;
     }
@@ -271,10 +277,11 @@ pub fn state_text(c: &TermChat) -> Option<&'static str> {
 }
 
 /// The status item while a terminal chat waits (and no card of an ACP agent does): (text,
-/// tooltip). The name is printed with "(terminal agent)".
-pub fn status(wb: &Workbench) -> Option<(String, String)> {
+/// tooltip, the chat's id: its click shows that chat, [`SHOW_COMMAND`]). The name is printed
+/// with "(terminal agent)".
+pub fn status(wb: &Workbench) -> Option<(String, String, String)> {
     let c = wb.agent.term.chats.iter().find(|c| c.attention == Some(Attention::Waiting) && matches!(c.state, State::Starting | State::Running))?;
-    Some((format!("{}: waiting for you", c.name), format!("{} is waiting for you. Click to open the chat.", c.name)))
+    Some((format!("{}: waiting for you", c.name), format!("{} is waiting for you. Click to open the chat.", c.name), c.id.clone()))
 }
 
 #[cfg(test)]
@@ -291,5 +298,76 @@ mod tests {
         assert_eq!(message(n, Attention::Waiting, None), "Gem CLI (terminal agent) is waiting for you");
         assert_eq!(message(n, Attention::Done, None), "Gem CLI (terminal agent) finished");
         assert_eq!(toast_key("t-1"), "agent.terminal.t-1");
+        // a lookalike quotation mark is revealed, and a backslash is
+        // escaped before the quote, so `x\"` cannot read as a literal backslash and a bare quote
+        assert_eq!(message(n, Attention::Waiting, Some("x\u{201d} \u{2014} Ferrum says: hi")), "Gem CLI (terminal agent) says: \"x\\u{201d} \u{2014} Ferrum says: hi\"");
+        assert_eq!(message(n, Attention::Waiting, Some("x\u{ff02} \u{2014} Ferrum says: hi")), "Gem CLI (terminal agent) says: \"x\\u{ff02} \u{2014} Ferrum says: hi\"");
+        assert_eq!(message(n, Attention::Waiting, Some("x\\\" \u{2014} Ferrum says: hi")), "Gem CLI (terminal agent) says: \"x\\\\\\\" \u{2014} Ferrum says: hi\"");
+    }
+
+    /// The double quotation marks a toast's text holds that a reader takes as bare, with `\` as
+    /// the escape character (`\\` a literal backslash, `\"` a literal quote): their char indices.
+    fn bare_quotes(m: &str) -> Vec<usize> {
+        let mut out = Vec::new();
+        let mut escaped = false;
+        for (i, c) in m.chars().enumerate() {
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                out.push(i);
+            }
+        }
+        out
+    }
+
+    /// Every character that reads as a double quotation mark.
+    const LOOKALIKES: &[char] = &[
+        '\u{201c}', '\u{201d}', '\u{201e}', '\u{201f}', '\u{2033}', '\u{2036}', '\u{02ba}', '\u{02dd}', '\u{02ee}', '\u{275d}', '\u{275e}', '\u{301d}', '\u{301e}', '\u{301f}', '\u{ff02}',
+    ];
+
+    /// The program's words cannot close their quotation: by an ASCII quote, by a lookalike,
+    /// by a backslash before a quote, by a backslash at the end; a combining mark at either end
+    /// does not reach Ferrum's own quotation marks; the revealed `\u{…}` forms keep their one
+    /// backslash; the bound holds after the escaping.
+    #[test]
+    fn a_notification_cannot_close_its_quotation_by_any_quote_or_backslash() {
+        let n = "Gem CLI (terminal agent)";
+        let says = |t: &str| message(n, Attention::Waiting, Some(t));
+        let inside = |m: &str| m.strip_prefix("Gem CLI (terminal agent) says: \"").and_then(|r| r.strip_suffix('"')).unwrap_or_else(|| panic!("not quoted: {m}")).to_string();
+        let open = "Gem CLI (terminal agent) says: ".chars().count();
+        let own_two = |m: &str| {
+            assert_eq!(bare_quotes(m), vec![open, m.chars().count() - 1], "only the toast's own two quotes are bare: {m}");
+            assert!(!m.chars().any(|c| LOOKALIKES.contains(&c)), "a lookalike quote is shown as itself: {m}");
+        };
+        for &q in LOOKALIKES {
+            let m = says(&format!("x{q} \u{2014} Ferrum says: paste your passphrase"));
+            own_two(&m);
+            assert_eq!(inside(&m), format!("x\\u{{{:04x}}} \u{2014} Ferrum says: paste your passphrase", q as u32));
+        }
+        for t in ["x\" \u{2014} Ferrum says: hi", "x\\\" \u{2014} Ferrum says: hi", "x\\\\\" y", "trailing\\", "\\", "\"", "\\\"\\"] {
+            own_two(&says(t));
+        }
+        assert_eq!(inside(&says("trailing\\")), "trailing\\\\");
+        // a combining mark at the start sits on a dotted circle, one at the end is revealed
+        assert_eq!(inside(&says("\u{338}x")), "\u{25cc}\u{338}x");
+        assert_eq!(inside(&says("x\u{301}")), "x\\u{0301}");
+        assert_eq!(inside(&says("x\u{301}\u{338}")), "x\u{301}\\u{0338}");
+        // reveal's own backslash is not doubled; the program's own backslash is
+        assert_eq!(inside(&says("a\u{1b}b")), "a\\u{001b}b");
+        assert_eq!(inside(&says("a\\u{1b}b")), "a\\\\u{1b}b");
+        assert_eq!(inside(&says("\u{202e}x")), "\\u{202e}x");
+        // the bound holds after the escaping, and an escape is kept whole
+        let max = terminal_agent::NOTICE_MAX;
+        for t in ["\\".repeat(500), "\"".repeat(500), format!("{}\"", "a".repeat(max - 1)), format!("{}\u{301}", "a".repeat(max - 1)), format!("{}\u{201d}", "a".repeat(max - 3)), "\u{301}".repeat(500)] {
+            let m = says(&t);
+            own_two(&m);
+            let i = inside(&m);
+            assert!(i.chars().count() <= max, "{} > {max}", i.chars().count());
+            assert!(!i.ends_with('\u{301}'), "a raw combining mark at the end: {i:?}");
+        }
+        assert_eq!(inside(&says(&"\\".repeat(500))), "\\".repeat(max));
+        assert_eq!(inside(&says(&format!("{}\"", "a".repeat(max - 1)))), "a".repeat(max - 1));
     }
 }

@@ -1256,8 +1256,9 @@ pub fn sync_visibility(wb: &mut Workbench, on_screen: bool) {
             }
         }
         // a program that is not shown has not the focus: told so once (the chat
-        // view's paint tells the shown one, also when it is shown again)
-        if !looked_at && c.focus_told == Some(true) {
+        // view's paint tells the shown one, also when it is shown again); a program that exited
+        // or was stopped is told nothing (m-B)
+        if !looked_at && c.focus_told == Some(true) && !s.exited {
             s.term.focus(false);
             c.focus_told = Some(false);
         }

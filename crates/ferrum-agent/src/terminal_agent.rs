@@ -842,14 +842,98 @@ pub fn title_text(raw: &str) -> Option<String> {
 /// `title: body`, revealed, at most [`NOTICE_MAX`] characters. No quotation marks are added
 /// here.
 pub fn notice_text(title: &str, body: &str) -> String {
+    revealed_within(&notice_line(title, body), NOTICE_MAX)
+}
+
+/// A program's notification as one line, not yet revealed (every run of white space one space,
+/// `title: body`): what [`notice_text`] reveals and [`quoted_notice`] quotes.
+pub fn notice_line(title: &str, body: &str) -> String {
     let one_line = |s: &str| s.split(char::is_whitespace).filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" ");
     let (t, b) = (one_line(title), one_line(body));
-    let joined = match (t.is_empty(), b.is_empty()) {
+    match (t.is_empty(), b.is_empty()) {
         (false, false) => format!("{t}: {b}"),
         (false, true) => t,
         _ => b,
-    };
-    revealed_within(&joined, NOTICE_MAX)
+    }
+}
+
+/// Characters that read as a double quotation mark: typographic and
+/// low-9 quotes, double and reversed primes, modifier-letter double primes and acute accents,
+/// ornaments, CJK double primes and ditto marks, the fullwidth quote, the Hebrew gershayim and
+/// the combining double acute and vertical line. Inside Ferrum's own quotation each is revealed
+/// (`\u{201d}`), never shown as itself.
+const QUOTE_LOOKALIKES: &[char] = &[
+    '\u{02ba}', '\u{02dd}', '\u{02ee}', '\u{02f5}', '\u{02f6}', '\u{030b}', '\u{030e}', '\u{05f4}', '\u{1cd3}', '\u{201c}', '\u{201d}', '\u{201e}', '\u{201f}', '\u{2033}', '\u{2034}', '\u{2036}', '\u{2037}', '\u{2057}', '\u{275d}', '\u{275e}', '\u{275f}', '\u{2760}', '\u{2e42}', '\u{3003}', '\u{301d}', '\u{301e}', '\u{301f}', '\u{ff02}', '\u{1f676}', '\u{1f677}', '\u{1f678}',
+];
+
+/// `c` as [`reveal`] shows a hidden character: `\u{hhhh}`.
+fn escape_form(c: char) -> String {
+    format!("\\u{{{:04x}}}", c as u32)
+}
+
+/// A mark drawn onto the character before it (General Category M).
+fn combining(c: char) -> bool {
+    unicode_normalization::char::is_combining_mark(c)
+}
+
+/// A prepended mark (Grapheme_Cluster_Break=Prepend, the ones not revealed anyway): drawn
+/// with the character after it.
+fn prepended(c: char) -> bool {
+    matches!(c as u32, 0x0600..=0x0605 | 0x06dd | 0x070f | 0x0890 | 0x0891 | 0x08e2 | 0x110bd | 0x110cd)
+}
+
+/// `s`, a program's words, as the inside of Ferrum's own `"…"` (a toast's `says: "…"`): `\` shown
+/// as `\\` and `"` as `\"`; every [lookalike quotation mark](QUOTE_LOOKALIKES) revealed as
+/// `\u{…}`; hidden characters revealed as by [`reveal`]; a combining mark at the start put on
+/// U+25CC (not on Ferrum's opening quote) and a combining or prepended mark at the end revealed
+/// (not on its closing quote); at most [`NOTICE_MAX`] characters, every escape kept whole. Each
+/// character is escaped before anything is revealed, so a `\u{…}` here is always one that
+/// Ferrum revealed and the program's own text `\u{…}` reads `\\u{…}`. So the program's words
+/// cannot close their quotation and go on as Ferrum's.
+pub fn quoted_notice(s: &str) -> String {
+    let mut buf = [0u8; 4];
+    let mut units: Vec<String> = Vec::new();
+    if s.chars().next().is_some_and(combining) {
+        units.push("\u{25cc}".into());
+    }
+    for c in s.chars() {
+        units.push(match c {
+            '\\' => "\\\\".into(),
+            '"' => "\\\"".into(),
+            c if QUOTE_LOOKALIKES.contains(&c) => escape_form(c),
+            c => reveal(c.encode_utf8(&mut buf)),
+        });
+    }
+    let mut n = 0;
+    let kept = units
+        .iter()
+        .take_while(|u| {
+            let k = u.chars().count();
+            let fits = n + k <= NOTICE_MAX;
+            if fits {
+                n += k;
+            }
+            fits
+        })
+        .count();
+    units.truncate(kept);
+    // the end: a mark there would be drawn onto the closing quote
+    while let Some(last) = units.last_mut() {
+        let mut cs = last.chars();
+        let (Some(c), None) = (cs.next(), cs.next()) else { break };
+        if !(combining(c) || prepended(c)) {
+            break;
+        }
+        *last = escape_form(c);
+        n += last.chars().count() - 1;
+        while n > NOTICE_MAX {
+            match units.pop() {
+                Some(u) => n -= u.chars().count(),
+                None => break,
+            }
+        }
+    }
+    units.concat()
 }
 
 #[cfg(test)]

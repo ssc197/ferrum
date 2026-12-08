@@ -457,12 +457,18 @@ impl Terminal {
     /// If the child has stopped reading and the input backlog is over its cap
     /// (16 MiB) the bytes are dropped; use [`Terminal::try_write`] to observe that.
     pub fn write(&self, bytes: &[u8]) {
-        let _ = self.sender.input(bytes.to_vec());
+        let _ = self.try_write(bytes);
     }
 
     /// Like [`Terminal::write`], but returns false (and queues nothing) when the
-    /// input backlog is full because the child is not reading its stdin.
+    /// input backlog is full because the child is not reading its stdin, or after
+    /// [`Terminal::end`].
     pub fn try_write(&self, bytes: &[u8]) -> bool {
+        // (m-B) after `end` nothing reaches a process, also during the kill's
+        // grace or for a group's leftovers
+        if self.ended {
+            return false;
+        }
         self.sender.input(bytes.to_vec())
     }
 
@@ -473,6 +479,9 @@ impl Terminal {
 
     /// Pastes text, honoring bracketed-paste mode. Scrolls to the bottom.
     pub fn paste(&self, text: &str) {
+        if self.ended {
+            return;
+        }
         self.scroll_to_bottom();
         let mode = self.mode();
         if mode.contains(TermMode::BRACKETED_PASTE) {
@@ -492,6 +501,9 @@ impl Terminal {
     /// Encodes and sends a key press. Returns false if the key has no encoding.
     /// Scrolls the view to the bottom.
     pub fn key_input(&self, key: TermKey, mods: TermMods) -> bool {
+        if self.ended {
+            return false;
+        }
         let mode = self.mode();
         let bytes = encode_key(
             key,
@@ -514,6 +526,10 @@ impl Terminal {
     /// app then must not treat it as selection / scrolling. Apps typically skip
     /// this call while Shift is held to let the user select anyway.
     pub fn mouse_event(&self, ev: MouseEvent) -> bool {
+        // (after `end`: not consumed, so the app selects and scrolls its kept screen)
+        if self.ended {
+            return false;
+        }
         let mode = self.mode();
         let modes = MouseModes {
             click: mode.contains(TermMode::MOUSE_REPORT_CLICK),
@@ -545,7 +561,7 @@ impl Terminal {
 
     /// Reports focus change if the application asked for it (DECSET 1004).
     pub fn focus(&self, focused: bool) {
-        if self.mode().contains(TermMode::FOCUS_IN_OUT) {
+        if !self.ended && self.mode().contains(TermMode::FOCUS_IN_OUT) {
             let _ = self.sender.input(if focused { &b"\x1b[I"[..] } else { &b"\x1b[O"[..] });
         }
     }
@@ -557,8 +573,12 @@ impl Terminal {
     }
 
     /// Resizes grid (with reflow) and pty winsize; `cell_w`/`cell_h` are pixel
-    /// sizes of one cell (0 if unknown).
+    /// sizes of one cell (0 if unknown). Nothing after [`Terminal::end`] (no SIGWINCH reaches
+    /// a process; the kept screen keeps its size).
     pub fn resize_px(&self, cols: u16, rows: u16, cell_w: u16, cell_h: u16) {
+        if self.ended {
+            return;
+        }
         let (cols, rows) = clamp_dims(cols, rows);
         let ws = window_size(cols, rows, cell_w, cell_h);
         *self.shared.window.lock().unwrap_or_else(|e| e.into_inner()) = ws;
@@ -1087,8 +1107,10 @@ impl Terminal {
 impl Terminal {
     /// Ends the process exactly as a drop does (the hangup now; on a detached reaper thread the
     /// kill escalation, the group's leftovers, the reap and the pty's close) but keeps the grid:
-    /// the screen and the scrollback stay readable, and nothing reaches a process any more. Never
-    /// blocks. A second call, and the drop afterwards, do nothing.
+    /// the screen and the scrollback stay readable, and nothing reaches a process any more: input,
+    /// pastes, keys, mouse and focus reports and sizes are dropped from here on, also during the
+    /// kill's grace (m-B). Never blocks. A second call, and the drop
+    /// afterwards, do nothing.
     pub fn end(&mut self) {
         if std::mem::replace(&mut self.ended, true) {
             return;

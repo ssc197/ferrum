@@ -1,5 +1,6 @@
 //! The agent's status bar item: idle / working (step N) / waiting for you / paused /
-//! error, or a terminal chat that waits for you. Click focuses the chat. The step count changes the text at most once per
+//! error, or a terminal chat that waits for you. Click focuses the chat (that terminal chat
+//! when the item names one). The step count changes the text at most once per
 //! [`super::STATUS_MS`] (a flood of tool reports must not repaint the window).
 
 use ferrum_agent::runtime::RunState;
@@ -10,16 +11,17 @@ use crate::workbench::Workbench;
 
 pub const ID: &str = "status.agent";
 
-/// The item's (text, tooltip, counting): an ACP agent's card that waits first, then a terminal
-/// chat whose program waits
-/// "), then the selected ACP agent's state.
-fn state_text(wb: &Workbench) -> Option<(String, String, bool)> {
-    let acp = acp_state_text(wb);
-    if acp.as_ref().is_some_and(|(t, _, _)| t.ends_with(": waiting for you")) {
+/// The item's (text, tooltip, counting, the waiting terminal chat it names): an ACP agent's card
+/// that waits first, then a terminal chat whose program waits (as for a card that waits;
+/// the name says "(terminal agent)"; its click shows that chat), then the
+/// selected ACP agent's state.
+fn state_text(wb: &Workbench) -> Option<(String, String, bool, Option<String>)> {
+    let acp = acp_state_text(wb).map(|(t, tip, counting)| (t, tip, counting, None));
+    if acp.as_ref().is_some_and(|(t, _, _, _)| t.ends_with(": waiting for you")) {
         return acp;
     }
-    if let Some((text, tip)) = super::termchat::signals::status(wb) {
-        return Some((text, tip, false));
+    if let Some((text, tip, chat)) = super::termchat::signals::status(wb) {
+        return Some((text, tip, false, Some(chat)));
     }
     acp
 }
@@ -68,7 +70,7 @@ pub fn update(wb: &mut Workbench, _cx: &mut Cx) {
     let now = ferrum_agent::util::now_ms();
     match state_text(wb) {
         None => wb.status.remove(ID),
-        Some((text, tip, counting)) => {
+        Some((text, tip, counting, term_chat)) => {
             let (shown, at) = wb.agent.status_shown.clone();
             let same_kind = shown.split(" (step").next() == text.split(" (step").next();
             if counting && same_kind && shown != text && now.saturating_sub(at) < super::STATUS_MS {
@@ -79,6 +81,12 @@ pub fn update(wb: &mut Workbench, _cx: &mut Cx) {
                 wb.agent.status_shown = (text.clone(), now);
             }
             let mut it = StatusItem::new(ID, text).right(300).command("workbench.action.chat.open").tooltip(&tip);
+            // a waiting terminal chat: the click shows that chat, whatever the chat view shows
+            // (the command is not externally callable: run from the item, as from its toast)
+            if let Some(chat) = term_chat {
+                it = it.command(super::termchat::signals::SHOW_COMMAND);
+                it.args = serde_json::json!({ "chat": chat });
+            }
             // Auto and Auto-edit (modes that act without asking about some actions): VS
             // Code's warning colours, like a remote window that lost its connection
             if let Some(m) = reported_mode(wb)

@@ -485,3 +485,28 @@ fn end_ends_the_process_and_keeps_the_screen() {
     // nothing reaches a process any more, and nothing fails
     h.term.write(b"x");
 }
+
+/// After `end` nothing reaches the process, also while it lives on for the
+/// kill's grace (it ignores the hangup): no input, paste, key, mouse or focus report, no size.
+#[test]
+fn nothing_reaches_the_process_after_end() {
+    let mut h = sh_c(r"trap '' HUP; stty raw -echo; printf '[?1000h[?1004h'; echo READY; cat -v");
+    h.wait_row("READY");
+    h.wait("mode", |h| h.buf.flags.mouse_mode && h.buf.flags.focus_reporting);
+    let size = h.term.size();
+    h.term.end();
+    assert!(!h.term.try_write(b"zq1"), "try_write after end");
+    h.term.write(b"zq2");
+    h.term.paste("zq3");
+    assert!(!h.term.key_input(TermKey::Up, TermMods::NONE), "a key after end");
+    let ev = MouseEvent { kind: MouseKind::Press(MouseButton::Left), row: 2, col: 4, mods: TermMods::NONE };
+    assert!(!h.term.mouse_event(ev), "a mouse report after end");
+    h.term.focus(true);
+    h.term.resize(40, 10);
+    assert_eq!(h.term.size(), size, "a size after end");
+    // the kill after the grace: whatever had reached `cat` is on the screen by then
+    h.wait("is_exited", |h| h.term.is_exited());
+    h.refresh();
+    let screen: Vec<String> = (0..h.buf.rows).map(|r| h.buf.row_text(r)).collect();
+    assert!(!screen.iter().any(|l| l.contains("zq") || l.contains("^[")), "{}", screen.join("\n"));
+}
