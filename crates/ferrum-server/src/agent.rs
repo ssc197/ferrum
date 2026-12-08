@@ -825,10 +825,12 @@ pub struct TerminalStart {
 /// 1. `agent_host` names an open agent host channel of this connection;
 /// 2. that channel is trusted;
 /// 3. `cwd` is exactly its folder, by the real path;
-/// 4. the start carries a gate;
+/// 4. the start carries a gate, for a terminal agent's launch profile
+///    (`project_config::is_terminal_profile`: the scan lists `TERMINAL_FILES`);
 /// 5. it names a program (`shell`);
 /// 6. no argument holds a NUL;
-///    6b. the arguments and the environment are within a definition's own limits
+///    6b. the program's name (`COMMAND_MAX`), the arguments and the environment are within a
+///    definition's own limits, in bytes
 /// refused with [`TOO_LARGE`] before anything is
 ///    resolved;
 ///    then every environment name is valid, none loads code or chooses the program
@@ -859,13 +861,18 @@ pub fn check_terminal_agent(hosts: &AgentHosts, o: &msg::OpenTerminal) -> Result
     let Some(g) = &o.gate else {
         return Err(refuse(&format!("{}: the start carries no project-configuration check; nothing was started", project_config::GATE_CHANGED)));
     };
+    // the check is a terminal agent's: another profile's scan leaves out
+    // the files only a terminal agent's scan lists (`TERMINAL_FILES`) and would pass empty
+    if !project_config::is_terminal_profile(&LaunchProfile { tag: g.tag.clone() }) {
+        return Err(refuse(&format!("{}: the start's project-configuration check is not a terminal agent's; nothing was started", project_config::GATE_CHANGED)));
+    }
     let Some(command) = o.shell.as_deref().filter(|c| !c.trim().is_empty()) else {
         return Err(refuse("refused: the terminal agent names no program"));
     };
     if o.args.iter().any(|a| a.contains('\0')) {
         return Err(refuse("refused: an argument holds a NUL character"));
     }
-    if terminal_too_large(&o.args, &o.env) {
+    if command.len() > ferrum_agent::terminal_agent::COMMAND_MAX || terminal_too_large(&o.args, &o.env) {
         return Err(refuse(TOO_LARGE));
     }
     terminal_env_refusal(&o.env).map_err(|m| (code::REFUSED, m))?;

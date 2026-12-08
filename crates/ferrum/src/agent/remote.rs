@@ -171,6 +171,10 @@ enum Job {
     Observe(Vec<PathBuf>),
 }
 
+/// Agent hosts alive in this process (each holds its host channel and its fetch thread); the
+/// dump's `liveAgentHosts` in test mode.
+pub static LIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 /// The agent host of one remote window (one connection generation, one folder, trusted).
 pub struct RemoteAgents {
     pub host: RemoteAgentHost,
@@ -198,10 +202,17 @@ pub struct RemoteAgents {
     relay_port: std::sync::atomic::AtomicU32,
 }
 
+impl Drop for RemoteAgents {
+    fn drop(&mut self) {
+        LIVE.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 impl RemoteAgents {
     pub fn new(host: RemoteAgentHost, generation: u64, label: String, home: Option<PathBuf>, waker: Waker) -> Arc<RemoteAgents> {
         let root_remote = host.root().clone();
         let (tx, rx) = crossbeam_channel::unbounded::<Job>();
+        LIVE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let me = Arc::new(RemoteAgents {
             host,
             generation,

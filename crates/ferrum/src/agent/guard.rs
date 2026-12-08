@@ -293,10 +293,21 @@ pub fn spawn_gate(wb: &Workbench, id: &str) -> Option<Arc<SpawnGate>> {
 /// instruction files reused from `wb.agent.walks`), or by the remote host (which reuses its
 /// own).
 fn scanner(wb: &Workbench) -> Arc<project_config::ScanFn> {
-    match super::hostfs::remote(wb).filter(|_| super::hostfs::folder_is_remote(wb)) {
-        Some(r) => r.scanner(),
-        None => {
-            let walks = wb.agent.walks.clone();
+    scanner_for(super::hostfs::folder_is_remote(wb), super::hostfs::remote(wb).cloned(), &wb.agent.walks)
+}
+
+/// The text of a scan of a remote folder whose host channel is not open.
+const NO_HOST_SCAN: &str = "this folder's agent configuration (the remote host's agent channel is not open)";
+
+/// [`scanner`] from its inputs: a remote folder is scanned by its host only; without the host's
+/// channel (a drop or a reconnect in between) the scan fails closed and nothing is walked on
+/// this machine (as `snapshot_for`).
+fn scanner_for(remote_folder: bool, remote: Option<Arc<super::remote::RemoteAgents>>, walks: &Arc<project_config::WalkCache>) -> Arc<project_config::ScanFn> {
+    match (remote_folder, remote) {
+        (true, Some(r)) => r.scanner(),
+        (true, None) => Arc::new(|_: &Path, _: &LaunchProfile| ProjectConfig { failures: vec![NO_HOST_SCAN.into()], ..Default::default() }),
+        (false, _) => {
+            let walks = walks.clone();
             Arc::new(move |root: &Path, profile: &LaunchProfile| walks.scan(root, profile))
         }
     }
@@ -1801,6 +1812,24 @@ mod tests {
 
     fn found(file: &str, kind: Kind) -> Finding {
         Finding { file: file.into(), kind, outside: false, lines: vec!["present".into()] }
+    }
+
+    /// A remote folder without its host's channel is never walked on this
+    /// machine: the scan fails closed (a failure, no key: never passes an empty scan).
+    #[test]
+    fn a_remote_folder_without_its_host_channel_fails_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("CLAUDE.md"), "x\n").unwrap();
+        let walks = project_config::WalkCache::new();
+        let profile = LaunchProfile { tag: "term:a terminal 00".into() };
+        let cfg = scanner_for(true, None, &walks)(dir.path(), &profile);
+        assert_eq!(cfg.failures, vec![NO_HOST_SCAN.to_string()]);
+        assert!(cfg.key.is_none() && cfg.findings.is_empty() && !cfg.is_empty(), "closed, nothing walked");
+        assert_eq!(walks.walks.load(std::sync::atomic::Ordering::Relaxed), 0, "nothing walked here");
+        assert_eq!(project_config::decide(&cfg, None, false), (false, false));
+        // a local folder is walked here
+        let local = scanner_for(false, None, &walks)(dir.path(), &profile);
+        assert!(local.findings.iter().any(|f| f.file.contains("CLAUDE.md")), "{:?}", local.findings);
     }
 
     /// A terminal start that ended forgets its own once-only pass, its

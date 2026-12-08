@@ -96,6 +96,9 @@ struct Entry {
 /// resolved and the folder's gate asked, and the spawn takes it ([`started`]).
 struct Held {
     root: PathBuf,
+    /// The connection the snapshot was taken on (`Host::generation`: a remote snapshot's slot
+    /// is that server's).
+    generation: u64,
     start: u64,
     before: Snap,
 }
@@ -104,6 +107,8 @@ struct Job {
     chat: String,
     /// The start the snapshot is for.
     start: u64,
+    /// The connection it was asked on.
+    generation: u64,
     kind: Kind,
     rx: Receiver<SnapResult>,
 }
@@ -150,8 +155,15 @@ pub(super) enum Before {
 /// snapshot, as a message does (no walk of 22 to 45 s in front of the start).
 pub(super) fn before_for_start(wb: &mut Workbench, chat: &str) -> Before {
     let root = crate::agent::root(wb);
+    let generation = wb.host.generation();
     let t = &mut wb.agent.term.review;
     if let Some(h) = t.held.get(chat) {
+        // a start that began before a reconnect (its program shown and
+        // its gate asked on the connection of then) is withdrawn: nothing of it goes on
+        if h.generation != generation {
+            free_snap(t.held.remove(chat).map(|h| h.before));
+            return Before::Failed(super::WITHDRAWN_TEXT);
+        }
         if Some(&h.root) == root.as_ref() {
             return Before::Ready;
         }
@@ -170,7 +182,7 @@ pub(super) fn before_for_start(wb: &mut Workbench, chat: &str) -> Before {
     #[cfg(not(debug_assertions))]
     let own = false;
     if !own && let Some(before) = guard::ready_before_snapshot(wb) {
-        wb.agent.term.review.held.insert(chat.to_string(), Held { root, start, before });
+        wb.agent.term.review.held.insert(chat.to_string(), Held { root, generation, start, before });
         return Before::Ready;
     }
     wb.agent.term.review.queue.push_back((chat.to_string(), Kind::Before, start));
@@ -310,7 +322,7 @@ fn pump(wb: &mut Workbench) {
             }
         };
         match guard::snapshot_for(wb, before) {
-            Some(rx) => wb.agent.term.review.job = Some(Job { chat, start, kind, rx }),
+            Some(rx) => wb.agent.term.review.job = Some(Job { chat, start, generation: wb.host.generation(), kind, rx }),
             None => {
                 if kind == Kind::Before {
                     super::fail(wb, &chat, NO_SNAPSHOT_TEXT);
@@ -328,9 +340,9 @@ pub fn on_wake(wb: &mut Workbench, cx: &mut Cx) -> bool {
         Err(TryRecvError::Empty) => return false,
         Err(TryRecvError::Disconnected) => Err("the snapshot thread ended".into()),
     };
-    let Job { chat, start, kind, .. } = wb.agent.term.review.job.take().expect("job");
+    let Job { chat, start, generation, kind, .. } = wb.agent.term.review.job.take().expect("job");
     match kind {
-        Kind::Before => before_arrived(wb, cx, &chat, start, result),
+        Kind::Before => before_arrived(wb, cx, &chat, start, generation, result),
         Kind::After => after_arrived(wb, &chat, start, result),
     }
     pump(wb);
@@ -341,7 +353,7 @@ pub fn on_wake(wb: &mut Workbench, cx: &mut Cx) -> bool {
 /// The "before" snapshot of the start of `chat` arrived: the start is entered again from its
 /// first step (`termchat::start`): the feature, the limit, the program resolved anew, the first-run
 /// dialog, the folder's gate (a fresh scan), then the spawn, all after the snapshot.
-fn before_arrived(wb: &mut Workbench, cx: &mut Cx, chat: &str, start: u64, result: SnapResult) {
+fn before_arrived(wb: &mut Workbench, cx: &mut Cx, chat: &str, start: u64, generation: u64, result: SnapResult) {
     // the start was withdrawn (a folder switch, the feature off, the chat deleted, Stop) while it
     // waited: its job was dropped then, so this is a start that still waits
     let waits = wb.agent.term.chats.iter().find(|c| c.id == chat && matches!(c.state, super::State::Confirming | super::State::Gating)).map(|c| c.resumed);
@@ -357,7 +369,7 @@ fn before_arrived(wb: &mut Workbench, cx: &mut Cx, chat: &str, start: u64, resul
                     // and this start's gate scan runs after the snapshot, so it searches anew.
                     // Nothing of the gate is cleared here: its state is keyed by agent, and a pass
                     // in flight of another chat of the same agent is that chat's.
-                    wb.agent.term.review.held.insert(chat.to_string(), Held { root, start, before: snap });
+                    wb.agent.term.review.held.insert(chat.to_string(), Held { root, generation, start, before: snap });
                     super::start(wb, cx, chat, resume);
                 }
                 (None, Some(_)) => {
