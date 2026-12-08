@@ -1232,6 +1232,8 @@ pub fn register(wb: &mut Workbench) {
                     "previous" => c.and_then(|c| c.history.last().cloned()),
                     // the newest terminal chat of the window
                     "terminal" => wb.agent.term.current.clone(),
+                    // the window's oldest terminal chat
+                    "firstTerminal" => wb.agent.term.chats.first().map(|c| c.id.clone()),
                     _ => None,
                 }
             };

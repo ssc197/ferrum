@@ -188,7 +188,9 @@ fn a_partial_snapshot_says_so_in_the_first_row() {
 
 /// The chat's state line while the start waits for the folder's "before" snapshot.
 const WAIT_TEXT: &str = "Comparing the folder before the start\u{2026}";
-const APPROX: &str = "This folder's file system does not report changes (a WSL or network folder opened from Windows), so the message did not wait for a new snapshot: changes made between the turns may be listed too. Reopen the folder in WSL for exact, fast snapshots.";
+/// A terminal chat's Review sentence for a "before" snapshot that is the folder's last complete
+/// one (its own sentence, not the turns').
+const APPROX: &str = "This folder's file system does not report changes (a WSL or network folder opened from Windows), so the start did not wait for a new snapshot: the comparison starts from Ferrum's last snapshot of the folder, and changes made before this chat started may be listed too. Reopen the folder in WSL for exact, fast snapshots.";
 
 /// A chat of the default fake is picked (the chat view open, the agent resolved).
 const PICK: &str = "cmd workbench.action.chat.open\n\
@@ -474,4 +476,267 @@ fn keep_and_revert_of_a_turn_do_nothing_while_a_terminal_chat_is_shown() {
     let st = run(&e, &steps);
     assert_eq!(chat(&st, 0)["shown"], true);
     assert!(st["agent"]["review"]["lastAction"].is_null(), "{}", st["agent"]["review"]["lastAction"]);
+}
+
+
+/// The first-run dialog read and started (the folder's gate not reached yet).
+fn approve() -> String {
+    format!(
+        "wait-for 30000 /modal/message == \"{TITLE}\"\nsettle\n\
+         advance 500\nscroll-at /modal/summary/listRect 20\nsettle\nscroll-at /modal/summary/listRect 20\nsettle\nscroll-at /modal/summary/listRect 20\nsettle\nadvance 500\nclick-at /modal/rects/0\nsettle\n"
+    )
+}
+
+fn dump_painted(p: &Path) -> String {
+    format!("dump-painted {}\n", p.display())
+}
+
+/// The texts a `dump-painted` file holds: (text, x, y).
+fn painted(p: &Path) -> Vec<(String, f64, f64)> {
+    read(p).as_array().expect("painted items").iter().filter(|i| i["kind"] == "text").map(|i| (i["text"].as_str().unwrap_or("").to_string(), i["x"].as_f64().unwrap(), i["y"].as_f64().unwrap())).collect()
+}
+
+/// Is `(x, y)` inside the dump rectangle `r` (`[x, y, w, h]`)?
+fn inside(r: &Value, x: f64, y: f64) -> bool {
+    let n = |i: usize| r[i].as_f64().unwrap_or_else(|| panic!("a rect: {r}"));
+    x >= n(0) && x <= n(0) + n(2) && y >= n(1) && y <= n(1) + n(3)
+}
+
+/// Start Again on a past chat's page (the first start of a session walks the folder): the
+/// wait line is painted where the page's buttons were, they are gone meanwhile, and Stop ends it.
+#[test]
+fn the_wait_line_is_painted_on_a_past_chats_page_and_stop_ends_it() {
+    let e = env();
+    run(&e, &start());
+    let d = e.dir.path();
+    let (wait, wait_p, stopped, stopped_p) = (d.join("wait.json"), d.join("wait-painted.json"), d.join("stopped.json"), d.join("stopped-painted.json"));
+    let steps = format!(
+        "cmd workbench.action.chat.open\nwait-for 20000 /agent/terminal/chats/0/past == true\nsettle\nadvance 500\nclick-at /chat/terminal/page/startAgain\nsettle\n{WAITING}{}{}cmd workbench.action.chat.terminal.stop\nsettle\n{}{}wait 4500\nsettle\n",
+        dump(&wait),
+        dump_painted(&wait_p),
+        dump(&stopped),
+        dump_painted(&stopped_p)
+    );
+    let st = run_args(&e, &steps, &[], &[("FERRUM_TEST_UNWATCHED_WALK_MS", "3000")]);
+    let w = read(&wait);
+    assert_eq!(chat(&w, 0)["state"], "confirming");
+    assert_eq!(chat(&w, 0)["past"], true);
+    let t = &w["chat"]["terminal"];
+    assert_eq!(t["page"]["note"], WAIT_TEXT, "{t}");
+    assert!(t["page"]["startAgain"].is_null() && t["page"]["continue"].is_null(), "the page's buttons during the wait: {t}");
+    assert_eq!(t["status"], WAIT_TEXT, "{t}");
+    let line: Vec<_> = painted(&wait_p).into_iter().filter(|p| p.0 == WAIT_TEXT).collect();
+    assert_eq!(line.len(), 1, "the wait line is not painted: {:?}", painted(&wait_p));
+    assert!(inside(&t["rect"], line[0].1, line[0].2), "the line is not on the page: {line:?} {}", t["rect"]);
+    let s = read(&stopped);
+    assert_eq!(chat(&s, 0)["state"], "ended");
+    assert_eq!(chat(&s, 0)["error"], "Stopped.");
+    assert_eq!(s["chat"]["terminal"]["page"]["note"], "Stopped.");
+    assert!(s["chat"]["terminal"]["page"]["startAgain"].is_array(), "{}", s["chat"]["terminal"]);
+    assert!(s["chat"]["terminal"]["status"].is_null());
+    assert!(!painted(&stopped_p).iter().any(|p| p.0 == WAIT_TEXT), "the wait line after Stop");
+    assert_eq!(st["agent"]["terminal"]["counts"]["spawns"], 0, "started after Stop");
+    assert_eq!(st["agent"]["terminal"]["counts"]["snapshots"], 0, "the dropped snapshot was used");
+}
+
+/// Start Again over an exited chat's kept screen while its snapshot is walked: the wait line
+/// is painted in the banner's slot, without the banner's buttons, and Stop ends it.
+#[test]
+fn the_wait_line_is_painted_over_a_kept_screen_and_stop_ends_it() {
+    let e = env();
+    let d = e.dir.path();
+    let (wait, wait_p, stopped, stopped_p) = (d.join("wait.json"), d.join("wait-painted.json"), d.join("stopped.json"), d.join("stopped-painted.json"));
+    let steps = format!(
+        "{}cmd workbench.action.chat.terminal.stop\nsettle\n{}cmd workbench.action.chat.terminal.startAgain\nsettle\n{WAITING}{}{}cmd workbench.action.chat.terminal.stop\nsettle\n{}{}wait 4500\nsettle\n",
+        start(),
+        snapshots(2),
+        dump(&wait),
+        dump_painted(&wait_p),
+        dump(&stopped),
+        dump_painted(&stopped_p)
+    );
+    let st = run_args(&e, &steps, &[], &[("FERRUM_TEST_UNWATCHED_WALK_MS", "3000"), ("FERRUM_TEST_TERMINAL_FRESH_BEFORE", "1")]);
+    let w = read(&wait);
+    assert_eq!(chat(&w, 0)["state"], "confirming");
+    let t = &w["chat"]["terminal"];
+    assert!(t["screen"].is_string(), "the kept screen is gone: {t}");
+    assert!(t["page"].is_null(), "{t}");
+    assert_eq!(t["banner"]["text"], WAIT_TEXT, "{t}");
+    assert!(t["banner"]["startAgain"].is_null() && t["banner"]["continue"].is_null(), "buttons during the wait: {t}");
+    assert_eq!(t["status"], WAIT_TEXT, "{t}");
+    let line: Vec<_> = painted(&wait_p).into_iter().filter(|p| p.0 == WAIT_TEXT).collect();
+    assert_eq!(line.len(), 1, "the wait line is not painted: {:?}", painted(&wait_p));
+    assert!(inside(&t["banner"]["rect"], line[0].1, line[0].2), "the line is not in the banner's slot: {line:?} {}", t["banner"]["rect"]);
+    let s = read(&stopped);
+    assert_eq!(chat(&s, 0)["state"], "ended");
+    assert_eq!(s["chat"]["terminal"]["banner"]["text"], "Stopped.");
+    assert!(s["chat"]["terminal"]["banner"]["startAgain"].is_array(), "{}", s["chat"]["terminal"]);
+    assert!(s["chat"]["terminal"]["status"].is_null());
+    assert!(!painted(&stopped_p).iter().any(|p| p.0 == WAIT_TEXT), "the wait line after Stop");
+    assert_eq!(st["agent"]["terminal"]["counts"]["spawns"], 1, "started after Stop");
+    assert_eq!(st["agent"]["terminal"]["counts"]["snapshots"], 2, "the dropped snapshot was used");
+}
+
+/// A snapshot that reports a missed control entry (forced) for one chat does not drop the
+/// gate pass in flight of another chat of the same agent: that chat gets its gate's answer (here
+/// the scan's time-out) and ends with it, instead of waiting forever.
+#[test]
+fn a_missed_snapshot_of_one_chat_does_not_drop_another_chats_gate_pass() {
+    let e = env();
+    let mid = e.dir.path().join("mid.json");
+    let steps = format!(
+        "{PICK}{}wait-for 20000 /agent/terminal/chats/0/state == \"gating\"\nsettle\n{PICK_AGAIN}wait-for 20000 /agent/terminal/chats/1/state == \"ended\"\nsettle\n{}wait-for 30000 /agent/terminal/chats/0/state == \"ended\"\nsettle\n",
+        approve(),
+        dump(&mid)
+    );
+    let st = run_args(&e, &steps, &[], &[("FERRUM_TEST_TERMINAL_GATE_TIMES_OUT_MS", "5000"), ("FERRUM_TEST_SNAPSHOT_MISSED", "1")]);
+    let m = read(&mid);
+    // the second chat's snapshot (missed) arrived while the first chat's scan ran
+    assert_eq!(chat(&m, 0)["state"], "gating", "{}", chat(&m, 0));
+    assert_eq!(m["agent"]["terminal"]["counts"]["snapshots"], 2);
+    assert_eq!(chat(&m, 1)["error"], "Another terminal agent is waiting for your answer. Answer it first, then start this one again.");
+    assert_eq!(chat(&st, 0)["error"], "Ferrum could not check this folder's agent configuration in time; nothing was started. Start it again to retry.");
+    assert!(st["agent"]["terminal"]["gating"].is_null(), "{}", st["agent"]["terminal"]["gating"]);
+    assert_eq!(st["agent"]["terminal"]["counts"]["spawns"], 0);
+}
+
+/// The cap drops a chat's snapshot, not its last list: the list is still shown, with the
+/// dropped line and no Refresh.
+#[test]
+fn a_dropped_snapshot_keeps_its_last_list_without_refresh() {
+    let e = env();
+    script(&e, "write a.txt hi\nread-key\n");
+    let mut steps = start();
+    steps.push_str("cmd workbench.action.chat.terminal.stop\nsettle\n");
+    steps.push_str(&snapshots(2));
+    for i in 1..9 {
+        steps.push_str(&format!("{PICK_AGAIN}wait-for 30000 /agent/terminal/counts/spawns == {}\nsettle\n", i + 1));
+        if i < 8 {
+            steps.push_str("cmd workbench.action.chat.terminal.stop\nsettle\n");
+            steps.push_str(&snapshots(2 * (i as u32) + 2));
+        }
+    }
+    steps.push_str("cmd agent.test.history {\"do\": \"open\", \"agent\": \"term:fake\", \"of\": \"firstTerminal\"}\nsettle\nwait-for 20000 /agent/terminal/chats/0/shown == true\ncmd agent.reviewLastTurn\nsettle\nwait 500\nsettle\n");
+    let st = run(&e, &steps);
+    assert_eq!(chat(&st, 0)["reviewSnapshot"], false, "the oldest ended chat kept its snapshot");
+    assert_view_at(&st);
+    let v = view(&st);
+    assert_eq!(v["status"], "The snapshot for this chat was dropped to save memory. This list is the last comparison; it cannot be refreshed.", "{v}");
+    assert!(v["refresh"].is_null(), "{v}");
+    assert!(!v["buttons"].as_array().unwrap().iter().any(|b| b["label"] == "Refresh"), "{v}");
+    assert!(v["rows"].as_array().unwrap().iter().any(|r| r["text"].as_str().is_some_and(|t| t.contains("a.txt created"))), "the last list is gone: {v}");
+    assert!(rows(&e, &st).iter().any(|r| r.0 == "a.txt" && r.1 == "created"), "{}", review(&st));
+    // nothing was compared again for it (2 per stopped chat, 1 for the running one)
+    assert_eq!(st["agent"]["terminal"]["counts"]["snapshots"], 17);
+}
+
+/// A chat that never had a snapshot (its start was stopped during the wait) says so.
+#[test]
+fn a_chat_that_never_had_a_snapshot_says_so() {
+    let e = env();
+    let steps = format!("{PICK}{WAITING}cmd workbench.action.chat.terminal.stop\nsettle\ncmd agent.reviewLastTurn\nsettle\nwait 4500\nsettle\n");
+    let st = run_args(&e, &steps, &[], &[("FERRUM_TEST_UNWATCHED_WALK_MS", "3000")]);
+    assert_view_at(&st);
+    assert_eq!(view(&st)["status"], "No snapshot of the folder was taken for this chat.", "{}", view(&st));
+}
+
+/// With a terminal chat shown, Revert File, Revert Hunk and Replay do not act on the hidden
+/// ACP chat's turn: its file and its document are unchanged and no replay opens.
+#[test]
+fn revert_file_revert_hunk_and_replay_do_nothing_while_a_terminal_chat_is_shown() {
+    let e = env();
+    let a = e.ws.join("a.txt");
+    std::fs::write(&a, "old\n").unwrap();
+    // (the ACP agent's first message asks the folder's gate about it)
+    std::fs::write(e.ws.join("AGENTS.md"), "be nice\n").unwrap();
+    let acp = e.dir.path().join("acp.json");
+    let turn = serde_json::json!([[{"write_disk": {"path": a.to_string_lossy(), "content": "new\n"}}, {"sleep_ms": 900}, {"text": "changed a.txt"}]]);
+    std::fs::write(&acp, serde_json::json!({"profile": "claude", "turns": turn}).to_string()).unwrap();
+    let extra = serde_json::json!({"ferrum.agent.defaultAgent": "acp", "ferrum.agent.customAgents": [{"id": "acp", "name": "Fake ACP", "command": env!("CARGO_BIN_EXE_ferrum-fake-acp-agent"), "args": [acp.to_string_lossy()], "preferredMode": "default", "usesClientFs": false, "usesClientTerminal": false}]});
+    let mut s: Value = serde_json::from_str(&std::fs::read_to_string(&e.user).unwrap()).unwrap();
+    for (k, v) in extra.as_object().unwrap() {
+        s[k] = v.clone();
+    }
+    std::fs::write(&e.user, s.to_string()).unwrap();
+    let before = e.dir.path().join("before.json");
+    let path = a.display();
+    let steps = format!(
+        "cmd workbench.test.open {{\"path\": \"{path}\"}}\nwait-for 15000 /active/loaded == true\n\
+         cmd workbench.action.chat.open\nwait-for 60000 /agent/availKind/acp == \"ready\"\ncmd workbench.action.chat.submit {{\"text\": \"go\"}}\nsettle\n\
+         wait-for 20000 /modal/buttons/0 == \"Start Agent\"\nsettle\nadvance 500\nclick-at /modal/rects/0\nsettle\nwait-for 20000 /agent/conns/0/turns/0/running == false\nsettle\n\
+         wait-for 120000 /agent/conns/0/turns/0/scanned == true\nwait-for 120000 /agent/attribution/records >= 1\nwait-for 20000 /active/text contains \"new\"\nsettle\n\
+         cmd workbench.action.chat.newChat\nsettle\n{}{}\
+         cmd agent.revertFile {{\"path\": \"{path}\"}}\nsettle\ncmd agent.revertHunk {{\"path\": \"{path}\", \"hunk\": 0}}\nsettle\ncmd agent.replayTurn {{\"step\": 0}}\nsettle\ncmd agent.replayTurn {{\"delta\": 1}}\nsettle\n",
+        start(),
+        dump(&before)
+    );
+    let st = run(&e, &steps);
+    assert_eq!(chat(&st, 0)["shown"], true);
+    assert!(st["agent"]["review"]["lastAction"].is_null(), "{}", st["agent"]["review"]["lastAction"]);
+    let docs = |v: &Value| v["docs"].as_array().unwrap().iter().find(|d| d["path"].as_str().is_some_and(|p| p.ends_with("a.txt"))).cloned().expect("a.txt's document");
+    let (b, now) = (docs(&read(&before)), docs(&st));
+    assert_eq!(now["text"], "new\n", "{now}");
+    assert_eq!(now["dirty"], false, "{now}");
+    assert_eq!((now["version"].clone(), now["undo"].clone()), (b["version"].clone(), b["undo"].clone()), "the document changed: {b} -> {now}");
+    assert_eq!(std::fs::read_to_string(&a).unwrap(), "new\n");
+    assert!(!st["docs"].to_string().contains("step 1/") && !st["tabs"].to_string().contains("step "), "a replay opened: {}", st["tabs"]);
+}
+
+/// A row whose name is not UTF-8 has no Open Changes (its name is never handed to a command as
+/// a lossy string); Open File stays, as in a turn's Review (its path goes to the editor whole).
+#[test]
+fn a_name_that_is_not_utf8_has_no_open_changes() {
+    use std::os::unix::ffi::OsStrExt;
+    let e = env();
+    let st = std::process::Command::new("/usr/bin/git").arg("init").arg("-q").arg(&e.ws).status().unwrap();
+    assert!(st.success());
+    let marked = e.dir.path().join("marked");
+    script(&e, &format!("mark {}\nread-key\n", marked.display()));
+    let ws = e.ws.clone();
+    let maker = std::thread::spawn(move || {
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while !marked.exists() {
+            assert!(std::time::Instant::now() < end, "the fake did not start");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        std::fs::write(ws.join("ok.txt"), "x\n").unwrap();
+        std::fs::write(ws.join(std::ffi::OsStr::from_bytes(b"bad\xff.txt")), "x\n").unwrap();
+    });
+    let st = run(&e, &format!("{}wait 2500\ncmd agent.reviewLastTurn\nsettle\n{}settle\n", start(), snapshots(2)));
+    maker.join().unwrap();
+    let v = view(&st);
+    let rows: Vec<&Value> = v["rows"].as_array().unwrap().iter().filter(|r| r["partial"].is_null()).collect();
+    assert!(rows.iter().any(|r| r["text"].as_str().unwrap().contains("ok.txt")), "{v}");
+    assert!(rows.iter().any(|r| r["text"].as_str().unwrap().contains("bad")), "{v}");
+    let count = |label: &str| v["buttons"].as_array().unwrap().iter().filter(|b| b["label"] == label).count();
+    assert_eq!(count("Open Changes"), rows.len() - 1, "only the row that is not UTF-8 has none: {v}");
+    assert!(count("Open File") >= 2, "{v}");
+}
+
+/// The definition changes while the start waits for its
+/// snapshot: the first-run dialog shows again and nothing starts on the old approval.
+#[test]
+fn a_definition_changed_during_the_snapshot_wait_asks_again() {
+    let e = env();
+    run(&e, &start());
+    let d = e.dir.path();
+    let (changed, asked) = (d.join("changed.json"), d.join("asked.json"));
+    let new = serde_json::json!({"ferrum.agent.terminalAgents": [{"id": "fake", "name": "Fake CLI", "command": FAKE_TERM, "args": [e.fake_script.to_string_lossy(), "extra"]}]});
+    // (chats/0 is the first run's past chat)
+    let waiting = WAITING.replace("chats/0", "chats/1");
+    let steps = format!(
+        "{PICK}{waiting}write-file {} {new}\nwait-for 20000 /agent/terminal/agents/0/args/1 == \"extra\"\nsettle\n{}wait-for 30000 /modal/message == \"{TITLE}\"\nsettle\n{}wait 500\nsettle\n",
+        e.user.display(),
+        dump(&changed),
+        dump(&asked)
+    );
+    let st = run_args(&e, &steps, &[], &[("FERRUM_TEST_UNWATCHED_WALK_MS", "3000")]);
+    // the change landed while the start waited
+    let c = read(&changed);
+    assert_eq!(chat(&c, 1)["stateText"], WAIT_TEXT, "{}", chat(&c, 1));
+    let a = read(&asked);
+    assert_eq!(a["agent"]["terminal"]["counts"]["spawns"], 0, "started on the old approval");
+    assert_eq!(chat(&a, 1)["state"], "confirming");
+    assert_eq!(a["modal"]["message"], TITLE);
+    assert_eq!(st["agent"]["terminal"]["counts"]["spawns"], 0);
 }

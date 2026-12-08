@@ -1422,6 +1422,12 @@ pub(crate) fn snapshot_for(wb: &mut Workbench, before: Option<super::remote::Sna
     let local = remote.is_none().then(|| tracker(wb, &root));
     let walks = wb.agent.walks.clone();
     let recent = wb.agent.scans.recent.clone();
+    // tests (a debug build's scripted run only; a release binary holds no
+    // such name): every snapshot of this machine's folder reports a missed control entry
+    #[cfg(debug_assertions)]
+    let force_missed = wb.start.test_mode && std::env::var_os("FERRUM_TEST_SNAPSHOT_MISSED").is_some();
+    #[cfg(not(debug_assertions))]
+    let force_missed = false;
     let (tx, rx) = unbounded();
     let waker = wb.waker.clone();
     std::thread::Builder::new()
@@ -1429,7 +1435,11 @@ pub(crate) fn snapshot_for(wb: &mut Workbench, before: Option<super::remote::Sna
         .spawn(move || {
             let r: SnapResult = match (remote, local) {
                 (Some(r), _) => r.snapshot(before.as_ref()),
-                (None, Some(t)) => local_snapshot(&t, &walks, before, &recent),
+                // the test hook above
+                (None, Some(t)) => local_snapshot(&t, &walks, before, &recent).map(|(mut s, d)| {
+                    s.missed |= force_missed;
+                    (s, d)
+                }),
                 (None, None) => Err("no folder".into()),
             };
             let _ = tx.send(r);
