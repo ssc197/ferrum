@@ -93,6 +93,9 @@ pub const GATE_BUSY_TEXT: &str = "Another agent is waiting for your answer about
 pub const WITHDRAWN_TEXT: &str = "Not started: the folder or the agents of this window changed.";
 /// Why a chat ended when the user stopped it (`workbench.action.chat.terminal.stop`).
 pub const STOPPED_TEXT: &str = "Stopped.";
+/// The chat's state line while its start resolves the program on the resolution thread with no
+/// dialog of it up (before or after the folder's gate): Stop ends the start.
+pub const RESOLVING_TEXT: &str = "Checking the program before the start\u{2026}";
 /// Why every chat ended when the feature was turned off.
 pub const TURNED_OFF_TEXT: &str = "Terminal agents was turned off.";
 /// This system cannot make sure the program stops when Ferrum stops (`die_with_parent`: Linux
@@ -784,8 +787,10 @@ pub(crate) fn fail(wb: &mut Workbench, chat: &str, why: &str) {
 /// re-entered from the folder snapshot's wake, the first-run dialog, the gate (its scan and its
 /// dialog) and the resolution's wake. The folder's "before" snapshot for Review comes FIRST
 /// Every check (the feature, the limit, the resolution, the first-run
-/// dialog's rules, the `PATH`, the folder, the gate) runs after it, and the gate's answer is
-/// followed by the spawn at once. Every entry resolves the program again; nothing runs before
+/// dialog's rules, the `PATH`, the folder, the gate) runs after it. After the gate's scan or its
+/// dialog the program is resolved once more on a thread (no time bound of its own: it reads the
+/// `PATH` folders; Stop ends it, see [`resolving`]) and the spawn follows its answer in the same
+/// UI turn. Every entry resolves the program again; nothing runs before
 /// [`spawn`], and `spawn` is reached only right after a fresh resolution matched what the dialog
 /// showed.
 pub fn start(wb: &mut Workbench, cx: &mut Cx, chat: &str, resume: bool) {
@@ -831,7 +836,16 @@ pub fn start(wb: &mut Workbench, cx: &mut Cx, chat: &str, resume: bool) {
     let (tx, rx) = unbounded();
     let waker = wb.waker.clone();
     let command = def.command.clone();
+    // tests (a debug build's scripted run only; a release binary holds no such name): the
+    // resolution takes this long (a slow `PATH` folder), so Stop can be tried while it runs
+    #[cfg(debug_assertions)]
+    let slow = wb.start.test_mode.then(|| std::env::var("FERRUM_TEST_TERMINAL_RESOLVE_MS").ok().and_then(|v| v.parse::<u64>().ok())).flatten();
+    #[cfg(not(debug_assertions))]
+    let slow: Option<u64> = None;
     let spawned = std::thread::Builder::new().name("ferrum-agent-term-start".into()).spawn(move || {
+        if let Some(ms) = slow {
+            std::thread::sleep(std::time::Duration::from_millis(ms));
+        }
         let program = registry::launch_terminal(&command, &roots, &registry::resolve_terminal);
         // the child's PATH (here: `sanitize_path` looks at the file system): an ACP agent's rule,
         // without relative, empty or in-folder entries; `None` (nothing left)
@@ -1137,7 +1151,10 @@ pub fn stop(wb: &mut Workbench, chat: &str, why: &str) {
         State::Confirming | State::Gating => {
             //  a start that waits for the folder's snapshot (no dialog is up
             // yet) is ended: nothing starts when the snapshot comes
-            if review::waiting_for_before(wb, chat) {
+            // (G1) so is one whose program is being resolved with no dialog of it up: `fail` drops
+            // the resolution's receiver (its late answer goes nowhere) and releases the gate. A
+            // dialog on screen decides its start (no command answers it)
+            if review::waiting_for_before(wb, chat) || resolving(wb, chat) {
                 fail(wb, chat, why);
             }
             return;
@@ -1428,11 +1445,32 @@ pub fn row_state(wb: &Workbench, agent: &str, id: &str) -> Option<&'static str> 
     }
 }
 
+/// Does the start of `chat` wait for its program's resolution (the resolution thread) with no
+/// dialog of it on screen (its first-run dialog, or the folder's question for it)?
+pub fn resolving(wb: &Workbench, chat: &str) -> bool {
+    let t = &wb.agent.term;
+    let Some(c) = t.chats.iter().find(|c| c.id == chat) else { return false };
+    let gate_asks = t.gating.as_deref() == Some(chat) && super::guard::asks_for(wb, &c.agent);
+    c.job.is_some() && matches!(c.state, State::Confirming | State::Gating) && t.dialog.as_deref() != Some(chat) && !gate_asks
+}
+
+/// The line a start that waits shows in the chat (the empty body, a past chat's page, the
+/// banner's slot over a kept screen): the folder's snapshot, or the program's resolution.
+pub fn start_line(wb: &Workbench, chat: &str) -> Option<&'static str> {
+    if review::waiting_for_before(wb, chat) {
+        Some(review::WAIT_TEXT)
+    } else if resolving(wb, chat) {
+        Some(RESOLVING_TEXT)
+    } else {
+        None
+    }
+}
+
 /// The state line of the tooltip of terminal chat `id`'s row.
 pub fn state_text(wb: &Workbench, id: &str) -> Option<&'static str> {
-    //  the start waits for the folder's snapshot
-    if review::waiting_for_before(wb, id) {
-        return Some(review::WAIT_TEXT);
+    // the start waits for the folder's snapshot (or its program)
+    if let Some(line) = start_line(wb, id) {
+        return Some(line);
     }
     wb.agent.term.chats.iter().find(|c| c.id == id).and_then(signals::state_text)
 }

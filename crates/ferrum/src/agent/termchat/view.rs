@@ -94,7 +94,8 @@ pub fn banner_text(c: &TermChat) -> Option<String> {
 /// The line in the banner's slot: [`banner_text`], or, over a kept screen, the line of a start that
 /// waits for the folder's snapshot (no buttons then).
 fn banner_line(wb: &Workbench, c: &TermChat) -> Option<String> {
-    banner_text(c).or_else(|| (c.surface.is_some() && super::review::waiting_for_before(wb, &c.id)).then(|| super::review::WAIT_TEXT.to_string()))
+    // (G2: or the line of a start that resolves its program)
+    banner_text(c).or_else(|| c.surface.as_ref().and(super::start_line(wb, &c.id)).map(str::to_string))
 }
 
 /// A past chat's page: its first line, the line where the buttons are
@@ -120,10 +121,11 @@ pub fn page(wb: &Workbench, c: &TermChat) -> Option<Page> {
         (Some(crate::features::terminal_agents_off_text(wb).to_string()), false)
     } else if configured.is_none() {
         (Some(GONE_TEXT.to_string()), false)
-    } else if super::review::waiting_for_before(wb, &c.id) {
+    } else if let Some(line) = super::start_line(wb, &c.id) {
         // Start Again or Continue waits for the folder's snapshot: its line
         // stands where the buttons were
-        (Some(super::review::WAIT_TEXT.to_string()), false)
+        // (G2: or the program's resolution)
+        (Some(line.to_string()), false)
     } else {
         (c.error.as_deref().map(ferrum_agent::policy::reveal), matches!(c.state, State::Ended | State::Exited(_) | State::Lost(_)))
     };
@@ -255,7 +257,8 @@ impl Ui {
         let (buttons_up, has_continue) = buttons_of(wb, chat);
         let (agent_id, state_name) = (chat.agent.clone(), chat.state.name().to_string());
         //  the start waits for the folder's snapshot: its line in the body
-        let status = super::review::waiting_for_before(wb, &id).then_some(super::review::WAIT_TEXT);
+        // (G2) or the start resolves its program: its own line in the same places
+        let status = super::start_line(wb, &id);
         //  where the line was painted: the empty body, a past chat's page (in
         // place of its buttons) or the banner's slot over a kept screen; the dump says it only then
         let mut status_painted = false;

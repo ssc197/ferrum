@@ -740,3 +740,96 @@ fn a_definition_changed_during_the_snapshot_wait_asks_again() {
     assert_eq!(a["modal"]["message"], TITLE);
     assert_eq!(st["agent"]["terminal"]["counts"]["spawns"], 0);
 }
+
+// ---------------------------------------------------------------- a start stopped while its program is resolved
+
+/// The chat's line while its start resolves the program (no dialog up).
+const RESOLVING_TEXT: &str = "Checking the program before the start\u{2026}";
+
+/// G1, G3: Stop while the program is resolved after the folder's gate ends the start; the late
+/// answer of that resolution starts nothing; Start Again at once is a new start that runs (not
+/// refused as busy, not held by the old resolution).
+#[test]
+fn stop_while_the_program_is_resolved_after_the_gate_ends_the_start() {
+    let e = env();
+    run(&e, &start());
+    let d = e.dir.path();
+    let (mid, mid_p, stopped, late) = (d.join("mid.json"), d.join("mid-painted.json"), d.join("stopped.json"), d.join("late.json"));
+    // (chats/0 is the first run's past chat; chats/1 the new one)
+    let steps = format!(
+        "{PICK}wait-for 30000 /agent/terminal/chats/1/state == \"gating\"\nwait-for 30000 /agent/terminal/chats/1/resolving == true\nsettle\n{}{}\
+         cmd workbench.action.chat.terminal.stop\nsettle\n{}cmd workbench.action.chat.terminal.startAgain\nsettle\nwait 3500\nsettle\n{}\
+         wait-for 30000 /agent/terminal/counts/spawns == 1\nsettle\nwait 3500\nsettle\n",
+        dump(&mid),
+        dump_painted(&mid_p),
+        dump(&stopped),
+        dump(&late)
+    );
+    let st = run_args(&e, &steps, &[], &[("FERRUM_TEST_TERMINAL_RESOLVE_MS", "3000")]);
+    let m = read(&mid);
+    assert_eq!(chat(&m, 1)["stateText"], RESOLVING_TEXT, "{}", chat(&m, 1));
+    assert_eq!(m["chat"]["terminal"]["status"], RESOLVING_TEXT, "{}", m["chat"]["terminal"]);
+    let line: Vec<_> = painted(&mid_p).into_iter().filter(|p| p.0 == RESOLVING_TEXT).collect();
+    assert_eq!(line.len(), 1, "the line is not painted: {:?}", painted(&mid_p));
+    assert!(inside(&m["chat"]["terminal"]["rect"], line[0].1, line[0].2), "{line:?}");
+    let s = read(&stopped);
+    assert_eq!(chat(&s, 1)["state"], "ended");
+    assert_eq!(chat(&s, 1)["error"], "Stopped.");
+    assert_eq!(chat(&s, 1)["resolving"], false);
+    assert!(s["agent"]["terminal"]["gating"].is_null(), "the gate still held: {}", s["agent"]["terminal"]["gating"]);
+    assert!(s["chat"]["terminal"]["status"].is_null());
+    // the stopped start's resolution answered meanwhile: nothing started, no dialog
+    let l = read(&late);
+    assert_eq!(l["agent"]["terminal"]["counts"]["spawns"], 0, "the late answer started the program");
+    assert!(l["modal"].is_null() || l["modal"]["message"].is_null(), "{}", l["modal"]);
+    // the new start ran through to its own spawn, once
+    assert_eq!(chat(&st, 1)["state"], "running", "{}", chat(&st, 1));
+    assert_eq!(st["agent"]["terminal"]["counts"]["spawns"], 1);
+}
+
+/// G2: the line is painted on a past chat's page and in the banner's slot over a kept screen
+/// while the program is resolved; Stop ends both starts.
+#[test]
+fn the_resolution_line_is_painted_on_a_past_page_and_over_a_kept_screen() {
+    let e = env();
+    let slow = [("FERRUM_TEST_TERMINAL_RESOLVE_MS", "3000")];
+    run_args(&e, &start(), &[], &slow);
+    let d = e.dir.path();
+    // a past chat's page
+    let (page, page_p) = (d.join("page.json"), d.join("page-painted.json"));
+    let steps = format!(
+        "cmd workbench.action.chat.open\nwait-for 20000 /agent/terminal/chats/0/past == true\nsettle\nadvance 500\nclick-at /chat/terminal/page/startAgain\nsettle\nwait-for 30000 /agent/terminal/chats/0/resolving == true\nsettle\n{}{}cmd workbench.action.chat.terminal.stop\nsettle\nwait 3500\nsettle\n",
+        dump(&page),
+        dump_painted(&page_p)
+    );
+    let st = run_args(&e, &steps, &[], &slow);
+    let p = read(&page);
+    let t = &p["chat"]["terminal"];
+    assert_eq!(t["page"]["note"], RESOLVING_TEXT, "{t}");
+    assert!(t["page"]["startAgain"].is_null(), "{t}");
+    assert_eq!(t["status"], RESOLVING_TEXT, "{t}");
+    let line: Vec<_> = painted(&page_p).into_iter().filter(|x| x.0 == RESOLVING_TEXT).collect();
+    assert_eq!(line.len(), 1, "{:?}", painted(&page_p));
+    assert!(inside(&t["rect"], line[0].1, line[0].2), "{line:?}");
+    assert_eq!(chat(&st, 0)["state"], "ended");
+    assert_eq!(st["agent"]["terminal"]["counts"]["spawns"], 0);
+    // a kept screen
+    let (kept, kept_p) = (d.join("kept.json"), d.join("kept-painted.json"));
+    let steps = format!(
+        "{PICK}wait-for 60000 /agent/terminal/counts/spawns == 1\nsettle\ncmd workbench.action.chat.terminal.stop\nsettle\ncmd workbench.action.chat.terminal.startAgain\nsettle\nwait-for 30000 /agent/terminal/chats/1/resolving == true\nsettle\n{}{}cmd workbench.action.chat.terminal.stop\nsettle\nwait 3500\nsettle\n",
+        dump(&kept),
+        dump_painted(&kept_p)
+    );
+    let st = run_args(&e, &steps, &[], &slow);
+    let k = read(&kept);
+    let t = &k["chat"]["terminal"];
+    assert!(t["screen"].is_string() && t["page"].is_null(), "{t}");
+    assert_eq!(t["banner"]["text"], RESOLVING_TEXT, "{t}");
+    assert!(t["banner"]["startAgain"].is_null(), "{t}");
+    assert_eq!(t["status"], RESOLVING_TEXT, "{t}");
+    let line: Vec<_> = painted(&kept_p).into_iter().filter(|x| x.0 == RESOLVING_TEXT).collect();
+    assert_eq!(line.len(), 1, "{:?}", painted(&kept_p));
+    assert!(inside(&t["banner"]["rect"], line[0].1, line[0].2), "{line:?}");
+    assert_eq!(chat(&st, 1)["state"], "ended");
+    assert_eq!(st["agent"]["terminal"]["counts"]["spawns"], 1, "started after Stop");
+}

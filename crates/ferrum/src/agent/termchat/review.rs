@@ -144,7 +144,8 @@ pub(super) enum Before {
 }
 
 /// The snapshot before the start of `chat`, the first step of every start
-/// nothing that takes unbounded time sits between the folder's gate and the spawn. A folder
+/// the folder's walk never sits between the folder's gate and the spawn (the program's
+/// resolution does: `termchat::start`, which Stop can end). A folder
 /// whose file system reports no changes (a WSL share opened from Windows) uses the last complete
 /// snapshot, as a message does (no walk of 22 to 45 s in front of the start).
 pub(super) fn before_for_start(wb: &mut Workbench, chat: &str) -> Before {

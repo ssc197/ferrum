@@ -732,6 +732,12 @@ pub fn scan_waiting(wb: &Workbench, id: &str) -> bool {
     wb.agent.project.cfg.as_ref().is_some_and(|(a, _, _, _)| a == id)
 }
 
+/// Is the folder's question (the gate's dialog) on screen for agent `id`?
+pub fn asks_for(wb: &Workbench, id: &str) -> bool {
+    let g = &wb.agent.project;
+    g.asking && g.asking_for.as_deref() == Some(id)
+}
+
 /// May agent `id`'s start go to the gate now without waiting for another agent's scan or
 /// dialog (the gate has one slot)? Its own pass, scan or job: yes. (a terminal start
 /// fails with a sentence instead of waiting for a scan of its own that never comes.)
