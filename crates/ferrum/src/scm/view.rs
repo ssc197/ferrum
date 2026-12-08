@@ -217,6 +217,16 @@ pub const LOADING_SLOW: &str = "Loading repository… (still reading; this folde
 pub const UNSAFE: &str =
     "Git refused to open this repository because the folder is owned by someone else (common for a WSL folder opened from Windows).";
 
+/// The notice of a refused repository in a remote window (no Trust button: see [`notice`]).
+pub fn unsafe_remote(path: &str) -> String {
+    // Shell-quoted when it has anything but plain path characters (the user pastes it).
+    let plain = !path.is_empty() && path.chars().all(|c| c.is_ascii_alphanumeric() || "/_.-+@:%".contains(c));
+    let arg = if plain { path.to_string() } else { format!("'{}'", path.replace('\'', "'\\''")) };
+    format!(
+        "Git on the remote host refused to open this repository because the folder is owned by someone else. To allow it, run: git config --global --add safe.directory {arg} (on that host), then retry."
+    )
+}
+
 /// The notice for the shared state (`None`: the repository is shown, or the folder has none).
 /// `wsl`: the folder is a WSL folder opened from Windows (Reopen in WSL is offered).
 pub fn notice(sh: &super::ScmShared, wsl: bool) -> Option<Notice> {
@@ -226,6 +236,10 @@ pub fn notice(sh: &super::ScmShared, wsl: bool) -> Option<Notice> {
     }
     let n = |kind, text: String, actions| Some(Notice { kind, text, actions });
     match &sh.problem {
+        // A remote window: the owner check happened on the remote host, so the fix (adding the
+        // folder to Git's safe.directory there) is made there too; the editor does not change
+        // a remote Git configuration. Retry reads again once it is done.
+        Some(RepoProblem::Unsafe { path }) if sh.remote => n("unsafe", unsafe_remote(path), vec![NoticeAct::Retry]),
         Some(RepoProblem::Unsafe { .. }) => {
             let mut a = Vec::new();
             if wsl {

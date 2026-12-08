@@ -79,6 +79,11 @@ code_enum! {
     pub enum ResourceOpKind { Create = 0, Rename = 1, Delete = 2 }
 }
 code_enum! { pub enum UntrackedW { Skip = 0, Trash = 1, Delete = 2 } }
+code_enum! {
+    /// Why the repository could not be read (protocol 18, capability `git-problem`;
+    /// `ferrum_workspace::git::RepoProblem`).
+    pub enum GitProblemKindW { Unsafe = 0, GitMissing = 1, Cancelled = 2, Failed = 3 }
+}
 
 record! { pub struct ListEntry { name: Bytes, kind: EntryKindW, is_dir: bool, ignored: bool } }
 record! { pub struct FsEventW { path: RemotePath, kind: FsKind } }
@@ -97,6 +102,11 @@ record! {
 record! { pub struct LineMatchW { line_number: u64, text: String, ranges: Vec<(u32, u32)>, offset: u32 } }
 record! { pub struct FileMatchesW { path: RemotePath, matches: Vec<LineMatchW>, stamp: Option<Stamp> } }
 record! { pub struct ReplaceOutcomeW { path: RemotePath, count: u64, error: Option<String> } }
+record! {
+    /// `text`: for `Unsafe` the path git suggested for `safe.directory`, for `Failed` the first
+    /// line of git's error; both already free of URL credentials. Empty otherwise.
+    pub struct RepoProblemW { kind: GitProblemKindW, text: String }
+}
 record! { pub struct RepoInfoW { root: RemotePath, git_dir: RemotePath, opened_root: Option<RemotePath> } }
 record! {
     pub struct BranchW {
@@ -505,6 +515,11 @@ record! { pub struct ReplaceDone { outcomes: Vec<ReplaceOutcomeW> } }
 
 record! { pub struct GitSetTrusted { trusted: bool } }
 record! { pub struct GitRefresh {} }
+record! {
+    /// End the first read of the repository now (protocol 18, capability `git-problem`): the
+    /// Source Control view's Cancel. Answered by `GitProblem(Cancelled)`.
+    pub struct GitCancelLoad {}
+}
 record! { pub struct GitOpReq { op: GitOpKind, paths: Vec<RemotePath>, arg: String, untracked: Option<UntrackedW> } }
 record! { pub struct GitListBranches {} }
 record! { pub struct GitHead { path: RemotePath } }
@@ -512,6 +527,15 @@ record! { pub struct GitFsEvents { events: Vec<FsEventW> } }
 record! { pub struct GitRepo { repo: Option<RepoInfoW> } }
 record! {
     pub struct GitState { root: RemotePath, opened_root: Option<RemotePath>, branch: BranchW, statuses: Vec<StatusW> }
+}
+record! {
+    /// Protocol 18 (capability `git-problem`): why the repository could not be read, `None`
+    /// when it can again. The text is free of URL credentials.
+    pub struct GitProblem { problem: Option<RepoProblemW> }
+}
+record! {
+    /// Protocol 18: the first read of the repository is taking long (`true`), or ended (`false`).
+    pub struct GitSlow { slow: bool }
 }
 record! { pub struct GitBranches { list: Vec<BranchEntryW>, error: Option<String> } }
 record! { pub struct GitHeadContent { path: RemotePath, content: Option<String> } }
@@ -1184,6 +1208,7 @@ messages! {
     0x0706 => GitFsEvents,
     0x0707 => GitNetReq,
     0x0708 => GitNetCancel,
+    0x070A => GitCancelLoad,
     0x8709 => GitWorktrees,
     0x0710 => GitRepo,
     0x0711 => GitState,
@@ -1192,6 +1217,8 @@ messages! {
     0x0714 => GitOpDone,
     0x0715 => GitNetDone,
     0x0716 => GitWorktreesDone,
+    0x0717 => GitProblem,
+    0x0718 => GitSlow,
 
     0x0801 => LspSetConfigs,
     0x0802 => LspSetSettings,

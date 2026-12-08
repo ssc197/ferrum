@@ -151,6 +151,8 @@ pub struct ScmShared {
     pub net: sync::NetState,
     /// The Worktrees section ([`worktrees`]).
     pub wt: worktrees::WtState,
+    /// The folder is open through a server (remote window): the problem's fix is on that host.
+    pub remote: bool,
     /// Why git could not read the repository (the view says so instead of loading for ever).
     pub problem: Option<ferrum_workspace::git::RepoProblem>,
     /// The first read of the repository is taking long (a slow share).
@@ -212,6 +214,7 @@ pub fn install(wb: &mut Workbench) {
         offline: false,
         net: sync::NetState::default(),
         wt: worktrees::WtState::default(),
+        remote: false,
         problem: None,
         slow: false,
     }));
@@ -483,6 +486,7 @@ fn sync(wb: &mut Workbench, cx: &mut Cx, shared: &Shared) -> bool {
             sh.remote_heads_pending.clear();
             sh.problem = None;
             sh.slow = false;
+            sh.remote = false;
             // An operation of the previous folder / connection: its answer is ignored.
             if let Some(r) = sh.net.running.take()
                 && let Some(c) = &r.cancel
@@ -524,10 +528,11 @@ fn sync(wb: &mut Workbench, cx: &mut Cx, shared: &Shared) -> bool {
                 sh.is_repo = Some(true);
                 redraw = true;
             }
-            let (problem, slow) = (ws.git.problem().cloned(), ws.git.is_slow());
-            if sh.problem != problem || sh.slow != slow {
+            let (problem, slow, remote) = (ws.git.problem().cloned(), ws.git.is_slow(), ws.git.is_remote());
+            if sh.problem != problem || sh.slow != slow || sh.remote != remote {
                 sh.problem = problem;
                 sh.slow = slow;
+                sh.remote = remote;
                 redraw = true;
             }
             // A folder that is not a repository: the git service says so (remote: it answered

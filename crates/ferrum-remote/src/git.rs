@@ -6,7 +6,7 @@ use crate::Waker;
 use ferrum_remote_proto::msg::{self, GitKindW, GitOpKind, Msg};
 use ferrum_remote_proto::RemotePath;
 use ferrum_workspace::git::net::{NetError, NetErrorKind, NetOp, NetOutcome};
-use ferrum_workspace::git::{BranchEntry, BranchInfo, GitOp, GitStatusKind, UntrackedPolicy};
+use ferrum_workspace::git::{BranchEntry, BranchInfo, GitOp, GitStatusKind, RepoProblem, UntrackedPolicy};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -81,6 +81,23 @@ pub enum RemoteGitEvent {
     /// A worktree request ended (protocol 16, [`RemoteGit::worktrees`]): `json` is the
     /// server's `ferrum_workspace::git::worktrees::ops::Response`.
     WorktreesDone { id: u64, json: String },
+    /// Why the repository could not be read (protocol 18, capability `git-problem`); `None`
+    /// when it can be read again. Texts are free of URL credentials.
+    Problem(Option<RepoProblem>),
+    /// The first read of the repository is slow (`true`) or ended (`false`; protocol 18).
+    Slow(bool),
+}
+
+/// The problem as the client shows it. Defence in depth: whatever the server sends is shown
+/// without credentials in URLs.
+fn problem_in(p: msg::RepoProblemW) -> RepoProblem {
+    let strip = ferrum_workspace::git::net::strip_credentials;
+    match p.kind {
+        msg::GitProblemKindW::Unsafe => RepoProblem::Unsafe { path: p.text },
+        msg::GitProblemKindW::GitMissing => RepoProblem::GitMissing,
+        msg::GitProblemKindW::Cancelled => RepoProblem::Cancelled,
+        msg::GitProblemKindW::Failed => RepoProblem::Failed { message: strip(&p.text) },
+    }
 }
 
 /// The wire form of a network operation.
@@ -149,6 +166,8 @@ pub struct RemoteGit {
     state: Option<Arc<RemoteRepoState>>,
     repo: Option<RemoteRepoInfo>,
     server_events: bool,
+    /// The server reports problems and honours `GitCancelLoad` (capability `git-problem`).
+    problems: bool,
 }
 
 impl RemoteGit {
@@ -169,7 +188,22 @@ impl RemoteGit {
 
     fn open(conn: &Connection, dir: RemotePath, waker: Waker, watch: bool, server_events: bool) -> RemoteGit {
         let chan = Chan::open(conn, Msg::OpenGit(msg::OpenGit { dir, trusted: false, watch, server_events }), waker, None);
-        RemoteGit { chan, trusted: false, state: None, repo: None, server_events }
+        RemoteGit { chan, trusted: false, state: None, repo: None, server_events, problems: conn.server_has(ferrum_remote_proto::version::CAP_GIT_PROBLEM) }
+    }
+
+    /// The server reports why a repository cannot be read, slow reads and honours
+    /// [`RemoteGit::cancel_load`] (protocol 18). An older server does none of it: the view
+    /// of that window behaves as it always did.
+    pub fn reports_problems(&self) -> bool {
+        self.problems
+    }
+
+    /// End the first read of the repository now (the view's Cancel). A no-op on a server
+    /// without `git-problem` (it never reports a slow read, so there is nothing to cancel).
+    pub fn cancel_load(&self) {
+        if self.problems {
+            self.chan.send(msg::GitCancelLoad {});
+        }
     }
 
     /// The server feeds this repository its watcher events (see
@@ -257,6 +291,8 @@ impl RemoteGit {
                     let (id, outcome) = net_done_in(d);
                     v.push(RemoteGitEvent::NetDone { id, outcome });
                 }
+                Msg::GitProblem(p) => v.push(RemoteGitEvent::Problem(p.problem.map(problem_in))),
+                Msg::GitSlow(s) => v.push(RemoteGitEvent::Slow(s.slow)),
                 Msg::GitWorktreesDone(d) => v.push(RemoteGitEvent::WorktreesDone { id: d.id, json: d.json }),
                 Msg::GitOpDone(d) => {
                     let result = d.error.map_or(Ok(()), Err);
