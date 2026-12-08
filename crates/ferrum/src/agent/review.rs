@@ -1232,8 +1232,11 @@ impl ReviewView {
         // a chat whose snapshot the cap dropped keeps its last list, without
         // Refresh (nothing to compare with)
         let dropped = tr::dropped(wb, chat);
+        // a chat whose snapshot is another agent host's (a reconnect since): its last
+        // list, without Refresh and without a sentence of its own yet
+        let stale = tr::stale(wb, chat);
         let mut buttons: Vec<Value> = Vec::new();
-        if !dropped {
+        if !dropped && !stale {
             self.term_button(scene, cx, wb, &mut buttons, x, y, "Refresh", Act::Refresh);
             y += m.px(32.0);
         }
@@ -1242,6 +1245,7 @@ impl ReviewView {
         // the line that stands for the list or above it (dump-state `status`)
         let mut status: Option<&str> = None;
         match tr::changes(wb, chat) {
+            None if stale => {}
             None => {
                 let t = if tr::comparing(wb, chat) {
                     tr::COMPARING_TEXT

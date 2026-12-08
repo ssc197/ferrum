@@ -699,3 +699,90 @@ fn with_the_feature_off_nothing_is_sent_to_the_server() {
     let (opens, resolves, vis, _) = agent_traffic(&msgs);
     assert_eq!((opens, resolves, vis), (0, 0, 0), "nothing of a terminal agent was sent");
 }
+
+// ---------------------------------------------------------------- Review on a host
+
+/// Every `AgentSnapshot` of connection `n`: (slot, compare, forget).
+fn snapshots_on(sessions: &[Vec<(u32, Msg)>], n: usize) -> Vec<(u32, Option<u32>, Vec<u32>)> {
+    sessions[n].iter().filter_map(|(_, m)| if let Msg::AgentSnapshot(s) = m { Some((s.slot, s.compare, s.forget.clone())) } else { None }).collect()
+}
+
+fn review_paths(st: &Value, i: usize) -> Vec<String> {
+    chat(st, i)["review"]["rows"].as_array().map(|a| a.iter().filter_map(|r| r["path"].as_str().map(|p| p.rsplit('/').next().unwrap_or(p).to_string())).collect()).unwrap_or_default()
+}
+
+/// A remote chat's Review can be refreshed again: the "before" snapshot stays on the host for
+/// every comparison (it is never forgotten by one), and each comparison's own snapshot is
+/// released with the next message.
+#[test]
+fn a_remote_chats_review_can_be_refreshed_again() {
+    let e = env();
+    set_script(&e, &format!("{READY}read-key\nexit 0\n"));
+    let (w, log) = recorder(&e);
+    let (st, _) = run_remote(
+        &e,
+        &format!(
+            "{}{WAIT_READY}write-file {ws}/x.txt hi\nchat-term-send x\nwait-for 20000 /agent/terminal/chats/0/state == \"exited\"\nwait-for 20000 /agent/terminal/counts/snapshots == 2\nsettle\n\
+             write-file {ws}/y.txt hi\ncmd agent.reviewLastTurn\nwait-for 20000 /agent/terminal/counts/snapshots == 3\nsettle\n\
+             cmd agent.reviewLastTurn\nwait-for 20000 /agent/terminal/counts/snapshots == 4\nsettle\n",
+            start_until("running"),
+            ws = e.ws.display()
+        ),
+        &[("FERRUM_TEST_SERVER", w.to_str().unwrap())],
+    );
+    let p = review_paths(&st, 0);
+    assert!(p.contains(&"x.txt".to_string()) && p.contains(&"y.txt".to_string()), "the second and third comparisons list both: {}", chat(&st, 0)["review"]);
+    let s = recorded_sessions(&log);
+    let snaps = snapshots_on(&s, 0);
+    let before = snaps[0].0;
+    for (slot, compare, forget) in &snaps[1..] {
+        assert_eq!(*compare, Some(before), "{snaps:?}");
+        assert!(!forget.contains(&before), "the before snapshot was forgotten: {snaps:?}");
+        assert_ne!(*slot, before);
+    }
+    // each comparison's own slot is released by the next message
+    for k in 2..snaps.len() {
+        assert!(snaps[k].2.contains(&snaps[k - 1].0), "slot {} not released: {snaps:?}", snaps[k - 1].0);
+    }
+}
+
+/// a chat that started before a reconnect is not compared on the new connection: its
+/// "before" snapshot's slot is the old server's, and the same number names another chat's
+/// snapshot there. Refresh sends nothing for it (no compare, no release of an old slot), its last
+/// list stays, it is marked not refreshable; the new chat's snapshot is never touched.
+#[test]
+fn a_review_comparison_never_crosses_a_reconnect() {
+    let e = env();
+    set_script(&e, &format!("{READY}read-key\nexit 0\n"));
+    let (w, log) = recorder(&e);
+    let (st, _) = run_remote(
+        &e,
+        &format!(
+            "{}{WAIT_READY}write-file {ws}/x.txt hi\nchat-term-send x\nwait-for 20000 /agent/terminal/chats/0/state == \"exited\"\nwait-for 20000 /agent/terminal/counts/snapshots == 2\nsettle\n\
+             cmd workbench.test.remote.kill\nwait-for 10000 /remote/state == \"disconnected\"\nsettle\n\
+             cmd ferrum.remote.reconnect\nwait-for 30000 /remote/state == \"connected\"\nassert-state /remote/generation 2\nsettle\n\
+             cmd workbench.action.chat.newChat\nsettle\n{}wait-for 60000 /agent/terminal/chats/1/state == \"running\"\nwait-for 20000 /agent/terminal/counts/snapshots == 3\nsettle\n\
+             write-file {ws}/y.txt hi\n\
+             cmd agent.test.history {{\"do\": \"open\", \"agent\": \"term:fake\", \"of\": \"firstTerminal\"}}\nsettle\nwait-for 20000 /agent/terminal/chats/0/shown == true\n\
+             cmd agent.reviewLastTurn\nsettle\nwait 1500\nsettle\n",
+            start_until("running"),
+            pick(),
+            ws = e.ws.display()
+        ),
+        &[("FERRUM_TEST_SERVER", w.to_str().unwrap())],
+    );
+    // the old chat: its last list stays, it is not refreshable; the new chat keeps its snapshot
+    assert_eq!(review_paths(&st, 0), vec!["x.txt".to_string()], "{}", chat(&st, 0)["review"]);
+    assert_eq!(chat(&st, 0)["reviewStale"], true, "{}", chat(&st, 0));
+    assert_eq!(chat(&st, 1)["reviewSnapshot"], true, "{}", chat(&st, 1));
+    assert_eq!(chat(&st, 1)["reviewStale"], false, "{}", chat(&st, 1));
+    let s = recorded_sessions(&log);
+    assert_eq!(s.len(), 2, "two connections");
+    let snaps = snapshots_on(&s, 1);
+    assert!(!snaps.is_empty(), "the new chat's snapshot was taken on the new connection");
+    let new_slots: Vec<u32> = snaps.iter().map(|x| x.0).collect();
+    for (_, compare, forget) in &snaps {
+        assert_eq!(*compare, None, "a comparison crossed the reconnect: {snaps:?}");
+        assert!(forget.iter().all(|f| new_slots.contains(f) && *f != new_slots[0]), "an old slot (or the new chat's) was released: {snaps:?}");
+    }
+}

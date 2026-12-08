@@ -714,6 +714,8 @@ pub fn dump(wb: &Workbench) -> Value {
             "stateText": state_text(wb, &c.id),
             // the chat has a "before" snapshot to compare with
             "reviewSnapshot": review::has_snapshot(wb, &c.id),
+            // its snapshot is another agent host's: the last list stays, no Refresh
+            "reviewStale": review::stale(wb, &c.id),
             // what was approved: never a value of the definition
             "approved": c.approved.as_ref().map(|a| json!({"fingerprint": ferrum_agent::sha256::hex(&a.fingerprint), "host": a.host, "resume": a.resume, "program": a.program.exec.to_string_lossy()})),
         })).collect::<Vec<_>>(),

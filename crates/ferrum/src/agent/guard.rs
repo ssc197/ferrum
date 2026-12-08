@@ -1360,7 +1360,7 @@ fn local_snapshot(tracker: &std::sync::Mutex<manifest::Tracker>, walks: &project
     let unwatched = t.unwatched();
     drop(t);
     *recent.lock().unwrap_or_else(|e| e.into_inner()) = Some((m.clone(), unwatched));
-    Ok((super::remote::Snap { truncated: m.truncated, local: Some(m), slot: None, missed, approx: false }, d))
+    Ok((super::remote::Snap { truncated: m.truncated, local: Some(m), slot: None, host: 0, missed, approx: false }, d))
 }
 
 /// The user types in the chat: when the next message's snapshot would walk the whole
@@ -1422,7 +1422,7 @@ fn spawn_snapshot(wb: &mut Workbench, job: Job) {
         Job::After(c, t) => wb.agent.scans.before.get(&(c.clone(), *t)).cloned(),
         Job::Before => None,
     };
-    if let Some(rx) = snapshot_for(wb, before) {
+    if let Some(rx) = snapshot_for(wb, before, false) {
         wb.agent.scans.job = Some((job, rx));
     }
 }
@@ -1432,7 +1432,7 @@ fn spawn_snapshot(wb: &mut Workbench, job: Job) {
 /// from it. The caller polls the receiver on the wake the thread sends. Used by the turns'
 /// snapshots ([`spawn_snapshot`]) and by a terminal chat's Review (`termchat::review`); `None`:
 /// no folder, or no thread.
-pub(crate) fn snapshot_for(wb: &mut Workbench, before: Option<super::remote::Snap>) -> Option<Receiver<SnapResult>> {
+pub(crate) fn snapshot_for(wb: &mut Workbench, before: Option<super::remote::Snap>, keep_before: bool) -> Option<Receiver<SnapResult>> {
     let root = super::root(wb)?;
     // the folder is walked where it is: on this machine, or by the server of the remote host
     let remote = super::hostfs::remote(wb).filter(|_| super::hostfs::folder_is_remote(wb)).cloned();
@@ -1453,7 +1453,7 @@ pub(crate) fn snapshot_for(wb: &mut Workbench, before: Option<super::remote::Sna
         .name("ferrum-agent-scan".into())
         .spawn(move || {
             let r: SnapResult = match (remote, local) {
-                (Some(r), _) => r.snapshot(before.as_ref()),
+                (Some(r), _) => r.snapshot(before.as_ref(), keep_before),
                 // the test hook above
                 (None, Some(t)) => local_snapshot(&t, &walks, before, &recent).map(|(mut s, d)| {
                     s.missed |= force_missed;
@@ -1473,7 +1473,7 @@ pub(crate) fn snapshot_for(wb: &mut Workbench, before: Option<super::remote::Sna
 /// (see [`send_prompt`]), and what a terminal chat's start does, so neither waits for a walk of
 /// 22-45 s. `None`: the file system reports changes (a snapshot is cheap) or none was taken.
 pub(crate) fn ready_before_snapshot(wb: &Workbench) -> Option<super::remote::Snap> {
-    unwatched_recent(wb).map(|m| super::remote::Snap { truncated: m.truncated, local: Some(m), slot: None, missed: false, approx: true })
+    unwatched_recent(wb).map(|m| super::remote::Snap { truncated: m.truncated, local: Some(m), slot: None, host: 0, missed: false, approx: true })
 }
 
 /// The last complete snapshot of this machine's folder and whether its file system reports
@@ -1517,7 +1517,7 @@ pub fn send_prompt(wb: &mut Workbench, id: &str, session: &str, text: String, bl
         if let Some((Job::After(c, t), _)) = &wb.agent.scans.job {
             wb.agent.scans.approx.insert((c.clone(), *t));
         }
-        wb.agent.scans.ready_before = Some(super::remote::Snap { truncated: m.truncated, local: Some(m), slot: None, missed: false, approx: true });
+        wb.agent.scans.ready_before = Some(super::remote::Snap { truncated: m.truncated, local: Some(m), slot: None, host: 0, missed: false, approx: true });
         (wb.waker)();
     } else if wb.agent.scans.job.is_none() {
         // an after-snapshot still due serves as this prompt's before-snapshot too

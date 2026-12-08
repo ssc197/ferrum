@@ -121,6 +121,9 @@ pub struct Review {
     held: BTreeMap<String, Held>,
     job: Option<Job>,
     queue: VecDeque<(String, Kind, u64)>,
+    /// Remote "before" snapshots let go: their slots are released on the host they are on
+    /// (only that one: [`pump`]).
+    released: Vec<Snap>,
     /// The starts and the ends, numbered (see [`Entry::start`] and [`Entry::ended`]).
     seq: u64,
     /// Snapshots completed (before and after), `counts.snapshots`.
@@ -161,13 +164,15 @@ pub(super) fn before_for_start(wb: &mut Workbench, chat: &str) -> Before {
         // a start that began before a reconnect (its program shown and
         // its gate asked on the connection of then) is withdrawn: nothing of it goes on
         if h.generation != generation {
-            free_snap(t.held.remove(chat).map(|h| h.before));
+            let s = t.held.remove(chat).map(|h| h.before);
+            drop_snap(t, s);
             return Before::Failed(super::WITHDRAWN_TEXT);
         }
         if Some(&h.root) == root.as_ref() {
             return Before::Ready;
         }
-        free_snap(t.held.remove(chat).map(|h| h.before));
+        let s = t.held.remove(chat).map(|h| h.before);
+        drop_snap(t, s);
     }
     if t.waiting(chat, Kind::Before) {
         return Before::Wait;
@@ -218,8 +223,32 @@ fn free_snap(old: Option<Snap>) {
     }
 }
 
-fn free(old: Option<Entry>) {
-    free_snap(old.and_then(|e| e.before));
+/// A "before" snapshot let go: a remote one's slot is released on its host ([`pump`]), this
+/// machine's is freed.
+fn drop_snap(t: &mut Review, old: Option<Snap>) {
+    match old {
+        Some(s) if s.slot.is_some() => t.released.push(s),
+        old => free_snap(old),
+    }
+}
+
+fn free(t: &mut Review, old: Option<Entry>) {
+    drop_snap(t, old.and_then(|e| e.before));
+}
+
+/// Is `e`'s "before" snapshot another agent host's than the window's now (it was taken
+/// before a reconnect or before the host's channel was opened again)? Its slot means nothing on
+/// the host of now, or names another snapshot: it is never compared there.
+fn stale_entry(wb: &Workbench, e: &Entry) -> bool {
+    // (an agent host of an earlier connection that was not replaced yet is not the host of now)
+    let now = crate::agent::hostfs::remote(wb).filter(|r| r.generation == wb.host.generation()).map(|r| r.id);
+    e.before.as_ref().is_some_and(|b| b.slot.is_some() && now != Some(b.host))
+}
+
+/// Is `chat`'s "before" snapshot another agent host's (see [`stale_entry`])? Its last list stays;
+/// it is not compared again (no Refresh).
+pub fn stale(wb: &Workbench, chat: &str) -> bool {
+    wb.agent.term.review.entries.get(chat).is_some_and(|e| stale_entry(wb, e))
 }
 
 /// At most [`KEPT`] "before" snapshots: the oldest ended chat's goes first; a running chat's is
@@ -229,9 +258,8 @@ fn cap(wb: &mut Workbench) {
     let t = &mut wb.agent.term.review;
     while t.entries.values().filter(|e| e.before.is_some()).count() > KEPT {
         let Some(k) = t.entries.iter().filter(|(_, e)| !e.running && e.before.is_some()).min_by_key(|(_, e)| e.ended).map(|(k, _)| k.clone()) else { break };
-        if let Some(e) = t.entries.get_mut(&k) {
-            free_snap(e.before.take());
-        }
+        let s = t.entries.get_mut(&k).and_then(|e| e.before.take());
+        drop_snap(t, s);
     }
 }
 
@@ -242,7 +270,7 @@ pub fn started(wb: &mut Workbench, chat: &str) {
     if let Some(h) = t.held.remove(chat) {
         let (approx, truncated) = (h.before.approx, h.before.truncated);
         let old = t.entries.insert(chat.to_string(), Entry { root: h.root, start: h.start, running: true, ended: 0, again: false, before: Some(h.before), approx, truncated, changes: None });
-        free(old);
+        free(t, old);
         cap(wb);
     }
     wb.agent.chat_dirty = true;
@@ -252,7 +280,8 @@ pub fn started(wb: &mut Workbench, chat: &str) {
 /// "before" snapshot, and one on its way, are dropped (a later start takes a new one).
 pub(super) fn start_over(wb: &mut Workbench, chat: &str) {
     let t = &mut wb.agent.term.review;
-    free_snap(t.held.remove(chat).map(|h| h.before));
+    let s = t.held.remove(chat).map(|h| h.before);
+    drop_snap(t, s);
     t.queue.retain(|(c, k, _)| !(c == chat && *k == Kind::Before));
     if t.job.as_ref().is_some_and(|j| j.chat == chat && j.kind == Kind::Before) {
         // (its thread finishes and its send fails: nothing of it is used)
@@ -280,6 +309,10 @@ pub fn refresh(wb: &mut Workbench, chat: &str) {
     if !super::on(wb) {
         return;
     }
+    // a chat whose snapshot is another agent host's is not compared again
+    if stale(wb, chat) {
+        return;
+    }
     let t = &mut wb.agent.term.review;
     // a chat whose snapshot was dropped is not compared again
     let Some(start) = t.entries.get(chat).filter(|e| e.before.is_some()).map(|e| e.start) else { return };
@@ -298,12 +331,26 @@ pub fn refresh(wb: &mut Workbench, chat: &str) {
 
 /// Start the next queued snapshot when none runs.
 fn pump(wb: &mut Workbench) {
+    //  the slots let go are released on their own host only (`RemoteAgents::release`
+    // checks the host; with none open now they went with their channel)
+    if !wb.agent.term.review.released.is_empty() {
+        let gone = std::mem::take(&mut wb.agent.term.review.released);
+        if let Some(r) = crate::agent::hostfs::remote(wb) {
+            for s in &gone {
+                r.release(s);
+            }
+        }
+    }
     while wb.agent.term.review.job.is_none() {
         let Some((chat, kind, start)) = wb.agent.term.review.queue.pop_front() else { return };
         let before = match kind {
             Kind::Before => None,
             Kind::After => {
                 let root = crate::agent::root(wb);
+                // queued before a reconnect: not sent to the host of now
+                if wb.agent.term.review.entries.get(&chat).is_some_and(|e| stale_entry(wb, e)) {
+                    continue;
+                }
                 let t = &mut wb.agent.term.review;
                 match t.entries.get(&chat) {
                     Some(e) if e.start == start && Some(&e.root) == root.as_ref() => match &e.before {
@@ -313,7 +360,8 @@ fn pump(wb: &mut Workbench) {
                     },
                     // the folder was switched since: nothing of this chat is compared in another folder
                     Some(e) if e.start == start => {
-                        free(t.entries.remove(&chat));
+                        let old = t.entries.remove(&chat);
+                        free(t, old);
                         continue;
                     }
                     // another run's (or none): not compared
@@ -321,7 +369,7 @@ fn pump(wb: &mut Workbench) {
                 }
             }
         };
-        match guard::snapshot_for(wb, before) {
+        match guard::snapshot_for(wb, before, kind == Kind::After) {
             Some(rx) => wb.agent.term.review.job = Some(Job { chat, start, generation: wb.host.generation(), kind, rx }),
             None => {
                 if kind == Kind::Before {
@@ -373,10 +421,10 @@ fn before_arrived(wb: &mut Workbench, cx: &mut Cx, chat: &str, start: u64, gener
                     super::start(wb, cx, chat, resume);
                 }
                 (None, Some(_)) => {
-                    free_snap(Some(snap));
+                    drop_snap(&mut wb.agent.term.review, Some(snap));
                     super::fail(wb, chat, NO_SNAPSHOT_TEXT);
                 }
-                _ => free_snap(Some(snap)),
+                _ => drop_snap(&mut wb.agent.term.review, Some(snap)),
             }
         }
         Err(e) => {
@@ -446,9 +494,10 @@ pub fn approx(wb: &Workbench, chat: &str) -> bool {
 pub fn forget(wb: &mut Workbench, chat: &str) {
     let t = &mut wb.agent.term.review;
     let old = t.entries.remove(chat);
-    free_snap(t.held.remove(chat).map(|h| h.before));
+    let s = t.held.remove(chat).map(|h| h.before);
+    drop_snap(t, s);
     t.queue.retain(|(c, _, _)| c != chat);
-    free(old);
+    free(t, old);
     if t.job.as_ref().is_some_and(|j| j.chat == chat) {
         t.job = None;
         pump(wb);
@@ -465,8 +514,10 @@ pub fn forget_all(wb: &mut Workbench) {
     let held: Vec<Held> = std::mem::take(&mut t.held).into_values().collect();
     t.queue.clear();
     t.job = None;
+    //  nothing is released: every chat's host channel goes with this (the switch)
+    t.released.clear();
     for e in old {
-        free(Some(e));
+        free_snap(e.before);
     }
     for h in held {
         free_snap(Some(h.before));

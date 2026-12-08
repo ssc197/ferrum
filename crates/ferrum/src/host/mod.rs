@@ -362,6 +362,13 @@ impl RemoteHost {
         ferrum_remote::path::remote_key_for(&self.key_prefix(), p)
     }
 
+    /// Connected: the authority names the distribution it connected to, so a
+    /// reconnect stays on it and never follows a changed default distribution silently
+    /// (`--remote wsl` and Connect to WSL start with the default one).
+    fn pin_distribution(&mut self) {
+        self.authority = self.reopen_authority();
+    }
+
     /// The authority to open another folder of this host with (the distro resolved).
     pub fn reopen_authority(&self) -> Authority {
         match &self.authority {
@@ -582,6 +589,7 @@ fn connected(wb: &mut Workbench, _cx: &mut Cx, info: ServerInfo) {
     let Some(r) = wb.host.remote_mut() else { return };
     let Some(conn) = r.conn.clone() else { return };
     let was_reconnect = r.generation > 0;
+    r.pin_distribution();
     r.phase = Phase::Connected;
     r.generation += 1;
     r.connected_at = Some(Instant::now());
@@ -875,6 +883,30 @@ pub fn shutdown(host: &mut Host) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// a WSL window opened on the default distribution names it once connected; a reconnect
+    /// starts on that one (its bootstrap gets `Some`), whatever the default is then. The labels and
+    /// keys are the same as before (they were the distribution's already).
+    #[test]
+    fn a_connected_wsl_window_stays_on_its_distribution() {
+        let mut r = RemoteHost::new(Authority::Wsl(None), None);
+        // not resolved yet (the bootstrap failed before it named one): nothing to pin
+        r.pin_distribution();
+        assert_eq!(r.authority, Authority::Wsl(None));
+        r.distro = "Ubuntu".into(); // `Boot::Distro`
+        let (label, key) = (r.label(), r.key_prefix());
+        r.pin_distribution();
+        assert_eq!(r.authority, Authority::Wsl(Some("Ubuntu".into())));
+        assert_eq!((r.label(), r.key_prefix()), (label, key));
+        assert_eq!(r.reopen_authority(), Authority::Wsl(Some("Ubuntu".into())));
+        // another host's authority is unchanged
+        let mut s = RemoteHost::new(Authority::Ssh("box".into()), None);
+        s.pin_distribution();
+        assert_eq!(s.authority, Authority::Ssh("box".into()));
+        let mut t = RemoteHost::new(Authority::Test("Ubuntu".into()), None);
+        t.pin_distribution();
+        assert_eq!(t.authority, Authority::Test("Ubuntu".into()));
+    }
 
     #[test]
     fn wsl_override_is_ignored_with_a_manifest_entry() {
