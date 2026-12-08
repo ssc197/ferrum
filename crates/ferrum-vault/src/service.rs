@@ -168,6 +168,11 @@ pub enum Command {
     /// Recovery: open the pending or the kept passphrase file with `passphrase` and make it `vault.bin` again.
     RecoverWithPassphrase { passphrase: SecretValue },
     Lock,
+    /// Lock When Idle's timer in the app fired for the deadline `at`: lock, unless a use of the
+    /// user's moved the deadline later meanwhile (then nothing; the next snapshot carries the moved
+    /// deadline). No deadline known locks (fail closed). Never a use; the app sends it only from
+    /// its timer.
+    LockIfIdle { at: SystemTime },
     ChangePassphrase { old: SecretValue, new: SecretValue },
     /// Leave the OS store. The vault must be a key-store vault; it is opened from the store here, not explicitly.
     RequirePassphrase { new: SecretValue },
@@ -1205,6 +1210,7 @@ fn needs_the_open_vault(c: &Command) -> bool {
         | Command::ForgetAllKeys => true,
         Command::Load
         | Command::Lock
+        | Command::LockIfIdle { .. }
         | Command::AcceptKeyStoreVault
         | Command::StartOver
         | Command::CancelTests { .. }
@@ -1919,6 +1925,16 @@ impl State {
                 self.lock();
                 done(Ok(()))
             }
+            Command::LockIfIdle { at } => {
+                if self.idle_lock_at().is_some_and(|d| d > at) {
+                    // used since the timer was armed: the snapshot says the moved deadline, which
+                    // arms the app's timer again
+                    self.dirty = true;
+                } else {
+                    self.lock();
+                }
+                done(Ok(()))
+            }
             Command::ChangePassphrase { old, new } => done(self.change_passphrase(&old, &new)),
             Command::RequirePassphrase { new } => done(self.require_passphrase(&new)),
             Command::StopRequiringPassphrase { current } => done(self.stop_requiring_passphrase(&current)),
@@ -2031,9 +2047,13 @@ impl State {
     }
 
     /// Lock When Idle of the open vault: its minutes when it is a passphrase vault with a time set.
+    /// A stored time the menu does not offer (another build's: 0, 7, `u32::MAX`) counts as 5
+    /// minutes, the strictest offered: the vault opens, locks when idle, and SetAutoLock repairs it
+    /// .
     fn auto_lock(&self) -> Option<u32> {
         let g = self.slot.read().unwrap_or_else(|e| e.into_inner());
-        g.vault.as_ref().filter(|v| v.kind() == KeyKind::Passphrase).and_then(VaultFile::auto_lock_minutes)
+        let stored = g.vault.as_ref().filter(|v| v.kind() == KeyKind::Passphrase).and_then(VaultFile::auto_lock_minutes)?;
+        Some(if matches!(stored, 5 | 15 | 60) { stored } else { 5 })
     }
 
     /// [`Snapshot::idle_lock_at`]: the last use plus the time set.

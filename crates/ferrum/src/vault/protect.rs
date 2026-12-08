@@ -32,6 +32,9 @@ use ferrum_vault::service::{Command, FailureCode, VaultState};
 use ferrum_vault::vault_file::KeyKind;
 use serde_json::{Value, json};
 
+/// Start Over's note where the next vault is a passphrase vault: the locked vault's Lock When Idle
+/// cannot be read, so the new vault starts at Never.
+pub const LOCK_IDLE_NEVER: &str = "Lock When Idle is Never in the new vault.";
 /// The palette and menu title of `vault.lockWhenIdle`.
 pub const LOCK_IDLE_TITLE: &str = "Lock When Idle...";
 /// Lock When Idle's choices, in its menu's order.
@@ -203,7 +206,7 @@ pub fn start_over_notes(form_changed: bool, recoverable: bool, next: NextForm) -
         out.push(UNFINISHED_KEPT.to_string());
     }
     match next {
-        NextForm::Passphrase => out.push(NEXT_PASSPHRASE.to_string()),
+        NextForm::Passphrase => out.extend([NEXT_PASSPHRASE.to_string(), LOCK_IDLE_NEVER.to_string()]),
         NextForm::KeyStore => out.push(next_key_store(store())),
         NextForm::Unknown => out.push(next_unknown(store())),
         NextForm::Unchanged => {}
@@ -780,7 +783,8 @@ mod tests {
     #[test]
     fn start_over_notes_say_what_becomes_of_a_replaced_vault() {
         let n = start_over_notes(true, false, NextForm::Passphrase);
-        assert_eq!(n, [REPLACED_MOVED.to_string(), NEXT_PASSPHRASE.to_string()]);
+        // and Lock When Idle's note last
+        assert_eq!(n, [REPLACED_MOVED.to_string(), NEXT_PASSPHRASE.to_string(), LOCK_IDLE_NEVER.to_string()]);
         for next in [NextForm::Unchanged, NextForm::KeyStore, NextForm::Unknown] {
             let n = start_over_notes(true, false, next);
             assert_eq!(n[0], replaced_lost(store()), "{next:?}");
@@ -792,6 +796,22 @@ mod tests {
         let n = start_over_notes(false, true, NextForm::Unchanged);
         assert_eq!(n, [UNFINISHED_KEPT.to_string()]);
         assert!(UNFINISHED_KEPT.ends_with("Start Over moves that file aside too."), "{UNFINISHED_KEPT}");
+    }
+
+    /// Start Over cannot read the locked vault's Lock When Idle, so a passphrase vault
+    /// next says the new vault's is Never; no other next form says it (the setting is the
+    /// passphrase vault's).
+    #[test]
+    fn start_over_says_lock_when_idle_returns_to_never() {
+        for (form_changed, recoverable) in [(false, false), (true, false), (false, true)] {
+            let n = start_over_notes(form_changed, recoverable, NextForm::Passphrase);
+            assert_eq!(n.last(), Some(&LOCK_IDLE_NEVER.to_string()), "{n:?}");
+            assert_eq!(n[n.len() - 2], NEXT_PASSPHRASE, "{n:?}");
+        }
+        for next in [NextForm::Unchanged, NextForm::KeyStore, NextForm::Unknown] {
+            assert!(!start_over_notes(false, false, next).contains(&LOCK_IDLE_NEVER.to_string()), "{next:?}");
+        }
+        assert_eq!(LOCK_IDLE_NEVER, "Lock When Idle is Never in the new vault.");
     }
 
     /// What the off's answer says, by answer: the Reopen path is a Warning of its own; a wrong

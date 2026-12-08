@@ -822,17 +822,20 @@ fn idle_deadline(wb: &mut Workbench, cx: &mut Cx, deadline: Option<std::time::Sy
     }
 }
 
-/// The idle deadline's timer fired: Lock (the service locks it at its next command anyway; this
-/// is what makes it happen while nobody uses the window). Never arms it again: the snapshot of the
-/// locked vault has no deadline, and the next one the service gives arms it.
+/// The idle deadline's timer fired: `LockIfIdle` with the deadline it was armed for (the service
+/// locks it at its next command anyway; this is what makes it happen while nobody uses the
+/// window). A use the service saw meanwhile moved the deadline: it stays open, and that snapshot's
+/// deadline differs from the none kept here, so it arms the timer again, once. Never arms it here.
 pub fn idle_lock_fired(wb: &mut Workbench, _cx: &mut Cx) {
     let c = st(wb);
-    c.idle_armed = None;
+    let armed = c.idle_armed.take();
     c.idle_delay_ms = None;
     if c.svc.is_none() {
         return;
     }
-    send(wb, Command::Lock, |wb, _, r| {
+    // (no deadline known: plain Lock, fail closed)
+    let cmd = armed.map_or(Command::Lock, |at| Command::LockIfIdle { at });
+    send(wb, cmd, |wb, _, r| {
         if let Err(f) = r {
             fail(wb, &f);
         }

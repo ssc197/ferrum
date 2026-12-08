@@ -2309,3 +2309,64 @@ fn the_service_arms_nothing() {
     f.advance(10 * MINUTE);
     f.quiet(300);
 }
+
+/// A stored time the menu does not offer (0, 7, `u32::MAX`, written by another build)
+/// counts as 5 minutes, the strictest: the vault opens, stays open inside 5 minutes, SetAutoLock
+/// repairs it, and left alone it locks after 5 minutes.
+#[test]
+fn an_odd_stored_time_counts_as_five_minutes() {
+    for odd in [0, u32::MAX] {
+        let mut f = Fx::passphrase();
+        // planted in vault.bin by the library (another build's write), then picked up by a load
+        f.open_pass(PASS).set_auto_lock_minutes(Some(odd)).unwrap();
+        f.run(Command::Lock).unwrap();
+        f.run(Command::Unlock { passphrase: sv(PASS) }).unwrap();
+        let s = f.snap();
+        assert_eq!(state(&s), (VaultState::Open, Some(KeyKind::Passphrase)), "{odd}: opens");
+        assert_eq!(s.auto_lock, Some(5), "{odd}: read as 5 minutes");
+        f.advance(4 * MINUTE);
+        let s = f.snap();
+        assert_eq!(state(&s), (VaultState::Open, Some(KeyKind::Passphrase)), "{odd}: open inside 5 minutes");
+        f.advance(2 * MINUTE);
+        let s = f.snap();
+        assert_eq!(state(&s), (VaultState::Locked, Some(KeyKind::Passphrase)), "{odd}: locked after 5 minutes");
+        // repaired: the user's value replaces it
+        f.run(Command::Unlock { passphrase: sv(PASS) }).unwrap();
+        f.auto_lock(None);
+        assert_eq!(f.open_pass(PASS).auto_lock_minutes(), None, "{odd}: repaired");
+        f.advance(60 * MINUTE);
+        assert_eq!(state(&f.snap()), (VaultState::Open, Some(KeyKind::Passphrase)), "{odd}: Never");
+        drop(f);
+    }
+}
+
+/// The app's timer asks for `LockIfIdle` with the deadline it was armed for. A use
+/// that came in just before (its snapshot still on the way) moved the deadline: the vault stays
+/// open and the moved deadline is in the next snapshot. At the real deadline it locks, as it does
+/// where no deadline is known (fail closed). Never a use.
+#[test]
+fn lock_if_idle_keeps_a_vault_used_just_before_the_deadline() {
+    let mut f = Fx::passphrase();
+    f.auto_lock(Some(5));
+    let t0 = f.deadline().expect("a deadline");
+    f.advance(5 * MINUTE - 2_000);
+    f.run(set_keys(REF, OTHER_SECRET)).unwrap();
+    let t1 = last(&f).idle_lock_at.expect("moved");
+    assert!(later_by(t0, t1) >= Duration::from_secs(4 * 60), "the use moved it");
+    f.advance(3_000);
+    f.run(Command::LockIfIdle { at: t0 }).unwrap();
+    let s = last(&f);
+    assert_eq!(state(&s), (VaultState::Open, Some(KeyKind::Passphrase)), "used since: stays open");
+    assert_eq!(s.idle_lock_at, Some(t1), "the moved deadline, not moved by LockIfIdle");
+    // a timer that fires a little early on the wall clock still locks at its own deadline
+    f.advance(5 * MINUTE - 10_000);
+    f.run(Command::LockIfIdle { at: t1 }).unwrap();
+    let s = last(&f);
+    assert_eq!(state(&s), (VaultState::Locked, Some(KeyKind::Passphrase)), "at the real deadline: locked");
+    assert_eq!(s.idle_lock_at, None);
+    // no deadline known (Never, set meanwhile): fail closed
+    f.run(Command::Unlock { passphrase: sv(PASS) }).unwrap();
+    f.auto_lock(None);
+    f.run(Command::LockIfIdle { at: t1 }).unwrap();
+    assert_eq!(state(&last(&f)), (VaultState::Locked, Some(KeyKind::Passphrase)), "no deadline: locked");
+}

@@ -1336,7 +1336,8 @@ fn start_over_says_the_form_of_the_next_vault() {
     assert_eq!(code, 0, "{out}");
     let m = &state(&e2, "pp.json")["modal"];
     let d = m["detail"].as_str().unwrap_or_default();
-    assert!(d.ends_with(p::NEXT_PASSPHRASE), "{d}");
+    // Lock When Idle's note follows the next form's
+    assert!(d.ends_with(&format!("{} {}", p::NEXT_PASSPHRASE, p::LOCK_IDLE_NEVER)), "{d}");
     assert_eq!(m["buttons"], json!(["Start Over", "Cancel"]));
     assert_eq!(m["default"], "Cancel");
 }
@@ -1788,4 +1789,31 @@ fn an_idle_window_with_lock_when_idle_set_costs_no_wake_before_the_deadline() {
     assert_eq!(timers(&e, "a.json"), vec![IDLE_TIMER], "the one timer");
     assert_eq!(a["timers"], b["timers"]);
     assert_eq!(a["vault"]["idleLock"], b["vault"]["idleLock"]);
+}
+
+/// The timer fires while the user's own action, sent just before, is still on its way
+/// (its snapshot not yet seen): the vault stays open, and the moved deadline arms the timer again,
+/// once (a Refresh with the same deadline arms nothing more).
+#[test]
+fn a_firing_just_after_the_users_action_keeps_the_vault_open() {
+    let e = env();
+    seed_idle(&e, Some(5));
+    let s = format!(
+        "{REFRESH}{}{}wait 300\n{}fire-timer {IDLE_TIMER}\nwait-for 15000 /vault/idleLock/arms == 2\nsettle\nwait 300\n{}cmd vault.refresh\nwait-for 15000 /vault/loaded == true\nsettle\n{}",
+        unlock_pp(),
+        dump(&e, "a.json"),
+        cmd("vault.test.confirmed", json!({"command": "vault.lockWhenIdle", "args": {"minutes": 5}})),
+        dump(&e, "b.json"),
+        dump(&e, "c.json")
+    );
+    let (code, out) = run_with_store(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    let (a, b, c) = (state(&e, "a.json"), state(&e, "b.json"), state(&e, "c.json"));
+    assert_eq!(b["vault"]["file"]["state"], "open", "the user acted just before: {}", b["vault"]["idleLock"]);
+    let (ia, ib) = (&a["vault"]["idleLock"], &b["vault"]["idleLock"]);
+    armed_for(ib, 5);
+    assert!(ib["at"].as_u64().unwrap() >= ia["at"].as_u64().unwrap() + 250, "armed for the moved deadline: {ia} {ib}");
+    assert!(timers(&e, "b.json").contains(&IDLE_TIMER));
+    assert_eq!(c["vault"]["idleLock"], *ib, "the same deadline arms nothing more");
+    assert_eq!(c["vault"]["file"]["state"], "open");
 }
