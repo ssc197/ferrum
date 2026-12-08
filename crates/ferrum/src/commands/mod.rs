@@ -300,6 +300,8 @@ mod tests {
             }
         }
         assert!(!externally_allowed("workbench.action.chat.terminal.stop"));
+        // the History filter's id is named too
+        assert!(!externally_allowed("workbench.action.chat.filterHistoryByAgent"));
     }
 
     /// No `vault.*` command can be run by an external party (a language server): every id

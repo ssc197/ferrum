@@ -482,6 +482,7 @@ workbench.action.chat.copyMessage agents
 workbench.action.chat.copySelection agents
 workbench.action.chat.deleteChat agents
 workbench.action.chat.discardHandoff agents
+workbench.action.chat.filterHistoryByAgent agents
 workbench.action.chat.handoff agents
 workbench.action.chat.handoffNotNow agents
 workbench.action.chat.history agents

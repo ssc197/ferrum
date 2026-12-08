@@ -8,6 +8,7 @@
 //! above; shifted left (or narrowed) to stay inside the window. Keys: type to filter, Up /
 //! Down, Enter, Escape. A click outside closes it without a change.
 
+use crate::mark::Mark;
 use crate::quick_input::QuickItem;
 use crate::theme::UiTheme;
 use crate::workbench::{Metrics, Workbench};
@@ -40,7 +41,12 @@ pub struct Dropdown {
     /// A Vault form's button the dropdown was opened at: (form id, button id). It closes when
     /// that form is not painted in this frame, is another form, or has no such button.
     pub form_button: Option<(u64, String)>,
+    /// The History tab's agent filter opened it, at the tab's filter button: it closes when the tab
+    /// is not what the last paint drew, and follows the button.
+    pub history_filter: bool,
     items: Vec<QuickItem>,
+    /// A leading mark per item (`open_marked`; empty: none): the mark and the agent id it is painted for.
+    marks: Vec<Option<(Mark, String)>>,
     /// Indices into `items` that match the filter.
     shown: Vec<usize>,
     /// Position in `shown`.
@@ -60,6 +66,8 @@ pub struct Dropdown {
     drag: Option<f32>,
     /// (rect, position in `shown`, item index) of the rows the last paint drew.
     rows: Vec<(Rect, usize, usize)>,
+    /// The dump of the mark painted in each of `rows` (null: none), parallel to it.
+    row_marks: Vec<Value>,
     on_pick: Option<Pick>,
 }
 
@@ -91,8 +99,17 @@ impl Dropdown {
         }
     }
 
+    /// The mark of item `i`, when the dropdown was opened with marks.
+    fn mark_of(&self, i: usize) -> Option<&(Mark, String)> {
+        self.marks.get(i).and_then(Option::as_ref)
+    }
+
     pub fn paint(&mut self, scene: &mut Scene, cx: &mut Cx, area: Rect, th: &UiTheme, m: &Metrics) {
         self.rows.clear();
+        self.row_marks.clear();
+        // room for a leading mark in front of every label (rows without one leave it empty, so the labels align)
+        let lead = if self.marks.iter().any(Option::is_some) { m.px(crate::mark::SIZE) + m.px(8.0) } else { 0.0 };
+        let mark_bgs = crate::mark::menu_backgrounds(th);
         let pad = m.px(6.0);
         let row_h = m.menu_row_h;
         let in_h = m.px(30.0);
@@ -106,7 +123,7 @@ impl Dropdown {
             label_w = label_w.max(cx.text().shape(&it.label, FontId::UI, m.ui, th.menu_fg).width());
             desc_w = desc_w.max(cx.text().shape(&it.description, FontId::UI, m.px(12.0), th.text_subtle).width());
         }
-        let want = (pad * 2.0 + row_pad * 2.0 + check_w + label_w + if desc_w > 0.0 { m.px(24.0) + desc_w } else { 0.0 }).ceil();
+        let want = (pad * 2.0 + row_pad * 2.0 + check_w + lead + label_w + if desc_w > 0.0 { m.px(24.0) + desc_w } else { 0.0 }).ceil();
         let u = Units { pad, row_h, in_h, gap, margin, min_w: m.px(220.0), floor_w: m.px(80.0), after_input: m.px(4.0) };
         // sideways a chat control's dropdown stays inside the chat panel (when the panel has
         // room for the narrowest list), else inside the window; up and down inside the window
@@ -124,7 +141,7 @@ impl Dropdown {
         self.stacked = want > cap && desc_w > 0.0;
         let want_w = if self.stacked { cap } else { want };
         let w_probe = want_w.max(self.anchor.w).max(u.min_w).min((area.w - margin * 2.0).max(u.floor_w));
-        let text_w = (w_probe - pad * 2.0 - row_pad * 2.0 - check_w).max(m.px(40.0));
+        let text_w = (w_probe - pad * 2.0 - row_pad * 2.0 - check_w - lead).max(m.px(40.0));
         let small = m.ui_small;
         let line_h = m.px(16.0);
         let label_h = m.px(20.0);
@@ -177,7 +194,8 @@ impl Dropdown {
                 scene.fill_rounded(rr, m.px(6.0), th.menu_sel_bg);
             }
             let fg = if sel { th.menu_sel_fg } else { th.menu_fg };
-            let tx = rr.x + row_pad + check_w;
+            let mark_x = rr.x + row_pad + check_w;
+            let tx = mark_x + lead;
             // the first line: the label (and the check mark), centred in it
             let first_h = if self.stacked { vpad * 2.0 + label_h } else { h };
             let first_h = first_h.min(h);
@@ -199,6 +217,15 @@ impl Dropdown {
                     scene.draw_text_color(&d, Point::new((rr.right() - row_pad - d.width()).round(), yy + d.baseline_in(row_h)), th.text_subtle);
                 }
             }
+            // the agent's mark (a logo is drawn as it is: no tint, no fade on the selected row)
+            let mut mark_json = Value::Null;
+            if let Some((mark, agent)) = self.mark_of(i) {
+                let sq = m.px(crate::mark::SIZE);
+                let mr = Rect::new(mark_x, yy + ((first_h - sq) * 0.5).round(), sq, sq);
+                crate::mark::paint_on(scene, cx, th, m, mr, mark, agent, &mark_bgs);
+                mark_json = crate::mark::json(mark, Some(mr), th);
+            }
+            self.row_marks.push(mark_json);
             if Self::checked(it) {
                 let s = m.px(12.0);
                 let c = Rect::new(rr.x + row_pad + (m.px(16.0) - s) * 0.5, yy + (first_h - s) * 0.5, s, s);
@@ -234,9 +261,14 @@ impl Dropdown {
             "selected": self.selected,
             "visible": self.visible,
             "scroll": self.scroll,
-            "rows": self.rows.iter().filter_map(|(r, pos, i)| {
+            "rows": self.rows.iter().enumerate().filter_map(|(n, (r, pos, i))| {
                 let it = self.row_item(*pos, *i)?;
-                Some(json!({"label": it.label, "description": it.description, "checked": Self::checked(it), "id": it.id, "rect": j(*r)}))
+                let mut row = json!({"label": it.label, "description": it.description, "checked": Self::checked(it), "id": it.id, "rect": j(*r)});
+                // a marked dropdown (the History filter): the mark painted in the row
+                if let Some(mk) = self.row_marks.get(n).filter(|v| !v.is_null()) {
+                    row["mark"] = mk.clone();
+                }
+                Some(row)
             }).collect::<Vec<_>>(),
             "count": self.shown.len(),
             "stacked": self.stacked,
@@ -306,13 +338,22 @@ fn place_rows(anchor: Rect, area: Rect, want_w: f32, heights: &[f32], u: &Units)
 /// Open a dropdown under `anchor` (the control's rect) with `items` (an item whose `detail`
 /// is "current" is checked and selected first); `on_pick` runs with the chosen item.
 pub fn open(wb: &mut Workbench, anchor: Rect, owner: Option<Owner>, items: Vec<QuickItem>, on_pick: Pick) {
+    open_marked(wb, anchor, owner, items, Vec::new(), on_pick);
+}
+
+/// [`open`] with a leading mark on rows: `marks` runs parallel to `items` (a missing or `None` entry:
+/// no mark). The marks are built by the caller when the dropdown opens, never per paint; every row's
+/// label is the caller's (`mark::label`).
+pub fn open_marked(wb: &mut Workbench, anchor: Rect, owner: Option<Owner>, items: Vec<QuickItem>, marks: Vec<Option<(Mark, String)>>, on_pick: Pick) {
     let mut d = Dropdown {
         owner,
         visible: MAX_ROWS,
         reveal_pending: true,
         input: TextInput::new().with_placeholder("Select an option\u{2026}"),
         form_button: None,
+        history_filter: false,
         items,
+        marks,
         shown: Vec::new(),
         selected: 0,
         scroll: 0,
@@ -324,6 +365,7 @@ pub fn open(wb: &mut Workbench, anchor: Rect, owner: Option<Owner>, items: Vec<Q
         bar: None,
         drag: None,
         rows: Vec::new(),
+        row_marks: Vec::new(),
         on_pick: Some(on_pick),
     };
     d.refilter();
@@ -498,6 +540,18 @@ pub fn sync(wb: &mut Workbench) {
             Some(r) => {
                 if let Some(d) = wb.dropdown.as_mut() {
                     d.anchor = r;
+                }
+            }
+            None => wb.dropdown = None,
+        }
+        return;
+    }
+    if d.history_filter {
+        match crate::agent::history_tab::filter_anchor(wb) {
+            Some((button, panel)) => {
+                if let Some(d) = wb.dropdown.as_mut() {
+                    d.anchor = button;
+                    d.bounds = Some(panel);
                 }
             }
             None => wb.dropdown = None,

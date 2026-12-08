@@ -167,6 +167,8 @@ pub struct Nav {
     pub group_by: GroupBy,
     /// The IDE chat's History tab remembers its own grouping (default by project).
     pub tab_group_by: GroupBy,
+    /// The agent the History tab is filtered to (`agentMode.historyAgentFilter`), `None`: every agent.
+    pub history_agent_filter: Option<String>,
     pub collapsed: BTreeSet<String>,
     pub pinned_projects: Vec<String>,
     pub search: TextInput,
@@ -194,6 +196,7 @@ impl Default for Nav {
             width: WIDTH_DEFAULT,
             group_by: GroupBy::Day,
             tab_group_by: GroupBy::Project,
+            history_agent_filter: None,
             collapsed: BTreeSet::new(),
             pinned_projects: Vec::new(),
             search: TextInput::new().with_placeholder("Search chats"),
@@ -228,6 +231,7 @@ pub fn load_state(wb: &mut Workbench, v: &Value) {
     }
     nav.group_by = if a.get("groupBy").and_then(Value::as_str) == Some("project") { GroupBy::Project } else { GroupBy::Day };
     nav.tab_group_by = if a.get("historyGroupBy").and_then(Value::as_str) == Some("day") { GroupBy::Day } else { GroupBy::Project };
+    nav.history_agent_filter = a.get("historyAgentFilter").and_then(Value::as_str).filter(|f| !f.is_empty() && f.len() <= 256).map(String::from);
     nav.collapsed = a.get("collapsed").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(String::from).collect();
     nav.pinned_projects = a.get("pinnedProjects").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(String::from).collect();
 }
@@ -240,6 +244,7 @@ pub fn state_json(wb: &Workbench) -> Value {
         "navVisible": nav.visible,
         "groupBy": nav.group_by.name(),
         "historyGroupBy": nav.tab_group_by.name(),
+        "historyAgentFilter": nav.history_agent_filter,
         "paneWidth": Value::Null,
         "collapsed": nav.collapsed,
         "pinnedProjects": nav.pinned_projects,

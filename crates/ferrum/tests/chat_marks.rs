@@ -523,3 +523,143 @@ fn the_title_never_reaches_the_state_slot() {
         }
     }
 }
+
+// ---------------------------------------------------------------- History filtered by agent
+
+/// The filter button's dropdown open over the History tab of the five fixture chats.
+const FILTER_OPEN: &str = "click-at /chat/historyTab/filter/rect\nwait-for 5000 /dropdown != null\nsettle\n";
+
+/// The ids and labels the filter lists, in order: "All agents", the built-ins, then the others by name.
+const FILTER_LABELS: [&str; 6] = ["All agents", "Claude Code", "Codex", "Gemini CLI (terminal)", "Old Tool (terminal)", "Zeta"];
+
+fn dropdown_labels(st: &Value) -> Vec<String> {
+    st["dropdown"]["rows"].as_array().expect("/dropdown/rows").iter().map(|r| r["label"].as_str().unwrap().to_string()).collect()
+}
+
+/// Forget the remembered filter (a run keeps it in `ui-state.json`, which the next run of the same world would read).
+fn forget_filter(e: &Env) {
+    let _ = std::fs::remove_file(e.cfg.join("ui-state.json"));
+}
+
+fn ui_state(e: &Env) -> Value {
+    serde_json::from_str(&std::fs::read_to_string(e.cfg.join("ui-state.json")).unwrap_or_else(|_| "{}".into())).unwrap_or(Value::Null)
+}
+
+#[test]
+fn the_filter_lists_every_agent_that_has_a_chat_with_its_mark() {
+    let e = plain();
+    let st = run(&e, &format!("{HISTORY}{FILTER_OPEN}"));
+    assert_eq!(dropdown_labels(&st), FILTER_LABELS, "{}", st["dropdown"]);
+    let f = &st["chat"]["historyTab"]["filter"];
+    assert_eq!((f["agent"].as_str(), f["text"].as_str()), (None, Some("All agents")), "{f}");
+    assert_eq!(f["options"].as_array().expect("options").len(), 5, "{f}");
+    let rows = st["dropdown"]["rows"].as_array().unwrap().clone();
+    // "All agents" has no mark; every agent's row has its own, inside the row, 14 px
+    assert!(rows[0].get("mark").is_none_or(Value::is_null), "{}", rows[0]);
+    let s = |a: &str, b: &str, c: &str, d: &str| (a.to_string(), b.to_string(), false, c.to_string(), d.to_string());
+    assert_eq!(parts(&rows[1]["mark"]), s("claudeCode", "logo", "C", "Claude Code"));
+    assert_eq!(parts(&rows[2]["mark"]), s("codex", "logo", "X", "Codex"));
+    assert_eq!(parts(&rows[3]["mark"]), s("terminal", "terminalWindow", "_", "Gemini CLI"));
+    assert_eq!(parts(&rows[4]["mark"]), s("terminal", "terminalWindow", "_", "Old Tool"));
+    assert_eq!(parts(&rows[5]["mark"]), s("acp", "circle", "Z", "Zeta"));
+    for r in &rows[1..] {
+        let m = rect(&r["mark"]["rect"]);
+        assert_eq!((m[2], m[3]), (14.0, 14.0), "{r}");
+        assert!(inside(m, rect(&r["rect"])), "{r}");
+    }
+    no_canary(&st);
+}
+
+#[test]
+fn choosing_an_agent_shows_only_its_chats() {
+    let e = plain();
+    let st = run(&e, &format!("{HISTORY}{FILTER_OPEN}click-at /dropdown/rows/5/rect\nsettle\n"));
+    assert_eq!(st["dropdown"], Value::Null, "the pick closes the dropdown");
+    let rows = history_rows(&st);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["agent"], "zeta");
+    let f = &st["chat"]["historyTab"]["filter"];
+    assert_eq!((f["agent"].as_str(), f["text"].as_str()), (Some("zeta"), Some("Zeta")), "{f}");
+    // the button carries the chosen agent's mark, inside its rect
+    assert_eq!(f["mark"]["kind"], "acp", "{f}");
+    assert!(inside(rect(&f["mark"]["rect"]), rect(&f["rect"])), "{f}");
+    // a terminal agent: its name in the button says "(terminal)"
+    forget_filter(&e);
+    let st = run(&e, &format!("{HISTORY}{FILTER_OPEN}click-at /dropdown/rows/3/rect\nsettle\n"));
+    assert_eq!(history_rows(&st).iter().map(|r| r["agent"].as_str().unwrap()).collect::<Vec<_>>(), ["term:gem"]);
+    assert_eq!(st["chat"]["historyTab"]["filter"]["text"], "Gemini CLI (terminal)");
+    // back to every agent
+    forget_filter(&e);
+    let st = run(&e, &format!("{HISTORY}{FILTER_OPEN}click-at /dropdown/rows/3/rect\nsettle\n{FILTER_OPEN}click-at /dropdown/rows/0/rect\nsettle\n"));
+    assert_eq!(history_rows(&st).len(), 5);
+    assert_eq!(st["chat"]["historyTab"]["filter"]["text"], "All agents");
+    no_canary(&st);
+}
+
+#[test]
+fn the_dropdown_opens_at_the_button_not_at_the_top() {
+    let e = plain();
+    let st = run(&e, &format!("{HISTORY}{FILTER_OPEN}"));
+    assert_eq!(st["quickInput"], Value::Null, "no Quick Pick");
+    let (d, b) = (rect(&st["dropdown"]["rect"]), rect(&st["chat"]["historyTab"]["filter"]["rect"]));
+    // left edges aligned, directly under the button (the button is at the top of the panel: no room above)
+    assert!((d[0] - b[0]).abs() <= 1.0, "left edges: {d:?} {b:?}");
+    let gap = d[1] - (b[1] + b[3]);
+    assert!((0.0..=5.0).contains(&gap), "touches the button: {d:?} {b:?}");
+    assert_eq!(rect(&st["dropdown"]["anchor"]), b);
+    // inside the chat panel, sideways
+    let panel = rect(&st["chat"]["historyTab"]["rect"]);
+    assert!(d[0] >= panel[0] - 8.5 && d[0] + d[2] <= panel[0] + panel[2] + 8.5, "{d:?} {panel:?}");
+}
+
+#[test]
+fn the_filter_is_remembered_and_cleared_when_empty() {
+    let e = plain();
+    run(&e, &format!("{HISTORY}{FILTER_OPEN}click-at /dropdown/rows/3/rect\nsettle\n"));
+    assert_eq!(ui_state(&e)["agentMode"]["historyAgentFilter"], "term:gem", "{}", ui_state(&e));
+    // a new window: the History tab starts filtered
+    let st = run(&e, HISTORY.replace("totalRows == 5", "totalRows == 1").as_str());
+    assert_eq!(history_rows(&st).iter().map(|r| r["agent"].as_str().unwrap()).collect::<Vec<_>>(), ["term:gem"]);
+    assert_eq!(st["chat"]["historyTab"]["filter"]["agent"], "term:gem");
+    // that agent's chat is gone: the filter is cleared at build (in memory; the file follows with the next choice) and everything is listed
+    let ws = e.ws.to_string_lossy().into_owned();
+    let entries = json!([entry(&ws, "claude-code", None, CLAUDE_CHAT, "Fix the parser", 60), entry(&ws, "zeta", Some("Zeta"), ZETA_CHAT, "Zeta work", 180)]);
+    std::fs::write(e.state.join("chat-history.json"), json!({"version": 1, "entries": entries, "hidden": [], "cleared": {}, "open": {}}).to_string()).unwrap();
+    let st = run(&e, HISTORY.replace("totalRows == 5", "totalRows == 2").as_str());
+    assert_eq!(history_rows(&st).len(), 2);
+    let f = &st["chat"]["historyTab"]["filter"];
+    assert_eq!((f["agent"].as_str(), f["text"].as_str()), (None, Some("All agents")), "{f}");
+}
+
+#[test]
+fn the_palette_command_opens_the_quick_pick() {
+    let e = plain();
+    let st = run(&e, &format!("{HISTORY}cmd workbench.action.chat.filterHistoryByAgent\nwait-for 5000 /quickInput != null\nsettle\n"));
+    assert_eq!(st["dropdown"], Value::Null, "the palette route is the Quick Pick");
+    let q = &st["quickInput"];
+    let items: Vec<String> = q["items"].as_array().expect("items").iter().map(|i| i.as_str().unwrap().to_string()).collect();
+    assert_eq!(items, FILTER_LABELS, "{q}");
+    // choosing one filters the History tab
+    forget_filter(&e);
+    let st = run(&e, &format!("{HISTORY}cmd workbench.action.chat.filterHistoryByAgent\nwait-for 5000 /quickInput != null\ntext Zeta\nkey enter\nsettle\n"));
+    assert_eq!(st["quickInput"], Value::Null);
+    assert_eq!(history_rows(&st).iter().map(|r| r["agent"].as_str().unwrap()).collect::<Vec<_>>(), ["zeta"]);
+    assert_eq!(st["chat"]["historyTab"]["filter"]["agent"], "zeta");
+}
+
+#[test]
+fn search_and_filter_combine() {
+    let e = plain();
+    // the filter keeps one agent's chats; the search narrows them further
+    let st = run(&e, &format!("{HISTORY}{FILTER_OPEN}click-at /dropdown/rows/1/rect\nsettle\ntype Fix\nsettle\n"));
+    assert_eq!(history_rows(&st).iter().map(|r| r["agent"].as_str().unwrap()).collect::<Vec<_>>(), ["claude-code"]);
+    // a search that matches only another agent's chat finds nothing under the filter
+    forget_filter(&e);
+    let st = run(&e, &format!("{HISTORY}{FILTER_OPEN}click-at /dropdown/rows/1/rect\nsettle\ntype docs\nsettle\n"));
+    assert!(history_rows(&st).is_empty(), "{:?}", history_rows(&st));
+    assert_eq!(st["chat"]["historyTab"]["empty"], "No chats match");
+    // the search still matches the agent's name (without a filter)
+    forget_filter(&e);
+    let st = run(&e, &format!("{HISTORY}type Gemini\nsettle\n"));
+    assert_eq!(history_rows(&st).iter().map(|r| r["agent"].as_str().unwrap()).collect::<Vec<_>>(), ["term:gem"]);
+}

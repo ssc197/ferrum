@@ -484,6 +484,16 @@ fn day_group(zone: &ferrum_agent::routines::Zone, now: i64, ms: i64) -> (&'stati
     }
 }
 
+/// "Filter History by Agent..." (the palette's route: the Quick Pick; the History tab's button opens
+/// an anchored dropdown at itself instead).
+pub fn filter_by_agent(wb: &mut Workbench, _cx: &mut Cx) {
+    if let Some(why) = super::unavailable_reason(wb) {
+        wb.notify(Level::Info, &why);
+        return;
+    }
+    super::history_tab::filter_pick(wb);
+}
+
 /// Is the chat index loaded (else a stored agent name is not known yet)?
 pub(crate) fn index_loaded(wb: &Workbench) -> bool {
     wb.agent.history.index.is_some()

@@ -2653,6 +2653,7 @@ fn register_commands(wb: &mut Workbench) {
     c.register(Command::new("workbench.action.chat.close", "Hide Chat", |wb, cx, _| hide_chat(wb, cx)).category("Chat"));
     c.register(Command::new("workbench.action.chat.newChat", "New Chat", |wb, cx, _| new_chat(wb, cx)).category("Chat"));
     c.register(Command::new("workbench.action.chat.history", "Show Chats...", |wb, cx, _| chat::show_history(wb, cx)).category("Chat"));
+    c.register(Command::new("workbench.action.chat.filterHistoryByAgent", "Filter History by Agent...", |wb, cx, _| history::filter_by_agent(wb, cx)).category("Chat"));
     c.register(Command::new("workbench.action.chat.attachFile", "Attach File...", |wb, cx, _| chat::attach_file(wb, cx)).category("Chat"));
     c.register(Command::new("workbench.action.chat.attachSelection", "Attach Selection", |wb, cx, _| chat::attach_selection(wb, cx)).category("Chat"));
     c.register(Command::new("workbench.action.chat.selectAgent", "Select Agent...", |wb, cx, _| chat::pick_agent(wb, cx)).category("Chat"));

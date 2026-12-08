@@ -253,8 +253,12 @@ pub fn label(mark: &Mark) -> String {
 /// look-alike letters of other scripts (a Cyrillic "o" in "Codex") and names that merely contain
 /// a built-in's name ("Claude Code 2").
 fn reads_as_builtin(name: &str) -> bool {
-    let plain = name.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
-    plain == "claude code" || plain == "codex"
+    // no allocation: lists call `label` for every row of a search
+    let is = |want: &str| {
+        let mut words = name.split_whitespace();
+        want.split(' ').all(|w| words.next().is_some_and(|x| x.chars().flat_map(char::to_lowercase).eq(w.chars()))) && words.next().is_none()
+    };
+    is("claude code") || is("codex")
 }
 
 /// The dump-state form: `{"kind", "shape", "fallback", "glyph", "name", "rect"}`: the
@@ -318,6 +322,12 @@ pub(crate) fn row_backgrounds(th: &UiTheme) -> Backgrounds {
 /// The rows of a list on `panel` (the History tab: the chat panel's own background).
 pub fn list_backgrounds(th: &UiTheme, panel: Color) -> Backgrounds {
     backgrounds(panel, panel, [th.list_active_bg, th.list_inactive_bg, th.list_hover_bg])
+}
+
+/// An anchored dropdown's rows (`dropdown.rs`): the popup's own surface over the editor, then the
+/// selected row (the same colour in each of the three variants: the dropdown has one selected state).
+pub fn menu_backgrounds(th: &UiTheme) -> Backgrounds {
+    backgrounds(th.editor_bg, th.menu_bg, [th.menu_sel_bg; 3])
 }
 
 /// A header or a transcript line: `panel` itself, with no state of its own.
