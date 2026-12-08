@@ -106,6 +106,9 @@ pub struct RemoteTerminal {
     exited: bool,
     /// [`RemoteTerminal::end`] closed the channel: the mirror stays, nothing is sent any more.
     ended: bool,
+    /// The selection on the kept screen after [`RemoteTerminal::end`]: the server's grid
+    /// went with the channel, so it is made and read here, on the mirror's rows.
+    kept: std::sync::Mutex<Option<Box<KeptSel>>>,
     frame_gen: u64,
     osc52: Osc52Policy,
     visibility: Visibility,
@@ -118,6 +121,31 @@ pub struct RemoteTerminal {
     /// `Opened.info`: for a terminal agent the real program the server started (`exec`, then
     /// the leading arguments, one per line); empty otherwise.
     info: String,
+}
+
+/// A selection on the kept screen (viewport rows and columns of the mirror).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct KeptSel {
+    anchor: (usize, usize),
+    point: (usize, usize),
+    all: bool,
+}
+
+impl KeptSel {
+    /// The inclusive column range selected in `row` of a grid `cols` wide, if any.
+    fn cols_in(&self, row: usize, cols: usize) -> Option<(usize, usize)> {
+        let last = cols.saturating_sub(1);
+        if self.all {
+            return Some((0, last));
+        }
+        let (s, e) = if self.anchor <= self.point { (self.anchor, self.point) } else { (self.point, self.anchor) };
+        if row < s.0 || row > e.0 {
+            return None;
+        }
+        let c0 = if row == s.0 { s.1.min(last) } else { 0 };
+        let c1 = if row == e.0 { e.1.min(last) } else { last };
+        Some((c0, c1))
+    }
 }
 
 /// How the events of `TermEvents` become [`RemoteTermEvent`]s: bounded, and kinds 6 and 7
@@ -268,6 +296,7 @@ impl RemoteTerminal {
             pid: 0,
             exited: false,
             ended: false,
+            kept: std::sync::Mutex::new(None),
             frame_gen: 0,
             osc52,
             visibility: Visibility::Visible,
@@ -503,14 +532,60 @@ impl RemoteTerminal {
         if changed {
             buf.generation = m.generation;
         }
+        // the kept screen's own selection, after the end
+        if self.ended {
+            let kept = self.kept.lock().unwrap_or_else(|e| e.into_inner()).as_deref().copied();
+            for r in 0..m.rows {
+                let want = kept.and_then(|k| k.cols_in(r, m.cols));
+                if buf.selection[r] != want {
+                    buf.selection[r] = want;
+                    buf.dirty[r] = true;
+                    changed = true;
+                }
+            }
+            if changed {
+                buf.generation = buf.generation.wrapping_add(1);
+            }
+        }
         changed
+    }
+
+    /// The text selected on the kept screen after [`RemoteTerminal::end`] (`None`:
+    /// nothing is selected): the mirror's rows, each line without its trailing blanks.
+    pub fn kept_selection_text(&self) -> Option<String> {
+        let kept = self.kept.lock().unwrap_or_else(|e| e.into_inner()).as_deref().copied()?;
+        let m = &self.mirror;
+        let mut lines: Vec<String> = Vec::new();
+        for r in 0..m.rows {
+            let Some((c0, c1)) = kept.cols_in(r, m.cols) else { continue };
+            let mut line = String::new();
+            for c in &m.cells[r * m.cols + c0..=r * m.cols + c1] {
+                if c.flags.contains(CellFlags::WIDE_SPACER) {
+                    continue;
+                }
+                line.push(c.ch);
+                if let Some(z) = &c.zerowidth {
+                    line.extend(z.iter());
+                }
+            }
+            lines.push(line.trim_end().to_string());
+        }
+        while lines.last().is_some_and(String::is_empty) {
+            lines.pop();
+        }
+        Some(lines.join("\n"))
+    }
+
+    fn set_kept(&self, f: impl FnOnce(&mut Option<Box<KeptSel>>)) {
+        f(&mut self.kept.lock().unwrap_or_else(|e| e.into_inner()));
     }
 
     pub fn write(&self, bytes: &[u8]) {
         self.send(msg::TermInput { bytes: Bytes(bytes.to_vec()), scroll_to_bottom: false });
     }
     pub fn try_write(&self, bytes: &[u8]) -> bool {
-        if self.chan.queued() > INPUT_CAP {
+        // after `end` nothing is written: as `Terminal::try_write`
+        if self.ended || self.chan.queued() > INPUT_CAP {
             return false;
         }
         self.write(bytes);
@@ -523,6 +598,10 @@ impl RemoteTerminal {
         self.send(msg::TermPaste { text: text.to_string() });
     }
     pub fn key_input(&self, key: TermKey, mods: TermMods) -> bool {
+        // (after `end`: nothing is sent, and the key is not consumed: as `Terminal::key_input`)
+        if self.ended {
+            return false;
+        }
         let f = self.mirror.flags;
         let bytes = encode_key(key, mods, KeyModes { app_cursor: f.app_cursor, app_keypad: f.app_keypad });
         if bytes.is_empty() {
@@ -543,7 +622,8 @@ impl RemoteTerminal {
             MouseKind::ScrollRight => (7, 0),
         };
         let f = self.mirror.flags;
-        let consumed = f.mouse_mode || (f.alt_screen && matches!(ev.kind, MouseKind::ScrollUp | MouseKind::ScrollDown));
+        // (after `end`: not consumed, so the app selects and scrolls its kept screen)
+        let consumed = !self.ended && (f.mouse_mode || (f.alt_screen && matches!(ev.kind, MouseKind::ScrollUp | MouseKind::ScrollDown)));
         if consumed {
             self.send(msg::TermMouse { kind, button, row: ev.row as u32, col: ev.col as u32, mods: mods_out(ev.mods) });
         }
@@ -587,23 +667,44 @@ impl RemoteTerminal {
         };
         self.send(msg::TermSelect { op, kind, row: row as u32, col: col as u32, right_half });
     }
+    // after `end` the selection is the kept screen's own ([`Self::kept_selection_text`])
     pub fn selection_start(&self, kind: SelectionKind, row: usize, col: usize, right_half: bool) {
+        if self.ended {
+            return self.set_kept(|k| *k = Some(Box::new(KeptSel { anchor: (row, col), point: (row, col), all: false })));
+        }
         self.select(0, kind, row, col, right_half)
     }
     pub fn selection_update(&self, row: usize, col: usize, right_half: bool) {
+        if self.ended {
+            return self.set_kept(|k| {
+                if let Some(k) = k {
+                    k.point = (row, col);
+                    k.all = false;
+                }
+            });
+        }
         self.select(1, SelectionKind::Simple, row, col, right_half)
     }
     pub fn selection_end(&self) {
         self.select(2, SelectionKind::Simple, 0, 0, false)
     }
     pub fn selection_clear(&self) {
+        if self.ended {
+            return self.set_kept(|k| *k = None);
+        }
         self.select(3, SelectionKind::Simple, 0, 0, false)
     }
     pub fn select_all(&self) {
+        if self.ended {
+            return self.set_kept(|k| *k = Some(Box::new(KeptSel { anchor: (0, 0), point: (0, 0), all: true })));
+        }
         self.select(4, SelectionKind::Simple, 0, 0, false)
     }
-    /// From the mirror: some visible row has a selection.
+    /// From the mirror: some visible row has a selection (after `end`: the kept screen's).
     pub fn has_selection(&self) -> bool {
+        if self.ended {
+            return self.kept.lock().unwrap_or_else(|e| e.into_inner()).is_some();
+        }
         self.mirror.selection.iter().any(|s| s.is_some())
     }
 
@@ -888,6 +989,71 @@ mod tests {
             let vis: Vec<u8> = m[1..].iter().map(|m| if let Msg::TermVisibility(v) = m { v.v } else { panic!("{m:?}") }).collect();
             assert_eq!(vis, vec![2, 1, 2], "{caps:?}");
         }
+    }
+
+    /// A frame of a 10 x 3 screen whose row 1 reads `text` (the rest blank), with mouse reporting
+    /// and focus events on.
+    fn frame_with(text: &str) -> msg::TermFrame {
+        use ferrum_remote_proto::term::{CellRef, encode_row};
+        let row = |t: &str| {
+            let cells: Vec<CellRef<'_>> = t.chars().map(|ch| CellRef { ch, zerowidth: &[], fg: ColorW::Fg, bg: ColorW::Bg, flags: 0 }).collect();
+            let mut out = Vec::new();
+            encode_row(&cells, &mut out);
+            msg::TermRowW { index: 0, selection: None, cells: Bytes(out) }
+        };
+        let rows = vec![msg::TermRowW { index: 0, ..row("") }, msg::TermRowW { index: 1, ..row(text) }, msg::TermRowW { index: 2, ..row("") }];
+        msg::TermFrame { seq: 1, cols: 10, rows: 3, all: true, cursor: (0, 0, 0), cursor_visible: true, cursor_blinking: false, flags: 2 | 32, scroll_offset: 0, total_lines: 3, changed: rows }
+    }
+
+    /// As `Terminal::end` (ferrum-term `nothing_reaches_the_process_after_end`): after
+    /// `end` nothing more reaches the host (no input, paste, key, mouse, focus, size, scroll,
+    /// selection or query), a key or a mouse report is not consumed, and the kept screen stays:
+    /// it is selected and its text read here, from the mirror.
+    #[test]
+    fn after_the_end_nothing_is_sent_and_the_kept_screen_is_selected_here() {
+        let p = connect(&["terminal", CAP_TERMINAL_AGENTS]);
+        let mut t = RemoteTerminal::spawn(&p.conn, agent_cfg(), Arc::new(|| {}));
+        t.apply(frame_with("kept zq"));
+        assert_eq!(got(&p, 1).len(), 1, "the open only");
+        t.end();
+        t.end();
+        assert!(t.is_ended());
+        t.write(b"zq1");
+        assert!(!t.try_write(b"zq2"), "try_write after end");
+        t.paste("zq3");
+        assert!(!t.key_input(TermKey::Up, TermMods::NONE), "a key after end");
+        let ev = MouseEvent { kind: MouseKind::Press(MouseButton::Left), row: 1, col: 1, mods: TermMods::NONE };
+        assert!(!t.mouse_event(ev), "a mouse report after end");
+        t.focus(true);
+        t.resize_px(40, 10, 8, 16);
+        t.set_visibility(Visibility::Hidden);
+        t.set_title_wakes(true);
+        t.scroll(-3);
+        t.scroll_to_top();
+        t.request_search("zq", SearchDirection::Forward);
+        // the kept screen's own selection
+        assert!(!t.has_selection());
+        t.select_all();
+        assert!(t.has_selection());
+        let mut buf = RenderBuf::new();
+        assert!(t.snapshot(&mut buf));
+        assert_eq!(buf.selection, vec![Some((0, 9)); 3], "the whole kept screen is painted as selected");
+        assert!(!t.snapshot(&mut buf), "nothing changed since");
+        assert_eq!(t.kept_selection_text().as_deref(), Some("\nkept zq"));
+        t.selection_start(SelectionKind::Simple, 1, 2, false);
+        t.selection_update(1, 5, false);
+        t.selection_end();
+        assert_eq!(t.kept_selection_text().as_deref(), Some("pt z"));
+        assert!(t.snapshot(&mut buf));
+        assert_eq!(buf.selection, vec![None, Some((2, 5)), None]);
+        t.selection_clear();
+        assert_eq!(t.kept_selection_text(), None);
+        t.request_selection_text();
+        // the server got the open and the end's close of the channel (it hangs the program up),
+        // and nothing after it
+        let m = got(&p, 2);
+        assert_eq!(m.len(), 2, "{m:?}");
+        assert!(matches!(m[0], Msg::OpenTerminal(_)) && matches!(m[1], Msg::Close(_)), "{m:?}");
     }
 
     /// A terminal agent's title wakes travel as `TermVisibility` 3 / 4 (hidden with / without

@@ -827,6 +827,7 @@ mod tests {
             focus_told: None,
             error: error.map(str::to_string),
             child_path: None,
+            remote: None, // the field of a remote start
             job: None,
         }
     }

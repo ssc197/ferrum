@@ -1425,7 +1425,9 @@ pub(crate) fn snapshot_for(wb: &mut Workbench, before: Option<super::remote::Sna
     let root = super::root(wb)?;
     // the folder is walked where it is: on this machine, or by the server of the remote host
     let remote = super::hostfs::remote(wb).filter(|_| super::hostfs::folder_is_remote(wb)).cloned();
-    let local = remote.is_none().then(|| tracker(wb, &root));
+    // a remote folder is never walked here: without its host's channel the snapshot
+    // fails (fail closed; a remote start opens the channel before it asks)
+    let local = (remote.is_none() && !super::hostfs::folder_is_remote(wb)).then(|| tracker(wb, &root));
     let walks = wb.agent.walks.clone();
     let recent = wb.agent.scans.recent.clone();
     // tests (a debug build's scripted run only; a release binary holds no

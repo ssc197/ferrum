@@ -307,6 +307,8 @@ impl HostTerminal {
     pub fn selection_text(&self) -> Answer<Option<String>> {
         match self {
             HostTerminal::Local(t) => Answer::Now(t.selection_text()),
+            // a remote terminal after `end`: its kept screen answers here, nothing is asked
+            HostTerminal::Remote { t, .. } if t.is_ended() => Answer::Now(t.kept_selection_text()),
             HostTerminal::Remote { t, .. } => Answer::Later(t.request_selection_text()),
         }
     }

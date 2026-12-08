@@ -1,0 +1,556 @@
+//! Terminal agents in a remote window
+//! the real program is resolved and started ON THE HOST by
+//! its Ferrum server, under the server's own checks (the program shown, the environment, the
+//! folder's gate); the approval is kept per host; a server without the capability
+//! `terminal-agents` is told nothing and the chat says to reconnect.
+//!
+//! The host is the test-direct host of `tests/remote.rs` (`--remote test+direct:<name>`: the
+//! server binary started as a child, on this machine). Every program is the fake terminal agent;
+//! nothing here starts a real agent. What the window sent to the server is read from a copy of
+//! the byte stream (a recording wrapper as `FERRUM_TEST_SERVER`), decoded with the protocol's own
+//! frame decoder.
+#![cfg(target_os = "linux")]
+
+mod term_env;
+
+use ferrum_remote_proto::Msg;
+use ferrum_remote_proto::frame::{FrameDecoder, KIND_DATA, Reassembler, find_preamble};
+use serde_json::{Value, json};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::OnceLock;
+use std::time::Duration;
+use term_env::*;
+
+const TITLE: &str = "Start Fake CLI (terminal agent) in this folder?";
+const RECONNECT: &str = "Reconnect to update the Ferrum server to use terminal agents here.";
+const GATE_START: &str = "wait-for 20000 /modal/message contains \"Ferrum does not know which files\"\nsettle\nadvance 500\nclick-at /modal/rects/0\nsettle\n";
+const READY: &str = "raw\nprint fake-ready\\n\n";
+const WAIT_READY: &str = "wait-for 20000 /chat/terminal/screen contains \"fake-ready\"\nsettle\n";
+
+/// The server binary (built when missing, as `tests/remote.rs` does).
+fn server_bin() -> PathBuf {
+    static BIN: OnceLock<PathBuf> = OnceLock::new();
+    BIN.get_or_init(|| {
+        let p = PathBuf::from(env!("CARGO_BIN_EXE_ferrum")).with_file_name("ferrum-server");
+        if !p.is_file() {
+            let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
+            let st = Command::new(cargo).args(["build", "-p", "ferrum-server"]).status().expect("cargo build -p ferrum-server");
+            assert!(st.success(), "building ferrum-server failed");
+        }
+        assert!(p.is_file(), "no server binary at {}", p.display());
+        p
+    })
+    .clone()
+}
+
+/// The folder `dir` is trusted on host `name` (`test+<name>:<dir>`).
+fn trust_on(e: &Env, name: &str, dir: &Path) {
+    let key = format!("test+{name}:{}", dir.display());
+    ferrum::trust::record_key_to(&e.cfg.join("workspace-trust.json"), &key, ferrum::trust::identity_full(dir), true, None).unwrap();
+}
+
+/// A wrapper that is the server and keeps a copy of everything the window sent to it.
+/// Returns (the wrapper, the copy).
+fn recorder(e: &Env) -> (PathBuf, PathBuf) {
+    use std::os::unix::fs::PermissionsExt;
+    let log = e.dir.path().join("to-server.bin");
+    let w = e.dir.path().join("record-server");
+    std::fs::write(&w, format!("#!/bin/sh\ntee -a '{}' | '{}' \"$@\"\n", log.display(), server_bin().display())).unwrap();
+    std::fs::set_permissions(&w, std::fs::Permissions::from_mode(0o755)).unwrap();
+    (w, log)
+}
+
+/// The messages of the recorded stream, in order.
+fn recorded(log: &Path) -> Vec<Msg> {
+    let bytes = std::fs::read(log).unwrap_or_default();
+    let start = match find_preamble(&bytes) {
+        Some(Ok(o)) => o,
+        _ => 0,
+    };
+    let (mut d, mut r, mut out) = (FrameDecoder::default(), Reassembler::default(), Vec::new());
+    d.push(&bytes[start..]);
+    while let Ok(Some(f)) = d.next_frame() {
+        if f.header.kind != KIND_DATA {
+            continue;
+        }
+        if let Ok(Some(m)) = r.push(f.header.chan, f.header.flags, &f.payload) {
+            out.push(Msg::decode(&m));
+        }
+    }
+    out
+}
+
+/// What of a terminal agent reached the server: (OpenTerminal with an agent field,
+/// AgentResolve of a terminal agent, TermVisibility 3 / 4, AgentSnapshot).
+fn agent_traffic(msgs: &[Msg]) -> (usize, usize, usize, usize) {
+    let mut n = (0, 0, 0, 0);
+    for m in msgs {
+        match m {
+            Msg::OpenTerminal(o) if o.agent_host != 0 || o.expect.is_some() || o.gate.is_some() || o.notify || !o.expect_launch.0.is_empty() => n.0 += 1,
+            Msg::AgentResolve(q) if q.program.terminal => n.1 += 1,
+            Msg::TermVisibility(v) if v.v >= 3 => n.2 += 1,
+            Msg::AgentSnapshot(_) => n.3 += 1,
+            _ => {}
+        }
+    }
+    n
+}
+
+/// The editor on `folder` on host `name` (`--remote test+direct:<name>`), with the cleared
+/// environment of `term_env::run_raw`; the script waits for the connection first. Returns the
+/// dump and what the editor and the server printed.
+fn run_on(e: &Env, folder: &Path, host: &str, script: &str, extra: &[(&str, &str)]) -> (Value, String) {
+    static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dump = e.dir.path().join(format!("dump-{n}.json"));
+    let sp = e.dir.path().join(format!("script-{n}.txt"));
+    std::fs::write(&sp, format!("wait-for 30000 /remote/state == \"connected\"\nwait-for 20000 /workspace != null\nsettle\n{script}dump-state {}\n", dump.display())).unwrap();
+    let server = server_bin();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_ferrum"));
+    cmd.arg("--no-render").arg("--script").arg(&sp).arg("--remote").arg(format!("test+direct:{host}")).arg(folder);
+    cmd.env_clear()
+        .env("PATH", test_path(e))
+        .env("HOME", &e.home)
+        .env("LANG", "C.UTF-8")
+        .env("SHELL", "/bin/sh")
+        .env("XDG_CONFIG_HOME", e.dir.path().join("xdg-config"))
+        .env("XDG_DATA_HOME", e.dir.path().join("xdg"))
+        .env("FERRUM_CONFIG_DIR", &e.cfg)
+        .env("FERRUM_STATE_DIR", &e.state)
+        .env("FERRUM_SCRATCH_DIR", &e.scratch)
+        .env("FERRUM_LOG", "warn")
+        .env("FERRUM_TEST_SERVER", &server);
+    for (k, v) in extra {
+        cmd.env(k, v);
+    }
+    let out = term_env::common::output(&mut cmd);
+    let text = format!("{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert_eq!(out.status.code(), Some(0), "{text}");
+    let st = serde_json::from_str(&std::fs::read_to_string(&dump).unwrap_or_else(|err| panic!("no dump ({err}): {text}"))).expect("the dump is JSON");
+    (st, text)
+}
+
+/// [`run_on`] on the world's folder on host "Ubuntu" (trusted there).
+fn run_remote(e: &Env, script: &str, extra: &[(&str, &str)]) -> (Value, String) {
+    trust_on(e, "Ubuntu", &e.ws);
+    run_on(e, &e.ws, "Ubuntu", script, extra)
+}
+
+fn resolved() -> &'static str {
+    "wait-for 30000 /agent/terminal/agents/0/state != \"checking\"\n"
+}
+
+fn pick() -> &'static str {
+    "cmd agent.test.welcome {\"do\": \"pick\", \"agent\": \"term:fake\"}\n"
+}
+
+/// Read the first-run dialog's list to its end with the wheel, then click Start after its guard.
+fn read_and_start() -> String {
+    format!("advance 500\n{}advance 500\nclick-at /modal/rects/0\nsettle\n", "scroll-at /modal/summary/listRect 20\nsettle\n".repeat(3))
+}
+
+/// The chat view, the default fake picked, its first-run dialog up.
+fn open_dialog() -> String {
+    format!("cmd workbench.action.chat.open\n{}{}wait-for 30000 /modal/message == \"{TITLE}\"\nsettle\n", resolved(), pick())
+}
+
+/// The whole first start up to the chat's `state`.
+fn start_until(state: &str) -> String {
+    format!("{}{}{GATE_START}wait-for 60000 /agent/terminal/chats/0/state == \"{state}\"\nsettle\n", open_dialog(), read_and_start())
+}
+
+fn rows(st: &Value) -> Vec<String> {
+    st["modal"]["summary"]["details"].as_array().map(|a| a.iter().filter_map(|r| r["text"].as_str().map(str::to_string)).collect()).unwrap_or_default()
+}
+
+fn set_script(e: &Env, text: &str) {
+    std::fs::write(&e.fake_script, text).unwrap();
+}
+
+fn banner(st: &Value) -> String {
+    st["chat"]["terminal"]["banner"]["text"].as_str().unwrap_or_default().to_string()
+}
+
+/// The fake is a bare name found on a `PATH`: `fakeagent` in `dir`, a link to the fake.
+fn fake_named_in(dir: &Path) -> PathBuf {
+    std::fs::create_dir_all(dir).unwrap();
+    let p = dir.join("fakeagent");
+    std::os::unix::fs::symlink(FAKE_TERM, &p).unwrap();
+    p
+}
+
+/// The host's login `PATH` (the server's login profile in the world's home): `dir` first.
+fn host_path_first(e: &Env, dir: &Path) {
+    std::fs::write(e.home.join(".profile"), format!("PATH={}:/usr/bin:/bin\nexport PATH\n", dir.display())).unwrap();
+}
+
+// ---------------------------------------------------------------- the start on the host
+
+#[test]
+fn a_terminal_agent_runs_on_the_host_in_the_hosts_folder() {
+    let e = env();
+    let (cwd, pid) = (e.dir.path().join("cwd"), e.dir.path().join("pid"));
+    set_script(&e, &format!("cwd-to {}\npid-to {}\n{READY}read-key\n", cwd.display(), pid.display()));
+    let (w, log) = recorder(&e);
+    let (st, _) = run_remote(&e, &format!("{}{WAIT_READY}", start_until("running")), &[("FERRUM_TEST_SERVER", w.to_str().unwrap())]);
+    let c = chat(&st, 0);
+    assert_eq!(c["remote"], true, "{c}");
+    assert_eq!(c["host"], "test+Ubuntu", "{c}");
+    assert_eq!(wait_file(&cwd).unwrap().trim(), e.ws.to_string_lossy(), "the host's folder");
+    // the pid the server reported is the program's
+    let p: u64 = wait_file(&pid).unwrap().trim().parse().unwrap();
+    assert_eq!(c["pid"], json!(p), "{c}");
+    // the host's program, in the list too
+    assert_eq!(st["agent"]["terminal"]["agents"][0]["program"], FAKE_TERM, "{}", st["agent"]["terminal"]["agents"]);
+    let msgs = recorded(&log);
+    let (opens, resolves, _, snapshots) = agent_traffic(&msgs);
+    assert_eq!(opens, 1, "one terminal agent opened on the server");
+    assert!(resolves >= 2, "the list's and the start's resolutions are the host's: {resolves}");
+    assert!(snapshots >= 1, "the folder's snapshot is the host's");
+    let open = msgs.iter().find_map(|m| if let Msg::OpenTerminal(o) = m { Some(o) } else { None }).unwrap();
+    assert_eq!(open.cwd.as_ref().map(|c| String::from_utf8_lossy(c.as_bytes()).into_owned()), Some(e.ws.to_string_lossy().into_owned()));
+    assert!(open.gate.is_some() && open.expect.is_some() && open.notify, "the start carries the gate and the program shown");
+    // (on a host) the snapshot was asked for before the terminal was opened
+    let at = |f: &dyn Fn(&Msg) -> bool| msgs.iter().position(f).unwrap();
+    assert!(at(&|m| matches!(m, Msg::AgentSnapshot(_))) < at(&|m| matches!(m, Msg::OpenTerminal(_))), "the snapshot first");
+    assert_eq!(c["reviewSnapshot"], true, "{c}");
+}
+
+#[test]
+fn the_dialog_shows_the_hosts_real_program_and_names_the_host() {
+    let e = env_with(json!([]), json!({}));
+    // a program of the same name here and on the host: the dialog shows the host's
+    let here = fake_named_in(&e.bin);
+    let host_bin = e.dir.path().join("hostbin");
+    let there = fake_named_in(&host_bin);
+    host_path_first(&e, &host_bin);
+    std::fs::write(&e.user, json!({"ferrum.agent.terminalAgents": [{"id": "fake", "name": "Fake CLI", "command": "fakeagent", "args": [e.fake_script.to_string_lossy(), "--alpha"]}]}).to_string()).unwrap();
+    let (st, _) = run_remote(&e, &open_dialog(), &[]);
+    let r = rows(&st);
+    let ws = e.ws.to_string_lossy().into_owned();
+    for want in ["On", "WSL: Ubuntu", "In", ws.as_str(), "Ferrum starts:", &there.to_string_lossy(), "--alpha"] {
+        assert!(r.iter().any(|x| x == want), "{want} in {r:?}");
+    }
+    assert!(!r.iter().any(|x| x == &here.to_string_lossy() || x == "This computer"), "{r:?}");
+    assert_eq!(st["agent"]["terminal"]["agents"][0]["program"], json!(there.to_string_lossy()));
+    assert_eq!(chat(&st, 0)["approved"]["host"], "test+Ubuntu");
+}
+
+// ---------------------------------------------------------------- the approval per host
+
+/// The confirm store with one record.
+fn forge(e: &Env, host: &str, fp: &str) {
+    std::fs::write(e.state.join("terminal-agents.json"), json!({"confirmed": {host: {"term:fake": fp}}}).to_string()).unwrap();
+}
+
+fn asked(st: &Value) -> bool {
+    st["modal"]["message"] == TITLE && st["agent"]["terminal"]["confirm"]["shown"] == 1
+}
+
+#[test]
+fn an_approval_on_this_machine_does_not_cover_a_remote_host() {
+    // the same command string and the same resolved path text here and on the host
+    let e = env();
+    let local = run(&e, &format!("cmd workbench.action.chat.open\n{}wait-for 30000 /modal/message == \"{TITLE}\"\nsettle\n{}{GATE_START}wait-for 60000 /agent/terminal/chats/0/state == \"running\"\n", start_until_local(), read_and_start()));
+    assert_eq!(chat(&local, 0)["remote"], false);
+    assert!(wait_file(&e.state.join("terminal-agents.json")).is_some(), "approved on this machine");
+    let (st, _) = run_remote(&e, &open_dialog(), &[]);
+    assert!(asked(&st), "the remote host asks: {}", st["agent"]["terminal"]["confirm"]);
+    // a record under this machine of the HOST's own fingerprint does not count there either
+    let remote_fp = chat(&st, 0)["approved"]["fingerprint"].as_str().unwrap().to_string();
+    let local_fp = chat(&local, 0)["approved"]["fingerprint"].as_str().unwrap().to_string();
+    assert_ne!(remote_fp, local_fp, "the host is part of the definition's fingerprint");
+    forge(&e, "local", &remote_fp);
+    let (st, _) = run_remote(&e, &open_dialog(), &[]);
+    assert!(asked(&st), "a record of this machine is not the host's: {}", st["agent"]["terminal"]["confirm"]);
+    // and the reverse: the host's approval (also of this machine's fingerprint) does not cover this machine
+    forge(&e, "test+Ubuntu", &local_fp);
+    let st = run(&e, &format!("cmd workbench.action.chat.open\n{}wait-for 30000 /modal/message == \"{TITLE}\"\nsettle\n", start_until_local()));
+    assert!(asked(&st), "this machine asks: {}", st["agent"]["terminal"]["confirm"]);
+    let e2 = env();
+    let (_, _) = run_remote(&e2, &start_until("running"), &[]);
+    let st = run(&e2, &format!("cmd workbench.action.chat.open\n{}wait-for 30000 /modal/message == \"{TITLE}\"\nsettle\n", start_until_local()));
+    assert!(asked(&st), "approved on the host only: this machine asks: {}", st["agent"]["terminal"]["confirm"]);
+}
+
+/// The lines before a local first-run dialog (the list resolved, the fake picked).
+fn start_until_local() -> String {
+    format!("{}{}", resolved(), pick())
+}
+
+#[test]
+fn two_hosts_keep_their_own_approvals() {
+    let e = env();
+    trust_on(&e, "Other", &e.ws);
+    let (a, _) = run_remote(&e, &start_until("running"), &[]);
+    assert_eq!(chat(&a, 0)["host"], "test+Ubuntu");
+    let (b, _) = run_on(&e, &e.ws, "Other", &start_until("running"), &[]);
+    assert_eq!(chat(&b, 0)["host"], "test+Other");
+    assert_eq!(b["agent"]["terminal"]["confirm"]["shown"], 1, "host B asks once");
+    // host A does not ask again: its approval was not replaced by host B's
+    // (the chats of the earlier runs are listed too, as past chats: the new one is the one that runs)
+    let (st, _) = run_remote(&e, &format!("cmd workbench.action.chat.open\n{}{}wait-for 60000 /agent/terminal/counts/spawns == 1\nsettle\n", resolved(), pick()), &[]);
+    let confirm = &st["agent"]["terminal"]["confirm"];
+    assert_eq!(confirm["shown"], 0, "{confirm}");
+    assert_eq!(confirm["confirmed"]["test+Ubuntu"]["term:fake"], chat(&a, 0)["approved"]["fingerprint"], "{confirm}");
+    assert_eq!(confirm["confirmed"]["test+Other"]["term:fake"], chat(&b, 0)["approved"]["fingerprint"], "{confirm}");
+}
+
+// ---------------------------------------------------------------- the server's own checks
+
+#[test]
+fn the_server_refuses_what_the_client_let_through() {
+    let e = env();
+    let pid = e.dir.path().join("pid");
+    set_script(&e, &format!("pid-to {}\nread-key\n", pid.display()));
+    // a debug, scripted-only hook of the client: the start carries no gate
+    let (st, _) = run_remote(&e, &format!("{}wait-for 30000 /agent/terminal/chats/0/state == \"lost\"\nsettle\n", start_until_gate_answered()), &[("FERRUM_TEST_TERMINAL_NO_GATE", "1")]);
+    let b = banner(&st);
+    assert!(b.contains("carries no project-configuration check"), "the server's refusal: {b:?} {}", chat(&st, 0));
+    assert!(!pid.exists(), "no process on the host");
+}
+
+/// The first start up to the gate's answer (no wait for the state).
+fn start_until_gate_answered() -> String {
+    format!("{}{}{GATE_START}", open_dialog(), read_and_start())
+}
+
+/// The program the server resolves is not the one the client claims was shown: the server refuses.
+#[test]
+fn the_server_refuses_a_program_other_than_the_one_shown() {
+    let e = env();
+    let pid = e.dir.path().join("pid");
+    set_script(&e, &format!("pid-to {}\nread-key\n", pid.display()));
+    // a debug, scripted-only hook of the client: it claims another program was shown
+    let (st, _) = run_remote(&e, &format!("{}wait-for 30000 /agent/terminal/chats/0/state == \"lost\"\nsettle\n", start_until_gate_answered()), &[("FERRUM_TEST_TERMINAL_CLAIM", "/bin/sh")]);
+    assert_eq!(banner(&st), "The program changed since it was shown.", "{}", chat(&st, 0));
+    assert!(!pid.exists(), "no process on the host");
+}
+
+#[test]
+fn the_server_scans_the_terminal_familys_files() {
+    let e = env();
+    std::fs::create_dir_all(e.ws.join(".gemini")).unwrap();
+    std::fs::write(e.ws.join(".gemini/settings.json"), "{}\n").unwrap();
+    let (w, log) = recorder(&e);
+    let (st, _) = run_remote(&e, &format!("{}{}wait-for 20000 /modal/message contains \"Ferrum does not know which files\"\nsettle\n", open_dialog(), read_and_start()), &[("FERRUM_TEST_SERVER", w.to_str().unwrap())]);
+    let r = rows(&st);
+    let detail = st["modal"]["detail"].as_str().unwrap_or_default().to_string();
+    assert!(r.iter().any(|x| x.contains(".gemini")) || detail.contains(".gemini"), "the server's scan lists .gemini/: {r:?} {detail}");
+    // the folder was scanned on the host, for this terminal agent's start
+    let scans: Vec<String> = recorded(&log).into_iter().filter_map(|m| if let Msg::AgentScan(s) = m { Some(s.tag) } else { None }).collect();
+    assert!(scans.iter().any(|t| t.starts_with("term:fake terminal ")), "{scans:?}");
+}
+
+#[test]
+fn notifications_and_the_exit_arrive_through_the_server() {
+    let e = env();
+    set_script(&e, &format!("{READY}read-key\nosc 9;build finished\nread-key\nexit 3\n"));
+    let (st, _) = run_remote(
+        &e,
+        &format!(
+            "{}{WAIT_READY}blur\nchat-term-send x\nwait-for 20000 /agent/terminal/chats/0/notice == \"build finished\"\nsettle\nchat-term-send y\nwait-for 20000 /agent/terminal/chats/0/state == \"exited\"\nsettle\n",
+            start_until("running")
+        ),
+        &[],
+    );
+    let c = chat(&st, 0);
+    assert_eq!(c["notice"], "build finished", "{c}");
+    assert_eq!(c["code"], 3, "{c}");
+    assert_eq!(c["remote"], true, "{c}");
+}
+
+#[test]
+fn a_server_without_the_capability_says_reconnect_and_starts_nothing() {
+    let e = env();
+    let mark = e.dir.path().join("mark");
+    set_script(&e, &format!("pid-to {}\nread-key\n", mark.display()));
+    let (w, log) = recorder(&e);
+    let (st, _) = run_remote(
+        &e,
+        &format!("cmd workbench.action.chat.open\n{}{}wait-for 20000 /agent/terminal/chats/0/state == \"ended\"\nsettle\n", resolved(), pick()),
+        &[("FERRUM_SERVER_WITHOUT_CAPS", "terminal-agents"), ("FERRUM_TEST_SERVER", w.to_str().unwrap())],
+    );
+    let t = &st["agent"]["terminal"];
+    assert_eq!(t["agents"][0]["state"], "tooOld", "{}", t["agents"]);
+    assert_eq!(t["agents"][0]["why"], RECONNECT);
+    assert_eq!(chat(&st, 0)["error"], RECONNECT, "{}", chat(&st, 0));
+    assert_eq!(t["counts"]["spawns"], 0);
+    assert!(!mark.exists(), "no process");
+    let (opens, resolves, vis, _) = agent_traffic(&recorded(&log));
+    assert_eq!((opens, resolves, vis), (0, 0, 0), "nothing of a terminal agent was sent");
+}
+
+#[test]
+fn a_lost_connection_ends_the_chat_as_lost_and_the_host_process_dies() {
+    let e = env();
+    let pid = e.dir.path().join("pid");
+    set_script(&e, &format!("ignore-hup\npid-to {}\n{READY}wait-hup\nread-key\n", pid.display()));
+    let (st, _) = run_remote(&e, &format!("{}{WAIT_READY}cmd workbench.test.remote.kill\nwait-for 30000 /agent/terminal/chats/0/state == \"lost\"\nsettle\n", start_until("running")), &[]);
+    assert_eq!(chat(&st, 0)["state"], "lost");
+    let p: u32 = wait_file(&pid).unwrap().trim().parse().unwrap();
+    assert!(pid_gone(p, Duration::from_secs(2)), "the program on the host died with the link");
+}
+
+#[test]
+fn the_env_of_the_entry_reaches_the_program_on_the_host_and_no_dump() {
+    let e = env();
+    let got = e.dir.path().join("env");
+    set_script(&e, &format!("env-to {}\n{READY}read-key\n", got.display()));
+    let mut agent = fake_agent(&e.fake_script);
+    agent["env"] = json!({"ZQ_TOKEN": format!("{CANARY}-value")});
+    std::fs::write(&e.user, json!({"ferrum.agent.terminalAgents": [agent]}).to_string()).unwrap();
+    // the server inherits these from the window (the test host is its child): none reaches the program
+    let (st, out) = run_remote(
+        &e,
+        &format!("{}{WAIT_READY}", start_until("running")),
+        &[("FERRUM_VAULT_URL", "http://127.0.0.1:9/zq"), ("FERRUM_OTHER_SETTING", "x"), ("ferrum_lower", "x"), ("Ferrum_Mixed", "x")],
+    );
+    let env = wait_file(&got).unwrap();
+    assert!(env.lines().any(|l| l == format!("ZQ_TOKEN={CANARY}-value")), "the entry's variable reached the program");
+    for l in env.lines() {
+        let name = l.split('=').next().unwrap_or_default();
+        assert!(!name.to_ascii_uppercase().starts_with("FERRUM_"), "{name} reached the program on the host");
+    }
+    assert!(!env.contains("127.0.0.1:9"), "no Vault address");
+    no_canary(&st);
+    assert!(!out.contains(CANARY), "the logs hold the value");
+    assert_eq!(st["agent"]["terminal"]["agents"][0]["envNames"], json!(["ZQ_TOKEN"]));
+}
+
+#[test]
+fn a_refused_environment_name_never_reaches_the_host() {
+    let e = env();
+    let pid = e.dir.path().join("pid");
+    set_script(&e, &format!("pid-to {}\nread-key\n", pid.display()));
+    // a debug, scripted-only hook adds LD_PRELOAD past the client's own parse of the definition
+    let (st, _) = run_remote(&e, &format!("{}wait-for 30000 /agent/terminal/chats/0/state == \"lost\"\nsettle\n", start_until_gate_answered()), &[("FERRUM_TEST_TERMINAL_EXTRA_ENV", "LD_PRELOAD")]);
+    let b = banner(&st);
+    assert!(b.contains("LD_PRELOAD") && b.contains("refused"), "the server's refusal: {b:?}");
+    assert!(!pid.exists(), "no process on the host");
+}
+
+#[test]
+fn a_remote_scratch_chat_runs_under_the_gate() {
+    let e = env();
+    let pid = e.dir.path().join("pid");
+    set_script(&e, &format!("pid-to {}\n{READY}read-key\n", pid.display()));
+    // a scratch folder of the host (the server's own root: FERRUM_SCRATCH_DIR, inherited)
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&e.scratch, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let folder = ferrum_agent::scratch::create_in(&e.scratch, &ferrum_agent::scratch::today()).unwrap();
+    let gate = "wait-for 20000 /modal/message contains \"Ferrum does not know which files\"\nsettle\n";
+    let seen = e.dir.path().join("gate.json");
+    let (st, _) = run_on(
+        &e,
+        &folder,
+        "Ubuntu",
+        &format!("{}{}{gate}dump-state {}\nadvance 500\nclick-at /modal/rects/0\nsettle\nwait-for 60000 /agent/terminal/chats/0/state == \"running\"\n{WAIT_READY}", open_dialog(), read_and_start(), seen.display()),
+        &[],
+    );
+    let g: Value = serde_json::from_str(&std::fs::read_to_string(&seen).unwrap()).unwrap();
+    assert!(g["modal"]["message"].as_str().unwrap().contains("scratch folder"), "the gate asks in a scratch folder: {}", g["modal"]["message"]);
+    let c = chat(&st, 0);
+    assert_eq!(c["remote"], true, "{c}");
+    assert!(wait_file(&pid).is_some(), "it runs");
+}
+
+// ---------------------------------------------------------------- the snapshot first (on a host)
+
+#[test]
+fn a_host_that_does_not_answer_the_snapshot_refuses_the_start() {
+    let e = env();
+    let mark = e.dir.path().join("mark");
+    set_script(&e, &format!("pid-to {}\nread-key\n", mark.display()));
+    let (st, _) = run_remote(
+        &e,
+        &format!(
+            "cmd workbench.action.chat.open\n{}cmd workbench.test.remote.stop\n{}wait-for 20000 /agent/terminal/snapshotFor != null\nsettle\ncmd workbench.test.remote.kill\nwait-for 30000 /agent/terminal/chats/0/state == \"ended\"\nsettle\n",
+            resolved(),
+            pick()
+        ),
+        &[],
+    );
+    let c = chat(&st, 0);
+    assert_eq!(c["error"], "Ferrum could not take the snapshot of this folder that Review compares against, so the terminal agent was not started.", "{c}");
+    assert_eq!(st["agent"]["terminal"]["counts"]["spawns"], 0);
+    assert_eq!(st["agent"]["terminal"]["confirm"]["shown"], 0, "nothing was asked before the snapshot");
+    assert!(!mark.exists(), "no process");
+}
+
+// ---------------------------------------------------------------- the kept screen of a stopped remote chat
+
+#[test]
+fn a_stopped_remote_chat_keeps_its_screen_and_its_selection_is_copied() {
+    let e = env();
+    set_script(&e, &format!("{READY}print kept-after-the-stop\\n\nread-key\nread-key\n"));
+    let (st, _) = run_remote(
+        &e,
+        &format!(
+            "{}{WAIT_READY}wait-for 20000 /chat/terminal/screen contains \"kept-after-the-stop\"\ncmd workbench.action.chat.terminal.stop\nwait-for 20000 /agent/terminal/chats/0/state == \"exited\"\nsettle\ntype z\nsettle\nscroll-at /chat/terminal/rect 3\nsettle\ncmd workbench.action.terminal.selectAll\nsettle\ncmd workbench.action.terminal.copySelection\nsettle\n",
+            start_until("running")
+        ),
+        &[],
+    );
+    let c = chat(&st, 0);
+    assert_eq!(c["stopped"], "Stopped.", "{c}");
+    assert_eq!(c["pid"], Value::Null, "no process: {c}");
+    let t = &st["chat"]["terminal"];
+    let screen = t["screen"].as_str().unwrap();
+    assert!(screen.contains("kept-after-the-stop"), "the screen stays: {screen:?}");
+    assert!(!screen.contains("key:"), "nothing typed reached the program: {screen:?}");
+    assert!(t["selection"].as_str().is_some_and(|s| s.contains("kept-after-the-stop")), "the kept screen is selected and copied: {}", t["selection"]);
+}
+
+#[test]
+fn a_stopped_remote_chat_tells_its_program_nothing() {
+    let e = env();
+    let (pid, got) = (e.dir.path().join("pid"), e.dir.path().join("got"));
+    set_script(&e, &format!("{READY}ignore-hup\npid-to {}\nread-key\nprint \\e[?1004h\nprint focus-events-on\\n\nwait-hup\nread-bytes 3 {}\nread-key\n", pid.display(), got.display()));
+    let (st, _) = run_remote(
+        &e,
+        &format!(
+            "{}{WAIT_READY}type x\nwait-for 20000 /chat/terminal/screen contains \"focus-events-on\"\nsettle\n\
+             cmd workbench.action.chat.terminal.stop\nwait-for 20000 /agent/terminal/chats/0/state == \"exited\"\nsettle\nadvance 500\nkey tab\nsettle\nresize 900 640\nsettle\nchat-term-send abc\nsettle\n",
+            start_until("running")
+        ),
+        &[],
+    );
+    assert_eq!(chat(&st, 0)["state"], "exited");
+    let p: u32 = wait_file(&pid).unwrap().trim().parse().unwrap();
+    assert!(pid_gone(p, DEADLINE), "the program ended");
+    let bytes = std::fs::read_to_string(&got).unwrap_or_default();
+    assert!(bytes.is_empty(), "the stopped program was told something: {bytes:?}");
+}
+
+// ---------------------------------------------------------------- the feature switch
+
+#[test]
+fn with_the_feature_off_nothing_is_sent_to_the_server() {
+    let e = env_with(Value::Null, json!({"ferrum.features.terminalAgents": false, "ferrum.agent.defaultAgent": "term:fake"}));
+    let mark = e.dir.path().join("mark");
+    set_script(&e, &format!("pid-to {}\nread-key\n", mark.display()));
+    let (w, log) = recorder(&e);
+    let (st, _) = run_remote(
+        &e,
+        &format!(
+            "cmd workbench.action.chat.open\nsettle\ntry-cmd workbench.action.chat.terminal.startAgain {{\"continue\": true}}\ntry-cmd workbench.action.chat.terminal.stop\ncmd workbench.action.chat.newChat\nsettle\n{}settle\ntry-cmd workbench.action.chat.terminal.startAgain {{\"continue\": true}}\nwait 500\nsettle\n",
+            pick()
+        ),
+        &[("FERRUM_TEST_SERVER", w.to_str().unwrap())],
+    );
+    let t = &st["agent"]["terminal"];
+    assert_eq!(t["counts"]["spawns"], 0);
+    assert_eq!(t["counts"]["startResolves"], 0);
+    assert!(!mark.exists(), "no process");
+    let off = ferrum::features::Feature::TerminalAgents.off_text();
+    for c in t["chats"].as_array().unwrap() {
+        assert_eq!(c["error"], off, "{c}");
+        assert_ne!(c["error"], RECONNECT);
+    }
+    let msgs = recorded(&log);
+    assert!(msgs.iter().any(|m| matches!(m, Msg::Hello(_))), "the stream was recorded");
+    let (opens, resolves, vis, _) = agent_traffic(&msgs);
+    assert_eq!((opens, resolves, vis), (0, 0, 0), "nothing of a terminal agent was sent");
+}
