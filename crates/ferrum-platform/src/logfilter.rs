@@ -3,8 +3,9 @@
 //! every other target (a third-party library: the HTTP client and its protocol crate, which log
 //! the bytes they send at TRACE, the TLS library, the GPU stack, anything added later) is capped
 //! at Warn whatever the level says. Every logger of the workspace's programs uses [`allowed`]:
-//! the app's (`ferrum::applog`), the remote server's, and the test recorders that prove what the
-//! app would log.
+//! the app's (`ferrum::applog`) and the remote server's. Of the test recorders only
+//! ferrum-vault's `protection_service` uses it (to prove what the app would log); the others
+//! record every target at every level, which is stricter.
 
 /// The workspace's crates (`crates/*`, `-` as `_`) after `ferrum_`, besides `ferrum` itself.
 /// Kept without the prefix: `ferrum-server` must not hold the name of the vault crate

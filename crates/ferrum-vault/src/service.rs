@@ -2093,7 +2093,8 @@ impl State {
     /// Lock When Idle: an open passphrase vault with a time set locks, as Lock
     /// does, when the wall clock is past the last use plus the time, or earlier than the last use
     /// (set back). A vault open with a time but no use known locks too (fail closed). Runs before
-    /// every command and hub call; the service arms nothing (the app's one-shot timer sends Lock).
+    /// every command and hub call; the service arms nothing (the app's one-shot timer sends
+    /// `LockIfIdle { at }` with the deadline it was armed for, and nothing when none was armed).
     fn lock_if_idle(&mut self) {
         let Some(minutes) = self.auto_lock() else { return };
         let now = (self.cfg.wall)();
