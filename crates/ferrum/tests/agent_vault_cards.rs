@@ -1932,7 +1932,7 @@ fn facts_of(url: &str, proposed: Option<Proposed>) -> CardFacts {
 }
 
 fn warning(host: &str, agent: &str) -> String {
-    format!("Your key goes to {host}. Proposed by {agent} on {MARK_DATE}; you have not used this key before.")
+    format!("Your key goes to {host}. Proposed by {agent} on {MARK_DATE}; Ferrum has not recorded a use of this key yet.")
 }
 
 /// Claude Code playing `script`, a vault with `catalogs` (as [`claude_and_vault`]) set up from
@@ -2047,7 +2047,7 @@ fn every_card_of_an_unused_proposed_key_names_the_host_and_the_proposer() {
         assert!(texts.iter().any(|t| t == "Your key goes to"), "{p}: {texts:?}");
         assert!(texts.contains(&host), "{p}: the host whole on its row: {texts:?}");
         // (its rows wrapped by width: joined again)
-        assert!(texts.join(" ").contains("Proposed by Claude Code on 2026-12-07; you have not used this key before."), "{p}: {texts:?}");
+        assert!(texts.join(" ").contains("Proposed by Claude Code on 2026-12-07; Ferrum has not recorded a use of this key yet."), "{p}: {texts:?}");
     }
     let c = state(&e, "c.json");
     let v = view_card(&c, 2);
@@ -2082,13 +2082,13 @@ fn after_the_first_sent_request_the_card_has_the_plain_fact() {
     assert_eq!(srv.requests().len(), 1, "the first read was sent");
     assert_eq!(answer_to(&e, 41).0["status"], 200);
     let first = view_card(&state(&e, "a.json"), 1)["facts"].to_string();
-    assert!(first.contains("you have not used this key before"), "{first}");
+    assert!(first.contains("Ferrum has not recorded a use of this key yet"), "{first}");
     let b = state(&e, "b.json");
     let v = view_card(&b, 2);
     let facts = v["facts"].to_string();
     assert!(facts.contains(&fact), "{v}");
     assert!(!facts.contains("Your key goes to"), "{v}");
-    assert!(!painted_texts(&e, "p.json").iter().any(|t| t.contains("Your key goes to") || t.contains("not used this key")), "no warning painted");
+    assert!(!painted_texts(&e, "p.json").iter().any(|t| t.contains("Your key goes to") || t.contains("not used this key") || t.contains("not recorded a use")), "no warning painted");
 }
 
 /// A mark Ferrum does not know (an agent of another
@@ -2104,7 +2104,7 @@ fn a_mark_with_an_unknown_agent_or_a_bad_date_shows_none_of_its_text_on_a_card()
             m["used"] = json!(used);
             let p: Proposed = serde_json::from_value(m.clone()).unwrap();
             let c = vcards::card_of(&facts_of(url, Some(p)), "Claude Code", "1");
-            let want = if used { PROPOSED_FACT_UNKNOWN.to_string() } else { "Your key goes to api.example.com. Proposed by an agent; you have not used this key before.".to_string() };
+            let want = if used { PROPOSED_FACT_UNKNOWN.to_string() } else { "Your key goes to api.example.com. Proposed by an agent; Ferrum has not recorded a use of this key yet.".to_string() };
             assert!(c.facts.contains(&want), "{m}: {:?}", c.facts);
             let all = format!("{:?}", c.facts);
             for needle in ["pirate", "Tuesday", "T00", "Claude Code", "Codex", MARK_DATE] {
@@ -2125,7 +2125,26 @@ fn a_key_the_user_added_himself_has_no_such_line() {
     go(&e, &format!("{}{}settle\n{}{}{}{}", until_cards(1), cmd("agent.showPermission", json!({"id": 1})), paint_dump(&e, "p.json"), dump(&e, "c.json"), cmd("agent.denyPermission", json!({"id": 1})), turn_done(0)));
     let texts = painted_texts(&e, "p.json");
     assert!(texts.iter().any(|t| t.contains("Ferrum adds the Basic credentials")), "the card was painted: {texts:?}");
-    assert!(!texts.iter().any(|t| t.contains("Your key goes to") || t.contains("proposal") || t.contains("not used this key")), "{texts:?}");
+    assert!(!texts.iter().any(|t| t.contains("Your key goes to") || t.contains("proposal") || t.contains("not used this key") || t.contains("not recorded a use")), "{texts:?}");
     let v = view_card(&state(&e, "c.json"), 1);
     assert!(!v["facts"].to_string().contains("proposal"), "{v}");
+}
+
+/// The warning is true in every state it is shown in. The mark stays
+/// unused when a request was allowed and answered but its mark could not be written (the files
+/// changed, a write failed), and the app cannot tell that state from a key never used: so the
+/// line says what Ferrum knows (no use recorded), never that the key was not used.
+#[test]
+fn the_warning_never_says_the_key_was_not_used() {
+    for agent in [Proposer::ClaudeCode, Proposer::Codex, Proposer::Other] {
+        let c = vcards::card_of(&facts_of("https://api.example.com/v1", Some(mark(agent, false))), "Claude Code", "1");
+        let line = c.facts.iter().find(|f| f.starts_with("Your key goes to api.example.com. ")).unwrap_or_else(|| panic!("{:?}", c.facts));
+        assert!(line.ends_with("; Ferrum has not recorded a use of this key yet."), "{line}");
+        for claim in ["not used", "never used", "before", "first use"] {
+            assert!(!line.contains(claim), "{claim:?} in {line}");
+        }
+    }
+    for k in [vcards::PROPOSED_FIRST, vcards::PROPOSED_FIRST_UNKNOWN] {
+        assert!(!k.contains("not used") && k.ends_with("; Ferrum has not recorded a use of this key yet."), "{k}");
+    }
 }

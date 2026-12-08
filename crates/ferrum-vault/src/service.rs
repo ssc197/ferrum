@@ -1922,9 +1922,7 @@ impl State {
             return;
         };
         // a request the server answered was sent: a proposed key's first use
-        if let (Ok(_), Some(t)) = (&result, running.mark_used.as_deref()) {
-            self.mark_used(t);
-        }
+        let answered = result.is_ok();
         let reply = match result {
             Ok(r) => HubReply::Result(fetch_result(reference, &r, &running.dropped)),
             Err(e) => engine_error(&e, running.write),
@@ -1941,6 +1939,16 @@ impl State {
         let before = (self.vault_state(), self.kind);
         if self.emit(before) {
             (self.waker)();
+        }
+        // The mark after the answer went out (its writes take no time the
+        // agent sees), and still before this thread takes its next message: the next call's
+        // card is decided on the mark as written (or as left unused), never in between.
+        if let (true, Some(t)) = (answered, running.mark_used.as_deref()) {
+            let before = (self.vault_state(), self.kind);
+            self.mark_used(t);
+            if self.emit(before) {
+                (self.waker)();
+            }
         }
     }
 
@@ -4603,11 +4611,29 @@ impl State {
     /// (the files first, put back should the copy's write fail). Fail closed: when the copy or
     /// the files cannot be read or written, or an entry of the files is changed, or removals
     /// wait for `vault.bin`, nothing is written and the mark stays unused (the next card warns
-    /// again). Nothing of this reaches the agent.
+    /// again, and the next request allowed and answered tries again). Nothing of this reaches
+    /// the agent.
+    ///
+    /// This runs because an agent's request ended, so it is an agent's
+    /// call throughout: it never reads the key store and never applies what waits for the user's
+    /// command (the deferred list, the record of old grants' covered lists, which every vault
+    /// write would add). Nothing is reloaded or probed here: when any of the three files changed
+    /// since the last command, or old grants wait for their record, the mark stays unused.
     fn mark_used(&mut self, template: &str) {
-        // what another window wrote meanwhile is read first, so its change is kept
-        self.refresh();
-        if !self.is_open() || !self.deferred.is_empty() {
+        let was = std::mem::replace(&mut self.agent_call, true);
+        self.write_mark(template);
+        self.agent_call = was;
+    }
+
+    /// The body of [`State::mark_used`], as an agent's call.
+    fn write_mark(&mut self, template: &str) {
+        let (Some(c), Some(f), Some(v)) = (self.path(CONNECTIONS_FILE), self.path(FOLDERS_FILE), self.path(VAULT_FILE)) else {
+            return;
+        };
+        if stamp(&c) != self.stamps[0] || stamp(&f) != self.stamps[1] || stamp(&v) != self.stamps[2] {
+            return;
+        }
+        if !self.is_open() || !self.deferred.is_empty() || self.grants_to_record() {
             return;
         }
         let Some(mut copy) = self.copy_now() else { return };
@@ -4632,7 +4658,8 @@ impl State {
             return;
         }
         let ours = self.read_plain(CONNECTIONS_FILE);
-        if let Err(e) = self.with_vault(|v| seal::write_sealed(v, Vec::new(), Some(copy))) {
+        // never `with_vault`: nothing deferred goes with an agent's write (checked empty above)
+        if let Err(e) = self.write_vault(|v| seal::write_sealed(v, Vec::new(), Some(copy))) {
             log::warn!("vault: a proposal mark could not be written to vault.bin: {}", e.message);
             let notes = self.put_back(vec![(CONNECTIONS_FILE, undo, Some(ours))]);
             if !notes.is_empty() {

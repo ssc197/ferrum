@@ -42,10 +42,12 @@ pub const NOT_TEXT: &str = "The body is not text: its content is not shown";
 
 /// The warning of every card of a key set up from an agent's proposal until one request of it
 /// was sent: warning colour, on a line of its own above the buttons.
-/// `{host}` is the host of the card's own URL, the one the request goes to.
-pub const PROPOSED_FIRST: &str = "Your key goes to {host}. Proposed by {agent} on {date}; you have not used this key before.";
+/// `{host}` is the host of the card's own URL, the one the request goes to. It says what Ferrum
+/// recorded, never that the key was not used: a request allowed and answered whose mark could
+/// not be written leaves the mark unused too.
+pub const PROPOSED_FIRST: &str = "Your key goes to {host}. Proposed by {agent} on {date}; Ferrum has not recorded a use of this key yet.";
 /// [`PROPOSED_FIRST`] for a mark whose agent or date Ferrum does not know (never its text).
-pub const PROPOSED_FIRST_UNKNOWN: &str = "Your key goes to {host}. Proposed by an agent; you have not used this key before.";
+pub const PROPOSED_FIRST_UNKNOWN: &str = "Your key goes to {host}. Proposed by an agent; Ferrum has not recorded a use of this key yet.";
 /// The plain fact of a card of a proposed key once one request of it was sent.
 pub const PROPOSED_FACT: &str = "Set up from {agent}'s proposal on {date}";
 /// [`PROPOSED_FACT`] for a mark whose agent or date Ferrum does not know.
