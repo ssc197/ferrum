@@ -94,20 +94,20 @@ fn remote_tree(rules: PathRules, root: &std::path::Path, rels: &[String], more: 
 /// At most one question to the server in flight; the newest asked meanwhile is the next one (the
 /// ones between are dropped): a popup typed into quickly sends a few questions, not one per key.
 #[derive(Default)]
-struct Flight {
+pub(crate) struct Flight {
     pending: Mutex<Option<(u64, String)>>,
     busy: AtomicBool,
 }
 
 impl Flight {
     /// Note the newest question; true when the caller must run [`Flight::run`] (none is running).
-    fn push(&self, generation: u64, query: String) -> bool {
+    pub(crate) fn push(&self, generation: u64, query: String) -> bool {
         *self.pending.lock().unwrap_or_else(|e| e.into_inner()) = Some((generation, query));
         !self.busy.swap(true, Ordering::AcqRel)
     }
 
     /// Answer the pending question until none is left.
-    fn run(&self, mut ask: impl FnMut(u64, String)) {
+    pub(crate) fn run(&self, mut ask: impl FnMut(u64, String)) {
         loop {
             loop {
                 // (taken first: the lock is not held while a question is answered)
@@ -120,6 +120,19 @@ impl Flight {
             if self.pending.lock().unwrap_or_else(|e| e.into_inner()).is_none() || self.busy.swap(true, Ordering::AcqRel) {
                 return;
             }
+        }
+    }
+}
+
+/// A remote first list for `root` already on its way: its landing place (the caller shares it);
+/// else this one (`mine`) is noted as the one on its way and `None` says to ask.
+fn join_flight(flying: &Mutex<Option<(PathBuf, Index)>>, root: &std::path::Path, mine: &Index) -> Option<Index> {
+    let mut g = flying.lock().unwrap_or_else(|e| e.into_inner());
+    match g.as_ref() {
+        Some((r, idx)) if r == root => Some(idx.clone()),
+        _ => {
+            *g = Some((root.to_path_buf(), mine.clone()));
+            None
         }
     }
 }
@@ -146,6 +159,10 @@ pub struct AtSearch {
     /// The last finished listing (reused while fresh) and the count of listings made (walks and
     /// server lists, tests).
     last: Index,
+    /// The remote first list being asked for (its folder and where it lands): a popup opened
+    /// meanwhile joins it instead of asking again (a request cannot be cancelled, and the server
+    /// would hold a request slot per question).
+    flying: Arc<Mutex<Option<(PathBuf, Index)>>>,
     pub walks: u64,
     /// Bumped by a walk when a listing (or its first rows) is ready; `poll` then asks again.
     version: Arc<AtomicU64>,
@@ -300,6 +317,13 @@ fn begin(wb: &mut Workbench) {
     if fresh {
         return;
     }
+    let flying = st.flying.clone();
+    if remote.is_some()
+        && let Some(on_its_way) = join_flight(&flying, &root, &st.index)
+    {
+        st.index = on_its_way;
+        return;
+    }
     st.walks += 1;
     let (index, keep, version, cap) = (st.index.clone(), st.last.clone(), st.version.clone(), if st.cap == 0 { REMOTE_ALL } else { st.cap });
     let _ = std::thread::Builder::new().name("ferrum-agent-attach".into()).spawn(move || {
@@ -331,9 +355,10 @@ fn begin(wb: &mut Workbench) {
                     Ok((rels, more)) => made(remote_tree(rules, &root, &rels, more), !more, false, None),
                     Err(e) => made(ferrum_workspace::finder::Tree { files: Vec::new(), dirs: Vec::new(), truncated: false }, true, false, Some(e)),
                 };
-                if !cancel.load(Ordering::Acquire) {
-                    publish(ix, true);
-                }
+                // (a remote answer is kept whoever still wants it: it cost the server a walk, and a
+                // popup opened meanwhile has joined it)
+                *flying.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                publish(ix, true);
             }
         }
     });
@@ -626,5 +651,42 @@ mod tests {
         assert_eq!((hits.len(), total), (TOP, 1000));
         let (hits, total) = rank(PathRules::Posix, root, &tree, "f0999");
         assert_eq!((hits.len(), total), (1, 1));
+    }
+
+    /// A popup opened while the remote first list is on its way joins it (one question to the
+    /// server, not one per opening); another folder does not.
+    #[test]
+    fn a_popup_opened_during_the_first_remote_list_joins_it() {
+        let flying: Mutex<Option<(PathBuf, Index)>> = Mutex::new(None);
+        let (first, second, other): (Index, Index, Index) = Default::default();
+        assert!(join_flight(&flying, std::path::Path::new("/p"), &first).is_none(), "the first asks");
+        let joined = join_flight(&flying, std::path::Path::new("/p"), &second).expect("the second joins");
+        assert!(Arc::ptr_eq(&joined, &first), "it lands where the first one's answer lands");
+        assert!(join_flight(&flying, std::path::Path::new("/q"), &other).is_none(), "another folder asks");
+    }
+
+    /// A tripwire for a Windows-only bug (a Linux folder's paths built with `std::path`:
+    /// `/home/me/proj\src` on Windows), which no Linux run can show: the code that makes, splits and
+    /// compares the paths of a window's folder (which may be remote) never calls `std::path`'s
+    /// `join`, `parent`, `file_name`, `components` or `strip_prefix`; it goes through `PathRules`.
+    /// If a call is truly about this machine's own path, move it out of these files or name it here.
+    #[test]
+    fn the_paths_of_a_window_folder_are_never_built_with_std_path() {
+        let files = [("at_files.rs", include_str!("at_files.rs")), ("agent_mode/attach.rs", include_str!("../../agent_mode/attach.rs"))];
+        let banned = [".join(", ".parent()", ".file_name()", ".components()", ".strip_prefix("];
+        for (name, src) in files {
+            let code = src.split("#[cfg(test)]").next().unwrap();
+            for (n, line) in code.lines().enumerate() {
+                let l = line.trim();
+                if l.starts_with("//") {
+                    continue;
+                }
+                // the rules' own calls are the point; `.join` of words is text, not a path
+                let l = l.replace("rules.join(", "").replace("rules.parent(", "").replace("rules.file_name(", "").replace("rules.components(", "").replace("rules.rel(", "");
+                for b in banned {
+                    assert!(!l.contains(b) || l.contains("\" \"") || l.contains("\"\\n\""), "{name}:{}: `{b}` builds a path with std::path: use PathRules (hostfs::rules(wb)): {line}", n + 1);
+                }
+            }
+        }
     }
 }

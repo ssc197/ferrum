@@ -235,6 +235,19 @@ fn at_query(text: &str, start: usize, cursor: usize, no_selection: bool) -> Opti
     (cursor > start && no_selection && text.get(start..start + 1) == Some("@")).then(|| text.get(start + 1..cursor)).flatten()
 }
 
+/// Where index `i` of the acts goes when those from `from` on are kept or dropped by `kept` (the
+/// ones after `kept` are all kept): `None` for a dropped one.
+fn remap_index(i: usize, from: usize, kept: &[bool]) -> Option<usize> {
+    if i < from {
+        return Some(i);
+    }
+    let off = i - from;
+    match kept.get(off) {
+        Some(false) => None,
+        _ => Some(from + kept[..off.min(kept.len())].iter().filter(|k| **k).count() + off.saturating_sub(kept.len())),
+    }
+}
+
 /// Rows the `@` popup shows at once (the list scrolls beyond).
 const AT_ROWS: usize = 8;
 
@@ -2376,7 +2389,13 @@ impl ChatView {
     /// Accept the selected row: the `@query` span becomes the attachment (a file, or a folder
     /// reference), by the rules of a drop.
     fn at_accept(&mut self, wb: &mut Workbench, cx: &mut Cx) {
-        let Some(it) = wb.agent.at.items.get(wb.agent.at.selected).cloned() else { return };
+        let Some(it) = wb.agent.at.items.get(wb.agent.at.selected).cloned() else {
+            // no row (nothing found, no folder, still indexing): Enter / Tab close the popup, the text stays
+            // and nothing is sent
+            self.at_close(wb);
+            cx.request_redraw();
+            return;
+        };
         // the `@query` span is checked again now: text restored or inserted in front, a send, a
         // moved caret all make it something else, and then nothing is deleted
         if at_query(self.input.text(), self.at.start, self.input.cursor(), self.input.selection().is_empty()).is_none() {
@@ -2386,7 +2405,20 @@ impl ChatView {
         }
         self.input.replace_range(self.at.start..self.input.cursor(), "");
         self.at_close(wb);
-        self.attach_paths(wb, &[PathBuf::from(&it.id)]);
+        let path = PathBuf::from(&it.id);
+        self.attach_paths(wb, std::slice::from_ref(&path));
+        // a folder of the list is a folder chip ("src/") whatever the host's facts say yet (a remote
+        // folder's facts may not have arrived)
+        if it.label.ends_with('/')
+            && let Some(a) = self.attachments.last_mut()
+            && a.path == path
+            && a.image.is_none()
+        {
+            a.dir = true;
+            if !a.label.ends_with('/') {
+                a.label.push('/');
+            }
+        }
         self.input.set_focused(true);
         cx.request_redraw();
     }
@@ -3993,11 +4025,10 @@ impl ChatView {
         }
         if kept.iter().any(|k| !k) {
             for (at, _) in &mut self.covers {
-                if *at > acts_from {
-                    let inside = (*at - acts_from).min(kept.len());
-                    *at = acts_from + kept[..inside].iter().filter(|k| **k).count() + (*at - acts_from - inside);
-                }
+                *at = remap_index(*at, acts_from, &kept).unwrap_or(acts_from);
             }
+            // the hover is an index into the acts too: it stays on the same button (or on none)
+            self.hover = self.hover.and_then(|h| remap_index(h, acts_from, &kept));
             let tail: Vec<_> = self.acts.drain(acts_from..).zip(kept).filter(|(_, k)| *k).map(|(a, _)| a).collect();
             self.acts.extend(tail);
         }
@@ -5486,5 +5517,20 @@ mod at_query_tests {
         assert_eq!(at_query("hi", 3, 2, true), None);
         // a multi-byte char at `start` is not a boundary panic
         assert_eq!(at_query("h\u{e9}llo", 2, 4, true), None);
+    }
+
+    /// After the conversation's acts are clipped (some dropped), the hover index and the covers follow
+    /// their buttons: the highlight is on the button a click would hit.
+    #[test]
+    fn indexes_follow_their_acts_when_some_are_dropped() {
+        use super::remap_index;
+        // acts 0..2 before, 2..7 from the conversation: kept = [true, false, true, false, true]
+        let kept = [true, false, true, false, true];
+        assert_eq!(remap_index(1, 2, &kept), Some(1), "before the clipped range: unchanged");
+        assert_eq!(remap_index(2, 2, &kept), Some(2));
+        assert_eq!(remap_index(3, 2, &kept), None, "a dropped act has no index");
+        assert_eq!(remap_index(4, 2, &kept), Some(3), "one dropped before it");
+        assert_eq!(remap_index(6, 2, &kept), Some(4), "two dropped before it");
+        assert_eq!(remap_index(7, 2, &kept), Some(5), "after the range (a later act): shifted by what was dropped");
     }
 }

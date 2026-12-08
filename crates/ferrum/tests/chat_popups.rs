@@ -223,10 +223,17 @@ fn a_waiting_card_keeps_its_place_while_the_layout_catches_up_and_its_buttons_st
         let st = state(&e, &format!("s{i}.json"));
         let tr = rect(&st["agent"]["view"]["transcriptRect"]);
         let acts = st["agent"]["view"]["acts"].as_array().unwrap();
+        // the card's OWN Allow rectangle (what the card painted, not what was registered: the
+        // registered one is clipped to the conversation and so always inside it)
+        let card = st["agent"]["view"]["cards"].as_array().and_then(|c| c.first());
+        if let Some(r) = card.and_then(|c| c["options"].as_array()).and_then(|o| o.iter().find(|o| o["label"] == "Allow Once")).map(|o| rect(&o["rect"])) {
+            assert!(r[1] >= tr[1] - 0.5 && r[1] + r[3] <= tr[1] + tr[3] + 0.5, "step {i}: the card's Allow {r:?} lies outside the conversation {tr:?}");
+            allow_y.push(r[1]);
+        }
+        // and what is registered lies inside it, too (the clip)
         for a in acts.iter().filter(|a| a["act"].as_str().unwrap().contains("AllowOnce")) {
             let r = rect(&a["rect"]);
-            assert!(r[1] >= tr[1] - 0.5 && r[1] + r[3] <= tr[1] + tr[3] + 0.5, "step {i}: Allow {r:?} lies outside the conversation {tr:?}");
-            allow_y.push(r[1]);
+            assert!(r[1] >= tr[1] - 0.5 && r[1] + r[3] <= tr[1] + tr[3] + 0.5, "step {i}: registered Allow {r:?} lies outside {tr:?}");
         }
         behind.push(f(&st["agent"]["chatBehind"]));
     }

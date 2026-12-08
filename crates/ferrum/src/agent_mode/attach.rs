@@ -22,6 +22,9 @@ pub const LISTING: &str = "Listing files\u{2026}";
 /// The pick's line on a server without `agent-paths`.
 pub const OLD_SERVER: &str = "Reconnect to update the Ferrum server to search all files";
 const LIMIT: u32 = 400;
+/// The first (empty) question asks for the whole list; the pick then narrows it itself and the
+/// server is not asked again (a longer folder: per query, one question at a time).
+const ALL: u32 = 20_000;
 const PLACEHOLDER: &str = "Attach a file to the chat";
 
 type Answer = (u64, Result<(Vec<String>, bool), String>);
@@ -35,6 +38,10 @@ pub struct Attach {
     seq: u64,
     /// The query of `seq`, and the last one answered.
     asked: String,
+    /// The whole folder is in the pick: typing asks the server nothing more.
+    complete: bool,
+    /// One question to the server at a time; the newest asked meanwhile is the next.
+    flight: std::sync::Arc<crate::agent::chat::at_files::Flight>,
     answered: Option<String>,
     rx: Option<crossbeam_channel::Receiver<Answer>>,
     tx: Option<crossbeam_channel::Sender<Answer>>,
@@ -61,6 +68,8 @@ pub fn remote_pick(wb: &mut Workbench) -> bool {
     st.open = true;
     st.answered = None;
     st.asked = String::new();
+    st.complete = false;
+    st.flight = Default::default();
     st.fallback = host.is_none();
     match host {
         Some(agents) => {
@@ -151,7 +160,7 @@ fn query(wb: &mut Workbench, agents: &std::sync::Arc<crate::agent::remote::Remot
         return;
     }
     let st = &mut wb.am.attach;
-    if st.asked == text && st.seq > 0 {
+    if (st.asked == text && st.seq > 0) || st.complete {
         return;
     }
     let Some(tx) = st.tx.clone() else { return };
@@ -159,9 +168,16 @@ fn query(wb: &mut Workbench, agents: &std::sync::Arc<crate::agent::remote::Remot
     st.queries += 1;
     st.asked = text.to_string();
     let (seq, q, host, w) = (st.seq, text.to_string(), agents.host.clone(), wb.waker.clone());
+    let flight = st.flight.clone();
+    if !flight.push(seq, q) {
+        // a question is on its way: the newest is asked when it is answered
+        return;
+    }
     let _ = std::thread::Builder::new().name("ferrum-agent-attach".into()).spawn(move || {
-        let _ = tx.send((seq, host.paths(&q, LIMIT)));
-        w();
+        flight.run(|seq, q| {
+            let _ = tx.send((seq, host.paths(&q, if q.is_empty() { ALL } else { LIMIT })));
+            w();
+        });
     });
 }
 
@@ -185,9 +201,13 @@ pub fn on_wake(wb: &mut Workbench) -> bool {
     }
     let Some(r) = newest else { return false };
     st.answered = Some(st.asked.clone());
+    let asked_empty = st.asked.is_empty();
     let Some(root) = crate::agent::hostfs::root_display(wb) else { return false };
+    let mut complete = false;
     let (items, message) = match r {
         Ok((paths, more)) => {
+            // the whole folder came for the empty question: the pick narrows it from here
+            complete = asked_empty && !more;
             let rules = crate::agent::hostfs::rules(wb);
             let files: Vec<PathBuf> = paths.iter().map(|rel| rules.join(&root, rel)).collect();
             let mut items: Vec<QuickItem> = files.iter().map(|f| item(rules, &root, f)).collect();
@@ -202,6 +222,7 @@ pub fn on_wake(wb: &mut Workbench) -> bool {
         }
         Err(e) => (Vec::new(), format!("The files could not be listed: {e}")),
     };
+    wb.am.attach.complete = complete;
     if let Some(q) = wb.quick.as_mut()
         && let QuickMode::Pick { items: it, .. } = &mut q.mode
     {

@@ -700,3 +700,17 @@ fn at_without_a_folder_says_so_in_the_popup() {
     assert_eq!(at(&d)["message"], "Open a folder to mention files", "{}", at(&d));
     assert!(d["quickInput"].is_null(), "not the centred list: {}", d["quickInput"]);
 }
+
+/// Enter (and Tab) with the popup open but no row to take (nothing matches): the popup closes, the
+/// text stays and nothing is sent.
+#[test]
+fn enter_in_a_popup_without_rows_closes_it_and_sends_nothing() {
+    let e = claude_env();
+    let s = format!("{OPEN_CLAUDE}type @qqqq\nwait-for 5000 /agent/view/at/message == \"No matching files\"\nkey enter\nsettle\nwait 300\n{}", dump(&e, "d.json"));
+    ok(&e, &s);
+    let d = state(&e, "d.json");
+    assert_eq!(at(&d)["open"], false, "the popup closed: {}", at(&d));
+    assert_eq!(view(&d)["input"], "@qqqq", "the text stays");
+    assert!(user_messages(&e).is_empty(), "nothing was sent");
+    assert_eq!(view(&d)["attachments"], json!([]));
+}

@@ -188,7 +188,9 @@ fn remote_at_mentions_come_from_the_server_and_an_old_server_says_to_reconnect()
             std::fs::write(e.ws.join(f), "x\n").unwrap();
         }
         let wait = if old { "wait 800\n".to_string() } else { "wait-for 15000 /agentMode/attach/answered == \"\"\n".to_string() };
-        let typed = if old { String::new() } else { "type mainrs\nwait-for 15000 /agentMode/attach/answered == \"mainrs\"\nsettle\n".to_string() };
+        let typed = if old { String::new() } else { // The whole list comes once and the pick narrows it itself, so there is
+            // no answer for "mainrs" to wait for (it asked the server per keystroke before)
+            "type mainrs\nwait-for 15000 /quickInput/items/0 == \"main.rs\"\nsettle\n".to_string() };
         let s = format!("{OPEN_CLAUDE}cmd workbench.action.chat.attachFile\n{wait}{typed}{}key enter\nsettle\n{}", dump(&e, "pick.json"), dump(&e, "after.json"));
         let env: &[(&str, &str)] = if old { &[("FERRUM_SERVER_WITHOUT_CAPS", "agent-paths")] } else { &[] };
         let (code, out) = run_remote(&e, &s, &["--agent", &p(&e.ws)], env);
@@ -204,7 +206,8 @@ fn remote_at_mentions_come_from_the_server_and_an_old_server_says_to_reconnect()
             assert_eq!(q["items"][0], "main.rs", "{q}");
             assert_eq!(q["ids"][0], p(&e.ws.join("src/main.rs")), "{q}");
             assert!(q["items"].to_string().contains("maintain.rs"), "{q}");
-            assert!(pick["agentMode"]["attach"]["queries"].as_u64().unwrap() >= 2, "{}", pick["agentMode"]["attach"]);
+            // one question; the rest is filtered locally (not one question per keystroke)
+            assert_eq!(pick["agentMode"]["attach"]["queries"], 1, "{}", pick["agentMode"]["attach"]);
             let after = state(&e, "after.json");
             assert!(after["chat"]["attachments"].to_string().contains("main.rs") || after["agent"].to_string().contains("main.rs"), "attached: {}", after["chat"]);
         }
@@ -644,6 +647,9 @@ fn remote_at_is_a_popup_at_the_input_fed_by_the_server() {
     assert_eq!(file["agent"]["view"]["input"], "", "the @query became the chip");
     let d = state(&e, "folder.json");
     assert_eq!(d["agent"]["view"]["attachmentKinds"][1]["dir"], true, "a folder reference: {}", d["agent"]["view"]["attachmentKinds"]);
+    // The folder chip reads "deep/" like a local one, and no path has a backslash
+    assert_eq!(d["agent"]["view"]["attachments"][1], "deep/", "{}", d["agent"]["view"]["attachments"]);
+    assert!(!d["agent"]["view"]["attachmentKinds"].to_string().contains("\\\\"), "a Linux path: {}", d["agent"]["view"]["attachmentKinds"]);
     // nothing was sent
     let log = std::fs::read_to_string(e.root.join("bin/claude.log")).unwrap_or_default();
     assert!(!log.contains("\"type\":\"user\""), "Enter accepted, it did not send: {log}");
