@@ -447,3 +447,163 @@ fn no_session_approval_for_changes_to_control_files() {
         assert_eq!(agent(&o)[0]["result"]["decision"], "decline", "{rel}");
     }
 }
+
+// ---------------------------------------------------------------- the effort picker
+
+fn eff(level: &str) -> Value {
+    json!({"reasoningEffort": level, "description": format!("{level} effort")})
+}
+
+/// The models of an effort test: `gpt-a` (low / medium / high, default medium), `gpt-b` (low /
+/// medium), `gpt-c` (no effort fields at all, as an older Codex lists it).
+fn effort_models() -> Value {
+    json!([
+        {"id": "gpt-a", "model": "gpt-a", "displayName": "A", "hidden": false, "isDefault": true, "supportedReasoningEfforts": [eff("low"), eff("medium"), eff("high")], "defaultReasoningEffort": "medium"},
+        {"id": "gpt-b", "model": "gpt-b", "displayName": "B", "hidden": false, "isDefault": false, "supportedReasoningEfforts": [eff("low"), eff("medium")], "defaultReasoningEffort": "low"},
+        {"id": "gpt-c", "model": "gpt-c", "displayName": "C", "hidden": false, "isDefault": false}
+    ])
+}
+
+/// [`ready`] with `thread/start` answering `model` and `model/list` answering `models`;
+/// also returns the `config_option_update` the model list produced.
+fn ready_models(dir: &Path, model: &str, models: Value) -> (CodexBridge, Value) {
+    let mut b = CodexBridge::new(&BridgeOptions::default());
+    let init = agent(&b.on_start());
+    b.on_agent_line(&json!({"id": init[0]["id"], "result": {"userAgent": "ferrum/0.145.0 (Linux; x86_64) x", "codexHome": "/h", "platformFamily": "unix", "platformOs": "linux"}}).to_string());
+    b.on_client(json!({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {"protocolVersion": 1}}));
+    let o = b.on_client(json!({"jsonrpc": "2.0", "id": 1, "method": "session/new", "params": {"cwd": dir.to_string_lossy(), "mcpServers": []}}));
+    let acc = agent(&o).remove(0);
+    let o = b.on_agent_line(&json!({"id": acc["id"], "result": {"account": {"type": "apiKey"}, "requiresOpenaiAuth": true}}).to_string());
+    let ts = agent(&o).remove(0);
+    let o = b.on_agent_line(&json!({"id": ts["id"], "result": {"thread": {"id": "thr-1", "cliVersion": "0.145.0"}, "model": model, "modelProvider": "openai", "cwd": dir}}).to_string());
+    let list = agent(&o).into_iter().find(|v| v["method"] == "model/list").expect("model/list asked");
+    let o = b.on_agent_line(&json!({"id": list["id"], "result": {"data": models, "nextCursor": null}}).to_string());
+    let upd = client(&o).into_iter().find(|v| v["params"]["update"]["sessionUpdate"] == "config_option_update").expect("an options update");
+    (b, upd["params"]["update"]["configOptions"].clone())
+}
+
+fn effort_option(opts: &Value) -> Option<Value> {
+    opts.as_array()?.iter().find(|o| o["id"] == "effort").cloned()
+}
+
+fn pick(b: &mut CodexBridge, id: i64, option: &str, value: &str) -> Vec<Value> {
+    client(&b.on_client(json!({"jsonrpc": "2.0", "id": id, "method": "session/set_config_option", "params": {"sessionId": "thr-1", "configId": option, "value": value}})))
+}
+
+#[test]
+fn effort_option_from_the_models_own_list() {
+    let d = tempfile::tempdir().unwrap();
+    let (_b, opts) = ready_models(d.path(), "gpt-a", effort_models());
+    let o = effort_option(&opts).expect("an effort option");
+    assert_eq!(o["name"], "Effort");
+    assert_eq!(o["currentValue"], "default");
+    let vals: Vec<&str> = o["options"].as_array().unwrap().iter().map(|v| v["value"].as_str().unwrap()).collect();
+    assert_eq!(vals, ["default", "low", "medium", "high"]);
+    assert_eq!(o["options"][0]["name"], "Default");
+    assert_eq!(opts[0]["id"], "model", "the model option stays first");
+}
+
+#[test]
+fn effort_option_absent_without_levels() {
+    let d = tempfile::tempdir().unwrap();
+    // the current model lists none
+    let (_b, opts) = ready_models(d.path(), "gpt-c", effort_models());
+    assert_eq!(effort_option(&opts), None);
+    assert_eq!(opts.as_array().unwrap().len(), 1);
+    // the fields are missing everywhere (an older Codex), or empty
+    let plain = json!([{"id": "gpt-a", "model": "gpt-a", "displayName": "A", "hidden": false, "isDefault": true}]);
+    let (_b, opts) = ready_models(d.path(), "gpt-a", plain);
+    assert_eq!(effort_option(&opts), None);
+    let empty = json!([{"id": "gpt-a", "model": "gpt-a", "displayName": "A", "hidden": false, "isDefault": true, "supportedReasoningEfforts": []}]);
+    let (_b, opts) = ready_models(d.path(), "gpt-a", empty);
+    assert_eq!(effort_option(&opts), None);
+}
+
+#[test]
+fn a_picked_effort_goes_with_turn_start_and_default_sends_no_field() {
+    let d = tempfile::tempdir().unwrap();
+    let (mut b, _) = ready_models(d.path(), "gpt-a", effort_models());
+    let ts = prompt(&mut b, 5, "x");
+    assert!(ts["params"].get("effort").is_none(), "no effort until one is chosen");
+    let r = pick(&mut b, 6, "effort", "high");
+    assert_eq!(effort_option(&r[0]["result"]["configOptions"]).unwrap()["currentValue"], "high");
+    b.on_agent_line(&json!({"method": "turn/completed", "params": {"threadId": "thr-1", "turn": {"id": "turn-1", "items": [], "status": "completed"}}}).to_string());
+    let ts = prompt(&mut b, 7, "y");
+    assert_eq!(ts["params"]["effort"], "high");
+    b.on_agent_line(&json!({"method": "turn/completed", "params": {"threadId": "thr-1", "turn": {"id": "turn-1", "items": [], "status": "completed"}}}).to_string());
+    // Default after a pick: never the word "default"; the model's own default level
+    // (Codex keeps a level for "subsequent turns")
+    pick(&mut b, 8, "effort", "default");
+    let ts = prompt(&mut b, 9, "z");
+    assert_eq!(ts["params"]["effort"], "medium");
+    b.on_agent_line(&json!({"method": "turn/completed", "params": {"threadId": "thr-1", "turn": {"id": "turn-1", "items": [], "status": "completed"}}}).to_string());
+    let ts = prompt(&mut b, 10, "w");
+    assert!(ts["params"].get("effort").is_none(), "settled on Default: no field");
+}
+
+#[test]
+fn an_effort_the_model_does_not_list_is_refused() {
+    let d = tempfile::tempdir().unwrap();
+    let (mut b, _) = ready_models(d.path(), "gpt-b", effort_models());
+    let r = pick(&mut b, 5, "effort", "high");
+    assert_eq!(r[0]["error"]["code"], codes::INVALID_PARAMS);
+    let r = pick(&mut b, 6, "effort", "default");
+    assert!(r[0].get("error").is_none());
+    let ts = prompt(&mut b, 7, "x");
+    assert!(ts["params"].get("effort").is_none());
+}
+
+#[test]
+fn a_model_change_falls_back_when_the_effort_is_unsupported() {
+    let d = tempfile::tempdir().unwrap();
+    let (mut b, _) = ready_models(d.path(), "gpt-a", effort_models());
+    pick(&mut b, 4, "effort", "high");
+    assert_eq!(prompt(&mut b, 5, "w")["params"]["effort"], "high");
+    b.on_agent_line(&json!({"method": "turn/completed", "params": {"threadId": "thr-1", "turn": {"id": "turn-1", "items": [], "status": "completed"}}}).to_string());
+    let r = pick(&mut b, 6, "model", "gpt-b");
+    let o = effort_option(&r[0]["result"]["configOptions"]).expect("gpt-b lists levels");
+    assert_eq!(o["currentValue"], "default");
+    let vals: Vec<&str> = o["options"].as_array().unwrap().iter().map(|v| v["value"].as_str().unwrap()).collect();
+    assert_eq!(vals, ["default", "low", "medium"]);
+    // the level is gone, not parked: back on the first model it is Default too
+    let back = pick(&mut b, 61, "model", "gpt-a");
+    assert_eq!(effort_option(&back[0]["result"]["configOptions"]).unwrap()["currentValue"], "default");
+    pick(&mut b, 62, "model", "gpt-b");
+    // the first turn after: not `high`; the new model's own default (the old level had been sent)
+    let ts = prompt(&mut b, 7, "x");
+    assert_ne!(ts["params"]["effort"], "high");
+    assert_eq!(ts["params"]["effort"], "low");
+    b.on_agent_line(&json!({"method": "turn/completed", "params": {"threadId": "thr-1", "turn": {"id": "turn-1", "items": [], "status": "completed"}}}).to_string());
+    // a supported level survives a model change
+    pick(&mut b, 8, "effort", "medium");
+    let r = pick(&mut b, 9, "model", "gpt-a");
+    assert_eq!(effort_option(&r[0]["result"]["configOptions"]).unwrap()["currentValue"], "medium");
+    // a model without levels: no option
+    let r = pick(&mut b, 10, "model", "gpt-c");
+    assert_eq!(effort_option(&r[0]["result"]["configOptions"]), None);
+}
+
+/// A model with efforts but no usable `defaultReasoningEffort`: after a level was sent,
+/// Default cannot be restored, so the chip stays on the last sent level and one info notice
+/// says why; the turn keeps sending that level.
+#[test]
+fn default_without_a_default_effort_keeps_the_last_sent_level_and_says_so() {
+    let d = tempfile::tempdir().unwrap();
+    let models = json!([{"id": "gpt-d", "model": "gpt-d", "displayName": "D", "hidden": false, "isDefault": true, "supportedReasoningEfforts": [eff("low"), eff("high")]}]);
+    let (mut b, _) = ready_models(d.path(), "gpt-d", models);
+    // nothing sent yet: Default is simply no override
+    let r = pick(&mut b, 4, "effort", "default");
+    assert_eq!(effort_option(&r[0]["result"]["configOptions"]).unwrap()["currentValue"], "default");
+    assert!(r.iter().all(|v| v["params"]["update"]["sessionUpdate"] != "notice"));
+    pick(&mut b, 5, "effort", "high");
+    assert_eq!(prompt(&mut b, 6, "x")["params"]["effort"], "high");
+    b.on_agent_line(&json!({"method": "turn/completed", "params": {"threadId": "thr-1", "turn": {"id": "turn-1", "items": [], "status": "completed"}}}).to_string());
+    let r = pick(&mut b, 7, "effort", "default");
+    let res = r.iter().find(|v| v["id"] == 7).unwrap();
+    assert_eq!(effort_option(&res["result"]["configOptions"]).unwrap()["currentValue"], "high");
+    let notes: Vec<&Value> = r.iter().filter(|v| v["params"]["update"]["sessionUpdate"] == "notice").collect();
+    assert_eq!(notes.len(), 1, "{r:?}");
+    assert_eq!(notes[0]["params"]["update"]["severity"], "info");
+    assert_eq!(notes[0]["params"]["update"]["title"], "This model reports no default effort, so Default cannot be restored; the effort stays at high.");
+    assert_eq!(prompt(&mut b, 8, "y")["params"]["effort"], "high");
+}

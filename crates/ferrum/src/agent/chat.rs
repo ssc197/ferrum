@@ -1392,7 +1392,8 @@ impl SidebarView for ChatView {
                 ferrum_agent::policy::reveal(&o.values.iter().find(|v| v.0 == cur).map(|v| v.1.clone()).unwrap_or(cur))
             };
             for o in s.config_options.iter().filter(|o| !is_model(o) && !is_mode(o) && !o.values.is_empty()) {
-                drops.push((Act::PickOption(o.id.clone()), label(o)));
+                // "Effort: High": a bare "Default" or "High" would not say which control it is
+                drops.push((Act::PickOption(o.id.clone()), option_chip_label(&ferrum_agent::policy::reveal(&o.name), &label(o))));
             }
             if let Some(o) = s.config_options.iter().find(|o| is_model(o)) {
                 drops.push((Act::PickModel, label(o)));
@@ -3241,7 +3242,7 @@ impl ChatView {
     /// Send Now (Send when it waits for the user) / Remove as icons. Why it waits, when it
     /// does, on a second line. Several stack 6 px apart. Returns the height.
     #[allow(clippy::too_many_arguments)]
-    fn paint_queued(&mut self, wb: &Workbench, scene: &mut Scene, cx: &mut Cx, at: Point, w: f32, _clip: Rect, paint: bool, key: u64) -> f32 {
+    fn paint_queued(&mut self, wb: &Workbench, scene: &mut Scene, cx: &mut Cx, at: Point, w: f32, clip: Rect, paint: bool, key: u64) -> f32 {
         let th = &wb.theme;
         let m = wb.m;
         let Some(q) = wb.agent.send.queued.iter().find(|q| q.key == key).cloned() else { return 0.0 };
@@ -3306,7 +3307,12 @@ impl ChatView {
             let l = fit(cx, n, m.px(12.0), if q.paused.is_some() { th.fg } else { th.desc_fg }, r.w - m.px(24.0));
             scene.draw_text_line(&l, Point::new(r.x + m.px(12.0), r.y + row_h - m.px(8.0)), m.px(18.0));
         }
-        let rj = |r: Rect| json!([r.x, r.y, r.w, r.h]);
+        // (the rects as they are hit: the part inside the conversation, which a held card can leave
+        // only partly in view; a click at the middle of what is shown presses the button)
+        let rj = |r: Rect| {
+            let r = r.intersect(&clip);
+            json!([r.x, r.y, r.w, r.h])
+        };
         self.painted.queued.push(json!({"key": key, "tag": tag, "text": q.text, "note": note, "rect": rj(r), "edit": rj(ed), "send": rj(sn), "remove": rj(rm)}));
         h + m.px(6.0)
     }
@@ -5543,6 +5549,14 @@ fn option_choice(wb: &Workbench, oid: &str) -> Option<Choice3> {
     ))
 }
 
+/// The chip text of a select option other than mode and model: "<name>: <value>". The agent's
+/// name is cut to 12 characters (with an ellipsis) BEFORE the value, so the value stays readable
+/// in a chip of at most 150 px.
+fn option_chip_label(name: &str, value: &str) -> String {
+    let name: String = if name.chars().count() > 12 { name.chars().take(11).chain(std::iter::once('\u{2026}')).collect() } else { name.to_string() };
+    format!("{name}: {value}")
+}
+
 pub fn pick_option(wb: &mut Workbench, _cx: &mut Cx, oid: &str) {
     if let Some((title, items, cb)) = option_choice(wb, oid) {
         crate::quick_input::open_pick(wb, &title, items, cb);
@@ -5901,6 +5915,19 @@ fn type_into(typed: &mut String, shown_at: &mut Option<Duration>, text: Option<&
         *shown_at = Some(now);
     }
     true
+}
+
+#[cfg(test)]
+mod chip_label_tests {
+    use super::option_chip_label;
+
+    #[test]
+    fn a_long_option_name_is_cut_before_the_value() {
+        assert_eq!(option_chip_label("Effort", "High"), "Effort: High");
+        let l = option_chip_label("A very long option name from an agent", "High");
+        assert_eq!(l, "A very long\u{2026}: High");
+        assert!(l.ends_with(": High"));
+    }
 }
 
 #[cfg(test)]

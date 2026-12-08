@@ -244,8 +244,11 @@ fn up_and_down_still_recall_history_but_never_through_a_selection() {
 fn the_at_picker_and_slash_commands_work_after_a_selection_edit() {
     let e = plain_env();
     let st = go(&e, &format!("{OPEN_CLAUDE}text some words\nkey ctrl+a\ntext @\nwait 300\n"));
-    assert_eq!(input(&st), "", "@ opens the file picker and is not typed");
-    assert!(!st["quickInput"].is_null(), "the picker is open: {}", st["quickInput"]);
+    // (updated for 9c76327b / c9c12deb: `@` is typed and opens the inline popup at the caret, no
+    // Quick Pick; the selection it replaced is gone either way)
+    assert_eq!(input(&st), "@", "@ replaced the selection and is typed");
+    assert_eq!(st["agent"]["view"]["at"]["open"], true, "the @ popup is open: {}", st["agent"]["view"]["at"]);
+    assert_eq!(st["agent"]["view"]["at"]["query"], "", "nothing typed after the @ yet: {}", st["agent"]["view"]["at"]);
     let st = go(&e, &format!("{OPEN_CLAUDE}text some words\nkey ctrl+a\ntext /\nwait 300\n"));
     assert_eq!(input(&st), "/");
     assert!(st["agent"]["slash"]["items"].as_array().is_some_and(|a| !a.is_empty()) || st["agent"]["slash"]["cards"].is_number(), "{}", st["agent"]["slash"]);

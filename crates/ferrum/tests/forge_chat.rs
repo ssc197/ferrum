@@ -141,6 +141,40 @@ fn a_queued_message_shows_its_tag_and_remove_removes_it() {
     assert_eq!(r["agent"]["send"]["queued"], json!([]), "{}", r["agent"]["send"]);
 }
 
+/// While a permission card waits, a queued message's row can lie partly below the conversation (the
+/// card is held where it is). The buttons are hit only where they are in the conversation: the
+/// dump reports the visible part (its middle presses Remove), and the part outside, where the
+/// activity header lies, presses nothing of the row.
+#[test]
+fn a_queued_messages_remove_is_pressed_only_where_it_is_in_the_conversation() {
+    let steps = |e: &Env, tail: &str| {
+        format!(
+            "{OPEN}{}wait-for 15000 /agent/cards >= 1\n{}wait-for 5000 /agent/send/queued >= 1\nsettle\n{}{tail}",
+            submit("go"),
+            submit("Also update the docs comment"),
+            dump(e, "q.json")
+        )
+    };
+    let e = env(true, "claude", card_turn(1000));
+    files(&e);
+    ok(&e, &steps(&e, ""), &[&p(&e.ws)]);
+    let st = state(&e, "q.json");
+    let rect = |v: &Value| -> Vec<f64> { v.as_array().unwrap().iter().map(|n| n.as_f64().unwrap()).collect() };
+    let tr = rect(&st["agent"]["view"]["transcriptRect"]);
+    let rm = rect(&st["chat"]["queued"][0]["remove"]);
+    assert!(rm[1] >= tr[1] - 0.5 && rm[1] + rm[3] <= tr[1] + tr[3] + 0.5, "the dumped Remove lies in the conversation: {rm:?} {tr:?}");
+    // (a row wholly in view would have its whole 22 px button here: the test needs the cut one)
+    assert!(rm[3] < 22.0 - 0.5, "the row is only partly in view while the card is held: {rm:?}");
+    let (x, y) = (rm[0] + rm[2] * 0.5, tr[1] + tr[3] + 4.0);
+    let e = env(true, "claude", card_turn(1000));
+    files(&e);
+    ok(&e, &steps(&e, &format!("click {x} {y}\nsettle\n{}", dump(&e, "after.json"))), &[&p(&e.ws)]);
+    let after = state(&e, "after.json");
+    let q = &after["chat"]["queued"];
+    assert_eq!(q[0]["text"], "Also update the docs comment", "a click below the conversation, under the cut button, did not remove the message: {q}");
+    assert_eq!(after["agent"]["send"]["queued"].as_array().map(Vec::len), Some(1), "{}", after["agent"]["send"]);
+}
+
 #[test]
 fn the_composer_is_plus_gauge_mode_model_and_send_then_stop() {
     let e = env(true, "claude", card_turn(1000));
