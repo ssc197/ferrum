@@ -417,6 +417,9 @@ pub fn key_lines(t: &ferrum_vault::model::Template, inst: Option<&Instance>, fol
     if previous {
         out.push("Previous keys are kept".to_string());
     }
+    if let Some(p) = &t.proposed {
+        out.push(super::quick::mark_line(p));
+    }
     if let Some(l) = inst.and_then(|i| i.last_test.as_ref()) {
         out.push(format!("Last test: {}", match (l.status, &l.error) {
             (Some(s), _) => s.to_string(),

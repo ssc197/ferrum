@@ -147,6 +147,28 @@ pub const PROPOSED_DROPPED: &str = "The host changed, so the proposed headers we
 pub const REPLACE_SAVING: &str = "Add key is saving. Open the proposal again when the save is done.";
 /// After the Save of a proposed form, once.
 pub const PROPOSED_SAVED: &str = "Saved. Tell the agent: use {name}.";
+/// In the details of a key set up from an agent's proposal.
+pub const MARK: &str = "Set up from {agent}'s proposal on {date}. You typed the key.";
+/// The same when the mark names no agent Ferrum knows or holds no date of the shape `YYYY-MM-DD`
+/// (a file edited outside): none of its text is shown.
+pub const MARK_UNKNOWN: &str = "Set up from an agent's proposal";
+pub const PROPOSED_BY_SUFFIX: &str = ", proposed by {agent}";
+/// The same for an agent Ferrum does not know.
+pub const PROPOSED_BY_SUFFIX_UNKNOWN: &str = ", proposed by an agent";
+
+/// The details line of a mark. Built from fixed texts, the label of a known agent and a date of
+/// digits only; the mark's own text is never painted (it may have been edited outside).
+pub fn mark_line(p: &Proposed) -> String {
+    match (p.agent.label(), p.date()) {
+        (Some(agent), Some(date)) => MARK.replace("{agent}", agent).replace("{date}", date),
+        _ => MARK_UNKNOWN.to_string(),
+    }
+}
+
+pub fn suffix_of(p: &Proposed) -> String {
+    p.agent.label().map_or_else(|| PROPOSED_BY_SUFFIX_UNKNOWN.to_string(), |a| PROPOSED_BY_SUFFIX.replace("{agent}", a))
+}
+
 /// The first box of the form, what the Name box is for.
 const NAME_HINT: &str = "A short name you will say to the agent, like stage-azure.";
 const ADDRESS_HINT: &str = "The base address, like https://api.example.com/v1. Requests go only there.";
