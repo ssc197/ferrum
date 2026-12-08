@@ -79,7 +79,7 @@ pub const RECOVER_LINK: &str = "Unlock with Passphrase...";
 /// The recovery prompt.
 pub const RECOVER_PROMPT: &str = "Vault passphrase, to finish the change";
 /// Recovery opened the vault.
-pub const RECOVERED: &str = "The unfinished change of the vault's protection is finished; the vault is open.";
+pub const RECOVERED: &str = "The vault is open with your passphrase.";
 /// Unlock with Passphrase... while nothing waits to be finished.
 pub const NOTHING_TO_RECOVER: &str = "No unfinished change of the vault's protection is waiting to be finished.";
 /// Start Over's first button when the form is unknown.
@@ -87,9 +87,15 @@ pub const START_OVER_WITH: &str = "Start Over with a Passphrase...";
 /// Start Over's sentence for a passphrase vault: the next vault's form.
 pub const NEXT_PASSPHRASE: &str = "The new vault will ask for a new passphrase.";
 /// Start Over's sentence while a file of an unfinished change is beside the vault.
-pub const UNFINISHED_KEPT: &str = "An unfinished change of protection is kept beside it; Unlock with Passphrase may still open it.";
+pub const UNFINISHED_KEPT: &str = "An unfinished change of protection is beside it: Unlock with Passphrase... may open it instead. Start Over moves that file aside too.";
 /// Start Over's sentence for the replaced vault: the file there may be another window's vault.
 pub const REPLACED_MOVED: &str = "The file there now is not the vault this window had: if another Ferrum window made it or turned its passphrase off, its keys are moved aside with it. Use This Vault... keeps it instead.";
+
+/// Start Over's sentence for the replaced vault when the next vault's key goes to the store: the
+/// other vault's store item is replaced by the next key saved here.
+pub fn replaced_lost(store: &str) -> String {
+    format!("The file there now is not the vault this window had: if another Ferrum window made it or turned its passphrase off, it is moved aside with its keys, and the next key saved here replaces its key in {store}, so it can then never be opened. Use This Vault... keeps it instead.")
+}
 
 /// `s` with its first letter in upper case (a store's name at the start of a sentence).
 fn cap(s: &str) -> String {
@@ -183,7 +189,9 @@ pub fn next_form(state: &VaultState, kind: Option<KeyKind>, form_changed: bool, 
 pub fn start_over_notes(form_changed: bool, recoverable: bool, next: NextForm) -> Vec<String> {
     let mut out = Vec::new();
     if form_changed {
-        out.push(REPLACED_MOVED.to_string());
+        // a passphrase vault next keeps the store's items: the other vault stays openable; any
+        // other next vault's first key replaces the other vault's item
+        out.push(if next == NextForm::Passphrase { REPLACED_MOVED.to_string() } else { replaced_lost(store()) });
     }
     if recoverable {
         out.push(UNFINISHED_KEPT.to_string());
@@ -449,7 +457,7 @@ fn stop_requiring_passphrase(wb: &mut Workbench, _cx: &mut Cx) {
             let t = unlock::failed_sentence(wb, why);
             return wb.notify(Level::Error, &t);
         }
-        (_, Some(KeyKind::Passphrase)) if !offered(wb) => return wb.notify(Level::Info, &no_store(store())),
+        (_, Some(KeyKind::Passphrase)) if !offered(wb) => return wb.notify(Level::Info, NOT_OFFERED),
         (_, Some(KeyKind::Passphrase)) => {}
         _ => return wb.notify(Level::Info, NOT_PASSPHRASE),
     }
@@ -475,19 +483,32 @@ fn ask_off(wb: &mut Workbench, message: &str) {
 /// What the off's answer says.
 fn off_answer(wb: &mut Workbench, r: Result<ferrum_vault::service::Outcome, ferrum_vault::service::Failure>) {
     st(wb).switching = false;
+    if let Err(f) = &r {
+        if f.code == FailureCode::WrongPassphrase {
+            return ask_off(wb, unlock::WRONG);
+        }
+        if matches!(f.code, FailureCode::ForeignKeyItem | FailureCode::NoKeyStore) {
+            st(wb).error = Some(f.message.clone());
+        }
+    }
+    match (off_said(&r, store()), r) {
+        (Some((level, said)), _) => wb.notify(level, &said),
+        (None, Err(f)) => fail(wb, &f),
+        (None, Ok(_)) => {}
+    }
+}
+
+/// The toast of the off's answer; `None` where another path speaks (a wrong passphrase asks
+/// again; an unnamed failure goes to `fail`).
+fn off_said(r: &Result<ferrum_vault::service::Outcome, ferrum_vault::service::Failure>, store: &str) -> Option<(Level, String)> {
     match r {
-        Ok(_) => wb.notify(Level::Info, &off_done(store())),
-        Err(f) if f.code == FailureCode::WrongPassphrase => ask_off(wb, unlock::WRONG),
-        Err(f) if f.code == FailureCode::Reopen => wb.notify(Level::Warning, &off_reopen(store())),
-        Err(f) if f.code == FailureCode::ForeignKeyItem => {
-            st(wb).error = Some(f.message.clone());
-            wb.notify(Level::Error, &foreign_item(store(), f.message.ends_with("(legacy)")));
-        }
-        Err(f) if f.code == FailureCode::NoKeyStore => {
-            st(wb).error = Some(f.message.clone());
-            wb.notify(Level::Error, &no_store(store()));
-        }
-        Err(f) => fail(wb, &f),
+        Ok(_) => Some((Level::Info, off_done(store))),
+        Err(f) => match f.code {
+            FailureCode::Reopen => Some((Level::Warning, off_reopen(store))),
+            FailureCode::NoKeyStore => Some((Level::Error, no_store(store))),
+            FailureCode::ForeignKeyItem => Some((Level::Error, foreign_item(store, f.message.ends_with("(legacy)")))),
+            _ => None,
+        },
     }
 }
 
@@ -654,6 +675,43 @@ mod tests {
             assert_eq!(refusal(true, id), Some(unlock::GUEST), "{id}");
             assert_eq!(refusal(false, id), None, "{id}");
         }
+    }
+
+    /// Start Over in a replaced vault: where the next vault is a passphrase vault, the other
+    /// window's vault is moved aside and stays openable; where its key goes to the store, saving
+    /// the next key makes the other one unreadable, and the dialog says so.
+    #[test]
+    fn start_over_notes_say_what_becomes_of_a_replaced_vault() {
+        let n = start_over_notes(true, false, NextForm::Passphrase);
+        assert_eq!(n, [REPLACED_MOVED.to_string(), NEXT_PASSPHRASE.to_string()]);
+        for next in [NextForm::Unchanged, NextForm::KeyStore, NextForm::Unknown] {
+            let n = start_over_notes(true, false, next);
+            assert_eq!(n[0], replaced_lost(store()), "{next:?}");
+            assert!(!n.contains(&REPLACED_MOVED.to_string()), "{next:?}");
+            assert!(n[0].contains("can then never be opened"), "{next:?}");
+        }
+        assert!(start_over_notes(false, false, NextForm::Unchanged).is_empty());
+        // (m3) the unfinished change's sentence says Start Over ends that way out
+        let n = start_over_notes(false, true, NextForm::Unchanged);
+        assert_eq!(n, [UNFINISHED_KEPT.to_string()]);
+        assert!(UNFINISHED_KEPT.ends_with("Start Over moves that file aside too."), "{UNFINISHED_KEPT}");
+    }
+
+    /// What the off's answer says, by answer: the Reopen path is a Warning of its own; a wrong
+    /// passphrase and an unnamed failure say nothing here (asked again; `fail`).
+    #[test]
+    fn the_off_answer_says_what_happened() {
+        use ferrum_vault::service::{Failure, Outcome};
+        let s = "Windows Credential Manager";
+        let err = |code, m: &str| -> Result<Outcome, Failure> { Err(Failure { code, message: m.into() }) };
+        assert_eq!(off_said(&Ok(Outcome::Done), s), Some((Level::Info, off_done(s))));
+        assert_eq!(off_said(&err(FailureCode::Reopen, "x"), s), Some((Level::Warning, off_reopen(s))));
+        assert_eq!(off_said(&err(FailureCode::NoKeyStore, "x"), s), Some((Level::Error, no_store(s))));
+        assert_eq!(off_said(&err(FailureCode::ForeignKeyItem, "an entry (current)"), s), Some((Level::Error, foreign_item(s, false))));
+        assert_eq!(off_said(&err(FailureCode::ForeignKeyItem, "an entry (legacy)"), s), Some((Level::Error, foreign_item(s, true))));
+        assert_eq!(off_said(&err(FailureCode::WrongPassphrase, "x"), s), None);
+        assert_eq!(off_said(&err(FailureCode::Io, "x"), s), None);
+        assert!(off_reopen(s).contains("could not be read back") && !off_reopen(s).contains("no longer asks"));
     }
 
     /// The texts name the store and hold no placeholder.

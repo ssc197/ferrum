@@ -1083,7 +1083,9 @@ fn without_a_store_the_entry_is_not_offered() {
     assert_eq!(state(&e, "a.json")["vault"]["protect"]["offered"], json!(["Change Passphrase..."]));
     let b = state(&e, "b.json");
     assert!(b["modal"].is_null() && b["quickInput"].is_null(), "nothing asked");
-    assert_eq!(b["notifications"], json!([p::no_store(store())]));
+    // nothing asked the keyring, so the sentence is the one Require a
+    // Passphrase... gives where the switch is not offered, never "did not answer"
+    assert_eq!(b["notifications"], json!([p::NOT_OFFERED]));
     assert_eq!(vault_bin(&e), bin);
 }
 
@@ -1297,7 +1299,8 @@ fn recovery_from_the_kept_file_says_what_is_not_in_it() {
     assert!(names(&e).contains(&"vault.bin.passphrase-kept".to_string()));
     // the store lost the new key's item
     std::fs::remove_file(test_keystore_dir(&e).join("current")).unwrap();
-    let s = format!("{REFRESH}{ASK_THE_STORE}{}cmd vault.recoverWithPassphrase\n{}text {SECOND}\nkey enter\nwait-for 30000 /quickInput/message == \"{}\"\ntext {PASSPHRASE}\nkey enter\nwait-for 30000 /vault/file/state == \"open\"\nsettle\n{}", dump(&e, "a.json"), asking("recover"), ferrum::vault::unlock::WRONG, dump(&e, "b.json"));
+    // the toasts are cleared before recovery, so b.json holds its toasts only
+    let s = format!("{REFRESH}{ASK_THE_STORE}{}cmd notifications.clearAll\ncmd vault.recoverWithPassphrase\n{}text {SECOND}\nkey enter\nwait-for 30000 /quickInput/message == \"{}\"\ntext {PASSPHRASE}\nkey enter\nwait-for 30000 /vault/file/state == \"open\"\nsettle\n{}", dump(&e, "a.json"), asking("recover"), ferrum::vault::unlock::WRONG, dump(&e, "b.json"));
     let (code, out) = run_with_store(&e, &s);
     assert_eq!(code, 0, "{out}");
     assert_eq!(state(&e, "a.json")["vault"]["protect"]["recoverable"], true);
@@ -1306,6 +1309,10 @@ fn recovery_from_the_kept_file_says_what_is_not_in_it() {
     assert_eq!(p::recovered_from_kept(), "The vault was restored as it was when the passphrase was turned off. Keys saved after that are not in it.");
     let t = toasts(&e, "b.json");
     assert!(t.contains(&("Warning".to_string(), p::recovered_from_kept().to_string())), "{t:?}");
+    // the kept file undid the off: nothing says a change finished
+    assert_eq!(t, [("Warning".to_string(), p::recovered_from_kept().to_string()), ("Info".to_string(), p::RECOVERED.to_string())]);
+    assert_eq!(p::RECOVERED, "The vault is open with your passphrase.");
+    assert!(!t.iter().any(|(_, m)| m.contains("finished")), "{t:?}");
     assert_eq!(the_key(&e, Some(PASSPHRASE)).as_deref(), Some(SECRET));
 }
 
@@ -1418,6 +1425,8 @@ fn start_over_beside_a_pending_file_says_so_and_keeps_it() {
     assert_eq!(code, 0, "{out}");
     let d = state(&e, "m.json")["modal"]["detail"].as_str().unwrap_or_default().to_string();
     assert!(d.contains(p::UNFINISHED_KEPT), "{d}");
+    // Start Over ends that way out: the sentence says so
+    assert!(d.contains("Start Over moves that file aside too.") && !d.contains("may still open it"), "{d}");
     let today = ferrum_vault::today_utc();
     assert!(names(&e).contains(&format!("vault.bin.rekey.damaged-{today}")), "the pending file is kept aside: {:?}", names(&e));
     assert!(names(&e).contains(&format!("vault.bin.damaged-{today}")), "{:?}", names(&e));
@@ -1436,4 +1445,122 @@ fn on_off_on_through_the_ui_keeps_every_key() {
     assert_eq!(store_item(&e), None, "the store is empty again");
     assert_eq!(the_key(&e, Some(PASSPHRASE)).as_deref(), Some(SECRET), "every key kept");
     assert!(!out.contains(CANARY));
+}
+
+
+/// Start Over in a replaced vault where no store is offered: the next vault's first key replaces
+/// the other vault's store item, so the dialog says that vault can then never be opened
+/// m1; where a store is offered the next vault is a passphrase vault and the other one stays
+/// openable: `start_over_notes`' unit test).
+#[test]
+fn start_over_of_a_replaced_vault_without_a_store_says_it_is_lost() {
+    let e = env();
+    seed_passphrase_key(&e);
+    let (bin, _) = planted(&e);
+    let s = format!(
+        "{REFRESH}fs-rename {} {}\ncmd vault.refresh\nwait-for 15000 /vault/file/state == \"failed\"\nsettle\ncmd vault.startOver\nwait-for 5000 /modal != null\n{}advance 500\nkey escape\nsettle\n{}",
+        bin.display(),
+        vault_dir(&e).join("vault.bin").display(),
+        dump(&e, "m.json"),
+        dump(&e, "b.json")
+    );
+    let (code, out) = run_without_store(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    let m = &state(&e, "m.json")["modal"];
+    let d = m["detail"].as_str().unwrap_or_default();
+    assert!(d.contains(&p::replaced_lost(store())), "{d}");
+    assert!(!d.contains(p::REPLACED_MOVED), "{d}");
+    assert_eq!(m["default"], "Cancel");
+    assert_eq!(state(&e, "b.json")["vault"]["file"]["state"], "failed", "Escape: nothing moved");
+}
+
+/// Every command of a switch, run again while one is in flight: one sentence each, no dialog, no
+/// prompt (the guards of Stop Requiring, Use This Vault, Unlock with Passphrase and
+/// Start Over, while each of the three new switches runs). The script sends them before any
+/// answer can be drained (no pump between the lines).
+#[test]
+fn a_second_action_while_any_switch_runs_asks_nothing() {
+    // each command alone, its own dump: the same sentence twice is one toast
+    const AGAIN: [&str; 4] = ["vault.startOver", "vault.recoverWithPassphrase", "vault.stopRequiringPassphrase", "vault.useKeyStoreVault"];
+    let again = |e: &Env, tag: &str| AGAIN.iter().enumerate().map(|(i, c)| format!("cmd notifications.clearAll\ncmd {c}\n{}", dump(e, &format!("{tag}-{i}.json")))).collect::<String>();
+    let check = |e: &Env, tag: &str| {
+        for (i, c) in AGAIN.iter().enumerate() {
+            let a = state(e, &format!("{tag}-{i}.json"));
+            assert!(a["modal"].is_null() && a["quickInput"].is_null(), "{tag} {c}: nothing asked: {} {}", a["modal"], a["quickInput"]);
+            assert_eq!(a["notifications"], json!([p::SWITCHING]), "{tag} {c}");
+            assert_eq!(a["vault"]["protect"]["status"], json!(p::SWITCHING), "{tag} {c}");
+        }
+    };
+    // the off in flight
+    let e = env();
+    seed_passphrase_key(&e);
+    let s = format!("{REFRESH}{}text {PASSPHRASE}\nkey enter\n{}wait-for 30000 /vault/file/kind == \"keystore\"\nsettle\n", off_prompt(), again(&e, "off"));
+    let (code, out) = run_with_store(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    check(&e, "off");
+    // Use This Vault in flight
+    let e = env();
+    seed_passphrase_key(&e);
+    let plant = planted(&e);
+    let s = format!(
+        "{REFRESH}{}cmd vault.refresh\nwait-for 15000 /vault/file/state == \"failed\"\nsettle\ncmd notifications.clearAll\ncmd vault.useKeyStoreVault\n{DIALOG_OK}{}wait-for 15000 /vault/file/state == \"open\"\nsettle\n",
+        swap(&e, &plant),
+        again(&e, "use")
+    );
+    let (code, out) = run_with_store(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    check(&e, "use");
+    // recovery in flight
+    let e = env();
+    seed_one_key(&e);
+    lost_on(&e);
+    let s = format!(
+        "{REFRESH}{ASK_THE_STORE}cmd notifications.clearAll\ncmd vault.recoverWithPassphrase\n{}text {PASSPHRASE}\nkey enter\n{}wait-for 30000 /vault/file/state == \"open\"\nsettle\n",
+        asking("recover"),
+        again(&e, "recover")
+    );
+    let (code, out) = run_with_store(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    check(&e, "recover");
+}
+
+/// Recovery refuses a copy older than the vault this window had open: the sentence is the
+/// service's, and nothing moves.
+#[test]
+fn recovery_of_an_older_copy_is_refused_as_the_service_says() {
+    let e = env();
+    seed_passphrase_key(&e);
+    let older = vault_bin(&e);
+    // a later write of the same vault
+    {
+        let pass = SecretValue::from_str_copy(PASSPHRASE);
+        let mut v = VaultFile::open(&vault_dir(&e), Unlock::Passphrase(&pass)).expect("the passphrase vault");
+        let r = Reference::parse("catalogs/catalog/stage").unwrap();
+        let change = ferrum_vault::vault_file::Change::Set { id: SecretId::conn(&r, "public_key"), value: SecretValue::from_str_copy("pk-0123456789"), keep_previous: false, changed: ferrum_vault::today_utc() };
+        v.apply(vec![change]).expect("a later write");
+    }
+    assert_ne!(vault_bin(&e), older, "a later generation is on disk");
+    let copy = e.root.join("older.bin");
+    std::fs::write(&copy, &older).unwrap();
+    let pending = vault_dir(&e).join("vault.bin.rekey");
+    let s = format!(
+        "{REFRESH}cmd vault.unlock\n{}text {PASSPHRASE}\nkey enter\nwait-for 15000 /vault/file/state == \"open\"\nsettle\nremove-file {}\nfs-rename {} {}\ncmd vault.refresh\nwait-for 15000 /vault/protect/recoverable == true\nsettle\ncmd notifications.clearAll\n\
+         cmd vault.recoverWithPassphrase\n{}text {PASSPHRASE}\nkey enter\nwait-for 30000 /vault/error != null\nsettle\n{}",
+        asking("unlock"),
+        vault_dir(&e).join("vault.bin").display(),
+        copy.display(),
+        pending.display(),
+        asking("recover"),
+        dump(&e, "b.json")
+    );
+    let (code, out) = run_with_store(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    let older_copy = "The file left by the unfinished change is an older copy of the vault than the one this window had open, or an older vault; it was not used and nothing was moved. Start Over moves the files aside.";
+    assert_eq!(toasts(&e, "b.json"), [("Error".to_string(), older_copy.to_string())]);
+    let b = state(&e, "b.json");
+    assert_eq!(b["vault"]["protect"]["recoverable"], false);
+    assert!(b["quickInput"].is_null(), "not asked again");
+    assert_eq!(std::fs::read(&pending).unwrap(), older, "the older copy stays where it was");
+    assert!(!vault_dir(&e).join("vault.bin").exists());
+    assert!(!names(&e).iter().any(|n| n.contains("damaged")), "nothing moved: {:?}", names(&e));
 }
