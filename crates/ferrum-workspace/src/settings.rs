@@ -207,7 +207,9 @@ pub fn default_settings() -> Value {
         m.insert("ferrum.vault.agentsProposeKeys".to_string(), Value::Bool(true));
         // user layer only (read by `agent::settings`): the vendor logos of the agent marks
         m.insert("ferrum.agent.vendorLogos".to_string(), Value::Bool(true));
-        for key in ["agents", "collaboration", "vault", "remote", "languageServers"] {
+        // user layer only (read by `agent::termchat` from the user layer alone): no terminal agents
+        m.insert("ferrum.agent.terminalAgents".to_string(), Value::Array(Vec::new()));
+        for key in ["agents", "terminalAgents", "collaboration", "vault", "remote", "languageServers"] {
             m.insert(format!("ferrum.features.{key}"), Value::Bool(true));
         }
     }
