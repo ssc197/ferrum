@@ -58,20 +58,24 @@ pub const INSTRUCTION_FILES: &[&str] = &["AGENTS.md", "AGENTS.override.md", "CLA
 /// the configuration of common command-line agents that can run code or
 /// change behaviour from the folder. Best effort: Ferrum does not know which files a terminal
 /// agent loads. A name ending in `/` is a folder (all of it is read and hashed, bounded like the
-/// control folders), `.aider*` any entry whose name starts with `.aider`; names without ASCII
+/// control folders); names without ASCII
 /// case (a file system that ignores case opens `GEMINI.md` for `gemini.md`).
-pub const TERMINAL_FILES: &[&str] = &[".gemini/", "GEMINI.md", ".aider.conf.yml", ".aider*", "opencode.json", ".opencode/", ".cursor/", ".amp/", ".continue/", ".env"];
+///
+/// Aider's are its named configuration files only: `.aider.conf.yml`
+/// (options, also `--read` files and lint or test commands), `.aider.model.settings.yml` and
+/// `.aider.model.metadata.json` (model settings) and `.aiderignore`; aider's `--env-file`
+/// default is `.env`, listed already. Its own history and cache (`.aider.chat.history.md`,
+/// `.aider.input.history`, `.aider.llm.history`, `.aider.tags.cache.v*/`) grow without limit
+/// and are not configuration: a glob over `.aider*` read them and made every scan fail closed.
+pub const TERMINAL_FILES: &[&str] =
+    &[".gemini/", "GEMINI.md", ".aider.conf.yml", ".aider.model.settings.yml", ".aider.model.metadata.json", ".aiderignore", "opencode.json", ".opencode/", ".cursor/", ".amp/", ".continue/", ".env"];
 
 /// The line under each of them in a terminal agent's gate dialog.
 pub const TERMINAL_MAY_RUN: &str = "a terminal agent may load or run this; Ferrum cannot limit it";
 
 /// Is `name` (an entry at the top of the folder) one of [`TERMINAL_FILES`]?
 pub fn is_terminal_config_name(name: &str) -> bool {
-    let n = name.to_ascii_lowercase();
-    TERMINAL_FILES.iter().any(|f| match f.strip_suffix('*') {
-        Some(prefix) => n.starts_with(&prefix.to_ascii_lowercase()),
-        None => f.trim_end_matches('/').eq_ignore_ascii_case(&n),
-    })
+    TERMINAL_FILES.iter().any(|f| f.trim_end_matches('/').eq_ignore_ascii_case(name))
 }
 
 /// Is `p` a terminal agent's launch profile (`"term:<id> terminal <hex fingerprint>"`)? Its scan
@@ -2625,5 +2629,34 @@ mod tests {
         // another definition (the fingerprint in the tag): another key
         let q = LaunchProfile { tag: format!("term:gem terminal {}", "cd".repeat(32)) };
         assert_ne!(scan_with(dir, &q, MAX_WALK, MAX_TIME).key, scan_with(dir, &p, MAX_WALK, MAX_TIME).key);
+    }
+
+    /// Aider's named configuration files are scanned; its own history
+    /// and cache (which grow without limit) are not configuration and are not read.
+    #[test]
+    fn aiders_configuration_is_scanned_and_its_history_and_cache_are_not() {
+        for n in [".aider.conf.yml", ".aider.model.settings.yml", ".aider.model.metadata.json", ".aiderignore", ".AIDER.CONF.YML"] {
+            assert!(is_terminal_config_name(n), "{n}");
+        }
+        for n in [".aider.chat.history.md", ".aider.input.history", ".aider.llm.history", ".aider.tags.cache.v3", ".aider.tags.cache.v4", ".aider"] {
+            assert!(!is_terminal_config_name(n), "{n}");
+        }
+    }
+
+    /// A folder aider was used in (a history over `MAX_FILE`, a cache
+    /// folder) still has a key, so the answer is remembered; the configuration file is listed.
+    #[test]
+    fn a_large_aider_history_does_not_make_the_terminal_scan_fail_closed() {
+        let t = tempfile::tempdir().unwrap();
+        let dir = t.path();
+        std::fs::write(dir.join(".aider.chat.history.md"), vec![b'x'; 2 << 20]).unwrap();
+        std::fs::write(dir.join(".aider.input.history"), vec![b'y'; 2 << 20]).unwrap();
+        std::fs::create_dir_all(dir.join(".aider.tags.cache.v3")).unwrap();
+        std::fs::write(dir.join(".aider.tags.cache.v3/cache.db"), vec![0u8; 2 << 20]).unwrap();
+        std::fs::write(dir.join(".aider.model.settings.yml"), "- name: m\n").unwrap();
+        let c = scan_with(dir, &terminal_profile(), MAX_WALK, MAX_TIME);
+        assert!(c.key.is_some(), "remembered: {:?} {:?}", c.failures, c.walk_stopped);
+        let files: Vec<&str> = c.findings.iter().map(|f| f.file.as_str()).collect();
+        assert_eq!(files, [".aider.model.settings.yml"], "{files:?}");
     }
 }

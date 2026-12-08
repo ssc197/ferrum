@@ -47,6 +47,8 @@ pub struct ProjectGate {
     /// A finished scan not yet used by a start (each start uses one fresh scan).
     cfg: Option<(String, LaunchProfile, Arc<ProjectConfig>, bool)>,
     asking: bool,
+    /// The agent whose dialog `asking` is for (a terminal start does not wait for another's).
+    asking_for: Option<String>,
     /// The folder has its own Codex configuration: the last
     /// scan a start used held a Codex configuration item, or a `.codex` entry was in the folder
     /// or a parent up to the repository's root then ([`codex_config_near`]). Codex's next process
@@ -93,6 +95,22 @@ impl ProjectGate {
         self.pass_once = None;
         self.queued = None;
     }
+
+    /// A terminal agent's start that ended (failed, cancelled, withdrawn, back to its first-run
+    /// dialog): ITS once-only pass, its unused scan and its scan job are forgotten, so the next
+    /// start scans afresh. Not [`Self::forget_attempt`]: what belongs to
+    /// another agent, and the chat message that waits (`queued`), stay.
+    pub fn forget_terminal_attempt(&mut self, id: &str) {
+        if self.pass_once.as_ref().is_some_and(|(a, _)| a == id) {
+            self.pass_once = None;
+        }
+        if self.cfg.as_ref().is_some_and(|(a, _, _, _)| a == id) {
+            self.cfg = None;
+        }
+        if self.job.as_ref().is_some_and(|(a, _, _)| a == id) {
+            self.job = None;
+        }
+    }
 }
 
 pub(crate) fn decisions_file() -> PathBuf {
@@ -114,6 +132,14 @@ pub(crate) fn load_decision(name: &str) -> Option<String> {
     let text = ferrum_workspace::safe_read::read_to_string(&decisions_file(), &policy).ok()?;
     let v: Value = serde_json::from_str(&text).ok()?;
     Some(v.get("decisions")?.get(name)?.as_str()?.to_string())
+}
+
+/// The name agent `id`'s decision about `root` is stored under: a terminal agent keeps its own
+/// (the folder's name and its id: two used in turn each keep theirs; the key still
+/// holds the scan, so a changed file asks again); every other agent the folder's.
+pub(super) fn decision_name_for(wb: &Workbench, root: &Path, id: &str) -> String {
+    let folder = decision_name(wb, root);
+    if super::termchat::is_terminal(id) { format!("{folder} {id}") } else { folder }
 }
 
 /// The bound the folder's remembered decision was made with (its first search of nested
@@ -307,7 +333,7 @@ pub fn project_gate(wb: &mut Workbench, id: &str) -> Result<Option<[u8; 32]>, St
     }
     let (family, profile) = family_and_profile(wb, id);
     let probe = claude_probe_input(wb, id);
-    let decision = decision_name(wb, &root);
+    let decision = decision_name_for(wb, &root, id);
     let g = &mut wb.agent.project;
     let fresh = g.cfg.as_ref().is_some_and(|(a, p, _, _)| a == id && *p == profile);
     if fresh {
@@ -350,6 +376,7 @@ pub fn project_gate(wb: &mut Workbench, id: &str) -> Result<Option<[u8; 32]>, St
         }
         if !g.asking {
             g.asking = true;
+            g.asking_for = Some(id.to_string());
             g.force_ask = false;
             show_dialog(wb, root, id.to_string(), cfg);
         }
@@ -657,6 +684,40 @@ pub fn scan_waiting(wb: &Workbench, id: &str) -> bool {
     wb.agent.project.cfg.as_ref().is_some_and(|(a, _, _, _)| a == id)
 }
 
+/// May agent `id`'s start go to the gate now without waiting for another agent's scan or
+/// dialog (the gate has one slot)? Its own pass, scan or job: yes. (a terminal start
+/// fails with a sentence instead of waiting for a scan of its own that never comes.)
+pub fn gate_free_for(wb: &Workbench, id: &str) -> bool {
+    let g = &wb.agent.project;
+    if super::root(wb) != g.root {
+        // another folder: `project_gate` starts over
+        return true;
+    }
+    if g.pass_once.as_ref().is_some_and(|(a, _)| a == id) || g.cfg.as_ref().is_some_and(|(a, _, _, _)| a == id) {
+        return true;
+    }
+    !(g.job.as_ref().is_some_and(|(a, _, _)| a != id) || (g.asking && g.asking_for.as_deref() != Some(id)))
+}
+
+/// A terminal agent's start is done with the gate (passed, failed, cancelled): its own leftovers
+/// are forgotten ([`ProjectGate::forget_terminal_attempt`]) and the chat message that waited
+/// behind it goes on once the gate is free (`resume`: not while everything stops).
+pub fn terminal_attempt_over(wb: &mut Workbench, id: &str, resume: bool) {
+    wb.agent.project.forget_terminal_attempt(id);
+    if resume {
+        resume_waiting(wb);
+    }
+}
+
+/// The chat message that waited while a terminal agent held the gate goes on (its own gate).
+fn resume_waiting(wb: &mut Workbench) {
+    if !wb.agent.project.busy()
+        && let Some((text, blocks)) = wb.agent.project.queued.take()
+    {
+        super::resume(wb, text, blocks);
+    }
+}
+
 /// A terminal agent's first-start question about this folder:
 /// 4, "The gate"): asked also when the scan found nothing; the files Ferrum knows are listed,
 /// each with what a terminal agent may do with it. The answer goes to `termchat::gate_answered`.
@@ -697,18 +758,24 @@ fn show_terminal_dialog(wb: &mut Workbench, root: PathBuf, id: String, cfg: Arc<
         }
         if choice == 0 {
             if let Some(k) = key
-                && let Err(e) = store_decision(&decision_name(wb, &r2), &ferrum_agent::sha256::hex(&k), bound.as_ref(), complete)
+                && let Err(e) = store_decision(&decision_name_for(wb, &r2, &id), &ferrum_agent::sha256::hex(&k), bound.as_ref(), complete)
             {
                 wb.notify(Level::Warning, &format!("The decision could not be saved ({e}); Ferrum asks again next time."));
             }
             // the start that waits for this answer passes the gate once (it resolves the program
-            // again and compares it with what the first-run dialog showed before anything runs)
-            wb.agent.project.pass_once = Some((id.clone(), key));
+            // again and compares it with what the first-run dialog showed before anything runs);
+            // with no start waiting any more (withdrawn while this dialog stayed) nothing is kept
+            if super::termchat::gate_waits(wb, &id) {
+                wb.agent.project.pass_once = Some((id.clone(), key));
+            }
             super::termchat::gate_answered(wb, cx, &id, true);
         } else {
-            wb.agent.project.forget_attempt();
+            // this start's own leftovers only: a chat message that waits stays
+            wb.agent.project.forget_terminal_attempt(&id);
             super::termchat::gate_answered(wb, cx, &id, false);
         }
+        // a chat message that waited behind this question goes on to its own gate
+        resume_waiting(wb);
         wb.agent.chat_dirty = true;
     });
     if !rows.is_empty() {
@@ -946,6 +1013,12 @@ pub fn poll_gate(wb: &mut Workbench) {
     let Ok((cfg, near)) = rx.try_recv() else { return };
     let (id, profile, _) = wb.agent.project.job.take().expect("job");
     wb.agent.project.cfg = Some((id.clone(), profile, Arc::new(cfg), near));
+    if super::termchat::is_terminal(&id) {
+        // a terminal agent's start goes on with it (`termchat::gate_polled`); a chat message that
+        // waited behind it goes on when that start is done with the gate
+        wb.agent.chat_dirty = true;
+        return;
+    }
     // continue what waited: the queued chat message, a connection whose bridge asked again
     // (the inline request retries itself on this wake, see `inline::poll`)
     let live = wb.agent.conns.get(&id).is_some_and(|c| c.exited.is_none());
@@ -1606,6 +1679,24 @@ mod tests {
 
     fn found(file: &str, kind: Kind) -> Finding {
         Finding { file: file.into(), kind, outside: false, lines: vec!["present".into()] }
+    }
+
+    /// A terminal start that ended forgets its own once-only pass, its
+    /// unused scan and its scan job; another agent's (and the chat message waiting) stay.
+    #[test]
+    fn an_ended_terminal_start_forgets_only_its_own_gate_state() {
+        let p = |id: &str| ferrum_agent::project_config::LaunchProfile { tag: id.into() };
+        let scan = |id: &str| Some((id.to_string(), p(id), Arc::new(ProjectConfig::default()), false));
+        let job = |id: &str| Some((id.to_string(), p(id), unbounded().1));
+        let mut g = ProjectGate { pass_once: Some(("term:a".into(), None)), cfg: scan("term:a"), job: job("term:a"), queued: Some(("hello".into(), Vec::new())), ..Default::default() };
+        g.forget_terminal_attempt("term:a");
+        assert!(g.pass_once.is_none() && g.cfg.is_none() && g.job.is_none());
+        assert!(g.queued.is_some(), "an ACP chat's waiting message stays");
+        let mut g = ProjectGate { pass_once: Some(("claude-code".into(), None)), cfg: scan("term:b"), job: job("codex"), ..Default::default() };
+        g.forget_terminal_attempt("term:a");
+        assert_eq!(g.pass_once.as_ref().map(|p| p.0.as_str()), Some("claude-code"));
+        assert_eq!(g.cfg.as_ref().map(|c| c.0.as_str()), Some("term:b"));
+        assert_eq!(g.job.as_ref().map(|j| j.0.as_str()), Some("codex"));
     }
 
     /// With "Load this project's skills" on, the line

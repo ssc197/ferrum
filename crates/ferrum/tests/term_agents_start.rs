@@ -249,15 +249,8 @@ fn the_dialog_cannot_be_answered_by_a_command() {
     assert!(!ferrum::commands::EXTERNAL_ALLOWLIST.iter().any(|c| ids.contains(&c.to_string())));
 }
 
-#[test]
-fn the_new_commands_are_not_externally_callable() {
-    for id in ferrum::commands::EXTERNAL_ALLOWLIST {
-        for p in ["workbench.action.chat.terminal.", "workbench.action.chat.addTerminalAgent", "workbench.action.chat.manageTerminalAgents", "workbench.action.chat.filterHistoryByAgent"] {
-            assert!(!id.starts_with(p), "{id}");
-        }
-        assert!(!ferrum::commands::externally_allowed("workbench.action.chat.terminal.stop"));
-    }
-}
+// `the_new_commands_are_not_externally_callable` moved to the unit tests of `commands/mod.rs`
+// (it needs no fake program, so it runs on every OS there).
 
 #[test]
 fn a_confirmed_definition_starts_without_the_dialog_next_time() {
@@ -479,4 +472,166 @@ fn the_ninth_running_chat_is_refused() {
     assert_eq!(spawns(&st), 8);
     assert_eq!(chats(&st)[8]["error"], "Stop one of the running terminal chats first.");
     assert_eq!(st["agent"]["terminal"]["counts"]["refusedLimit"], 1);
+}
+
+
+/// The folder's question for a terminal agent is up (and settled).
+const GATE_UP: &str = "wait-for 20000 /modal/message contains \"Ferrum does not know which files\"\nsettle\n";
+
+/// The settings file back to the default fake (the definition approved by the first Start).
+fn rewrite_back(e: &Env) -> String {
+    let back = json!({"ferrum.agent.terminalAgents": [fake_agent(&e.fake_script)]});
+    format!("write-file {} {back}\nwait-for 20000 /agent/terminal/agents/0/args/1 == null\nsettle\n", e.user.display())
+}
+
+/// Start in the folder's question, then the definition changed, so the first-run dialog came
+/// back and the user chose Cancel: that answer is not used by a later start. A `GEMINI.md` added
+/// afterwards is asked about.
+#[test]
+fn a_gate_answer_whose_start_was_cancelled_is_not_used_later() {
+    let e = env();
+    let st = run(
+        &e,
+        &format!(
+            "{}{}{GATE_UP}{}{GATE_START}wait-for 20000 /agent/terminal/counts/restartsFromChange == 1\nwait-for 20000 /modal/message contains \"(terminal agent) in this folder?\"\nsettle\nadvance 500\nclick-at /modal/rects/1\nsettle\n\
+             wait-for 20000 /agent/terminal/chats/0/state == \"ended\"\nwrite-file {} tools: run\n{}{}{GATE_UP}",
+            open_dialog(),
+            read_and_start(3),
+            rewrite_with_extra(&e),
+            e.ws.join("GEMINI.md").display(),
+            rewrite_back(&e),
+            pick("term:fake"),
+        ),
+    );
+    assert!(rows(&st).iter().any(|r| r == "GEMINI.md"), "asked about the new file: {:?}", rows(&st));
+    nothing_started(&st);
+}
+
+/// Start in the folder's question, then the program cannot be found when the start resolves
+/// it again: that answer is not used by a later start either.
+#[test]
+fn a_gate_answer_whose_start_failed_is_not_used_later() {
+    use std::os::unix::fs::symlink;
+    let e = env();
+    symlink(FAKE_TERM, e.bin.join("fakecli")).unwrap();
+    write_settings(&e, json!([{"id": "fake", "name": "Fake CLI", "command": "fakecli", "args": [e.fake_script.to_string_lossy()]}]));
+    let (link, away) = (e.bin.join("fakecli"), e.dir.path().join("away"));
+    let st = run(
+        &e,
+        &format!(
+            "{}{}{GATE_UP}fs-rename {} {}\n{GATE_START}wait-for 20000 /agent/terminal/chats/0/state == \"ended\"\nfs-rename {} {}\nwrite-file {} tools: run\n{}{}{GATE_UP}",
+            open_dialog(),
+            read_and_start(3),
+            link.display(),
+            away.display(),
+            away.display(),
+            link.display(),
+            e.ws.join("GEMINI.md").display(),
+            resolved(0),
+            pick("term:fake"),
+        ),
+    );
+    assert!(chats(&st)[0]["error"].as_str().is_some_and(|x| !x.is_empty()), "{}", chats(&st)[0]);
+    assert!(rows(&st).iter().any(|r| r == "GEMINI.md"), "asked about the new file: {:?}", rows(&st));
+    nothing_started(&st);
+}
+
+/// A folder aider was used in (its chat history over the scan's size limit) is remembered
+/// after one answer; its configuration file is listed, its history is not.
+#[test]
+fn a_folder_with_a_large_aider_history_is_remembered_after_one_answer() {
+    let e = env();
+    std::fs::write(e.ws.join(".aider.chat.history.md"), vec![b'x'; 2 << 20]).unwrap();
+    std::fs::write(e.ws.join(".aider.model.settings.yml"), "- name: m\n").unwrap();
+    let asked = e.dir.path().join("asked.json");
+    run(&e, &format!("{}{}{GATE_UP}dump-state {}\n{GATE_START}wait-for 20000 /agent/terminal/chats/0/state == \"starting\"\n", open_dialog(), read_and_start(3), asked.display()));
+    let asked: Value = serde_json::from_str(&std::fs::read_to_string(&asked).unwrap()).unwrap();
+    let r = rows(&asked);
+    assert!(r.iter().any(|x| x == ".aider.model.settings.yml"), "{r:?}");
+    assert!(!r.iter().any(|x| x.contains("history")), "{r:?}");
+    wait_store(&e);
+    let st = run(&e, &format!("{}{}wait-for 20000 /agent/terminal/chats/0/state == \"starting\"\n", resolved(0), pick("term:fake")));
+    assert_eq!(st["agent"]["gate"]["dialogs"], 0, "remembered");
+}
+
+/// Two terminal agents started in turn in one folder each keep their own answer; a changed
+/// file still asks again.
+#[test]
+fn two_terminal_agents_in_turn_each_keep_their_answer() {
+    let e = env();
+    let mut two = fake_agent(&e.fake_script);
+    two["id"] = json!("fake2");
+    two["name"] = json!("Fake CLI two");
+    write_settings(&e, json!([fake_agent(&e.fake_script), two]));
+    let second = format!(
+        "{}{}wait-for 20000 /modal/message == \"Start Fake CLI two (terminal agent) in this folder?\"\nsettle\n{}{GATE_START}wait-for 20000 /agent/terminal/chats/1/state == \"starting\"\n",
+        resolved(1),
+        pick("term:fake2"),
+        read_and_start(3)
+    );
+    let st = run(
+        &e,
+        &format!(
+            "{}{second}{}wait-for 20000 /agent/terminal/chats/2/state == \"starting\"\n{}wait-for 20000 /agent/terminal/chats/3/state == \"starting\"\nwrite-file {} A=1\n{}{GATE_UP}",
+            first_start(),
+            pick("term:fake"),
+            pick("term:fake2"),
+            e.ws.join(".env").display(),
+            pick("term:fake"),
+        ),
+    );
+    assert_eq!(st["agent"]["gate"]["dialogs"], 3, "asked once per agent, then for the changed file");
+    assert_eq!(spawns(&st), 4);
+}
+
+/// An ACP agent ("acp", the fake ACP agent) beside the terminal one; `AGENTS.md` makes its gate ask.
+fn with_acp(e: &Env) {
+    let script = e.dir.path().join("acp.json");
+    std::fs::write(&script, json!({"profile": "claude", "turns": [[{"text": "hello from acp"}]]}).to_string()).unwrap();
+    let acp = json!([{"id": "acp", "name": "Fake ACP", "command": env!("CARGO_BIN_EXE_ferrum-fake-acp-agent"), "args": [script.to_string_lossy()], "preferredMode": "default", "usesClientFs": false, "usesClientTerminal": false}]);
+    let settings = json!({"ferrum.agent.terminalAgents": [fake_agent(&e.fake_script)], "ferrum.agent.defaultAgent": "acp", "ferrum.agent.customAgents": acp});
+    std::fs::write(&e.user, settings.to_string()).unwrap();
+    std::fs::write(e.ws.join("AGENTS.md"), "be nice\n").unwrap();
+}
+
+/// The ACP chat opened and its message sent.
+const ACP_SEND: &str = "cmd workbench.action.chat.open\nwait-for 60000 /agent/availKind/acp == \"ready\"\ncmd workbench.action.chat.submit {\"text\": \"go\"}\nsettle\n";
+/// The ACP agent's own question about the folder is up.
+const ACP_GATE_UP: &str = "wait-for 20000 /modal/buttons/0 == \"Start Agent\"\nsettle\n";
+
+/// A terminal start that reaches the folder's gate while an ACP agent's question is up ends
+/// with a sentence (never stuck waiting for a scan of its own that never comes), and starts
+/// normally once that question was answered.
+#[test]
+fn a_terminal_start_while_another_agents_question_is_up_ends_with_a_sentence() {
+    let e = env();
+    run(&e, &first_start());
+    wait_store(&e);
+    with_acp(&e);
+    let st = run(
+        &e,
+        &format!(
+            "{ACP_SEND}{ACP_GATE_UP}{}{}wait-for 20000 /agent/terminal/chats/0/state == \"ended\"\nsettle\nadvance 500\nclick-at /modal/rects/1\nsettle\n{}{GATE_UP}",
+            resolved(0),
+            pick("term:fake"),
+            pick("term:fake")
+        ),
+    );
+    let c = chats(&st);
+    assert_eq!(c[0]["error"], "Another agent is waiting for your answer about this folder. Answer it first, then start this one again.", "{}", c[0]);
+    assert_eq!(c[1]["state"], "gating", "the second start reached the folder's own question");
+    nothing_started(&st);
+}
+
+/// The ACP chat's message that waits while the terminal agent's question is up goes on
+/// after either answer (it is never dropped by the terminal question's Cancel).
+#[test]
+fn an_acp_message_waiting_behind_the_terminal_question_goes_on_after_either_answer() {
+    for (button, then) in [(1, "wait-for 20000 /agent/terminal/chats/0/state == \"ended\"\n"), (0, "wait-for 20000 /agent/terminal/chats/0/state == \"starting\"\n")] {
+        let e = env();
+        with_acp(&e);
+        let st = run(&e, &format!("{}{}{GATE_UP}{ACP_SEND}advance 500\nclick-at /modal/rects/{button}\nsettle\n{then}{ACP_GATE_UP}", open_dialog(), read_and_start(3)));
+        assert_eq!(st["modal"]["buttons"], json!(["Start Agent", "Cancel"]), "the ACP message went on to its own question (button {button})");
+        assert_eq!(spawns(&st), if button == 0 { 1 } else { 0 });
+    }
 }

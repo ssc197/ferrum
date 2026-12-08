@@ -290,6 +290,18 @@ mod tests {
         assert!(r.get("x.test.answer").is_none());
     }
 
+    /// Terminal agents
+    /// no command of a terminal chat can be run by an external party.
+    #[test]
+    fn the_new_commands_are_not_externally_callable() {
+        for id in EXTERNAL_ALLOWLIST {
+            for p in ["workbench.action.chat.terminal.", "workbench.action.chat.addTerminalAgent", "workbench.action.chat.manageTerminalAgents", "workbench.action.chat.filterHistoryByAgent"] {
+                assert!(!id.starts_with(p), "{id}");
+            }
+        }
+        assert!(!externally_allowed("workbench.action.chat.terminal.stop"));
+    }
+
     /// No `vault.*` command can be run by an external party (a language server): every id
     /// pinned in `tests/commands.txt` (which `tests/features.rs` holds equal to the registry),
     /// Review and confirm's `vault.confirmSettings` among them.

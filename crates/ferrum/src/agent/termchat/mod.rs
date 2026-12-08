@@ -67,6 +67,8 @@ pub const GONE_TEXT: &str = "This terminal agent is no longer in your settings."
 pub const NO_FOLDER_TEXT: &str = "Open a folder to start a terminal agent.";
 /// Another chat's first-run dialog is up (one at a time).
 pub const BUSY_TEXT: &str = "Another terminal agent is waiting for your answer. Answer it first, then start this one again.";
+/// The folder's gate waits for another agent's scan or question (one at a time).
+pub const GATE_BUSY_TEXT: &str = "Another agent is waiting for your answer about this folder. Answer it first, then start this one again.";
 /// A start dropped by a folder switch, `agent::stop_all` or the feature going off.
 pub const WITHDRAWN_TEXT: &str = "Not started: the folder or the agents of this window changed.";
 
@@ -590,17 +592,24 @@ fn refusal(wb: &Workbench) -> Option<String> {
 /// The start of `chat` ends here and says why (it can be started again).
 pub(crate) fn fail(wb: &mut Workbench, chat: &str, why: &str) {
     let t = &mut wb.agent.term;
-    if t.gating.as_deref() == Some(chat) {
+    let gating = t.gating.as_deref() == Some(chat);
+    if gating {
         t.gating = None;
     }
     let dialog = t.dialog.as_deref() == Some(chat);
+    let mut agent_id = None;
     if let Some(c) = t.chats.iter_mut().find(|c| c.id == chat) {
         c.state = State::Ended;
         c.error = Some(why.to_string());
         c.job = None;
+        agent_id = Some(c.agent.clone());
     }
     if dialog {
         confirm::withdraw(wb);
+    }
+    if gating && let Some(a) = agent_id {
+        // the gate's leftovers of this start are not used by a later one
+        super::guard::terminal_attempt_over(wb, &a, true);
     }
     wb.agent.chat_dirty = true;
 }
@@ -697,6 +706,9 @@ fn resolved(wb: &mut Workbench, cx: &mut Cx, chat: &str, r: Result<Program, Reso
         if wb.agent.term.gating.as_deref() == Some(chat) {
             wb.agent.term.gating = None;
         }
+        // an answer of the gate given for what changed is not kept for the definition of now
+        // the next pass through the gate scans afresh
+        super::guard::terminal_attempt_over(wb, &agent_id, true);
         if let Some(c) = chat_mut(wb, chat) {
             c.approved = None;
             c.state = State::Confirming;
@@ -724,6 +736,10 @@ fn resolved(wb: &mut Workbench, cx: &mut Cx, chat: &str, r: Result<Program, Reso
     if wb.agent.term.gating.as_deref().is_some_and(|g| g != chat) {
         return fail(wb, chat, BUSY_TEXT);
     }
+    if !super::guard::gate_free_for(wb, &agent_id) {
+        // another agent's scan or question holds the gate: not waited for
+        return fail(wb, chat, GATE_BUSY_TEXT);
+    }
     wb.agent.term.gating = Some(chat.to_string());
     if let Some(c) = chat_mut(wb, chat) {
         c.state = State::Gating;
@@ -731,6 +747,7 @@ fn resolved(wb: &mut Workbench, cx: &mut Cx, chat: &str, r: Result<Program, Reso
     match super::guard::project_gate(wb, &agent_id) {
         Ok(_) => {
             wb.agent.term.gating = None;
+            super::guard::terminal_attempt_over(wb, &agent_id, true);
             spawn(wb, cx, chat);
         }
         // the scan's wake ([`gate_polled`]) or the gate dialog's answer ([`gate_answered`]) goes on
@@ -791,6 +808,12 @@ pub fn gate_polled(wb: &mut Workbench, cx: &mut Cx) {
     start(wb, cx, &chat, resume);
 }
 
+/// Does a start of `agent_id` wait for the gate's answer now?
+pub fn gate_waits(wb: &Workbench, agent_id: &str) -> bool {
+    let t = &wb.agent.term;
+    t.gating.as_deref().is_some_and(|g| t.chats.iter().any(|c| c.id == g && c.agent == agent_id && c.state == State::Gating))
+}
+
 /// The gate's dialog for `agent_id` was answered (`start`: Start).
 pub fn gate_answered(wb: &mut Workbench, cx: &mut Cx, agent_id: &str, go: bool) {
     let Some(chat) = wb.agent.term.gating.clone() else { return };
@@ -808,8 +831,13 @@ pub fn gate_answered(wb: &mut Workbench, cx: &mut Cx, agent_id: &str, go: bool) 
 /// an answer goes on.
 pub fn withdraw_all(wb: &mut Workbench) {
     confirm::withdraw(wb);
-    if wb.agent.term.gating.take().is_some() {
+    if let Some(g) = wb.agent.term.gating.take() {
         super::guard::withdraw_dialog(wb);
+        // nothing of that start's gate is kept for a later one; nothing resumes
+        // while everything stops
+        if let Some(a) = wb.agent.term.chats.iter().find(|c| c.id == g).map(|c| c.agent.clone()) {
+            super::guard::terminal_attempt_over(wb, &a, false);
+        }
     }
     let mut any = false;
     for c in wb.agent.term.chats.iter_mut() {
