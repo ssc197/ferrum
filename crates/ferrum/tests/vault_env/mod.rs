@@ -246,6 +246,60 @@ pub fn test_keystore_dir(e: &Env) -> PathBuf {
     ferrum::vault::test_store::default_dir(&e.cfg)
 }
 
+/// The app on the workspace (`--no-render --script`) with the test key store of this config
+/// directory ([`test_keystore_dir`]) on every system: `FERRUM_TEST_KEYSTORE` names it, so a
+/// key-store vault and the passphrase switch are offered as on Windows
+/// Never the OS store.
+pub fn run_with_store(e: &Env, script: &str) -> (i32, String) {
+    let dir = test_keystore_dir(e).to_string_lossy().into_owned();
+    run_in(e, script, false, true, &[("FERRUM_TEST_KEYSTORE", &dir)])
+}
+
+/// The app on the workspace with no key store at all (`FERRUM_TEST_KEYSTORE=none`) on every
+/// system, Windows included: the vault is a passphrase vault and no store is offered.
+pub fn run_without_store(e: &Env, script: &str) -> (i32, String) {
+    run_in(e, script, false, true, &[("FERRUM_TEST_KEYSTORE", "none")])
+}
+
+/// The current item of [`run_with_store`]'s store (None: no item).
+pub fn store_item(e: &Env) -> Option<Vec<u8>> {
+    std::fs::read(test_keystore_dir(e).join("current")).ok()
+}
+
+/// The legacy item (of before the rename to Vault) behind [`store_item`] (None: no item).
+pub fn legacy_item(e: &Env) -> Option<Vec<u8>> {
+    std::fs::read(test_keystore_dir(e).join("legacy")).ok()
+}
+
+/// Write `value` as the current item of [`run_with_store`]'s store (a foreign item, a planted
+/// one), as the app's store writes it.
+pub fn put_store_item(e: &Env, value: &[u8]) {
+    use ferrum_vault::keystore::KeyStore;
+    ferrum::vault::test_store::FileKeyStore::new(&test_keystore_dir(e)).store(value).expect("the test store's item");
+}
+
+/// Make the store's `which` calls ("store", "delete" or "load") fail (`on`) or work again,
+/// for every process that uses [`run_with_store`]'s store (its file `fail-<which>`).
+pub fn store_fault(e: &Env, which: &str, on: bool) {
+    assert!(["store", "delete", "load"].contains(&which), "store_fault: {which} is not store, delete or load");
+    let dir = test_keystore_dir(e);
+    let path = dir.join(format!("fail-{which}"));
+    if on {
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&path, b"").unwrap();
+    } else {
+        match std::fs::remove_file(&path) {
+            Err(err) if err.kind() != std::io::ErrorKind::NotFound => panic!("store_fault: {err}"),
+            _ => {}
+        }
+    }
+}
+
+/// An empty key-store vault on every system, its key in [`run_with_store`]'s store.
+pub fn seed_key_store_vault(e: &Env) {
+    seed_key_store(e, &test_keystore_dir(e), &[], &[]);
+}
+
 /// Windows: a key-store vault in [`test_keystore_dir`]. Elsewhere: a passphrase vault. (No
 /// branch of the harness builds the OS store.)
 fn open_or_create_vault(e: &Env, dir: &VaultDir) -> VaultFile {

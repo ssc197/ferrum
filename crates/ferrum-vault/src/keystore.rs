@@ -9,6 +9,8 @@ use std::sync::{Arc, Mutex};
 use zeroize::{Zeroize, Zeroizing};
 
 pub use ferrum_platform::keystore::Error as KeyStoreError;
+/// This build has an OS store at all (Windows, macOS; Linux only with `keystore-secret-service`).
+pub use ferrum_platform::keystore::HAS_BACKEND;
 
 /// The OS item: service `Ferrum Vault`, account `vault-key-v1`.
 pub const SERVICE: &str = "Ferrum Vault";

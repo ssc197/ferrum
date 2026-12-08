@@ -132,6 +132,9 @@ pub struct VaultUi {
     /// Save and Test requests sent and not answered: the typed keys wait in the service until the
     /// test ends, so turning Vault off then loses them.
     pub save_tests: usize,
+    /// The passphrase switch is offered in this window ([`store_offered`]; the service's
+    /// `protection_switch`, the dump's `/vault/storeOffered`). Set when the service starts.
+    pub store_offered: bool,
     /// Vault is being switched off and its open prompts are being closed: their cancel hooks say
     /// nothing (the user asked for no prompt to be cancelled).
     pub closing: bool,
@@ -223,23 +226,27 @@ pub fn keystore_choice(test_mode: bool, headless: bool, debug: bool) -> KeyStore
 fn config(test_mode: bool, headless: bool) -> (ServiceConfig, KeyStoreChoice) {
     let overridden = std::env::var_os("FERRUM_CONFIG_DIR").map(PathBuf::from);
     let choice = keystore_choice(test_mode, headless, cfg!(debug_assertions));
-    let keystore: Arc<dyn ferrum_vault::keystore::KeyStore> = match choice {
-        KeyStoreChoice::Os => Arc::new(MigratingKeyStore::os(&key_account(overridden.as_deref()))),
+    // `fake`: the store is a test file store (the switch is offered)
+    let (keystore, fake): (Arc<dyn ferrum_vault::keystore::KeyStore>, bool) = match choice {
+        KeyStoreChoice::Os => (Arc::new(MigratingKeyStore::os(&key_account(overridden.as_deref()))), false),
         // A release build driven by a script never reads the OS key store (a
         // key-store vault stays closed; a passphrase vault needs its passphrase as always)
-        KeyStoreChoice::Unavailable => Arc::new(ferrum_vault::keystore::MemoryKeyStore::unavailable("a scripted run of a release build does not use the OS key store")),
+        KeyStoreChoice::Unavailable => (Arc::new(ferrum_vault::keystore::MemoryKeyStore::unavailable("a scripted run of a release build does not use the OS key store")), false),
         #[cfg(debug_assertions)]
-        KeyStoreChoice::Test => test_store::choose(std::env::var_os(test_store::VAR).as_deref(), overridden.as_deref(), cfg!(windows)),
+        KeyStoreChoice::Test => match test_store::choose_dir(std::env::var_os(test_store::VAR).as_deref(), overridden.as_deref(), cfg!(windows)) {
+            Ok(dir) => (Arc::new(test_store::FileKeyStore::new(&dir)), true),
+            Err(why) => (Arc::new(ferrum_vault::keystore::MemoryKeyStore::unavailable(why)), false),
+        },
         // (a release build never chooses it, and has no test store: fail closed)
         #[cfg(not(debug_assertions))]
-        KeyStoreChoice::Test => Arc::new(ferrum_vault::keystore::MemoryKeyStore::unavailable("no key store")),
+        KeyStoreChoice::Test => (Arc::new(ferrum_vault::keystore::MemoryKeyStore::unavailable("no key store")), false),
     };
     let config = ServiceConfig {
         config_dir: ferrum_workspace::settings::config_dir(),
         keystore,
         clock: Arc::new(SystemClock::new()),
         kdf: KdfParams::DEFAULT,
-        protection_switch: false,
+        protection_switch: store_offered(fake, cfg!(windows), ferrum_vault::keystore::HAS_BACKEND, choice == KeyStoreChoice::Os),
         os_roots: true,
         version: env!("CARGO_PKG_VERSION").into(),
     };
@@ -257,6 +264,15 @@ pub fn test_keystore_allowed(scripted: bool, debug: bool) -> bool {
     debug && scripted
 }
 
+/// The passphrase switch is offered (`ServiceConfig.protection_switch`, the dump's
+/// `/vault/storeOffered`): with a test file store (`fake`: a scripted debug run whose store is
+/// a `test_store::FileKeyStore`, on any system), or on Windows when the build has the OS store
+/// and this run uses it (`os_allowed`). Windows only in v1: macOS is not offered. The service
+/// still refuses when the store does not answer.
+pub fn store_offered(fake: bool, windows: bool, has_backend: bool, os_allowed: bool) -> bool {
+    fake || (windows && has_backend && os_allowed)
+}
+
 /// Start the service (once per window) and send `Load`. Spawning the thread is the only
 /// work done here; the files are read on the service thread.
 pub fn ensure_started(wb: &mut Workbench) {
@@ -269,9 +285,11 @@ pub fn ensure_started(wb: &mut Workbench) {
         return;
     }
     let (config, keystore) = config(wb.commands.test_mode, wb.headless);
+    let offered = config.protection_switch;
     let (svc, rx) = Service::start(config, wb.waker.clone());
     let c = st(wb);
     c.keystore = Some(keystore);
+    c.store_offered = offered;
     c.svc = Some(svc);
     c.rx = Some(rx);
     c.svc_epoch += 1;
@@ -858,6 +876,7 @@ pub fn dump(wb: &Workbench) -> Value {
         "unlock": unlock::dump(wb),
         "testSecretLen": c.test_secret_len,
         "keyStore": c.keystore.map(KeyStoreChoice::label),
+        "storeOffered": c.store_offered,
         "saveTests": c.save_tests,
         "stopping": c.stoppers.unfinished(),
     });
@@ -926,6 +945,37 @@ mod tests {
         // this build: a release build compiles `config` with `debug == false` and has no
         // `test_store` module at all
         assert_eq!(keystore_choice(true, true, cfg!(debug_assertions)), if cfg!(debug_assertions) { Test } else { Unavailable });
+    }
+
+    /// The test key store (`FERRUM_TEST_KEYSTORE`) is honoured only by a debug build in a
+    /// scripted (or headless) run.
+    #[test]
+    fn the_test_key_store_needs_a_debug_build_and_scripted_mode() {
+        for (scripted, debug, want) in [(false, false, false), (true, false, false), (false, true, false), (true, true, true)] {
+            assert_eq!(test_keystore_allowed(scripted, debug), want, "scripted {scripted}, debug {debug}");
+        }
+    }
+
+    /// The passphrase switch is offered with a test file store on every system, and otherwise
+    /// only on Windows where the build has a store and the run may use it: macOS
+    /// with a backend is not offered in v1, nor is a run without a store.
+    #[test]
+    fn a_store_is_offered_on_windows_only_or_with_the_fake() {
+        for fake in [false, true] {
+            for windows in [false, true] {
+                for has_backend in [false, true] {
+                    for os_allowed in [false, true] {
+                        let want = fake || (windows && has_backend && os_allowed);
+                        assert_eq!(store_offered(fake, windows, has_backend, os_allowed), want, "fake {fake}, windows {windows}, has_backend {has_backend}, os_allowed {os_allowed}");
+                    }
+                }
+            }
+        }
+        assert!(!store_offered(false, false, true, true), "macOS with its Keychain: not in v1");
+        assert!(!store_offered(false, true, true, false), "a scripted release run on Windows (no store)");
+        assert!(!store_offered(false, true, false, true), "a Windows build without the store");
+        assert!(store_offered(false, true, true, true), "a Windows window");
+        assert!(store_offered(true, false, false, false), "the test file store, on any system");
     }
 
     fn noop() -> Pending {

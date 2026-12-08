@@ -14,7 +14,9 @@
 //!
 //! The items are files, so every process of one test (two windows on one vault, the test
 //! harness that seeds the vault) shares them, and they go away with the test's temp directory.
-//! They hold test keys only; no path or value is ever logged.
+//! They hold test keys only; no path or value is ever logged. While a file `fail-store`,
+//! `fail-delete` or `fail-load` is in the directory, that call fails (the app tests'
+//! `store_fault`).
 
 use std::ffi::OsStr;
 use std::io::Write;
@@ -41,10 +43,21 @@ impl FileItem {
     fn failed(&self, what: &str, e: std::io::Error) -> KeyStoreError {
         KeyStoreError::Failed(format!("the test key store could not {what} its item ({})", e.kind()))
     }
+
+    /// The call `which` ("store", "delete" or "load") fails while the file `fail-<which>` is in
+    /// the store's directory (the app tests' `store_fault`; both items of the store).
+    fn fault(&self, which: &str) -> Result<(), KeyStoreError> {
+        let dir = self.path.parent().unwrap_or(Path::new("."));
+        if dir.join(format!("fail-{which}")).exists() {
+            return Err(KeyStoreError::Failed(format!("the test key store was told to fail a {which}")));
+        }
+        Ok(())
+    }
 }
 
 impl KeyStore for FileItem {
     fn load(&self) -> Result<Option<Zeroizing<Vec<u8>>>, KeyStoreError> {
+        self.fault("load")?;
         match std::fs::read(&self.path) {
             Ok(v) => Ok(Some(Zeroizing::new(v))),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -56,6 +69,7 @@ impl KeyStore for FileItem {
     /// directory is made 0700 and the temporary file is new (`create_new`, never a file or a
     /// link that was there), 0600, on Unix.
     fn store(&self, value: &[u8]) -> Result<(), KeyStoreError> {
+        self.fault("store")?;
         let dir = self.path.parent().unwrap_or(Path::new("."));
         let mut b = std::fs::DirBuilder::new();
         b.recursive(true);
@@ -79,6 +93,7 @@ impl KeyStore for FileItem {
     }
 
     fn delete(&self) -> Result<bool, KeyStoreError> {
+        self.fault("delete")?;
         match std::fs::remove_file(&self.path) {
             Ok(()) => Ok(true),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
@@ -126,14 +141,23 @@ impl KeyStore for FileKeyStore {
 /// `FERRUM_CONFIG_DIR`, `by_default` says whether a run without the variable has a store
 /// (`cfg!(windows)`). Never the OS store, whatever the arguments.
 pub fn choose(var: Option<&OsStr>, config_dir: Option<&Path>, by_default: bool) -> Arc<dyn KeyStore> {
+    match choose_dir(var, config_dir, by_default) {
+        Ok(dir) => Arc::new(FileKeyStore::new(&dir)),
+        Err(why) => Arc::new(MemoryKeyStore::unavailable(why)),
+    }
+}
+
+/// What [`choose`] chooses: the directory of a [`FileKeyStore`] (the app then offers the
+/// passphrase switch: `super::store_offered`), or why there is no store.
+pub fn choose_dir(var: Option<&OsStr>, config_dir: Option<&Path>, by_default: bool) -> Result<PathBuf, &'static str> {
     match var {
-        Some(v) if v == "none" => Arc::new(MemoryKeyStore::unavailable("the test asked for no key store")),
-        Some(v) if !v.is_empty() && Path::new(v).is_absolute() => Arc::new(FileKeyStore::new(Path::new(v))),
-        Some(v) if !v.is_empty() => Arc::new(MemoryKeyStore::unavailable("FERRUM_TEST_KEYSTORE is not an absolute path: no key store")),
+        Some(v) if v == "none" => Err("the test asked for no key store"),
+        Some(v) if !v.is_empty() && Path::new(v).is_absolute() => Ok(PathBuf::from(v)),
+        Some(v) if !v.is_empty() => Err("FERRUM_TEST_KEYSTORE is not an absolute path: no key store"),
         _ => match config_dir {
-            Some(cfg) if by_default => Arc::new(FileKeyStore::new(&default_dir(cfg))),
-            Some(_) => Arc::new(MemoryKeyStore::unavailable("a scripted test run has no key store on this system")),
-            None => Arc::new(MemoryKeyStore::unavailable("a scripted test run without FERRUM_CONFIG_DIR has no key store")),
+            Some(cfg) if by_default => Ok(default_dir(cfg)),
+            Some(_) => Err("a scripted test run has no key store on this system"),
+            None => Err("a scripted test run without FERRUM_CONFIG_DIR has no key store"),
         },
     }
 }
@@ -160,6 +184,49 @@ mod tests {
         assert!(!a.name().contains("second") && !a.name().contains(&*d.path().to_string_lossy()), "the name holds no value and no path");
         let left: Vec<_> = std::fs::read_dir(d.path()).unwrap().map(|e| e.unwrap().file_name()).collect();
         assert_eq!(left, vec![std::ffi::OsString::from("legacy")], "no temporary file is left");
+    }
+
+    /// The files `fail-store`, `fail-delete` and `fail-load` in the store's directory make
+    /// that call fail, for both items, while they exist (the app
+    /// tests' `store_fault`); the item is left as it was and the error names no path or value.
+    #[test]
+    fn a_fault_file_fails_its_call_while_it_exists() {
+        let d = tempfile::tempdir().unwrap();
+        let ks = FileKeyStore::new(d.path());
+        ks.store(b"zq7canary-one").unwrap();
+        ks.legacy().unwrap().store(b"zq7canary-old").unwrap();
+        let failed = |r: Result<(), KeyStoreError>| match r {
+            Err(KeyStoreError::Failed(m)) => {
+                assert!(!m.contains("zq7canary") && !m.contains(&*d.path().to_string_lossy()), "{m}");
+            }
+            other => panic!("not a failure: {other:?}"),
+        };
+        let fault = |which: &str, on: bool| {
+            let p = d.path().join(format!("fail-{which}"));
+            if on { std::fs::write(p, b"").unwrap() } else { std::fs::remove_file(p).unwrap() }
+        };
+
+        fault("load", true);
+        failed(ks.load().map(|_| ()));
+        failed(ks.legacy().unwrap().load().map(|_| ()));
+        ks.store(b"zq7canary-two").unwrap();
+        fault("load", false);
+        assert_eq!(ks.load().unwrap().as_deref().map(|v| &v[..]), Some(&b"zq7canary-two"[..]), "only load failed");
+
+        fault("store", true);
+        failed(ks.store(b"zq7canary-three"));
+        failed(ks.legacy().unwrap().store(b"zq7canary-three"));
+        assert_eq!(ks.load().unwrap().as_deref().map(|v| &v[..]), Some(&b"zq7canary-two"[..]), "the item is unchanged");
+        fault("store", false);
+
+        fault("delete", true);
+        failed(ks.delete().map(|_| ()));
+        failed(ks.legacy().unwrap().delete().map(|_| ()));
+        assert!(ks.load().unwrap().is_some() && ks.legacy().unwrap().load().unwrap().is_some(), "both items are kept");
+        fault("delete", false);
+        assert!(ks.delete().unwrap());
+        assert!(ks.legacy().unwrap().delete().unwrap());
+        assert_eq!(ks.load().unwrap(), None);
     }
 
     #[cfg(unix)]
