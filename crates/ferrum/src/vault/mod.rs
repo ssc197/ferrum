@@ -33,6 +33,8 @@ pub mod instances;
 pub mod log;
 pub mod quick;
 pub mod sidebar;
+#[cfg(debug_assertions)]
+pub mod test_store;
 pub mod testing;
 pub mod tree;
 pub mod unlock;
@@ -85,6 +87,9 @@ pub struct VaultUi {
     /// `vault.test.confirmed` runs a command now (scripted tests only): its `confirmed` (or
     /// `path`) argument may answer its question. Never set in a normal run.
     pub test_confirmed: bool,
+    /// The key store the service was started with (the dump's `/vault/keyStore`: "test" in every
+    /// scripted debug run, never "os" there).
+    pub keystore: Option<KeyStoreChoice>,
     /// Events received from the service (tests, diagnostics: an idle service sends none).
     pub events: u64,
     /// `vault.test.secretPrompt`: the length of the accepted value (tests).
@@ -172,21 +177,64 @@ fn ui(wb: &Workbench) -> &VaultUi {
     &wb.agent.custom.vault
 }
 
-/// The service's configuration for this window: the config directory, and its OS key item
-/// (service `Ferrum Vault`, account `vault-key-v1`, or a per-directory account when
-/// `FERRUM_CONFIG_DIR` overrides it, hashed from the variable's bytes as given so tests and
-/// development builds never touch the real vault's key). The item the builds before the
-/// rename kept under `Ferrum Connections` is moved to it when it opens the vault
-fn config(test_mode: bool) -> ServiceConfig {
-    let overridden = std::env::var_os("FERRUM_CONFIG_DIR").map(PathBuf::from);
-    // A release build driven by a script never reads the OS key store (a
-    // key-store vault stays closed; a passphrase vault needs its passphrase as always)
-    let keystore: Arc<dyn ferrum_vault::keystore::KeyStore> = if os_keystore_allowed(test_mode, cfg!(debug_assertions)) {
-        Arc::new(MigratingKeyStore::os(&key_account(overridden.as_deref())))
+/// Which key store a window's service gets ([`keystore_choice`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyStoreChoice {
+    /// The OS store (an interactive window, and every unscripted run of a release build).
+    Os,
+    /// No store: a scripted run of a release build.
+    Unavailable,
+    /// A test store (`test_store`): a scripted or headless run of a debug build.
+    Test,
+}
+
+impl KeyStoreChoice {
+    /// The dump's `/vault/keyStore`.
+    pub fn label(self) -> &'static str {
+        match self {
+            KeyStoreChoice::Os => "os",
+            KeyStoreChoice::Unavailable => "none",
+            KeyStoreChoice::Test => "test",
+        }
+    }
+}
+
+/// The store of a window: `test_mode` is `--script` (also `--windowed --script`), `headless`
+/// a run with no window (`--script`, `--no-render`, `--screenshot`), `debug` is
+/// `cfg!(debug_assertions)`. A debug build that a script or a harness drives never gets the OS
+/// store (it gets a test store; nothing a script sets leads back). A debug window started by
+/// hand, also with `FERRUM_EXIT_AFTER`, keeps the OS store. A release build is as before: no
+/// store in a scripted run, the OS store otherwise.
+pub fn keystore_choice(test_mode: bool, headless: bool, debug: bool) -> KeyStoreChoice {
+    if test_keystore_allowed(test_mode || headless, debug) {
+        KeyStoreChoice::Test
+    } else if test_mode {
+        KeyStoreChoice::Unavailable
     } else {
-        Arc::new(ferrum_vault::keystore::MemoryKeyStore::unavailable("a scripted run of a release build does not use the OS key store"))
+        KeyStoreChoice::Os
+    }
+}
+
+/// The service's configuration for this window: the config directory, and its key store
+/// ([`keystore_choice`]). The OS item is service `Ferrum Vault`, account `vault-key-v1`, or a
+/// per-directory account when `FERRUM_CONFIG_DIR` overrides it, hashed from the variable's
+/// bytes as given so development builds never touch the real vault's key. The item the builds
+/// before the rename kept under `Ferrum Connections` is moved to it when it opens the vault
+fn config(test_mode: bool, headless: bool) -> (ServiceConfig, KeyStoreChoice) {
+    let overridden = std::env::var_os("FERRUM_CONFIG_DIR").map(PathBuf::from);
+    let choice = keystore_choice(test_mode, headless, cfg!(debug_assertions));
+    let keystore: Arc<dyn ferrum_vault::keystore::KeyStore> = match choice {
+        KeyStoreChoice::Os => Arc::new(MigratingKeyStore::os(&key_account(overridden.as_deref()))),
+        // A release build driven by a script never reads the OS key store (a
+        // key-store vault stays closed; a passphrase vault needs its passphrase as always)
+        KeyStoreChoice::Unavailable => Arc::new(ferrum_vault::keystore::MemoryKeyStore::unavailable("a scripted run of a release build does not use the OS key store")),
+        #[cfg(debug_assertions)]
+        KeyStoreChoice::Test => test_store::choose(std::env::var_os(test_store::VAR).as_deref(), overridden.as_deref(), cfg!(windows)),
+        // (a release build never chooses it, and has no test store: fail closed)
+        #[cfg(not(debug_assertions))]
+        KeyStoreChoice::Test => Arc::new(ferrum_vault::keystore::MemoryKeyStore::unavailable("no key store")),
     };
-    ServiceConfig {
+    let config = ServiceConfig {
         config_dir: ferrum_workspace::settings::config_dir(),
         keystore,
         clock: Arc::new(SystemClock::new()),
@@ -194,12 +242,19 @@ fn config(test_mode: bool) -> ServiceConfig {
         protection_switch: false,
         os_roots: true,
         version: env!("CARGO_PKG_VERSION").into(),
-    }
+    };
+    (config, choice)
 }
 
-/// The OS key store may be used: not in a scripted run (`--script`) of a release build.
+/// The OS key store may be used: not in a scripted run (`--script`), in any build.
 pub fn os_keystore_allowed(test_mode: bool, debug: bool) -> bool {
-    debug || !test_mode
+    keystore_choice(test_mode, false, debug) == KeyStoreChoice::Os
+}
+
+/// A test key store is used instead of the OS store (`test_store`): a scripted run of a debug
+/// build (`scripted` includes a headless run).
+pub fn test_keystore_allowed(scripted: bool, debug: bool) -> bool {
+    debug && scripted
 }
 
 /// Start the service (once per window) and send `Load`. Spawning the thread is the only
@@ -213,8 +268,10 @@ pub fn ensure_started(wb: &mut Workbench) {
     if crate::features::refused(wb, crate::features::Feature::Vault, "vault_service") {
         return;
     }
-    let (svc, rx) = Service::start(config(wb.commands.test_mode), wb.waker.clone());
+    let (config, keystore) = config(wb.commands.test_mode, wb.headless);
+    let (svc, rx) = Service::start(config, wb.waker.clone());
     let c = st(wb);
+    c.keystore = Some(keystore);
     c.svc = Some(svc);
     c.rx = Some(rx);
     c.svc_epoch += 1;
@@ -800,9 +857,15 @@ pub fn dump(wb: &Workbench) -> Value {
         "log": log::dump(wb),
         "unlock": unlock::dump(wb),
         "testSecretLen": c.test_secret_len,
+        "keyStore": c.keystore.map(KeyStoreChoice::label),
         "saveTests": c.save_tests,
         "stopping": c.stoppers.unfinished(),
     });
+    // debug builds: how often this process called the OS key store (0 in every scripted run)
+    #[cfg(debug_assertions)]
+    {
+        out["osKeyStoreCalls"] = json!(ferrum_vault::keystore::os_calls());
+    }
     // the files without a key of their own appear only once they dump something
     for (key, v) in [("view", view::dump(wb)), ("actions", actions::dump(wb)), ("formView", form_view::dump(wb)), ("instances", instances::dump(wb))] {
         if !v.is_null() {
@@ -837,6 +900,32 @@ mod tests {
         let k = local.to_string_lossy();
         assert!(ferrum_vault::model::folder_key_ok(&k), "{k}");
         assert!(!ferrum_vault::model::folder_key_ok("catalogs: base URL"));
+    }
+
+    /// The key store by build and mode: a debug build run by a script or headless never gets
+    /// the OS store; a window of either build (also a debug window started by hand with
+    /// `FERRUM_EXIT_AFTER`) and every unscripted run of a release build do, as before; a
+    /// scripted release run has none.
+    #[test]
+    fn only_a_window_a_user_runs_gets_the_os_key_store() {
+        use KeyStoreChoice::*;
+        for (test_mode, headless, debug, want) in [
+            (false, false, false, Os),
+            (false, true, false, Os),
+            (true, false, false, Unavailable),
+            (true, true, false, Unavailable),
+            (false, false, true, Os),
+            (false, true, true, Test),
+            (true, false, true, Test),
+            (true, true, true, Test),
+        ] {
+            assert_eq!(keystore_choice(test_mode, headless, debug), want, "test_mode {test_mode}, headless {headless}, debug {debug}");
+        }
+        assert!(test_keystore_allowed(true, true));
+        assert!(!test_keystore_allowed(true, false) && !test_keystore_allowed(false, true) && !test_keystore_allowed(false, false));
+        // this build: a release build compiles `config` with `debug == false` and has no
+        // `test_store` module at all
+        assert_eq!(keystore_choice(true, true, cfg!(debug_assertions)), if cfg!(debug_assertions) { Test } else { Unavailable });
     }
 
     fn noop() -> Pending {

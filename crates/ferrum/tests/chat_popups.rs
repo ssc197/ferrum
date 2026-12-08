@@ -173,22 +173,80 @@ fn stop_under(st: &Value, popup: [f64; 4]) -> [f64; 4] {
     st["agent"]["view"]["acts"].as_array().unwrap().iter().filter(|a| a["act"] == "Stop").map(|a| rect(&a["rect"])).find(|r| r[2] > 40.0 && hits(*r, popup)).unwrap_or_else(|| panic!("no run-control Stop under the popup {popup:?}"))
 }
 
+/// The long conversation scrolled to its end. A permission card that is on screen HOLDS the
+/// scroll (new output never moves it, see `paint_transcript`), and the text above the card is
+/// laid out in budgeted frames: where the scroll stood when the card first showed depended on how
+/// many frames the machine had managed by then, so the card could end up anywhere (under load:
+/// below the message box). Wait until all the text is laid out, then scroll to the end (the
+/// wheel sets the position itself): the card is then always right above the message box.
+fn long_at_the_end() -> String {
+    format!("{}wait-for 20000 /agent/chatBehind == 0\nscroll-at /rects/aux 100000\nsettle\n", long_setup())
+}
+
 #[test]
 fn a_click_on_the_popup_row_accepts_it_and_presses_nothing_under_it() {
     let e = long_env();
-    let (st, _) = go(&e, &format!("{}{TYPE_SLASH}", long_setup()), (900, 720), 1.0);
+    let (st, _) = go(&e, &format!("{}{TYPE_SLASH}", long_at_the_end()), (900, 720), 1.0);
     let sl = slash_state(&st);
     let rows = sl["rows"].as_array().unwrap();
-    let name = sl["items"][1]["name"].as_str().unwrap().to_string();
-    let r1 = rect(&rows[1]["rect"]);
-    // the card's Allow lies under the second row: the popup takes the click
-    let allow = st["agent"]["view"]["acts"].as_array().unwrap().iter().find(|a| a["act"].as_str().unwrap().contains("AllowOnce")).map(|a| rect(&a["rect"])).unwrap();
-    assert!(hits(allow, r1), "Allow {allow:?} lies under the row {r1:?}");
-    let (st, _) = go(&e, &format!("{}{TYPE_SLASH}click {}\nsettle\nwait 400\n", long_setup(), centre(r1)), (900, 720), 1.0);
+    // the card's Allow lies under one of the popup's rows: the popup takes the click there
+    let allow = st["agent"]["view"]["acts"].as_array().unwrap().iter().find(|a| a["act"].as_str().unwrap().contains("AllowOnce")).map(|a| rect(&a["rect"])).unwrap_or_else(|| panic!("no Allow button: {}", st["agent"]["view"]["acts"]));
+    let k = rows.iter().position(|r| hits(allow, rect(&r["rect"]))).unwrap_or_else(|| panic!("Allow {allow:?} lies under no row of the popup {rows:?}"));
+    let name = sl["items"][k]["name"].as_str().unwrap().to_string();
+    let r1 = rect(&rows[k]["rect"]);
+    let (st, _) = go(&e, &format!("{}{TYPE_SLASH}click {}\nsettle\nwait 400\n", long_at_the_end(), centre(r1)), (900, 720), 1.0);
     assert_eq!(st["agent"]["view"]["input"], format!("/{name} "), "the row was accepted");
     assert!(slash_state(&st)["rect"].is_null(), "the popup closed");
     assert!(card_waits(&st), "the card under the row was not pressed: {}", st["agent"]["cards"]);
     assert!(st["chat"]["transcript"]["selection"].is_null(), "no selection under the popup");
+}
+
+/// A waiting permission card keeps its place on screen while the text above it is laid out (the
+/// the product side of the race the popup-row test used to wait out). The layout budget is made tiny
+/// (a test hook), so each frame lays out a little more and the text above the card grows frame by
+/// frame: the card used to be held at one absolute scroll and drifted down under the message box,
+/// its Allow button with it. Now it stays where it was, and what the conversation registers never
+/// lies outside the conversation's rectangle.
+#[test]
+fn a_waiting_card_keeps_its_place_while_the_layout_catches_up_and_its_buttons_stay_in_the_conversation() {
+    let e = long_env();
+    let mut s = format!("{OPEN_CLAUDE}{HELLO}wait-for 20000 /agent/cards >= 1\nsettle\n");
+    for i in 0..14 {
+        s.push_str(&format!("advance 150\nsettle\n{}", dump(&e, &format!("s{i}.json"))));
+    }
+    let wh = "900x720";
+    let (code, out) = run_local_env(&e, &s, &[&p(&e.ws), "--size", wh, "--scale", "1"], &[("FERRUM_TEST_CHAT_LAYOUT_BUDGET_NS", "20000")]);
+    assert_eq!(code, 0, "{out}");
+    let mut allow_y: Vec<f64> = Vec::new();
+    let mut behind: Vec<f64> = Vec::new();
+    for i in 0..14 {
+        let st = state(&e, &format!("s{i}.json"));
+        let tr = rect(&st["agent"]["view"]["transcriptRect"]);
+        let acts = st["agent"]["view"]["acts"].as_array().unwrap();
+        // the card's OWN Allow rectangle (what the card painted, not what was registered: the
+        // registered one is clipped to the conversation and so always inside it)
+        let card = st["agent"]["view"]["cards"].as_array().and_then(|c| c.first());
+        if let Some(r) = card.and_then(|c| c["options"].as_array()).and_then(|o| o.iter().find(|o| o["label"] == "Allow Once")).map(|o| rect(&o["rect"])) {
+            assert!(r[1] >= tr[1] - 0.5 && r[1] + r[3] <= tr[1] + tr[3] + 0.5, "step {i}: the card's Allow {r:?} lies outside the conversation {tr:?}");
+            allow_y.push(r[1]);
+        }
+        // and what is registered lies inside it, too (the clip)
+        for a in acts.iter().filter(|a| a["act"].as_str().unwrap().contains("AllowOnce")) {
+            let r = rect(&a["rect"]);
+            assert!(r[1] >= tr[1] - 0.5 && r[1] + r[3] <= tr[1] + tr[3] + 0.5, "step {i}: registered Allow {r:?} lies outside {tr:?}");
+        }
+        behind.push(f(&st["agent"]["chatBehind"]));
+    }
+    assert!(behind[0] > behind[behind.len() - 1], "the layout caught up while the card waited (else this tests nothing): {behind:?}");
+    if allow_y.len() < 3 {
+        for i in [0usize, 3, 13] {
+            let v = &state(&e, &format!("s{i}.json"))["agent"]["view"];
+            eprintln!("step {i}: scroll {} content {} tr {} behind {} cards {} acts {}", v["scroll"], v["contentHeight"], v["transcriptRect"], behind[i], v["cards"], v["acts"].as_array().unwrap().iter().map(|a| a["act"].to_string()).collect::<Vec<_>>().join(","));
+        }
+    }
+    assert!(allow_y.len() >= 3, "the card's Allow was on screen: {allow_y:?}");
+    let (lo, hi) = allow_y.iter().fold((f64::MAX, f64::MIN), |(l, h), y| (l.min(*y), h.max(*y)));
+    assert!(hi - lo <= 1.0, "the card stayed where it was while the text above it grew: {allow_y:?} (behind {behind:?})");
 }
 
 #[test]

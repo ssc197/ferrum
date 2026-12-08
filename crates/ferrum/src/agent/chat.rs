@@ -202,6 +202,55 @@ enum ActMark {
     Hollow,
 }
 
+/// The `@` popup of the chat input: the `@` at byte `start` of the text, the query is the text
+/// between it and the caret; its rows live in `Workbench::agent.at` (the walk's results).
+#[derive(Default)]
+struct AtPopup {
+    open: bool,
+    /// The input lost the focus while the popup was open: the next mirror closes its state.
+    lost: bool,
+    /// Rows the last paint had room for (at most [`AT_ROWS`]; fewer in a small panel).
+    fit: usize,
+    start: usize,
+    /// The first row shown.
+    scroll: usize,
+    /// The selected row the last paint scrolled into view (the wheel moves `scroll` alone).
+    revealed: usize,
+    /// The box and its rows as last painted.
+    rect: Option<Rect>,
+    hits: Vec<(Rect, usize)>,
+    caret: Rect,
+    input_rect: Rect,
+    /// What the last paint showed (dump-state).
+    shown: Vec<String>,
+    message: String,
+    selected: usize,
+    query: String,
+}
+
+/// The query of an `@` popup: the text between the `@` at byte `start` and the caret. `None`
+/// when that is not an `@` span any more (the `@` is gone or moved, the caret is not after it,
+/// a selection exists). Checked at every edit and again when a row is accepted.
+fn at_query(text: &str, start: usize, cursor: usize, no_selection: bool) -> Option<&str> {
+    (cursor > start && no_selection && text.get(start..start + 1) == Some("@")).then(|| text.get(start + 1..cursor)).flatten()
+}
+
+/// Where index `i` of the acts goes when those from `from` on are kept or dropped by `kept` (the
+/// ones after `kept` are all kept): `None` for a dropped one.
+fn remap_index(i: usize, from: usize, kept: &[bool]) -> Option<usize> {
+    if i < from {
+        return Some(i);
+    }
+    let off = i - from;
+    match kept.get(off) {
+        Some(false) => None,
+        _ => Some(from + kept[..off.min(kept.len())].iter().filter(|k| **k).count() + off.saturating_sub(kept.len())),
+    }
+}
+
+/// Rows the `@` popup shows at once (the list scrolls beyond).
+const AT_ROWS: usize = 8;
+
 pub struct ChatView {
     /// The context meter as painted: (used, window, %).
     meter: Option<(u64, u64, u64)>,
@@ -215,11 +264,18 @@ pub struct ChatView {
     /// The message box as painted, while the `/` suggestions may show: they are painted last,
     /// above the conversation (and so below no row of it).
     slash_anchor: Option<Rect>,
+    /// The `@` popup at the caret of the input (files and folders to mention).
+    at: AtPopup,
+    /// The message box and the panel as painted, while the `@` popup may show.
+    at_anchor: Option<(Rect, Rect)>,
     /// Popups over the chat as painted: (how many actions were pushed before the popup, its
     /// rect). What lies under a popup is not hit: no hover, press, selection or tooltip.
     covers: Vec<(usize, Rect)>,
     scroll: f32,
     stick_bottom: bool,
+    /// While a permission card is held: (the scroll as the last paint left it, the card's top as an
+    /// offset from the conversation's top then).
+    hold_anchor: Option<(f32, f32)>,
     content_h: f32,
     transcript_rect: Rect,
     acts: Vec<(Rect, Act)>,
@@ -371,6 +427,7 @@ impl ChatView {
             input,
             scroll: 0.0,
             stick_bottom: true,
+            hold_anchor: None,
             content_h: 0.0,
             transcript_rect: Rect::ZERO,
             acts: Vec::new(),
@@ -409,6 +466,8 @@ impl ChatView {
             hist_pos: None,
             slash: Default::default(),
             slash_anchor: None,
+            at: AtPopup::default(),
+            at_anchor: None,
             covers: Vec::new(),
             attachments: Vec::new(),
             card_moved: None,
@@ -449,6 +508,8 @@ impl ChatView {
     /// typed since), with its attachments.
     fn take_back(&mut self, wb: &mut Workbench) {
         let Some((text, attachments)) = wb.agent.send.restore.take() else { return };
+        // the text changes under the `@query` span
+        self.at_close(wb);
         let cur = self.input.text().to_string();
         if cur.trim().is_empty() {
             self.input.set_text(&text);
@@ -1005,6 +1066,7 @@ impl SidebarView for ChatView {
         self.acts.clear();
         self.covers.clear();
         self.slash_anchor = None;
+        self.at_anchor = None;
         let w = rect.w;
         if (w - self.last_width).abs() > 0.5 {
             self.cache.clear();
@@ -1240,6 +1302,7 @@ impl SidebarView for ChatView {
         if self.focus.is_none() {
             // (painted after the conversation, see the end of this paint)
             self.slash_anchor = Some(input_box);
+            self.at_anchor = Some((input_box, rect));
         } else {
             self.slash.shown.clear();
             self.slash.rect = None;
@@ -1428,6 +1491,7 @@ impl SidebarView for ChatView {
             self.content_h = 0.0;
             self.paint_empty(wb, scene, cx, rect, input_box);
             self.paint_slash(wb, scene, cx);
+            self.paint_at(wb, scene, cx);
             if self.focus.is_some() && self.focus_index().is_none() {
                 self.focus = None;
                 self.input.set_focused(focused);
@@ -1536,6 +1600,7 @@ impl SidebarView for ChatView {
         self.paint_gauge_popover(wb, scene, cx, rect);
         // the `/` suggestions: the last thing painted, an opaque box above everything else
         self.paint_slash(wb, scene, cx);
+        self.paint_at(wb, scene, cx);
 
         // focus requested from outside (toast "Show Request")
         if let Some(pid) = wb.agent.focus_card
@@ -1611,6 +1676,16 @@ impl SidebarView for ChatView {
                     self.input.event(ev, cx);
                 }
                 self.pointer = Some(*pos);
+                // over a row of the `@` popup: it is the selected one
+                if self.at.open
+                    && let Some(k) = self.at.hits.iter().find(|(r, _)| r.contains(*pos)).map(|(_, k)| *k)
+                {
+                    if wb.agent.at.selected != k {
+                        wb.agent.at.selected = k;
+                        cx.request_redraw();
+                    }
+                    return true;
+                }
                 // a press on text that moves is a selection (past the edge the chat scrolls)
                 if self.sel_press.is_some() {
                     self.sel_drag(wb, *pos);
@@ -1634,6 +1709,19 @@ impl SidebarView for ChatView {
                 false
             }
             Event::MouseDown { button: MouseButton::Left, pos, .. } => {
+                if self.at.open {
+                    if let Some(k) = self.at.hits.iter().find(|(r, _)| r.contains(*pos)).map(|(_, k)| *k) {
+                        wb.agent.at.selected = k;
+                        self.at_accept(wb, cx);
+                        return true;
+                    }
+                    if self.at.rect.is_some_and(|r| r.contains(*pos)) {
+                        return true;
+                    }
+                    // a click elsewhere closes it (and acts on what is under it)
+                    self.at_close(wb);
+                    cx.request_redraw();
+                }
                 if self.slash.rect.is_some_and(|r| r.contains(*pos)) && !self.slash.hits.iter().any(|(r, _)| r.contains(*pos)) {
                     // the box's border or padding: the popup owns the click
                     return true;
@@ -1726,6 +1814,13 @@ impl SidebarView for ChatView {
                 true
             }
             Event::Scroll { delta, pos, .. } => {
+                // the wheel over the `@` popup scrolls its rows (not the conversation behind it)
+                if self.at.open && self.at.rect.is_some_and(|r| r.contains(*pos)) {
+                    let max = wb.agent.at.items.len().saturating_sub(self.at.fit.clamp(1, AT_ROWS));
+                    self.at.scroll = if delta.y > 0.0 { (self.at.scroll + 1).min(max) } else { self.at.scroll.saturating_sub(1) };
+                    cx.request_redraw();
+                    return true;
+                }
                 if self.transcript_rect.contains(*pos) || (centre::is_agent(wb) && wb.layout.aux.contains(*pos)) {
                     let max = (self.content_h - self.transcript_rect.h).max(0.0);
                     self.scroll = (self.scroll + delta.y).clamp(0.0, max);
@@ -1799,6 +1894,10 @@ impl SidebarView for ChatView {
                             return true;
                         }
                     }
+                }
+                // the `@` popup takes its keys (Enter and Tab accept: nothing is sent, the focus stays)
+                if self.focus.is_none() && !self.welcome_showing && self.at_key(wb, cx, *key, *mods) {
+                    return true;
                 }
                 // the `/` suggestions take the keys they need while they are open
                 if self.focus.is_none() && !self.welcome_showing && self.slash.open(self.input.text()) {
@@ -1984,12 +2083,16 @@ impl SidebarView for ChatView {
                     // Send Now: into the running turn (or Stop, then send)
                     Key::Enter if mods.ctrl && !mods.shift && !mods.alt => {
                         submit_from_view_inner(self, wb, cx, None, true);
+                        // (the text is gone: the popup goes with it)
+                        self.at_edited(wb, cx);
                         cx.request_redraw();
                         true
                     }
                     Key::Enter if mods.shift => {
                         let r = self.input.event(&Event::TextInput("\n".into()), cx);
                         let _ = r;
+                        // a new line ends the word: the popup closes
+                        self.at_edited(wb, cx);
                         true
                     }
                     Key::Up if !mods.shift && self.input.selection().is_empty() && !self.input.text()[..self.input.cursor()].contains('\n') && !self.history.is_empty() => {
@@ -2019,7 +2122,16 @@ impl SidebarView for ChatView {
                     }
                     _ => {
                         self.input.set_focused(true);
+                        // (what precedes the text: before a selection it replaces, not before the caret)
+                        let before = self.input.text()[..self.input.selection().start].to_string();
                         self.input.event(ev, cx);
+                        // the keyboard types `@` as a key press that carries text (the
+                        // text-input event is only the IME's): the same `@` as below
+                        if text.as_deref() == Some("@") {
+                            self.at_typed(wb, cx, &before);
+                        } else {
+                            self.at_edited(wb, cx);
+                        }
                         true
                     }
                 }
@@ -2054,27 +2166,15 @@ impl SidebarView for ChatView {
                     // the command and skill files join the agent's own list
                     super::customize::rescan(wb);
                 }
-                if t == "@" && (before.is_empty() || before.ends_with(char::is_whitespace)) {
-                    // `@` opens the file picker; the chosen file becomes an attachment.
-                    let mut s = self.input.text().to_string();
-                    let c = self.input.cursor();
-                    if c > 0 && s.get(c - 1..c) == Some("@") {
-                        s.replace_range(c - 1..c, "");
-                        self.input.set_text(&s);
-                    }
-                    wb.agent.open_attach = true;
+                if t == "@" {
+                    self.at_typed(wb, cx, &before);
+                } else {
+                    self.at_edited(wb, cx);
                 }
                 true
             }
             _ => false,
         }
-    }
-
-    fn on_wake(&mut self, wb: &mut Workbench, cx: &mut Cx) -> bool {
-        if std::mem::take(&mut wb.agent.open_attach) {
-            attach_file(wb, cx);
-        }
-        false
     }
 
     fn tooltip_at(&mut self, wb: &Workbench, pos: Point) -> Option<crate::tooltip::Target> {
@@ -2107,7 +2207,7 @@ impl SidebarView for ChatView {
     }
 
     fn dump_state(&self) -> Value {
-        json!({ "input": self.input.text(), "inputSelection": self.input_selection(), "focus": self.focus.as_ref().map(Act::label), "slash": self.slash.dump() })
+        json!({ "input": self.input.text(), "inputSelection": self.input_selection(), "focus": self.focus.as_ref().map(Act::label), "slash": self.slash.dump(), "at": self.at_dump() })
     }
 
     fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
@@ -2236,6 +2336,238 @@ impl ChatView {
         true
     }
 
+    /// An `@` was just typed: at the start of the input or after a space it is the mention
+    /// key and the file and folder list opens at once (Claude Code, Cursor): a popup at the
+    /// caret on a local folder, the server's / the in-app pick elsewhere.
+    /// `before` is what preceded the typed text.
+    fn at_typed(&mut self, wb: &mut Workbench, cx: &mut Cx, before: &str) {
+        if !(before.is_empty() || before.ends_with(char::is_whitespace)) {
+            // a second `@` in the word (`@@`, `@foo@`): the query is the text since the first
+            self.at_edited(wb, cx);
+            return;
+        }
+        let at = self.input.cursor().saturating_sub(1);
+        if self.input.text().get(at..self.input.cursor()) == Some("@") && at_files::open_popup(wb) {
+            self.at = AtPopup { open: true, start: at, ..Default::default() };
+            cx.request_redraw();
+            return;
+        }
+        // the `@` stays in the input until something is picked (Esc leaves it as typed text)
+        attach_file(wb, cx);
+        wb.agent.at.typed = wb.quick.is_some();
+    }
+
+    /// The popup closes; the text stays as typed.
+    fn at_close(&mut self, wb: &mut Workbench) {
+        if self.at.open {
+            self.at = AtPopup::default();
+            at_files::close_popup(wb);
+        }
+    }
+
+    /// After the input changed or the caret moved: the text between the `@` and the caret is
+    /// the query; the popup closes when the `@` is gone, the caret left the word, or a space
+    /// ended it.
+    fn at_edited(&mut self, wb: &mut Workbench, cx: &mut Cx) {
+        if !self.at.open {
+            return;
+        }
+        let span = at_query(self.input.text(), self.at.start, self.input.cursor(), self.input.selection().is_empty());
+        match span {
+            Some(q) if !q.contains(char::is_whitespace) => {
+                let q = q.to_string();
+                if at_files::asked(wb) != Some(q.trim()) {
+                    at_files::query_popup(wb, &q);
+                    self.at.scroll = 0;
+                }
+            }
+            _ => self.at_close(wb),
+        }
+        cx.request_redraw();
+    }
+
+    /// Accept the selected row: the `@query` span becomes the attachment (a file, or a folder
+    /// reference), by the rules of a drop.
+    fn at_accept(&mut self, wb: &mut Workbench, cx: &mut Cx) {
+        let Some(it) = wb.agent.at.items.get(wb.agent.at.selected).cloned() else {
+            // no row (nothing found, no folder, still indexing): Enter / Tab close the popup, the text stays
+            // and nothing is sent
+            self.at_close(wb);
+            cx.request_redraw();
+            return;
+        };
+        // the `@query` span is checked again now: text restored or inserted in front, a send, a
+        // moved caret all make it something else, and then nothing is deleted
+        if at_query(self.input.text(), self.at.start, self.input.cursor(), self.input.selection().is_empty()).is_none() {
+            self.at_close(wb);
+            cx.request_redraw();
+            return;
+        }
+        self.input.replace_range(self.at.start..self.input.cursor(), "");
+        self.at_close(wb);
+        let path = PathBuf::from(&it.id);
+        self.attach_paths(wb, std::slice::from_ref(&path));
+        // a folder of the list is a folder chip ("src/") whatever the host's facts say yet (a remote
+        // folder's facts may not have arrived)
+        if it.label.ends_with('/')
+            && let Some(a) = self.attachments.last_mut()
+            && a.path == path
+            && a.image.is_none()
+        {
+            a.dir = true;
+            if !a.label.ends_with('/') {
+                a.label.push('/');
+            }
+        }
+        self.input.set_focused(true);
+        cx.request_redraw();
+    }
+
+    /// The `@` popup's keys while it is open. `Some`: the key is its own.
+    fn at_key(&mut self, wb: &mut Workbench, cx: &mut Cx, key: Key, mods: ferrum_gfx::Modifiers) -> bool {
+        if !self.at.open {
+            return false;
+        }
+        if at_query(self.input.text(), self.at.start, self.input.cursor(), self.input.selection().is_empty()).is_none() {
+            // the span is not there any more: the key is the input's
+            self.at_close(wb);
+            return false;
+        }
+        let n = wb.agent.at.items.len();
+        let page = self.at.fit.clamp(1, AT_ROWS).saturating_sub(1).max(1);
+        match key {
+            Key::Up if n > 0 => wb.agent.at.selected = wb.agent.at.selected.saturating_sub(1),
+            Key::Down if n > 0 => wb.agent.at.selected = (wb.agent.at.selected + 1).min(n - 1),
+            Key::PageUp if n > 0 => wb.agent.at.selected = wb.agent.at.selected.saturating_sub(page),
+            Key::PageDown if n > 0 => wb.agent.at.selected = (wb.agent.at.selected + page).min(n - 1),
+            Key::Up | Key::Down | Key::PageUp | Key::PageDown => {}
+            // Enter and Tab accept, and never send / move the focus while the popup is open
+            Key::Tab | Key::Enter if !mods.shift && !mods.ctrl && !mods.alt => self.at_accept(wb, cx),
+            Key::Escape => self.at_close(wb),
+            _ => return false,
+        }
+        cx.request_redraw();
+        true
+    }
+
+    fn at_dump(&self) -> Value {
+        let j = |r: Rect| json!([r.x, r.y, r.w, r.h]);
+        json!({
+            "open": self.at.open,
+            "query": self.at.query,
+            "items": self.at.shown,
+            "message": self.at.message,
+            "selected": self.at.selected,
+            "scroll": self.at.scroll,
+            "fit": self.at.fit,
+            "rect": self.at.rect.map(j),
+            "inputRect": j(self.at.input_rect),
+            "caret": j(self.at.caret),
+            "rows": self.at.hits.iter().map(|(r, k)| json!({"rect": j(*r), "index": k})).collect::<Vec<_>>(),
+        })
+    }
+
+    /// The `@` popup, painted last: a box above the caret (below the input when there is no
+    /// room above), at most [`AT_ROWS`] rows, the selected one scrolled into view.
+    fn paint_at(&mut self, wb: &Workbench, scene: &mut Scene, cx: &mut Cx) {
+        self.at.rect = None;
+        self.at.hits.clear();
+        let Some((input_box, panel)) = self.at_anchor.take() else { return };
+        if !self.at.open || !self.input.is_focused() {
+            if self.at.open && !self.input.is_focused() {
+                // the input lost the focus: the popup goes with it (its list state is closed at the
+                // next mirror, which may change the workbench)
+                self.at.open = false;
+                self.at.lost = true;
+            }
+            return;
+        }
+        let m = wb.m;
+        let th = &wb.theme;
+        let items = &wb.agent.at.items;
+        let sel = wb.agent.at.selected.min(items.len().saturating_sub(1));
+        self.at.input_rect = self.input.rect();
+        let caret = self.input.caret_rect();
+        self.at.caret = caret;
+        self.at.shown = items.iter().map(|i| i.label.clone()).collect();
+        self.at.message = wb.agent.at.message.clone();
+        self.at.selected = sel;
+        self.at.query = self.input.text().get(self.at.start + 1..self.input.cursor()).unwrap_or("").to_string();
+        let row = m.px(24.0);
+        // a line under the rows says what the list is (still indexing, cut short, a failure)
+        let footer = usize::from(!items.is_empty() && !wb.agent.at.message.is_empty());
+        let mut rows = items.len().clamp(1, AT_ROWS);
+        let mut h = (rows + footer) as f32 * row + m.px(4.0);
+        let w = m.px(420.0).min(panel.w - m.px(16.0)).max(m.px(160.0));
+        let cx0 = if caret.w > 0.0 { caret.x } else { input_box.x };
+        let x = cx0.min(panel.right() - m.px(8.0) - w).max(panel.x + m.px(8.0)).round();
+        let anchor_top = if caret.h > 0.0 { caret.y.min(input_box.y) } else { input_box.y };
+        let mut y = anchor_top - h - m.px(4.0);
+        if y < panel.y + m.px(4.0) {
+            // no room above: under the input, fewer rows when the panel ends before the box does
+            y = input_box.bottom() + m.px(4.0);
+            let room = panel.bottom() - y - m.px(4.0);
+            if h > room {
+                rows = (((room - m.px(4.0)) / row).floor() as usize).saturating_sub(footer).clamp(1, rows);
+                h = (rows + footer) as f32 * row + m.px(4.0);
+            }
+            y = y.min(panel.bottom() - h - m.px(2.0)).max(panel.y);
+        }
+        self.at.fit = rows;
+        let r = Rect::new(x, y.round(), w, h);
+        if sel != self.at.revealed {
+            self.at.revealed = sel;
+            if sel < self.at.scroll {
+                self.at.scroll = sel;
+            } else if sel >= self.at.scroll + rows {
+                self.at.scroll = sel + 1 - rows;
+            }
+        }
+        self.at.scroll = self.at.scroll.min(items.len().saturating_sub(rows));
+        scene.push_layer();
+        crate::view_kit::popup_box(scene, th, &m, r, m.px(6.0), th.menu_bg, th.menu_border, 1);
+        self.at.rect = Some(r);
+        if items.is_empty() {
+            let msg = if wb.agent.at.message.is_empty() { super::chat::at_files::LISTING } else { wb.agent.at.message.as_str() };
+            let l = cx.text().shape(msg, FontId::UI, m.ui, th.text_subtle);
+            scene.draw_text_line(&l, Point::new(r.x + m.px(8.0), r.y + m.px(2.0)), row);
+        }
+        for (k, it) in items.iter().enumerate().skip(self.at.scroll).take(rows) {
+            let y = r.y + m.px(2.0) + (k - self.at.scroll) as f32 * row;
+            let rr = Rect::new(r.x + 1.0, y, r.w - 2.0, row);
+            if k == sel {
+                scene.fill_rect(rr, th.get("editorSuggestWidget.selectedBackground", th.list_active_bg));
+            }
+            let fg = if k == sel { th.list_active_fg } else { th.fg };
+            let l = crate::view_kit::ellipsize(cx, &it.label, FontId::UI, m.ui, (rr.w * 0.6).max(0.0), fg);
+            scene.draw_text_line(&l, Point::new(rr.x + m.px(8.0), y), row);
+            let dx = rr.x + m.px(16.0) + l.width();
+            if !it.description.is_empty() && dx < rr.right() - m.px(8.0) {
+                let d = cx.text().shape(&it.description, FontId::UI, m.ui_small, th.desc_fg);
+                scene.push_clip(Rect::new(dx, y, rr.right() - dx - m.px(8.0), row));
+                scene.draw_text_line(&d, Point::new(dx, y), row);
+                scene.pop_clip();
+            }
+            self.at.hits.push((rr, k));
+        }
+        if footer == 1 {
+            let l = crate::view_kit::ellipsize(cx, &wb.agent.at.message, FontId::UI, m.ui_small, r.w - m.px(16.0), th.text_subtle);
+            scene.draw_text_line(&l, Point::new(r.x + m.px(8.0), r.y + m.px(2.0) + rows as f32 * row), row);
+        }
+        scene.pop_layer();
+        self.covers.push((self.acts.len(), r));
+    }
+
+    /// A pick of the `@` list: the `@` the user typed is taken out of the input.
+    pub fn take_typed_at(&mut self) {
+        let mut s = self.input.text().to_string();
+        let c = self.input.cursor();
+        if c > 0 && s.get(c - 1..c) == Some("@") {
+            s.replace_range(c - 1..c, "");
+            self.input.set_text(&s);
+        }
+    }
+
     /// Attach dropped / dragged paths (each refused one says why in the chat).
     pub fn attach_paths(&mut self, wb: &mut Workbench, paths: &[PathBuf]) {
         let sel = wb.agent.selected.clone();
@@ -2335,7 +2667,12 @@ impl ChatView {
             }
             Act::CancelChoice => wb.agent.choice = None,
             Act::AddAgent => super::added::show_add(wb),
-            Act::Attach => attach_file(wb, cx),
+            // the plus icon: the system's file dialog; the in-app list where there is none
+            Act::Attach => {
+                if !crate::dialogs::attach_chat(wb, cx) {
+                    attach_file(wb, cx)
+                }
+            }
             Act::RemoveAttachment(i) => {
                 if i < self.attachments.len() {
                     self.attachments.remove(i);
@@ -2405,9 +2742,15 @@ impl ChatView {
 
     /// Mirror of the view for dump-state.
     fn mirror(&mut self, wb: &mut Workbench, welcome: Option<&super::welcome::Screen>) {
+        if std::mem::take(&mut self.at.lost) {
+            // the input lost the focus: the popup's list state (and its walk) goes too
+            at_files::close_popup(wb);
+        }
         wb.agent.view_state = json!({
             "acts": self.acts.iter().map(|(r, a)| json!({"act": a.label(), "rect": [r.x, r.y, r.w, r.h]})).collect::<Vec<_>>(),
             "focus": self.focus.as_ref().map(Act::label),
+            "at": self.at_dump(),
+            "transcriptRect": [self.transcript_rect.x, self.transcript_rect.y, self.transcript_rect.w, self.transcript_rect.h],
             "input": self.input.text(),
             "inputSelection": self.input_selection(),
             "attachmentKinds": self.attachments.iter().map(|a| json!({"label": a.label, "path": a.path.display().to_string(), "dir": a.dir, "outside": a.outside, "image": a.image.as_ref().map(|i| json!({"mime": i.mime, "bytes": i.bytes.len(), "thumb": i.thumb.as_ref().map(|t| [t.width(), t.height()])})), "content": a.text.is_some()})).collect::<Vec<_>>(),
@@ -3198,7 +3541,9 @@ impl ChatView {
             self.layout_due = false;
             self.shown_items = Some((sid.clone(), sess.transcript.len()));
         }
-        self.deadline = ferrum_platform::process::thread_cpu_ns().map(|t| t + CHAT_LAYOUT_BUDGET_NS);
+        // (a test hook makes the budget tiny, so a run can watch the layout catch up frame by frame)
+        let budget = if wb.commands.test_mode { std::env::var("FERRUM_TEST_CHAT_LAYOUT_BUDGET_NS").ok().and_then(|v| v.parse().ok()).unwrap_or(CHAT_LAYOUT_BUDGET_NS) } else { CHAT_LAYOUT_BUDGET_NS };
+        self.deadline = ferrum_platform::process::thread_cpu_ns().map(|t| t + budget);
         let n_items = self.shown_items.as_ref().map_or(sess.transcript.len(), |(_, n)| (*n).min(sess.transcript.len()));
         let mut rows: Vec<Row> = Vec::new();
         if wb.agent.catchup.is_some() {
@@ -3402,7 +3747,20 @@ impl ChatView {
         if self.stick_bottom && !hold {
             self.scroll = max;
         }
+        // The hold keeps the card where it is ON SCREEN, not at an absolute scroll: the text above
+        // it is laid out in budgeted frames and grows as they catch up, which would push a card
+        // that is held at one absolute position down under the message box.
+        let card_top: Option<f32> = rows.iter().position(|r| matches!(r, Row::Extra(Extra::Card(pid)) if wb.agent.cards.get(pid).is_some_and(|c| c.answer.is_none()))).map(|pi| heights[..pi].iter().sum());
+        let top = m.px(18.0);
+        if let (true, Some(above), Some((was, shown_at))) = (hold, card_top, self.hold_anchor)
+            && was == self.scroll
+        {
+            // (a scroll the user made since is not undone)
+            self.scroll = top + above - shown_at;
+        }
         self.scroll = self.scroll.clamp(0.0, max);
+        // (recorded while a card is not held yet too: the frame that holds it starts from there)
+        self.hold_anchor = card_top.map(|above| (self.scroll, top + above - self.scroll));
         let mut y = tr.y + m.px(18.0) - self.scroll;
         let x = tr.x + pad;
         self.shown_cards.clear();
@@ -3411,6 +3769,7 @@ impl ChatView {
         self.card_seen.retain(|id, _| wb.agent.cards.get(id).is_some_and(|c| c.answer.is_none()));
         let mut newly_shown: Vec<CardId> = Vec::new();
         let mut rearm: Vec<CardId> = Vec::new();
+        let acts_from = self.acts.len();
         for (ri, r) in rows.iter().enumerate() {
             let h = heights[ri];
             let visible = y + h >= tr.y && y <= tr.bottom();
@@ -3652,6 +4011,26 @@ impl ChatView {
                 }
             }
             y += h;
+        }
+        // what the conversation registers is hit only inside the conversation's rectangle: a row
+        // that is partly or (by a card's position) wholly below it never presses what lies there
+        // (the message box)
+        let mut kept = Vec::new();
+        for (r, _) in &mut self.acts[acts_from..] {
+            let c = r.intersect(&tr);
+            kept.push(!c.is_empty());
+            if !c.is_empty() {
+                *r = c;
+            }
+        }
+        if kept.iter().any(|k| !k) {
+            for (at, _) in &mut self.covers {
+                *at = remap_index(*at, acts_from, &kept).unwrap_or(acts_from);
+            }
+            // the hover is an index into the acts too: it stays on the same button (or on none)
+            self.hover = self.hover.and_then(|h| remap_index(h, acts_from, &kept));
+            let tail: Vec<_> = self.acts.drain(acts_from..).zip(kept).filter(|(_, k)| *k).map(|(a, _)| a).collect();
+            self.acts.extend(tail);
         }
         wb.agent.chat_behind = behind;
         if behind == 0
@@ -4812,9 +5191,10 @@ fn open_dropdown(wb: &mut Workbench, act: &Act, anchor: Rect) {
 /// `@` / Attach: pick a workspace file (open documents, recent files, the Explorer's
 /// listed files) with the quick-open matcher.
 pub fn attach_file(wb: &mut Workbench, _cx: &mut Cx) {
+    wb.agent.at.typed = false;
     // Agent Mode has no finder: one `@` flow, by host. A remote project: the server lists
     // the folder (`AgentPaths`); a local one: the files of the Review snapshot
-    if crate::agent_mode::attach::remote_pick(wb) || (centre::is_agent(wb) && at_files::open(wb)) {
+    if crate::agent_mode::attach::remote_pick(wb) || at_files::open(wb) {
         return;
     }
     let root = super::hostfs::root_display(wb);
@@ -4830,25 +5210,45 @@ pub fn attach_file(wb: &mut Workbench, _cx: &mut Cx) {
     }
     let mut seen = HashSet::new();
     paths.retain(|p| root.as_ref().is_none_or(|r| super::hostfs::within(wb, p, r)) && seen.insert(p.clone()));
+    // the folders of those files too (a folder is attached as a reference)
+    let dirs: Vec<PathBuf> = match root.as_ref() {
+        Some(r) => crate::agent_mode::attach::parent_dirs(super::hostfs::rules(wb), r, &paths),
+        None => Vec::new(),
+    };
     let items: Vec<QuickItem> = paths
         .iter()
         .map(|p| QuickItem {
-            label: p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+            label: super::hostfs::rules(wb).file_name(p).unwrap_or_default(),
             description: rel(wb, &super::hostfs::parent(wb, p).unwrap_or_else(|| p.clone())),
             id: p.display().to_string(),
             ..Default::default()
         })
+        .chain(dirs.iter().map(|d| QuickItem {
+            label: format!("{}/", super::hostfs::rules(wb).file_name(d).unwrap_or_default()),
+            description: rel(wb, &super::hostfs::parent(wb, d).unwrap_or_else(|| d.clone())),
+            id: d.display().to_string(),
+            ..Default::default()
+        }))
         .collect();
-    crate::quick_input::open_pick(wb, "Attach a file to the chat", items, |wb, cx, it| {
+    crate::quick_input::open_pick(wb, "Attach a file or folder to the chat", items, |wb, cx, it| {
         let p = PathBuf::from(&it.id);
         let label = it.label.clone();
+        let typed = std::mem::take(&mut wb.agent.at.typed);
         crate::workbench::views::with_aux_of::<ChatView, _>(wb, VIEW_ID, |v, _| {
+            if typed {
+                v.take_typed_at();
+            }
             if !v.attachments.iter().any(|a| a.path == p && a.lines.is_none()) {
-                v.attachments.push(Attachment { label, path: p, ..Default::default() });
+                v.attachments.push(Attachment { dir: label.ends_with('/'), label, path: p, ..Default::default() });
             }
         });
         super::open_chat(wb, cx);
     });
+    // an empty list says why, never an empty box
+    let indexing = wb.workspace.as_ref().is_some_and(|w| w.finder.is_indexing());
+    if let Some(q) = wb.quick.as_mut().filter(|q| q.items.is_empty()) {
+        q.message = if indexing { at_files::LISTING } else { at_files::NO_FILES }.into();
+    }
 }
 
 /// dump-state `/agent/attach`: Agent Mode's `@` search.
@@ -5092,5 +5492,45 @@ mod tests {
         let t = format!("Writes: {root}{sep}a.rs and {sep}tmp{sep}x{root}{sep}b.rs (`{root}{sep}c.rs`)");
         let s = super::shorten_paths(&t, &root);
         assert_eq!(s, format!("Writes: a.rs and {sep}tmp{sep}x{root}{sep}b.rs (`c.rs`)"));
+    }
+}
+
+#[cfg(test)]
+mod at_query_tests {
+    use super::at_query;
+
+    /// The `@query` span is judged again at accept time: text restored or inserted in front, a
+    /// moved caret or a selection make it something else, and then nothing is deleted.
+    #[test]
+    fn the_at_span_is_checked_again_before_anything_is_deleted() {
+        assert_eq!(at_query("@a.t", 0, 4, true), Some("a.t"));
+        assert_eq!(at_query("hi @a.t", 3, 7, true), Some("a.t"));
+        // restored text put in front (`take_back`): the `@` is not at `start` any more
+        assert_eq!(at_query("old message\n@a.t", 0, 16, true), None);
+        // the caret is before or at the `@`
+        assert_eq!(at_query("hi @a.t", 3, 3, true), None);
+        assert_eq!(at_query("hi @a.t", 3, 1, true), None);
+        // a selection
+        assert_eq!(at_query("@a.t", 0, 4, false), None);
+        // the text was cleared (a send), or shortened below the span
+        assert_eq!(at_query("", 3, 0, true), None);
+        assert_eq!(at_query("hi", 3, 2, true), None);
+        // a multi-byte char at `start` is not a boundary panic
+        assert_eq!(at_query("h\u{e9}llo", 2, 4, true), None);
+    }
+
+    /// After the conversation's acts are clipped (some dropped), the hover index and the covers follow
+    /// their buttons: the highlight is on the button a click would hit.
+    #[test]
+    fn indexes_follow_their_acts_when_some_are_dropped() {
+        use super::remap_index;
+        // acts 0..2 before, 2..7 from the conversation: kept = [true, false, true, false, true]
+        let kept = [true, false, true, false, true];
+        assert_eq!(remap_index(1, 2, &kept), Some(1), "before the clipped range: unchanged");
+        assert_eq!(remap_index(2, 2, &kept), Some(2));
+        assert_eq!(remap_index(3, 2, &kept), None, "a dropped act has no index");
+        assert_eq!(remap_index(4, 2, &kept), Some(3), "one dropped before it");
+        assert_eq!(remap_index(6, 2, &kept), Some(4), "two dropped before it");
+        assert_eq!(remap_index(7, 2, &kept), Some(5), "after the range (a later act): shifted by what was dropped");
     }
 }

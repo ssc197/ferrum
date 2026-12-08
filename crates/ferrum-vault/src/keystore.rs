@@ -59,14 +59,36 @@ impl KeyStore for OsKeyStore {
         format!("\"{}\" (account \"{}\")", self.service, self.account)
     }
     fn load(&self) -> Result<Option<Zeroizing<Vec<u8>>>, KeyStoreError> {
+        count_os_call();
         ferrum_platform::keystore::read(&self.service, &self.account).map(|v| v.map(Zeroizing::new))
     }
     fn store(&self, value: &[u8]) -> Result<(), KeyStoreError> {
+        count_os_call();
         ferrum_platform::keystore::write(&self.service, &self.account, value)
     }
     fn delete(&self) -> Result<bool, KeyStoreError> {
+        count_os_call();
         ferrum_platform::keystore::delete(&self.service, &self.account)
     }
+}
+
+/// Calls of any [`OsKeyStore`] in this process (debug builds only: a scripted test run of the
+/// app reports it in dump-state, and it must stay 0 there).
+#[cfg(debug_assertions)]
+static OS_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(debug_assertions)]
+fn count_os_call() {
+    OS_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+}
+
+#[cfg(not(debug_assertions))]
+fn count_os_call() {}
+
+/// How many times this process called the OS store (debug builds only).
+#[cfg(debug_assertions)]
+pub fn os_calls() -> usize {
+    OS_CALLS.load(std::sync::atomic::Ordering::SeqCst)
 }
 
 /// The vault key's item with the item of before the rename behind it.

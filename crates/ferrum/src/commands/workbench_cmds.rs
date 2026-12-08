@@ -589,11 +589,19 @@ pub fn register(r: &mut CommandRegistry) {
     }));
 }
 
+/// A run that only records a new window instead of starting one: headless, or a windowed
+/// script (`test_mode`). A scripted run never starts an ordinary window: that child would be an
+/// interactive window with the OS key store, outliving the test. No environment marker is
+/// passed to a child instead (it would open an environment path into an interactive window).
+pub(crate) fn records_new_windows(headless: bool, test_mode: bool) -> bool {
+    headless || test_mode
+}
+
 /// File > New Window: start this same program again with an empty window (VS Code opens a
 /// new local window with no folder, also from a remote window). The new process is not a
-/// child we supervise: it outlives this window. Headless (scripted) runs only record it.
+/// child we supervise: it outlives this window. Scripted runs only record it.
 fn new_window(wb: &mut Workbench) {
-    if wb.headless {
+    if records_new_windows(wb.headless, wb.commands.test_mode) {
         wb.new_windows_requested += 1;
         return;
     }
@@ -614,5 +622,19 @@ fn new_window(wb: &mut Workbench) {
             });
         }
         Err(e) => wb.notify(Level::Error, &format!("Could not open a new window: {e}")),
+    }
+}
+
+#[cfg(test)]
+mod new_window_tests {
+    /// A scripted run never starts an ordinary window (File > New Window, Agent Mode's Open in
+    /// New Window, a collaboration join): headless or a windowed script, it records the request.
+    /// Only a window a user runs spawns one.
+    #[test]
+    fn a_scripted_run_records_a_new_window_and_spawns_none() {
+        assert!(super::records_new_windows(true, false), "headless");
+        assert!(super::records_new_windows(false, true), "a windowed script");
+        assert!(super::records_new_windows(true, true));
+        assert!(!super::records_new_windows(false, false), "a window a user runs");
     }
 }

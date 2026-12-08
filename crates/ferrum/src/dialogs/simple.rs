@@ -185,7 +185,7 @@ pub fn open(wb: &mut Workbench, cx: &mut Cx, purpose: Purpose, start: Option<&Pa
     let mut q = QuickInput::new(QuickMode::Path(Box::new(dialog)), "", initial.as_deref().unwrap_or(""));
     q.title = match purpose {
         Purpose::OpenFolder => "Open Folder".into(),
-        Purpose::OpenFile => "Open File".into(),
+        Purpose::OpenFile | Purpose::AttachChat => "Open File".into(),
         Purpose::SaveAs(_) => "Save As".into(),
         Purpose::InstallComponent => "Install Components from File".into(),
         Purpose::InstallComponentFolder => "Install Components from Folder".into(),
@@ -292,7 +292,7 @@ pub fn items(wb: &mut Workbench, text: &str) -> (Vec<QuickItem>, String) {
     if msg.is_empty() {
         msg = match d.purpose {
             Purpose::OpenFolder | Purpose::InstallComponentFolder => "Tab completes; Enter selects the highlighted folder.".into(),
-            Purpose::OpenFile | Purpose::InstallComponent => "Tab completes; Enter opens a file or enters a folder.".into(),
+            Purpose::OpenFile | Purpose::AttachChat | Purpose::InstallComponent => "Tab completes; Enter opens a file or enters a folder.".into(),
             Purpose::ImportKeys | Purpose::OpenApiDocument => "Tab completes; Enter selects the file or enters a folder.".into(),
             Purpose::SaveAs(_) => "Type a file name; Tab completes; Enter saves.".into(),
         };
@@ -435,7 +435,7 @@ pub fn accept(wb: &mut Workbench, cx: &mut Cx, q: QuickInput) {
             (Some(p), Purpose::OpenFile | Purpose::ImportKeys) if p.is_dir() => Next::Goto(format!("{}{}", text, if text.ends_with(['/', '\\']) { "" } else { std::path::MAIN_SEPARATOR_STR })),
             (Some(p), Purpose::SaveAs(_)) if !seg.is_empty() && !p.is_dir() => Next::Pick(p.clone()),
             (Some(_), Purpose::SaveAs(_)) => Next::Stay("Type a file name."),
-            (Some(_), Purpose::OpenFile | Purpose::InstallComponent | Purpose::ImportKeys | Purpose::OpenApiDocument) => Next::Stay("That file does not exist."),
+            (Some(_), Purpose::OpenFile | Purpose::AttachChat | Purpose::InstallComponent | Purpose::ImportKeys | Purpose::OpenApiDocument) => Next::Stay("That file does not exist."),
             (Some(_), Purpose::OpenFolder | Purpose::InstallComponentFolder) => Next::Stay("That is not an existing folder."),
             (None, _) => Next::Stay("Type an absolute path."),
         },

@@ -232,7 +232,7 @@ fn project_config_walk_bound_is_reported() {
     let c = project_config::scan_bounded(root, 1000, std::time::Duration::from_secs(10));
     let s = c.summary(100);
     eprintln!("summary: {s:?}");
-    assert!(s.contains("aaa/zzz/AGENTS.md") || s.contains("stopped after looking at 1000 entries"), "silent: {s}");
+    assert!(s.contains("aaa/zzz/AGENTS.md") || s.contains("stopped after looking at 1000 entries") || s.contains("more entries than Ferrum looks at and was not searched (aaa)"), "silent: {s}"); // a folder with more entries than are left is skipped and stated by path, the search goes on : still never silent
     assert!(!c.is_empty(), "a stopped walk is never an empty configuration (the dialog shows it)");
     // the default bounds look at the whole folder
     let full = project_config::scan(root);

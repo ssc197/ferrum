@@ -14,6 +14,8 @@ mod import;
 mod instances;
 #[path = "vault_ui/keyboard.rs"]
 mod keyboard;
+#[path = "vault_ui/keystore.rs"]
+mod keystore;
 #[path = "vault_ui/log.rs"]
 mod log;
 #[path = "vault_ui/migration.rs"]
