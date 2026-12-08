@@ -638,18 +638,24 @@ fn restricted_mode_resolves_nothing_and_says_so() {
     // (the empty window before the folder opens is trusted: a look made then is not shown)
 }
 
-/// Before a terminal chat exists a terminal row is neither preselected nor
-/// pickable: no Install step naming the raw id, no settings write, a note.
+/// A terminal row is never preselected, and picking it starts nothing by itself:
+/// no Install step naming the raw id, no settings write. The pick opens a terminal
+/// chat whose first-run dialog asks before anything runs.
 #[test]
 fn a_terminal_row_is_not_preselected_or_picked_before_it_can_start() {
     let e = env();
     let before = std::fs::read_to_string(&e.user).unwrap();
-    let st = run(&e, &format!("{}cmd agent.test.welcome {{\"do\": \"pick\", \"agent\": \"term:fake\"}}\nsettle\n", resolved(0)));
+    let st = run(&e, &format!("{}cmd agent.test.welcome {{\"do\": \"pick\", \"agent\": \"term:fake\"}}\nwait-for 20000 /modal != null\nsettle\n", resolved(0))); // The pick now opens the first-run dialog; wait for it
     let w = &st["agent"]["welcome"];
     assert_eq!(st["agent"]["terminal"]["agents"][0]["state"], "ready");
     assert_ne!(w["preselected"], "term:fake", "{w}");
     assert!(w["preselected"].as_str().is_some_and(|p| !p.starts_with("term:")), "{w}");
-    assert_eq!(w["note"], "Terminal agents cannot be started from this list yet.");
+    // The note "Terminal agents cannot be started from this list yet." is gone; the pick
+    // opened a terminal chat that waits for the first-run dialog, and nothing started
+    assert_eq!(w["note"], serde_json::Value::Null);
+    assert_eq!(st["agent"]["terminal"]["chats"][0]["state"], "confirming");
+    assert_eq!(st["modal"]["message"], "Start Fake CLI (terminal agent) in this folder?");
+    assert_eq!(st["agent"]["terminal"]["counts"]["spawns"], 0);
     assert_eq!(w["screen"], "list", "{w}");
     assert_eq!(w["agent"], serde_json::Value::Null);
     assert_eq!(std::fs::read_to_string(&e.user).unwrap(), before, "nothing written");

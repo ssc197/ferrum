@@ -212,23 +212,41 @@ pub(crate) fn save(wb: &mut Workbench) {
     }
     let Some(ix) = wb.agent.history.index.as_ref() else { return };
     let text = ix.to_json().to_string();
+    wb.agent.history.version += 1;
+    write_on_writer(wb, index_path(), text);
+}
+
+/// Write `text` to `path` (owner-only, a new file and a rename) on the history writer thread,
+/// which blocks on its queue when idle. Of several writes queued for one file only the newest
+/// is written. (Also the terminal agents' approval store.)
+pub(crate) fn write_on_writer(wb: &mut Workbench, path: PathBuf, text: String) {
     let hs = &mut wb.agent.history;
-    hs.version += 1;
     if hs.writer.is_none() {
         let (tx, rx) = unbounded::<(PathBuf, String)>();
         let written = hs.written_mtime.clone();
+        let index = index_path();
         let spawned = std::thread::Builder::new().name("ferrum-agent-history".into()).spawn(move || {
-            while let Ok((p, t)) = rx.recv() {
-                // only the newest of what is queued
-                let (p, t) = rx.try_iter().last().unwrap_or((p, t));
-                if let Some(d) = p.parent() {
-                    let _ = ferrum_platform::private::ensure_private_dir(d);
+            while let Ok(first) = rx.recv() {
+                // only the newest of what is queued, per file
+                let mut newest: Vec<(PathBuf, String)> = vec![first];
+                for (p, t) in rx.try_iter() {
+                    match newest.iter_mut().find(|(q, _)| *q == p) {
+                        Some(slot) => slot.1 = t,
+                        None => newest.push((p, t)),
+                    }
                 }
-                if let Err(e) = ferrum_agent::routines::store::write_private(&p, &t) {
-                    log::warn!("chat history: the index could not be written: {e}");
-                }
-                if let (Ok(m), Ok(mut w)) = (std::fs::metadata(&p).and_then(|m| m.modified()), written.lock()) {
-                    *w = Some(m);
+                for (p, t) in newest {
+                    if let Some(d) = p.parent() {
+                        let _ = ferrum_platform::private::ensure_private_dir(d);
+                    }
+                    if let Err(e) = ferrum_agent::routines::store::write_private(&p, &t) {
+                        log::warn!("chat history: {} could not be written: {e}", p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default());
+                    }
+                    if p == index
+                        && let (Ok(m), Ok(mut w)) = (std::fs::metadata(&p).and_then(|m| m.modified()), written.lock())
+                    {
+                        *w = Some(m);
+                    }
                 }
             }
         });
@@ -238,7 +256,7 @@ pub(crate) fn save(wb: &mut Workbench) {
         hs.writer = Some(tx);
     }
     if let Some(w) = &hs.writer {
-        let _ = w.send((index_path(), text));
+        let _ = w.send((path, text));
     }
 }
 

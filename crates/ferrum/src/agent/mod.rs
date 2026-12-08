@@ -975,6 +975,8 @@ impl ferrum_agent::bridge::paths::FileView for PolicyFileView {
 /// folder is ever sent in another.
 pub fn stop_all(wb: &mut Workbench, why: &str) {
     log::info!("stopping agents / resetting agent state: {why}");
+    // a terminal agent's start waiting for an answer: its dialog goes without a decision
+    termchat::withdraw_all(wb);
     // the vault service lets go of every chat's calls
     crate::vault::hub::all_ended(wb);
     for (_, mut c) in std::mem::take(&mut wb.agent.conns) {
@@ -1311,6 +1313,12 @@ pub fn choose_agent(wb: &mut Workbench, cx: &mut Cx, id: &str) {
             wb.agent.choice = None;
             handoff::continue_with(wb, cx, id);
         }
+        // a terminal agent: a terminal chat of its own (the first-run dialog, the gate); it is
+        // never the selected ACP agent
+        _ if termchat::is_terminal(id) => {
+            wb.agent.choice = None;
+            termchat::new_chat(wb, cx, id);
+        }
         _ => {
             wb.agent.selected = id.to_string();
             new_chat_for_selected(wb, cx);
@@ -1323,6 +1331,9 @@ pub fn choose_agent(wb: &mut Workbench, cx: &mut Cx, id: &str) {
 /// A new chat with the selected agent (no choice).
 pub fn new_chat_for_selected(wb: &mut Workbench, cx: &mut Cx) {
     let id = wb.agent.selected.clone();
+    if termchat::is_terminal(&id) {
+        return termchat::new_chat(wb, cx, &id);
+    }
     let old = wb.agent.conns.get_mut(&id).and_then(|c| c.session.take());
     if let Some(s) = old {
         // the chat it replaces on this connection ends for the vault hub
@@ -1824,7 +1835,7 @@ pub fn on_wake(wb: &mut Workbench, cx: &mut Cx) -> bool {
     } else if wb.agent.remote.is_some() {
         wb.agent.remote = None;
     }
-    visible |= termchat::on_wake(wb);
+    visible |= termchat::on_wake(wb, cx);
     if let Some(rx) = &wb.agent.detect_rx
         && let Ok(results) = rx.try_recv()
     {
@@ -1870,6 +1881,8 @@ pub fn on_wake(wb: &mut Workbench, cx: &mut Cx) -> bool {
         handoff::on_wake(wb, cx);
     }
     guard::poll_gate(wb);
+    // a terminal agent's start that waited for the folder's scan goes on
+    termchat::gate_polled(wb, cx);
     if let Some(ms) = guard::poll_scans(wb)
         && !wb.timers.list.iter().any(|t| t.1 == TIMER_WORK)
     {
@@ -2593,7 +2606,7 @@ fn register_commands(wb: &mut Workbench) {
             // Scripted tests: the welcome's actions by name (the view's buttons call the same functions).
             let id = a.get("agent").and_then(Value::as_str).unwrap_or("").to_string();
             match a.get("do").and_then(Value::as_str).unwrap_or("") {
-                "pick" => welcome::pick(wb, &id),
+                "pick" => welcome::pick(wb, cx, &id),
                 "signIn" => welcome::sign_in(wb, cx, &id),
                 "signedIn" | "checkAgain" => welcome::check_again(wb, &id),
                 "installPage" => welcome::open_install_page(wb, &id),

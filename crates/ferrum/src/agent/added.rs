@@ -135,7 +135,7 @@ pub fn show_add(wb: &mut Workbench) {
             _ => {
                 // its own step (sign-in, install, why not usable), in the chat
                 wb.agent.welcome.forced = true;
-                welcome::pick(wb, &id);
+                welcome::pick(wb, cx, &id);
                 super::open_chat(wb, cx);
             }
         }

@@ -54,6 +54,40 @@ pub const CONTROL_DIRS: &[&str] = &[".claude", ".codex", ".agents"];
 /// Instruction files that also count when nested in sub-folders or in parent folders.
 pub const INSTRUCTION_FILES: &[&str] = &["AGENTS.md", "AGENTS.override.md", "CLAUDE.md", "CLAUDE.local.md"];
 
+/// What a terminal agent's scan also looks for at the top of the folder:
+/// the configuration of common command-line agents that can run code or
+/// change behaviour from the folder. Best effort: Ferrum does not know which files a terminal
+/// agent loads. A name ending in `/` is a folder (all of it is read and hashed, bounded like the
+/// control folders), `.aider*` any entry whose name starts with `.aider`; names without ASCII
+/// case (a file system that ignores case opens `GEMINI.md` for `gemini.md`).
+pub const TERMINAL_FILES: &[&str] = &[".gemini/", "GEMINI.md", ".aider.conf.yml", ".aider*", "opencode.json", ".opencode/", ".cursor/", ".amp/", ".continue/", ".env"];
+
+/// The line under each of them in a terminal agent's gate dialog.
+pub const TERMINAL_MAY_RUN: &str = "a terminal agent may load or run this; Ferrum cannot limit it";
+
+/// Is `name` (an entry at the top of the folder) one of [`TERMINAL_FILES`]?
+pub fn is_terminal_config_name(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    TERMINAL_FILES.iter().any(|f| match f.strip_suffix('*') {
+        Some(prefix) => n.starts_with(&prefix.to_ascii_lowercase()),
+        None => f.trim_end_matches('/').eq_ignore_ascii_case(&n),
+    })
+}
+
+/// Is `p` a terminal agent's launch profile (`"term:<id> terminal <hex fingerprint>"`)? Its scan
+/// also reads [`TERMINAL_FILES`].
+pub fn is_terminal_profile(p: &LaunchProfile) -> bool {
+    let mut w = p.tag.split_whitespace();
+    w.next().is_some_and(|a| a.len() > "term:".len() && a.starts_with("term:")) && w.next() == Some("terminal")
+}
+
+/// The gate of this family asks on the first start in a folder even when the scan found
+/// nothing (the decision is remembered for the folder, the profile and the scan, and asked
+/// again when the scan changes): Ferrum does not know which files a terminal agent loads.
+pub fn asks_when_empty(family: Family) -> bool {
+    matches!(family, Family::Terminal)
+}
+
 /// Largest file read in full (larger: the scan fails closed).
 pub const MAX_FILE: u64 = 1 << 20;
 /// Bytes read in all (more: the scan fails closed).
@@ -102,6 +136,9 @@ pub enum Kind {
     AgentsInstructions,
     /// Anything under `.agents/`.
     AgentsDir,
+    /// Another command-line agent's configuration ([`TERMINAL_FILES`]): listed for a terminal
+    /// agent only ([`is_terminal_profile`]).
+    TerminalConfig,
     /// A script an MCP server of `.mcp.json` starts from the folder.
     McpScript,
 }
@@ -321,7 +358,7 @@ pub fn unhex32(s: &str) -> Option<[u8; 32]> {
 }
 
 impl Kind {
-    const NAMES: [(Kind, &'static str); 10] = [
+    const NAMES: [(Kind, &'static str); 11] = [
         (Kind::ClaudeSettings, "claudeSettings"),
         (Kind::ClaudeLocalSettings, "claudeLocalSettings"),
         (Kind::ClaudeMcp, "claudeMcp"),
@@ -331,6 +368,7 @@ impl Kind {
         (Kind::Codex, "codex"),
         (Kind::AgentsInstructions, "agentsInstructions"),
         (Kind::AgentsDir, "agentsDir"),
+        (Kind::TerminalConfig, "terminalConfig"),
         (Kind::McpScript, "mcpScript"),
     ];
 
@@ -430,6 +468,24 @@ impl Scan<'_> {
                 None
             }
         }
+    }
+
+    /// A terminal agent's scan: every entry at the top of the folder named in
+    /// [`TERMINAL_FILES`], read and hashed like a control folder (bounded by its entry and byte
+    /// limits; a link leading outside fails closed). Returns (name, is a folder) of each, sorted.
+    fn terminal_config(&mut self) -> Vec<(String, bool)> {
+        let Ok(rd) = std::fs::read_dir(self.root) else { return Vec::new() };
+        let mut found: Vec<(String, PathBuf)> = rd.take(MAX_WALK).flatten().map(|e| (e.file_name().to_string_lossy().into_owned(), e.path())).filter(|(n, _)| is_terminal_config_name(n)).collect();
+        found.sort();
+        let mut out = Vec::new();
+        for (name, path) in found {
+            let is_dir = std::fs::metadata(&path).is_ok_and(|m| m.is_dir());
+            // (the text is read for the hash only: nothing of it is shown)
+            let mut files = Vec::new();
+            self.walk_control(&path, 0, &mut files);
+            out.push((name, is_dir));
+        }
+        out
     }
 
     /// Every entry under a control folder: (relative path, text) of the files.
@@ -1182,6 +1238,8 @@ pub fn scan_known(root: &Path, profile: &LaunchProfile, inv: &Inventory) -> Proj
     for d in CONTROL_DIRS {
         s.walk_control(&root.join(d), 0, &mut files);
     }
+    // a terminal agent: other command-line agents' configuration at the top of the folder
+    let terminal = if is_terminal_profile(profile) { s.terminal_config() } else { Vec::new() };
     // what the nested search found, in its order
     for f in &inv.found {
         match f {
@@ -1346,6 +1404,9 @@ pub fn scan_known(root: &Path, profile: &LaunchProfile, inv: &Inventory) -> Proj
         let kind = kind_of(&format!("{dir}/x"));
         let what = if dir == ".claude/hooks" { "holds hook scripts" } else { "defines items the agent can use" };
         s.cfg.findings.push(Finding { file: reveal(&dir), kind, outside: false, lines: vec![format!("{what} ({}): {}", names.len(), listed(&names, 8))] });
+    }
+    for (name, dir) in terminal {
+        s.cfg.findings.push(Finding { file: format!("{}{}", reveal(&name), if dir { "/" } else { "" }), kind: Kind::TerminalConfig, outside: false, lines: vec![TERMINAL_MAY_RUN.into()] });
     }
     for (rel, kind) in referenced {
         s.cfg.findings.push(Finding { file: reveal(&rel), kind, outside: false, lines: vec![if kind == Kind::McpScript { "a script an MCP server of .mcp.json starts".into() } else { "a script the settings run (hook / helper)".into() }] });
@@ -2190,6 +2251,10 @@ pub enum Family {
     CodexBridge,
     /// Codex through the adapter.
     CodexAdapter,
+    /// A terminal agent: any command-line program; Ferrum
+    /// does not know which files it loads, so its gate asks on the first start in a folder even
+    /// when the scan found nothing ([`asks_when_empty`]).
+    Terminal,
     Other,
 }
 
@@ -2210,6 +2275,10 @@ pub enum Use {
 /// dialog's summary, its details and [`ProjectConfig::applies`]).
 pub fn use_of(family: Family, kind: Kind) -> Use {
     match (family, kind) {
+        // a terminal agent may load or run any of it; Ferrum cannot limit it
+        (Family::Terminal, _) => Use::May,
+        // listed for a terminal agent only
+        (_, Kind::TerminalConfig) => Use::OtherAgent,
         (Family::ClaudeBridge { limits: true }, Kind::ClaudeSettings | Kind::ClaudeLocalSettings | Kind::ClaudeMcp | Kind::ClaudeHook | Kind::McpScript) => Use::NotLoaded,
         (Family::ClaudeBridgeProject, Kind::ClaudeLocalSettings | Kind::ClaudeMcp | Kind::ClaudeHook | Kind::McpScript) => Use::NotLoaded,
         (Family::ClaudeBridgeProject, Kind::ClaudeSettings | Kind::ClaudeItems | Kind::ClaudeInstructions) => Use::Applies,
@@ -2237,6 +2306,7 @@ impl Kind {
             Kind::ClaudeItems => "commands, agents and skills",
             Kind::Codex => "Codex configuration",
             Kind::AgentsDir => "agent files",
+            Kind::TerminalConfig => "other agents' configuration",
         }
     }
 }
@@ -2471,5 +2541,89 @@ mod tests {
         std::fs::write(dir.join(".claude/settings.local.json"), r#"{"enabledMcpjsonServers":["y"]}"#).unwrap();
         assert_ne!(scan(&dir).key, k);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---- terminal agents
+
+    fn terminal_profile() -> LaunchProfile {
+        LaunchProfile { tag: format!("term:gem terminal {}", "ab".repeat(32)) }
+    }
+
+    #[test]
+    fn the_terminal_profile_is_known_by_its_tag() {
+        assert!(is_terminal_profile(&terminal_profile()));
+        assert!(!is_terminal_profile(&LaunchProfile { tag: "acp-x acp".into() }));
+        assert!(!is_terminal_profile(&LaunchProfile { tag: "claude-code claude-bridge user_settings_only=true no_hooks=true".into() }));
+        // a custom ACP id cannot start with "term:" (skipped by the registry), and a tag needs both words
+        assert!(!is_terminal_profile(&LaunchProfile { tag: "term:gem acp".into() }));
+        assert!(!is_terminal_profile(&LaunchProfile { tag: "gem terminal".into() }));
+    }
+
+    #[test]
+    fn only_the_terminal_family_asks_on_an_empty_scan() {
+        assert!(asks_when_empty(Family::Terminal));
+        for f in [Family::ClaudeBridge { limits: true }, Family::ClaudeBridge { limits: false }, Family::ClaudeBridgeProject, Family::ClaudeAdapter, Family::CodexBridge, Family::CodexAdapter, Family::Other] {
+            assert!(!asks_when_empty(f), "{f:?}");
+        }
+    }
+
+    /// The terminal family's scan also lists the configuration of other command-line agents; any
+    /// other profile does not.
+    #[test]
+    fn a_terminal_profile_lists_other_agents_configuration() {
+        let t = tempfile::tempdir().unwrap();
+        let dir = t.path();
+        std::fs::create_dir_all(dir.join(".gemini")).unwrap();
+        std::fs::write(dir.join(".gemini/settings.json"), "{}").unwrap();
+        std::fs::write(dir.join(".aider.conf.yml"), "model: x\n").unwrap();
+        std::fs::write(dir.join(".aiderignore"), "x\n").unwrap();
+        std::fs::write(dir.join("opencode.json"), "{}").unwrap();
+        std::fs::write(dir.join(".env"), "A=1\n").unwrap();
+        std::fs::write(dir.join("GEMINI.md"), "be brief\n").unwrap();
+        for d in [".opencode", ".cursor", ".amp", ".continue"] {
+            std::fs::create_dir_all(dir.join(d)).unwrap();
+            std::fs::write(dir.join(d).join("x.json"), "{}").unwrap();
+        }
+        std::fs::write(dir.join("README.md"), "hi\n").unwrap();
+        let c = scan_with(dir, &terminal_profile(), MAX_WALK, MAX_TIME);
+        assert!(c.failures.is_empty(), "{:?}", c.failures);
+        let mut files: Vec<&str> = c.findings.iter().filter(|f| f.kind == Kind::TerminalConfig).map(|f| f.file.as_str()).collect();
+        files.sort();
+        assert_eq!(files, vec![".aider.conf.yml", ".aiderignore", ".amp/", ".continue/", ".cursor/", ".env", ".gemini/", ".opencode/", "GEMINI.md", "opencode.json"]);
+        assert!(c.findings.iter().filter(|f| f.kind == Kind::TerminalConfig).all(|f| f.lines == vec![TERMINAL_MAY_RUN.to_string()]), "{:?}", c.findings);
+        assert!(!c.is_empty());
+        assert_eq!(use_of(Family::Terminal, Kind::TerminalConfig), Use::May);
+        assert_eq!(use_of(Family::Terminal, Kind::ClaudeSettings), Use::May);
+        // another agent's profile: none of them
+        let other = scan_with(dir, &LaunchProfile { tag: "x acp".into() }, MAX_WALK, MAX_TIME);
+        assert!(other.findings.iter().all(|f| f.kind != Kind::TerminalConfig), "{:?}", other.findings);
+        assert!(other.is_empty());
+        // the kind travels in a remote scan's JSON
+        assert_eq!(ProjectConfig::from_json(&c.to_json()), c);
+    }
+
+    /// A change of those files, inside a folder of them too, is another key (the gate asks again).
+    #[test]
+    fn a_terminal_profile_key_follows_those_files() {
+        let t = tempfile::tempdir().unwrap();
+        let dir = t.path();
+        let p = terminal_profile();
+        let empty = scan_with(dir, &p, MAX_WALK, MAX_TIME);
+        assert!(empty.is_empty() && empty.key.is_some(), "an empty folder has a key to remember");
+        std::fs::create_dir_all(dir.join(".gemini")).unwrap();
+        std::fs::write(dir.join(".gemini/settings.json"), "{}").unwrap();
+        let one = scan_with(dir, &p, MAX_WALK, MAX_TIME);
+        assert_ne!(one.key, empty.key);
+        std::fs::write(dir.join(".gemini/settings.json"), "{\"tools\": 1}").unwrap();
+        let two = scan_with(dir, &p, MAX_WALK, MAX_TIME);
+        assert_ne!(two.key, one.key, "a file's content inside the folder");
+        std::fs::write(dir.join(".env"), "A=1\n").unwrap();
+        let three = scan_with(dir, &p, MAX_WALK, MAX_TIME);
+        assert_ne!(three.key, two.key);
+        std::fs::write(dir.join(".env"), "A=2\n").unwrap();
+        assert_ne!(scan_with(dir, &p, MAX_WALK, MAX_TIME).key, three.key, "a file's content");
+        // another definition (the fingerprint in the tag): another key
+        let q = LaunchProfile { tag: format!("term:gem terminal {}", "cd".repeat(32)) };
+        assert_ne!(scan_with(dir, &q, MAX_WALK, MAX_TIME).key, scan_with(dir, &p, MAX_WALK, MAX_TIME).key);
     }
 }

@@ -177,8 +177,7 @@ pub fn rows(wb: &Workbench) -> Vec<Row> {
 
 /// The row Enter starts with when the list appears: the first Ready agent (the only one,
 /// when exactly one is ready), else the first row.
-/// A terminal agent's row is never the one Enter starts with: it cannot be started from this
-/// list until a terminal chat exists.
+/// A terminal agent's row is never the one Enter starts with: it starts when it is picked.
 pub fn preselected(rows: &[Row]) -> Option<&Row> {
     let mut acp = rows.iter().filter(|r| !super::termchat::is_terminal(&r.id));
     acp.clone().find(|r| r.state == RowState::Ready).or(acp.next())
@@ -207,11 +206,13 @@ pub fn screen(wb: &Workbench) -> Option<Screen> {
 }
 
 /// A row was chosen.
-pub fn pick(wb: &mut Workbench, id: &str) {
+pub fn pick(wb: &mut Workbench, cx: &mut Cx, id: &str) {
     wb.agent.welcome.note = None;
     wb.agent.welcome.proceed = None;
     if super::termchat::is_terminal(id) {
-        wb.agent.welcome.note = Some(super::termchat::NOT_STARTABLE_YET.into());
+        // a terminal chat of its own (the first-run dialog, the gate); no Install step (it would
+        // name the raw id) and no change of the default agent
+        super::termchat::new_chat(wb, cx, id);
         wb.agent.chat_dirty = true;
         return;
     }

@@ -196,6 +196,11 @@ fn store_decision_with(f: &Path, name: &str, key: &str, bound: Option<&project_c
 /// Which agent family the dialog speaks about, and the launch profile that is part of the
 /// decision key (a change of the launch limits asks again).
 pub fn family_and_profile(wb: &Workbench, id: &str) -> (Family, LaunchProfile) {
+    if super::termchat::is_terminal(id) {
+        // a terminal agent: the definition the user approved is part of the decision
+        let fp = super::termchat::gate_fingerprint(wb, id).map_or_else(|| "none".to_string(), |f| ferrum_agent::sha256::hex(&f));
+        return launch_profile(id, None, &wb.agent.settings, &fp);
+    }
     launch_profile(id, wb.agent.entry(id).map(|e| &e.kind), &super::settings_here(wb), &super::customize::gate_tag(wb))
 }
 
@@ -211,6 +216,8 @@ pub fn launch_profile(id: &str, kind: Option<&ferrum_agent::registry::AgentKind>
             (family, format!("claude-bridge user_settings_only={} no_hooks={}{gate_tag}", l.user_settings_only, l.no_hooks))
         }
         Some(ferrum_agent::registry::AgentKind::Native { bridge: ferrum_agent::bridge::BridgeKind::Codex, .. }) => (Family::CodexBridge, "codex-bridge".to_string()),
+        // `gate_tag`: the hex fingerprint of the approved definition ("term:<id> terminal <hex>")
+        _ if ferrum_agent::terminal_agent::is_terminal_id(id) => (Family::Terminal, format!("terminal {gate_tag}")),
         _ if id == "claude-code" => (Family::ClaudeAdapter, "claude-adapter".to_string()),
         _ if id == "codex" => (Family::CodexAdapter, "codex-adapter".to_string()),
         _ => (Family::Other, "acp".to_string()),
@@ -298,7 +305,7 @@ pub fn project_gate(wb: &mut Workbench, id: &str) -> Result<Option<[u8; 32]>, St
     {
         return Ok(key);
     }
-    let (_, profile) = family_and_profile(wb, id);
+    let (family, profile) = family_and_profile(wb, id);
     let probe = claude_probe_input(wb, id);
     let decision = decision_name(wb, &root);
     let g = &mut wb.agent.project;
@@ -315,7 +322,8 @@ pub fn project_gate(wb: &mut Workbench, id: &str) -> Result<Option<[u8; 32]>, St
             wb.agent.project.codex_config = false;
         }
         let g = &mut wb.agent.project;
-        if cfg.is_empty() {
+        // a terminal agent asks on the first start in a folder even when nothing was found
+        if cfg.is_empty() && !project_config::asks_when_empty(family) {
             return Ok(cfg.key);
         }
         if check_timed_out(&cfg) {
@@ -616,7 +624,7 @@ fn agent_sentences(name: &str, family: Family, cfg: &ProjectConfig, verified: Op
                 out.push(format!("May also be read: {}.", list(&a.may)));
             }
         }
-        Family::ClaudeAdapter | Family::CodexAdapter | Family::Other => {
+        Family::ClaudeAdapter | Family::CodexAdapter | Family::Terminal | Family::Other => {
             out.push(format!("{name} follows this configuration when it starts here: it can pre-approve actions, run hooks and start tools with your permissions. Ferrum has no launch switch to turn it off for this agent."));
             if !a.applies.is_empty() {
                 out.push(format!("Applies: {}.", list(&a.applies)));
@@ -643,8 +651,79 @@ fn agent_sentences(name: &str, family: Family, cfg: &ProjectConfig, verified: Op
     out
 }
 
+/// The folder's scan for agent `id`'s start came back and waits for it (a terminal agent's start
+/// goes on with it: `termchat::gate_polled`).
+pub fn scan_waiting(wb: &Workbench, id: &str) -> bool {
+    wb.agent.project.cfg.as_ref().is_some_and(|(a, _, _, _)| a == id)
+}
+
+/// A terminal agent's first-start question about this folder:
+/// 4, "The gate"): asked also when the scan found nothing; the files Ferrum knows are listed,
+/// each with what a terminal agent may do with it. The answer goes to `termchat::gate_answered`.
+pub fn terminal_message(name: &str) -> String {
+    format!("Ferrum does not know which files {name} loads from this folder. Start it only if you trust this folder's contents.")
+}
+
+fn show_terminal_dialog(wb: &mut Workbench, root: PathBuf, id: String, cfg: Arc<ProjectConfig>) {
+    use crate::modal::{DetailRow, Tone};
+    let name = super::termchat::agent(wb, &id).map(ferrum_agent::terminal_agent::TerminalAgent::printed).unwrap_or_else(|| format!("{} (terminal agent)", ferrum_agent::policy::reveal(&id)));
+    let scratch = wb.workspace.is_some() && wb.trust.scratch;
+    let mut message = terminal_message(&name);
+    if scratch {
+        message = format!("{message} {SCRATCH_SENTENCE}");
+    }
+    let mut rows: Vec<DetailRow> = Vec::new();
+    for f in &cfg.findings {
+        let head = if f.outside { format!("{} (outside this folder)", f.file) } else { f.file.clone() };
+        rows.push(DetailRow::head(head, None));
+        rows.push(DetailRow::answer(project_config::TERMINAL_MAY_RUN, Tone::Warning));
+    }
+    for f in cfg.failures.iter().chain(cfg.walk_stopped.iter()).cloned().chain(cfg.unchecked_notes()) {
+        rows.push(DetailRow::head(f, Some(("Not checked", Tone::Warning))));
+    }
+    let closed = cfg.key.is_none();
+    let footer = if closed {
+        "Ferrum could not check everything: this decision is not remembered, and Ferrum asks again before the next start."
+    } else {
+        "Ferrum asks again when these files change or the agent's definition changes."
+    };
+    let detail = format!("{message}\n\n{}", cfg.summary(40));
+    let (key, bound, complete) = (cfg.key, cfg.searched.clone(), untimed(&cfg));
+    let r2 = root.clone();
+    let mut m = crate::modal::Modal::new(&message, &detail, &["Start", "Cancel"], 1, move |wb, cx, choice| {
+        wb.agent.project.asking = false;
+        if super::root(wb).as_ref() != Some(&r2) {
+            return;
+        }
+        if choice == 0 {
+            if let Some(k) = key
+                && let Err(e) = store_decision(&decision_name(wb, &r2), &ferrum_agent::sha256::hex(&k), bound.as_ref(), complete)
+            {
+                wb.notify(Level::Warning, &format!("The decision could not be saved ({e}); Ferrum asks again next time."));
+            }
+            // the start that waits for this answer passes the gate once (it resolves the program
+            // again and compares it with what the first-run dialog showed before anything runs)
+            wb.agent.project.pass_once = Some((id.clone(), key));
+            super::termchat::gate_answered(wb, cx, &id, true);
+        } else {
+            wb.agent.project.forget_attempt();
+            super::termchat::gate_answered(wb, cx, &id, false);
+        }
+        wb.agent.chat_dirty = true;
+    });
+    if !rows.is_empty() {
+        let mut s = crate::modal::Summary::new(Vec::new(), footer, rows);
+        s.expanded = true;
+        m = m.with_summary(s);
+    }
+    wb.show_modal(m.with_tag(GATE_DIALOG).for_folder(root));
+}
+
 fn show_dialog(wb: &mut Workbench, root: PathBuf, id: String, cfg: Arc<ProjectConfig>) {
     wb.agent.project.dialogs += 1;
+    if matches!(family_and_profile(wb, &id).0, Family::Terminal) {
+        return show_terminal_dialog(wb, root, id, cfg);
+    }
     let name = wb.agent.display_name(&id);
     let (family, _) = family_and_profile(wb, &id);
     let runner = super::probe_runner(wb);

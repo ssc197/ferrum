@@ -2622,7 +2622,7 @@ impl ChatView {
             Act::CardField(_) => {}
             Act::OpenRequest(pid) => crate::vault::cards::open_request(wb, cx, pid),
             Act::Copy(t) => cx.clipboard_set(t),
-            Act::Agent(id) => super::welcome::pick(wb, &id),
+            Act::Agent(id) => super::welcome::pick(wb, cx, &id),
             Act::SignIn(id) => super::welcome::sign_in(wb, cx, &id),
             Act::SignedIn(id) | Act::CheckAgain(id) => super::welcome::check_again(wb, &id),
             Act::InstallPage(id) => super::welcome::open_install_page(wb, &id),
