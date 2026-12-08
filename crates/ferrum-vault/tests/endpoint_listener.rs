@@ -535,6 +535,42 @@ fn the_token_is_in_no_debug_output_or_stat() {
     assert!(!logged().contains(CANARY));
 }
 
+/// The listener (the one place that holds the request's token)
+/// marks a proposal request whose credential-named header holds a key's shape that is not the
+/// request's own token; the app turns the mark into the user's key notice. Never for another
+/// route, never for the request's own token, and the mark holds nothing of the value.
+#[test]
+fn a_proposal_request_is_marked_for_a_key_in_a_credential_header_but_not_for_its_own_token() {
+    let f = fx();
+    let at = f.at();
+    let t = f.ep().add_chat(Slot(5)).unwrap_or_else(|e| panic!("add: {e}"));
+    let tok = token_of(&f.ep().url(&t));
+    let key = format!("sk-{CANARY}-Q2xV9pLmN4tR8sWkY1zB6cH3dF7gJ0aE5");
+    let body = "{}";
+    let mut cases = vec![
+        ("/_propose", format!("Authorization: Bearer {key}\r\n"), true),
+        ("/_propose", format!("X-Api-Key: {key}\r\n"), true),
+        ("/_propose", format!("Authorization: Bearer {tok}\r\n"), false),
+        ("/_propose", format!("Authorization: Bearer http://127.0.0.1:{}/k/{tok}\r\n", at.port()), false),
+        ("/_propose", "traceparent: 00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01\r\n".to_string(), false),
+        ("/_propose", String::new(), false),
+        // another route is never marked: a fetch's headers go to the service's own secret check
+        ("/stage-azure/runs", format!("Authorization: Bearer {key}\r\n"), false),
+    ];
+    for (path, extra, want) in cases.drain(..) {
+        let extra = format!("{extra}Content-Type: application/json\r\nContent-Length: {}\r\n", body.len());
+        let mut c = send(at, &format!("{}{body}", head(at, "POST", &format!("/k/{tok}{path}"), &extra)));
+        let r = f.incoming();
+        assert_eq!(r.key_in_header, want, "{path}: {}", extra.lines().next().unwrap_or_default());
+        assert!(!format!("{r:?}").contains(CANARY) && !format!("{r:?}").contains(&tok));
+        f.ep().answer(r.id, ok("x"));
+        let _ = read_all(&mut c);
+        drop(c);
+    }
+    f.finish();
+    assert!(!logged().contains(CANARY));
+}
+
 #[test]
 fn nothing_wakes_while_idle() {
     let f = fx();

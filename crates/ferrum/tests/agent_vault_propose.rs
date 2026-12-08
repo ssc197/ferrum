@@ -472,6 +472,78 @@ fn a_refused_proposal_leaves_none_of_its_text_anywhere() {
     no_record(&e, &a);
 }
 
+/// Every file under `d`.
+fn files_under(d: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut out = Vec::new();
+    for e in std::fs::read_dir(d).into_iter().flatten().flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            out.extend(files_under(&p));
+        } else {
+            out.push(p);
+        }
+    }
+    out
+}
+
+/// A proposal request through the address with `header` besides `Content-Type`.
+fn post_with_header(body: &str, header: [&str; 2]) -> Value {
+    json!({"http": {"method": "POST", "path": "/_propose", "headers": [["Content-Type", "application/json"], header], "body": body}, "quiet": true})
+}
+
+/// A key in a credential-named header of the proposal request (a model's
+/// `curl -H "Authorization: Bearer …"`) gets the user's key notice, once a chat. The agent's
+/// answer is byte for byte the plain headers refusal's. Guard 1: no notice for a header not
+/// named like a credential or a value of no key's shape; guard 2: none for the chat's own
+/// address token. The header's value is in no log, dump, painted text, call log or history.
+#[test]
+fn a_key_in_a_credential_header_of_a_proposal_request_shows_the_notice_once() {
+    const KEY: &str = "sk-zq7canary-Q2xV9pLmN4tR8sWkY1zB6cH3dF7gJ0aE5";
+    let body = proposal("stage-azure").to_string();
+    let headers_refusal = (400, "bad_header".to_string(), Refused::Headers.sentence().to_string());
+    // the guards: four plain headers refusals, no notice
+    let guards = json!([
+        post_with_header(&body, ["Authorization", "Bearer {TOKEN}"]),
+        post_with_header(&body, ["traceparent", "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01"]),
+        post_with_header(&body, ["X-Request-Id", KEY]),
+        post_with_header(&body, ["Authorization", "Bearer x"]),
+        {"text": "done"}
+    ]);
+    let g = claude(json!([guards]));
+    let (code, out) = run(&g, &one_turn(&g));
+    assert_eq!(code, 0, "{out}");
+    let plain = answers(&g);
+    assert_eq!(plain.len(), 4, "{plain:?}");
+    for a in &plain {
+        assert_eq!(refused_http(a), headers_refusal, "{a}");
+    }
+    let a = state(&g, "a.json");
+    assert_eq!((held_key_rows(&a), propose_of(&a)["notices"].clone(), propose_of(&a)["refused"].clone()), (0, json!(0), json!(4)), "no notice: {}", a["agent"]["extras"]);
+    // a key: the notice once, the same answer
+    let e = claude(json!([[post_with_header(&body, ["Authorization", &format!("Bearer {KEY}")]), post_with_header(&body, ["X-Api-Key", KEY]), {"text": "done"}]]));
+    let (code, out) = run(&e, &one_turn(&e));
+    assert_eq!(code, 0, "{out}");
+    let r = answers(&e);
+    assert_eq!(r.len(), 2, "{r:?}");
+    for x in &r {
+        assert_eq!(x, &plain[0], "the agent's answer is the plain headers refusal, byte for byte");
+    }
+    let a = state(&e, "a.json");
+    assert_eq!((held_key_rows(&a), propose_of(&a)["notices"].clone(), propose_of(&a)["refused"].clone()), (1, json!(1), json!(2)), "the notice once: {}", a["agent"]["extras"]);
+    assert!(rows(&a).is_empty());
+    no_record(&e, &a);
+    // the value is nowhere Ferrum writes, paints or logs, and not in the agent's log
+    for (what, text) in [("the app's output", out.clone()), ("the dump", std::fs::read_to_string(e.root.join("a.json")).unwrap_or_default()), ("the painted texts", std::fs::read_to_string(e.root.join("p.json")).unwrap_or_default()), ("the agent's log", std::fs::read_to_string(e.root.join("bin/claude.log")).unwrap_or_default())] {
+        assert!(!text.contains("zq7canary"), "{what} holds the header's value");
+    }
+    for dir in [e.cfg.clone(), e.root.join("state")] {
+        for f in files_under(&dir) {
+            let t = std::fs::read(&f).unwrap_or_default();
+            assert!(!t.windows(9).any(|w| w == b"zq7canary"), "{} holds the header's value", f.display());
+        }
+    }
+}
+
 #[test]
 fn a_key_in_a_proposal_shows_the_notice_once_a_chat() {
     let mut credential = proposal("stage-azure");

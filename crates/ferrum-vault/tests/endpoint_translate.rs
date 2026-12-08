@@ -1083,6 +1083,73 @@ fn a_key_in_accept_or_a_content_type_parameter_refuses_the_proposal_as_a_key() {
     }
 }
 
+/// A key in a credential-named header of the proposal request (a model's
+/// `curl -H "Authorization: Bearer …"`) gets the user's key notice: `HeaderKey`, whose answer is
+/// byte for byte the plain headers refusal's (the agent learns nothing new). Guard 1: only a
+/// header named like a credential, and only for a key's shape (`traceparent` is no alarm).
+/// Guard 2: never for the request's own address token (a model may send it as a bearer).
+#[test]
+fn a_key_in_a_credential_header_of_a_proposal_gets_the_notice_and_the_plain_answer() {
+    use ferrum_vault::endpoint::translate::{key_in_credential_header, to_call_flagged};
+    let key = format!("sk-{CANARY}-Q2xV9pLmN4tR8sWkY1zB6cH3dF7gJ0aE5");
+    let token = "Ab3dEf6hIj9lMn2pQr5tUv8xYz1bCd4fGh7jKl0nOpQ";
+    let with = |name: &str, value: &str| {
+        let mut hs = curl_headers();
+        hs.push((name.to_string(), value.to_string()));
+        hs
+    };
+    // guard 1: credential-named headers holding a key's shape
+    for (name, value) in [
+        ("Authorization", format!("Bearer {key}")),
+        ("authorization", key.clone()),
+        ("Proxy-Authorization", format!("Basic {key}")),
+        ("Cookie", format!("session={key}")),
+        ("X-Api-Key", key.clone()),
+        ("api-key", key.clone()),
+        ("X-Auth-Token", key.clone()),
+        ("Authorization", format!("Bearer {token} {key}")),
+    ] {
+        assert!(key_in_credential_header(&with(name, &value), token), "{name}");
+    }
+    // guard 1: no alarm for a header not named like a credential, or a value of no key's shape
+    for (name, value) in [
+        ("traceparent", "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01".to_string()),
+        ("X-Request-Id", "0af7651916cd43dd8448eb211c80319c".to_string()),
+        ("User-Agent", key.clone()),
+        ("Authorization", "Bearer x".to_string()),
+        ("X-Api-Key", "k".to_string()),
+        ("Cookie", "a=b".to_string()),
+    ] {
+        assert!(!key_in_credential_header(&with(name, &value), token), "{name}: {value}");
+    }
+    // guard 2: the chat's own address token, alone or as the whole address, is no key of the user's
+    for value in [format!("Bearer {token}"), token.to_string(), format!("http://127.0.0.1:49731/k/{token}")] {
+        assert!(!key_in_credential_header(&with("Authorization", &value), token), "{value}");
+        assert!(!key_in_credential_header(&with("X-Api-Key", &value), token), "{value}");
+    }
+    // another chat's token is a key's shape like any other
+    assert!(key_in_credential_header(&with("Authorization", &format!("Bearer {token}")), "Zz3dEf6hIj9lMn2pQr5tUv8xYz1bCd4fGh7jKl0nOpQ"));
+
+    // the route: the flag turns the headers refusal into `HeaderKey`, nothing else
+    let hs = with("Authorization", &format!("Bearer {key}"));
+    let flagged = to_call_flagged(Method::Post, Some(propose::SEGMENT), None, None, &hs, Some(PROPOSAL.into()), true);
+    let r = refusal_on_route(flagged.clone());
+    assert_eq!(r, Refused::HeaderKey);
+    assert!(r.key_notice() && !Refused::Headers.key_notice());
+    assert!(!format!("{flagged:?}").contains(CANARY));
+    assert_eq!(refusal_on_route(to_call_flagged(Method::Post, Some(propose::SEGMENT), None, None, &hs, Some(PROPOSAL.into()), false)), Refused::Headers);
+    assert_eq!(refusal_on_route(propose_call(Method::Post, None, &hs, Some(PROPOSAL))), Refused::Headers, "to_call knows no flag");
+    // the agent's answer: byte for byte the plain headers refusal's
+    assert_eq!((r.code(), r.sentence()), (Refused::Headers.code(), Refused::Headers.sentence()));
+    let plain = of_rpc(&tool_error(&json!(3), Refused::Headers.code(), Refused::Headers.sentence()), false);
+    let noticed = of_rpc(&tool_error(&json!(3), r.code(), r.sentence()), false);
+    assert_eq!(written(&plain, false), written(&noticed, false));
+    // a refusal that comes first is unchanged; a request that is no proposal is unchanged
+    assert_eq!(refusal_on_route(to_call_flagged(Method::Get, Some(propose::SEGMENT), None, None, &hs, None, true)), Refused::Method);
+    assert_eq!(refusal_on_route(to_call_flagged(Method::Post, Some(propose::SEGMENT), None, Some("x=1"), &hs, Some(PROPOSAL.into()), true)), Refused::Query);
+    assert!(matches!(to_call_flagged(Method::Get, Some("stage-azure"), Some("/runs"), None, &hs, None, true), Ok(ToolCall::Fetch(_))));
+}
+
 #[test]
 fn a_body_over_4_kib_or_no_json_object_is_a_refused_proposal() {
     // over 4 KiB as received (white space counts)
@@ -1146,7 +1213,8 @@ fn the_taken_answer_becomes_200_and_a_refusal_its_status() {
     // (every refusal, `Refused::ALL`, built from the enum's own list; was a
     // copied list of 17, which a new refusal could be missing from)
     let all = Refused::ALL.iter().copied();
-    assert!(Refused::ALL.contains(&Refused::RateLimited) && Refused::ALL.len() == 18, "{:?}", Refused::ALL);
+    // 18 became 19 (`HeaderKey`, the headers refusal with the user's key notice)
+    assert!(Refused::ALL.contains(&Refused::RateLimited) && Refused::ALL.contains(&Refused::HeaderKey) && Refused::ALL.len() == 19, "{:?}", Refused::ALL);
     for why in all {
         let r = of_rpc(&tool_error(&json!(3), why.code(), why.sentence()), false);
         let (code, message) = refused(&r);

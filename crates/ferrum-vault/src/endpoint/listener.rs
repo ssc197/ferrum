@@ -215,6 +215,11 @@ pub struct Request {
     pub raw_query: Option<String>,
     /// Names lower-cased, in the order received (`http::Head::headers`).
     pub headers: Vec<(String, String)>,
+    /// A proposal request (`/_propose`) whose header named like a credential holds a key's
+    /// shape that is not this request's own token
+    /// the app's `to_call_flagged` turns it into the
+    /// user's key notice. Judged here, the one place that holds the token; a flag only.
+    pub key_in_header: bool,
     pub body: Option<String>,
 }
 
@@ -231,6 +236,7 @@ impl fmt::Debug for Request {
             .field("rest", &self.rest.as_ref().map(String::len))
             .field("raw_query", &self.raw_query.as_ref().map(String::len))
             .field("headers", &names.len())
+            .field("key_in_header", &self.key_in_header)
             .field("body", &self.body.as_ref().map(String::len))
             .finish()
     }
@@ -1059,6 +1065,7 @@ fn handle_one(sh: &Arc<Shared>, s: &mut dyn Conn, host: &str, door: Door, conn: 
         rest: target.rest.map(str::to_string),
         raw_query: target.raw_query.map(str::to_string),
         headers: head.headers.clone(),
+        key_in_header: target.name == Some(crate::propose::SEGMENT) && super::translate::key_in_credential_header(&head.headers, target.token),
         body,
     };
     add(&sh.n.requests);

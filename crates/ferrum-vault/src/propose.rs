@@ -54,6 +54,9 @@ pub const MAX_USER_NAME: usize = 64;
 /// A `version_headers` name: bytes, and words between `-`.
 pub const MAX_VERSION_NAME: usize = 32;
 pub const MAX_VERSION_NAME_WORDS: usize = 4;
+/// Words (runs of two or more letters) in one example path segment or query name (final
+/// The example line becomes the saved Notes, which later chats' agents read.
+pub const MAX_EXAMPLE_WORDS: usize = 2;
 
 /// The local address's route for a proposal (`POST /k/<token>/_propose`); never a
 /// connection's name (a name starts with a letter).
@@ -69,7 +72,7 @@ pub const RATE_LIMITED: &str = "too many proposals in this turn; nothing was sho
 
 /// Hosts that receive requests for anyone (request catchers, tunnels, echo services): a
 /// proposal for one of them or a name under it is refused. Not complete.
-pub const CATCHER_HOSTS: [&str; 39] = [
+pub const CATCHER_HOSTS: [&str; 48] = [
     "webhook.site",
     "requestbin.com",
     "requestbin.net",
@@ -110,6 +113,18 @@ pub const CATCHER_HOSTS: [&str; 39] = [
     "httpbun.com",
     // a tunnel: its owner receives the requests
     "devtunnels.ms",
+    // an IP address in another spelling: `<ip>.nip.io` resolves to that IP, and the other
+    // three to loopback; no IP in any spelling is taken
+    "nip.io",
+    "sslip.io",
+    "localtest.me",
+    "lvh.me",
+    "traefik.me",
+    // newer tunnels
+    "ngrok-free.dev",
+    "pinggy.link",
+    "tunnelmole.net",
+    "localtunnel.me",
 ];
 
 /// Endings under which a provider gives a name to anyone (the host facts). **Never
@@ -216,6 +231,10 @@ refusals! {
         Query,
         Headers,
         Body,
+        /// [`Refused::Headers`] where a header named like a credential held a key's shape that is
+        /// not the request's own address token: the same code and sentence,
+        /// byte for byte, so the agent learns nothing new; the user's chat gets the key notice.
+        HeaderKey,
         /// The 11th proposal call of a turn, or a later one ([`RATE_LIMITED`]).
         RateLimited,
         TurnedOff,
@@ -237,11 +256,11 @@ impl Refused {
             Refused::CatcherHost => "Ferrum takes no proposal for that host: it receives requests for anyone; nothing was shown",
             Refused::SentAs => "sent_as is bearer, basic, basic_user, header or query; header needs header_name, query needs parameter_name, basic needs user_name; nothing was shown",
             Refused::VersionHeaders => "version_headers takes only headers named *-version with a date or a version number, or openai-beta; nothing was shown",
-            Refused::Example => "example needs a method and a path that starts with /, and query names without values; nothing was shown",
+            Refused::Example => "example needs a method and a path that starts with /, and query names without values; a path segment or a query name has at most two words; nothing was shown",
             Refused::Unreadable => "Ferrum could not read the proposal safely; nothing was shown",
             Refused::Method => "a proposal is sent with POST; nothing was shown",
             Refused::Query => "a proposal takes no query; nothing was shown",
-            Refused::Headers => "send only Content-Type with a proposal; nothing was shown",
+            Refused::Headers | Refused::HeaderKey => "send only Content-Type with a proposal; nothing was shown",
             Refused::Body => "a proposal is one JSON object; nothing was shown",
             Refused::RateLimited => RATE_LIMITED,
             Refused::TurnedOff => "the user turned key proposals off in Ferrum; nothing was shown",
@@ -253,7 +272,7 @@ impl Refused {
         match self {
             Refused::TooLarge => "too_large",
             Refused::Method => "not_allowed",
-            Refused::Headers => "bad_header",
+            Refused::Headers | Refused::HeaderKey => "bad_header",
             Refused::RateLimited => "rate_limited",
             Refused::TurnedOff => "denied",
             _ => "bad_request",
@@ -261,9 +280,10 @@ impl Refused {
     }
 
     /// Whether the user's chat gets the notice "part of it looked like a key": only
-    /// for a credential's member name or a key's shape, never for a long word.
+    /// for a credential's member name or a key's shape, never for a long word; and for a
+    /// key's shape in a credential-named header of the request.
     pub fn key_notice(self) -> bool {
-        self == Refused::HoldsKey
+        matches!(self, Refused::HoldsKey | Refused::HeaderKey)
     }
 }
 
@@ -483,7 +503,14 @@ fn credential_named(name: &str) -> bool {
 /// A key's shape ([`model::looks_like_key`]) in a piece of `s`: cut at white space and at
 /// `; , = : & @ / ? # \`, each piece judged again cut at `.` and, when `dotted`, whole too.
 pub(crate) fn key_shaped(s: &str, dotted: bool) -> bool {
+    key_shaped_but(s, dotted, None)
+}
+
+/// [`key_shaped`], a piece equal to `skip` not judged (the request's own
+/// address token in a header is no key of the user's).
+pub(crate) fn key_shaped_but(s: &str, dotted: bool, skip: Option<&str>) -> bool {
     s.split(|c: char| c.is_whitespace() || matches!(c, ';' | ',' | '=' | ':' | '&' | '@' | '/' | '?' | '#' | '\\'))
+        .filter(|p| skip != Some(*p))
         .any(|p| (dotted && model::looks_like_key(p)) || p.split('.').any(model::looks_like_key))
 }
 
@@ -692,7 +719,8 @@ fn version_headers(v: Option<&Value>, header_name: Option<&str>) -> Result<Vec<(
 }
 
 /// The example: a method of [`model::METHODS`], a path of at most [`MAX_EXAMPLE_SEGMENTS`]
-/// segments of `[A-Za-z0-9._~-]`, query names of `[A-Za-z0-9_.-]` that are no credential's;
+/// segments of `[A-Za-z0-9._~-]`, query names of `[A-Za-z0-9_.-]` that are no credential's,
+/// each segment and name of at most [`MAX_EXAMPLE_WORDS`] [`words`];
 /// the line Ferrum writes from it (`GET /prefix/path?name=…`), never longer than the form shows.
 fn example(v: Option<&Value>, prefix: &str, param: Option<&str>) -> Result<Option<String>, Refused> {
     let e = match v {
@@ -703,7 +731,7 @@ fn example(v: Option<&Value>, prefix: &str, param: Option<&str>) -> Result<Optio
     let method = text(e, "method", Refused::Example)?.filter(|m| model::METHODS.contains(m)).ok_or(Refused::Example)?;
     let path = text(e, "path", Refused::Example)?.ok_or(Refused::Example)?;
     let segments = path.strip_prefix('/').ok_or(Refused::Example)?;
-    let segment_ok = |s: &str| !s.is_empty() && s.len() <= MAX_SEGMENT && s != "." && s != ".." && s.bytes().all(path_byte);
+    let segment_ok = |s: &str| !s.is_empty() && s.len() <= MAX_SEGMENT && s != "." && s != ".." && s.bytes().all(path_byte) && words(s) <= MAX_EXAMPLE_WORDS;
     let path_ok = path.len() <= MAX_EXAMPLE_PATH && (segments.is_empty() || (segments.split('/').count() <= MAX_EXAMPLE_SEGMENTS && segments.split('/').all(segment_ok)));
     if !path_ok {
         return Err(Refused::Example);
@@ -714,7 +742,7 @@ fn example(v: Option<&Value>, prefix: &str, param: Option<&str>) -> Result<Optio
         Some(_) => return Err(Refused::Example),
     };
     for n in &names {
-        let ok = !n.is_empty() && n.len() <= MAX_QUERY_NAME && n.bytes().all(model::query_param_byte) && !credential_word(n) && Some(*n) != param;
+        let ok = !n.is_empty() && n.len() <= MAX_QUERY_NAME && n.bytes().all(model::query_param_byte) && !credential_word(n) && Some(*n) != param && words(n) <= MAX_EXAMPLE_WORDS;
         if !ok {
             return Err(Refused::Example);
         }
@@ -731,6 +759,32 @@ fn example(v: Option<&Value>, prefix: &str, param: Option<&str>) -> Result<Optio
         return Err(Refused::Example);
     }
     Ok(Some(line))
+}
+
+/// The words of `s`: runs of two or more ASCII letters, cut at every other
+/// byte (`-`, `_`, `.`, `~`, a digit) and before a capital that follows a small letter
+/// (`maxResults` is two words). A single letter is no word (`a_b-c`, `v1`).
+fn words(s: &str) -> usize {
+    let mut count = 0usize;
+    let mut run = 0usize;
+    let mut prev_small = false;
+    for b in s.bytes() {
+        let hump = b.is_ascii_uppercase() && prev_small;
+        if !b.is_ascii_alphabetic() || hump {
+            if run >= 2 {
+                count = count.saturating_add(1);
+            }
+            run = 0;
+        }
+        if b.is_ascii_alphabetic() {
+            run = run.saturating_add(1);
+        }
+        prev_small = b.is_ascii_lowercase();
+    }
+    if run >= 2 {
+        count = count.saturating_add(1);
+    }
+    count
 }
 
 /// A query name that is a credential's: a word of it (between `_ - .`) is one of

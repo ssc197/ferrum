@@ -895,7 +895,9 @@ fn request(wb: &mut Workbench, r: Request) -> Option<String> {
         return answer_now(wb, id, refused(403, "denied", NOT_STARTED));
     };
     let head_only = r.method == Method::Head;
-    let call = translate::to_call(r.method, r.name.as_deref(), r.rest.as_deref(), r.raw_query.as_deref(), &r.headers, r.body);
+    // the listener's mark: a key in a credential-named header of a proposal
+    // request gives the user's key notice, with the agent's answer unchanged
+    let call = translate::to_call_flagged(r.method, r.name.as_deref(), r.rest.as_deref(), r.raw_query.as_deref(), &r.headers, r.body, r.key_in_header);
     let s = st(wb);
     s.next_rpc += 1;
     let rpc = s.next_rpc;
