@@ -1304,7 +1304,9 @@ fn tracker(wb: &mut Workbench, root: &Path) -> Arc<std::sync::Mutex<manifest::Tr
         // reset with every folder switch)
         return t.clone();
     }
-    let mut tr = manifest::Tracker::new(root, manifest::MAX_ENTRIES);
+    // tests: a lowered entry bound (a folder "larger than the snapshot bound")
+    let bound = std::env::var("FERRUM_TEST_SNAPSHOT_MAX_ENTRIES").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(manifest::MAX_ENTRIES);
+    let mut tr = manifest::Tracker::new(root, bound);
     // tests: a file system that reports no change and walks slowly (a WSL share)
     if let Some(ms) = std::env::var("FERRUM_TEST_UNWATCHED_WALK_MS").ok().and_then(|v| v.parse::<u64>().ok()) {
         tr = tr.unwatched_for_test(std::time::Duration::from_millis(ms));
@@ -1392,11 +1394,22 @@ fn spawn_snapshot(wb: &mut Workbench, job: Job) {
     if crate::features::refused(wb, crate::features::Feature::Agents, "spawn_snapshot") {
         return;
     }
-    let Some(root) = super::root(wb) else { return };
     let before = match &job {
         Job::After(c, t) => wb.agent.scans.before.get(&(c.clone(), *t)).cloned(),
         Job::Before => None,
     };
+    if let Some(rx) = snapshot_for(wb, before) {
+        wb.agent.scans.job = Some((job, rx));
+    }
+}
+
+/// A snapshot of the window's folder on its own thread (`ferrum-agent-scan`), from the folder's
+/// tracker (this machine) or the server (a remote host); with `before`, also the differences
+/// from it. The caller polls the receiver on the wake the thread sends. Used by the turns'
+/// snapshots ([`spawn_snapshot`]) and by a terminal chat's Review (`termchat::review`); `None`:
+/// no folder, or no thread.
+pub(crate) fn snapshot_for(wb: &mut Workbench, before: Option<super::remote::Snap>) -> Option<Receiver<SnapResult>> {
+    let root = super::root(wb)?;
     // the folder is walked where it is: on this machine, or by the server of the remote host
     let remote = super::hostfs::remote(wb).filter(|_| super::hostfs::folder_is_remote(wb)).cloned();
     let local = remote.is_none().then(|| tracker(wb, &root));
@@ -1404,7 +1417,7 @@ fn spawn_snapshot(wb: &mut Workbench, job: Job) {
     let recent = wb.agent.scans.recent.clone();
     let (tx, rx) = unbounded();
     let waker = wb.waker.clone();
-    if std::thread::Builder::new()
+    std::thread::Builder::new()
         .name("ferrum-agent-scan".into())
         .spawn(move || {
             let r: SnapResult = match (remote, local) {
@@ -1415,10 +1428,16 @@ fn spawn_snapshot(wb: &mut Workbench, job: Job) {
             let _ = tx.send(r);
             waker();
         })
-        .is_ok()
-    {
-        wb.agent.scans.job = Some((job, rx));
-    }
+        .ok()
+        .map(|_| rx)
+}
+
+/// The last complete snapshot of a folder whose changes the file system does not report (a WSL
+/// share, a network drive), as a "before" snapshot that costs no walk: what a message does there
+/// (see [`send_prompt`]), and what a terminal chat's start does, so neither waits for a walk of
+/// 22-45 s. `None`: the file system reports changes (a snapshot is cheap) or none was taken.
+pub(crate) fn ready_before_snapshot(wb: &Workbench) -> Option<super::remote::Snap> {
+    unwatched_recent(wb).map(|m| super::remote::Snap { truncated: m.truncated, local: Some(m), slot: None, missed: false, approx: true })
 }
 
 /// The last complete snapshot of this machine's folder and whether its file system reports

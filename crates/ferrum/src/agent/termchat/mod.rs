@@ -274,6 +274,8 @@ pub struct TermChats {
     pub shown: Option<String>,
     /// The cell size (width, height) of the last painted chat terminal, for a debounced resize.
     pub cell: (f32, f32),
+    /// Review by folder snapshot: the snapshots and what changed since each chat started.
+    pub review: review::Review,
     /// A list that shows the terminal chats' rows (the History tab, Agent Mode's nav) is on
     /// screen: every chat's title wakes the window ([`lists_shown`]).
     lists: bool,
@@ -493,6 +495,8 @@ pub fn on_wake(wb: &mut Workbench, cx: &mut Cx) -> bool {
     // whether a list showing the chats' rows is on screen (their titles wake the window then)
     sync_lists(wb, !cx.is_occluded());
     let mut changed = surfaces_on_wake(wb);
+    // a folder snapshot finished: the spawn it waited for goes on, or a comparison is shown
+    changed |= review::on_wake(wb, cx);
     changed |= view::apply_pending_resize(wb);
     changed |= starts_on_wake(wb, cx);
     if let Some(rx) = &wb.agent.term.resolve_rx
@@ -635,6 +639,8 @@ pub fn dump(wb: &Workbench) -> Value {
             "attention": c.attention.map(signals::Attention::name),
             "notice": c.notice,
             "toasted": c.toasted,
+            // What changed in the folder since the chat started (`null` before a comparison)
+            "review": review::dump(wb, &c.id),
             "rowState": row_state(wb, &c.agent, &c.id),
             "stateText": signals::state_text(c),
             // what was approved: never a value of the definition
@@ -647,7 +653,7 @@ pub fn dump(wb: &Workbench) -> Value {
         "confirm": confirm::dump(wb),
         "resolving": t.resolve_rx.is_some(),
         "queued": t.queued,
-        "counts": {"changedOutside": t.counts.changed_outside, "resolveJobs": t.counts.resolve_jobs, "spawns": t.counts.spawns, "stops": t.counts.stops, "exits": t.counts.exits, "restartsFromChange": t.counts.restarts_from_change, "refusedLimit": t.counts.refused_limit, "startResolves": t.counts.start_resolves},
+        "counts": {"changedOutside": t.counts.changed_outside, "resolveJobs": t.counts.resolve_jobs, "spawns": t.counts.spawns, "stops": t.counts.stops, "exits": t.counts.exits, "restartsFromChange": t.counts.restarts_from_change, "refusedLimit": t.counts.refused_limit, "startResolves": t.counts.start_resolves, "snapshots": t.review.snapshots},
     })
 }
 
@@ -771,8 +777,8 @@ pub(crate) fn fail(wb: &mut Workbench, chat: &str, why: &str) {
 pub fn start(wb: &mut Workbench, cx: &mut Cx, chat: &str, resume: bool) {
     let _ = cx;
     let Some(c) = wb.agent.term.chats.iter().find(|c| c.id == chat) else { return };
-    if c.job.is_some() {
-        // a resolution is on its way: its wake goes on
+    if c.job.is_some() || review::waiting_for_before(wb, chat) {
+        // a resolution (or the folder's snapshot before the spawn) is on its way: its wake goes on
         return;
     }
     let agent_id = c.agent.clone();
@@ -962,6 +968,16 @@ pub(crate) fn spawn(wb: &mut Workbench, cx: &mut Cx, chat: &str) {
         Ok(cfg) => cfg,
         Err(why) => return fail(wb, chat, &why),
     };
+    //  the folder's "before" snapshot precedes the process: the start waits for it (this
+    // function is called again on the wake that brings it, with every check above made again)
+    match review::before_for_spawn(wb, chat) {
+        review::Before::Ready => {}
+        review::Before::Wait => {
+            wb.agent.chat_dirty = true;
+            return;
+        }
+        review::Before::Failed(why) => return fail(wb, chat, why),
+    }
     let name = a.agent.printed();
     match HostTerminal::spawn_local(cfg, wb.waker.clone()) {
         Ok(term) => {
@@ -1133,6 +1149,8 @@ pub fn stop_all_resuming(wb: &mut Workbench, why: &str) {
 
 fn end_all(wb: &mut Workbench, why: &str, resume: bool) {
     withdraw_all(wb, resume);
+    // nothing of these chats is compared afterwards (also not in another folder)
+    review::forget_all(wb);
     let ids: Vec<String> = wb.agent.term.chats.iter().map(|c| c.id.clone()).collect();
     for id in &ids {
         stop(wb, id, why);
@@ -1691,6 +1709,7 @@ pub fn forget(wb: &mut Workbench, chat: &str) {
     if matches!(state, State::Confirming | State::Gating) {
         fail(wb, chat, WITHDRAWN_TEXT);
     }
+    review::forget(wb, chat);
     stop(wb, chat, STOPPED_TEXT);
     signals::dismiss(wb, chat);
     let t = &mut wb.agent.term;

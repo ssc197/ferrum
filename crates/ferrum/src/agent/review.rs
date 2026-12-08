@@ -111,7 +111,7 @@ fn target(wb: &Workbench) -> Option<(String, TurnId)> {
     Some((id, t.id))
 }
 
-fn rel_of(root: Option<&Path>, p: &Path) -> String {
+pub(crate) fn rel_of(root: Option<&Path>, p: &Path) -> String {
     match root.and_then(|r| p.strip_prefix(r).ok()) {
         Some(r) => r.to_string_lossy().replace('\\', "/"),
         None => p.display().to_string(),
@@ -223,6 +223,10 @@ pub fn grammar_arrived(wb: &mut Workbench, group: ferrum_syntax::GrammarGroup) {
 }
 
 pub fn open_last(wb: &mut Workbench, cx: &mut Cx) {
+    // a terminal chat on screen: opening Review compares the folder with its snapshot
+    if let Some(id) = super::termchat::shown(wb).map(|c| c.id.clone()) {
+        super::termchat::review::refresh(wb, &id);
+    }
     wb.agent.review.selected_turn = None;
     show(wb, cx);
 }
@@ -647,6 +651,10 @@ enum Act {
     ExtBack,
     ExtDiff(String),
     ExtRevert(String),
+    /// A terminal chat's list: compare the folder again.
+    Refresh,
+    /// A terminal chat's row: its changes in the repository.
+    OpenChanges(PathBuf),
 }
 
 /// Syntax colours of one hunk side: per line, the style runs.
@@ -661,6 +669,8 @@ pub struct ReviewView {
     scroll: f32,
     content_h: f32,
     expanded: BTreeMap<PathBuf, bool>,
+    /// What the last paint of a terminal chat's list drew (dump-state).
+    term_dump: Option<Value>,
     show_collapsed: BTreeMap<PathBuf, bool>,
     rect: Rect,
     /// Painted in Agent Mode's side pane: no header tabs, no
@@ -753,6 +763,10 @@ pub struct HeaderTabs {
 
 /// Files the review would show (the last turn that changed files): the Review tab's pill.
 pub fn review_count(wb: &Workbench) -> usize {
+    // a terminal chat on screen: the rows of its last comparison with the folder
+    if let Some(c) = super::termchat::shown(wb) {
+        return super::termchat::review::count(wb, &c.id);
+    }
     let Some((conn, turn)) = target(wb) else { return 0 };
     wb.agent.rt(&conn).and_then(|rt| rt.turn(turn)).map_or(0, |t| t.files.len())
 }
@@ -859,6 +873,13 @@ impl SidebarView for ReviewView {
         let text = |cx: &mut Cx, t: &str, c: Color, size: f32| cx.text().shape(t, FontId::UI, size, c);
         if let Some(ext) = wb.agent.review.external.clone() {
             self.paint_external(wb, scene, cx, &ext, x, y, w);
+            scene.pop_clip();
+            return;
+        }
+        self.term_dump = None;
+        // a terminal chat on screen: its list is the folder's changes since it started
+        if let Some(id) = super::termchat::shown(wb).map(|c| c.id.clone()) {
+            self.paint_terminal(wb, scene, cx, &id, rect, x, y, w);
             scene.pop_clip();
             return;
         }
@@ -1138,7 +1159,11 @@ impl SidebarView for ReviewView {
     }
 
     fn dump_state(&self) -> Value {
-        json!({ "acts": self.acts.iter().map(|(_, a)| format!("{a:?}")).collect::<Vec<_>>() })
+        let mut v = json!({ "acts": self.acts.iter().map(|(_, a)| format!("{a:?}")).collect::<Vec<_>>() });
+        if let Some(t) = &self.term_dump {
+            v["terminal"] = t.clone();
+        }
+        v
     }
 
     fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
@@ -1147,6 +1172,95 @@ impl SidebarView for ReviewView {
 }
 
 impl ReviewView {
+    /// The list of a terminal chat: what differs in the folder
+    /// between the chat's start and the last comparison, not attributed to anything; control files
+    /// first (the snapshot's order). A row opens the file and, in a repository, its changes. No
+    /// Keep, Undo or hunk action exists here. A path is painted as the turns' list paints it:
+    /// relative to the folder where it is inside it and through `pathfmt::escape` (a control or
+    /// bidi character is shown escaped).
+    #[allow(clippy::too_many_arguments)]
+    fn paint_terminal(&mut self, wb: &mut Workbench, scene: &mut Scene, cx: &mut Cx, chat: &str, rect: Rect, x: f32, mut y: f32, w: f32) {
+        use super::termchat::review as tr;
+        let th = wb.theme.clone();
+        let m = wb.m;
+        let para = |cx: &mut Cx, scene: &mut Scene, y: &mut f32, t: &str, fg: Color, bold: bool| {
+            let st = crate::lsp::markdown::Style { th: &th, m: &m, fg, default_lang: None };
+            let mut b = crate::lsp::markdown::plain(t);
+            if bold && let Some(crate::lsp::markdown::Block::Para(sp)) = b.first_mut() {
+                for s in sp.iter_mut() {
+                    s.bold = true;
+                }
+            }
+            let l = crate::lsp::markdown::layout(cx, &b, &st, w);
+            crate::lsp::markdown::paint(scene, &l, Point::new(x, *y), 0.0, rect);
+            *y += l.height + m.px(3.0);
+        };
+        para(cx, scene, &mut y, tr::HEADING, th.fg, true);
+        para(cx, scene, &mut y, tr::NOTE, th.desc_fg, false);
+        y += m.px(4.0);
+        let repo = crate::scm::shared(wb).is_some_and(|s| s.borrow().is_repo == Some(true));
+        let mut buttons: Vec<Value> = Vec::new();
+        self.term_button(scene, cx, wb, &mut buttons, x, y, "Refresh", Act::Refresh);
+        let refresh = buttons[0]["rect"].clone();
+        y += m.px(32.0);
+        let mut lines: Vec<Value> = Vec::new();
+        match tr::changes(wb, chat) {
+            None => {
+                let t = if tr::comparing(wb, chat) {
+                    tr::COMPARING_TEXT
+                } else if tr::has_snapshot(wb, chat) {
+                    tr::NOT_COMPARED_TEXT
+                } else {
+                    tr::NO_SNAPSHOT_YET_TEXT
+                };
+                para(cx, scene, &mut y, t, th.desc_fg, false);
+            }
+            Some(c) => {
+                let root = super::hostfs::root_display(wb);
+                if c.partial {
+                    // the first row of the list
+                    para(cx, scene, &mut y, tr::PARTIAL_TEXT, th.warning_icon, false);
+                    lines.push(json!({"text": tr::PARTIAL_TEXT, "partial": true}));
+                }
+                if c.rows.is_empty() && !c.partial {
+                    para(cx, scene, &mut y, tr::NO_CHANGES_TEXT, th.desc_fg, false);
+                }
+                let rows = c.rows.clone();
+                for u in rows.iter().take(100) {
+                    let rel = crate::pathfmt::escape(&rel_of(root.as_deref(), &u.path));
+                    let (line, danger) = match u.dangerous {
+                        Some(why) => (format!("\u{26a0} {rel} {} \u{2014} DANGEROUS: {why}", u.change), true),
+                        None => (format!("{rel} {}", u.change), false),
+                    };
+                    para(cx, scene, &mut y, &line, if danger { th.error_fg } else { th.fg }, false);
+                    lines.push(json!({"text": line, "dangerous": danger, "change": u.change}));
+                    let mut bx = x + m.px(12.0);
+                    if u.change != "deleted" {
+                        bx = self.term_button(scene, cx, wb, &mut buttons, bx, y, "Open File", Act::OpenFile(u.path.clone(), 1));
+                    }
+                    if repo {
+                        self.term_button(scene, cx, wb, &mut buttons, bx, y, "Open Changes", Act::OpenChanges(u.path.clone()));
+                    }
+                    y += m.px(30.0);
+                }
+                if rows.len() > 100 {
+                    para(cx, scene, &mut y, &format!("\u{2026} and {} more", rows.len() - 100), th.desc_fg, false);
+                }
+            }
+        }
+        self.content_h = y + self.scroll - rect.y;
+        self.term_dump = Some(json!({"heading": tr::HEADING, "note": tr::NOTE, "refresh": refresh, "buttons": buttons, "rows": lines}));
+    }
+
+    /// A button of a terminal chat's list, recorded for dump-state (its label and rectangle).
+    #[allow(clippy::too_many_arguments)]
+    fn term_button(&mut self, scene: &mut Scene, cx: &mut Cx, wb: &Workbench, out: &mut Vec<Value>, x: f32, y: f32, label: &str, a: Act) -> f32 {
+        let next = self.button(scene, cx, wb, x, y, label, a, false);
+        let r = self.acts.last().map_or(Rect::ZERO, |a| a.0);
+        out.push(json!({"label": label, "rect": [r.x, r.y, r.w, r.h]}));
+        next
+    }
+
     /// A hunk in the side pane: fill `textCodeBlock.background`
     /// (#141210), radius 8, `code.small`; removed / added lines on the diff editor's line
     /// colours with "−" Clay / "+" Moss in a 14 px gutter; syntax colours from the chat's
@@ -1269,6 +1383,14 @@ impl ReviewView {
                 wb.agent.review.external = None;
                 wb.agent.review.last_action = None;
                 wb.agent.review.invalidate();
+            }
+            Act::Refresh => {
+                if let Some(id) = super::termchat::shown(wb).map(|c| c.id.clone()) {
+                    super::termchat::review::refresh(wb, &id);
+                }
+            }
+            Act::OpenChanges(p) => {
+                wb.run_command(cx, "git.openChange", &json!({"path": p.to_string_lossy()}));
             }
             Act::ExtDiff(rel) => crate::routines::review_ext::open_diff(wb, cx, &rel),
             Act::ExtRevert(rel) => crate::routines::review_ext::revert(wb, &rel),

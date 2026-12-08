@@ -35,6 +35,7 @@
 //! * `cwd-to <file>`, `pid-to <file>`: the working directory, the process id.
 //! * `mark <file>`: creates the file (proof that the step ran).
 //! * `write <relative path> <text>`: a file in the working directory (folders are created).
+//! * `rm <relative path>`: removes that file from the working directory (a deleted file in Review).
 //! * `flood <n> <step>`: the step `n` times, flushed once at the end.
 //! * `spawn <pid file> <script file>`: starts this program again on that script, in the same
 //!   process group, without input, and writes the new pid to the pid file (a grandchild).
@@ -341,6 +342,14 @@ fn step(line: &str) {
                 die(FAILED, "write needs a path");
             }
             write_file(path, &unescape(text), false);
+        }
+        "rm" => {
+            if rest.is_empty() {
+                die(FAILED, "rm needs a path");
+            }
+            if let Err(e) = std::fs::remove_file(rest) {
+                die(FAILED, &format!("rm {rest}: {e}"));
+            }
         }
         "flood" => {
             let (n, inner) = rest.split_once(' ').unwrap_or((rest, ""));
