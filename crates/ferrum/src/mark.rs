@@ -1,10 +1,12 @@
 //! The agent marks: the small shape beside every chat
 //! row, the chat header, the picker's cards and the toasts of terminal chats, drawn by
 //! Ferrum from scene primitives. The shape tells the kind and is a function of the kind
-//! alone: only the two built-in agents are filled squares (`C`, `X`), a custom ACP agent is a
-//! circle outline with the first letter or digit of its name, a terminal agent the outline
-//! of a terminal window with a bar across its top and the prompt chevron, then `_` or its
-//! `icon` (never `C` or `X`). Colour is a second cue only. No vendor artwork.
+//! alone: Claude Code is a filled square with `C`; Codex is drawn after Codex's own logo, a
+//! blue-violet scalloped cloud with a white `>_`
+//! a custom ACP agent is a circle outline with the first
+//! letter or digit of its name, a terminal agent the outline of a terminal window with a bar
+//! across its top and the prompt chevron, then `_` or its `icon` (never `C` or `X`, the
+//! built-in agents' letters). Colour is a second cue only.
 
 use ferrum_agent::history::{CLAUDE, CODEX};
 use ferrum_agent::policy::reveal;
@@ -32,6 +34,8 @@ pub enum MarkKind {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Shape {
     FilledSquare,
+    /// Codex's own: a blue-violet cloud with a white `>_`, after Codex's logo.
+    Cloud,
     Circle,
     TerminalWindow,
 }
@@ -41,7 +45,8 @@ pub struct Mark {
     pub kind: MarkKind,
     pub shape: Shape,
     /// The letter in the shape; for a terminal agent the character after the chevron (`_`
-    /// or its icon).
+    /// or its icon). Codex's stays `X` though its cloud draws `>_`: the letter reserved for
+    /// Codex (no terminal icon may be `X` or `x`), and its dump-state `glyph`.
     pub glyph: char,
     /// The agent's name, revealed (`policy::reveal`) and never empty.
     pub name: String,
@@ -50,7 +55,8 @@ pub struct Mark {
 /// The shape of a kind. Nothing else (a name, an icon, a glyph) chooses the shape.
 pub fn shape_of(kind: MarkKind) -> Shape {
     match kind {
-        MarkKind::ClaudeCode | MarkKind::Codex => Shape::FilledSquare,
+        MarkKind::ClaudeCode => Shape::FilledSquare,
+        MarkKind::Codex => Shape::Cloud,
         MarkKind::Acp => Shape::Circle,
         MarkKind::Terminal => Shape::TerminalWindow,
     }
@@ -114,6 +120,7 @@ pub fn json(mark: &Mark, rect: Option<Rect>) -> Value {
     };
     let shape = match mark.shape {
         Shape::FilledSquare => "filledSquare",
+        Shape::Cloud => "cloud",
         Shape::Circle => "circle",
         Shape::TerminalWindow => "terminalWindow",
     };
@@ -129,6 +136,22 @@ pub(crate) fn agent_colour(th: &UiTheme, agent: &str) -> Color {
     }
 }
 
+/// The Codex mark's prompt (`>_`), white as in Codex's logo.
+pub(crate) const CODEX_INK: Color = Color::rgb(0xFFFFFF);
+
+/// The Codex cloud's colours on a dark side bar, top then bottom: a lighter violet over a
+/// blue (each at least 3:1 on the dark themes' side bar and rows, and under the white `>_`).
+const CODEX_ON_DARK: [Color; 2] = [Color::rgb(0x8B7CF6), Color::rgb(0x7E86F8)];
+/// The same on a light side bar: deeper, so the cloud stands off the light rows.
+const CODEX_ON_LIGHT: [Color; 2] = [Color::rgb(0x6656EE), Color::rgb(0x3F56EE)];
+
+/// The Codex cloud's colours, top then bottom: the mark's own (Codex's logo), not a theme's
+/// participant colour, in the pair that stands off the side bar better.
+pub(crate) fn codex_fills(th: &UiTheme) -> [Color; 2] {
+    let bg = th.sidebar_bg;
+    if contrast(CODEX_ON_LIGHT[1], bg).min(contrast(CODEX_ON_LIGHT[0], bg)) > contrast(CODEX_ON_DARK[1], bg).min(contrast(CODEX_ON_DARK[0], bg)) { CODEX_ON_LIGHT } else { CODEX_ON_DARK }
+}
+
 /// `fg`, or `th.text_strong` when `fg` would not reach 3:1 on `bg` (a theme without the
 /// participant colours: the mark stays visible).
 fn legible(th: &UiTheme, fg: Color, bg: Color) -> Color {
@@ -136,9 +159,22 @@ fn legible(th: &UiTheme, fg: Color, bg: Color) -> Color {
 }
 
 /// Paint `mark` in `r` (a square of `m.px(SIZE)` or larger), on the side bar's background.
-/// The colour is the built-in agent's for a built-in mark and the custom agents' colour for
-/// every other kind, so no other agent takes a built-in agent's colour either.
+/// The colour is Claude Code's for its square, Codex's own (`codex_fills`) for its cloud,
+/// and the custom agents' colour for every other kind, so no other agent takes a built-in
+/// agent's colour either.
 pub fn paint(scene: &mut Scene, cx: &mut Cx, th: &UiTheme, m: &Metrics, r: Rect, mark: &Mark, agent: &str) {
+    if mark.shape == Shape::Cloud {
+        // Codex's own colours whatever the theme: the cloud in two steps, the lighter on
+        // top, then the prompt over both
+        let [top, bottom] = codex_fills(th);
+        let s = r.w.min(r.h);
+        cloud(scene, r, bottom);
+        scene.push_clip(Rect::new(r.x, r.y, r.w, (r.y + s * 0.5).round() - r.y));
+        cloud(scene, r, top);
+        scene.pop_clip();
+        prompt(scene, r, CODEX_INK);
+        return;
+    }
     let bg = th.sidebar_bg;
     let col = match mark.kind {
         MarkKind::ClaudeCode | MarkKind::Codex => agent_colour(th, agent),
@@ -187,6 +223,7 @@ fn letter(r: Rect, mark: &Mark, lw: f32) -> Option<(Rect, Rect, f32)> {
             Some((right, right, (body.h * 0.9).round().max(1.0)))
         }
         Shape::TerminalWindow => None,
+        Shape::Cloud => None,
     }
 }
 
@@ -213,6 +250,10 @@ fn frame(scene: &mut Scene, r: Rect, mark: &Mark, col: Color, ink: Color, lw: f3
     match mark.shape {
         Shape::FilledSquare => scene.fill_rounded(r, (s * 0.28).round(), col),
         Shape::Circle => scene.border(r, lw, s * 0.5, col),
+        Shape::Cloud => {
+            cloud(scene, r, col);
+            prompt(scene, r, ink);
+        }
         Shape::TerminalWindow => {
             let rad = (s * 0.14).round();
             scene.border(r, lw, rad, col);
@@ -227,6 +268,39 @@ fn frame(scene: &mut Scene, r: Rect, mark: &Mark, col: Color, ink: Color, lw: f3
                 scene.line(Point::new(x0, y), Point::new(x1.max(x0 + lw), y), lw, ink);
             }
         }
+    }
+}
+
+/// The Codex cloud's silhouette in the square `r`: a round body and eight round lobes on a
+/// ring around it, so the outline is scalloped (no straight edge, no corner), after the
+/// cloud of Codex's logo. Units are fourteenths of the side, so 14 px is the design grid.
+fn cloud(scene: &mut Scene, r: Rect, col: Color) {
+    let u = r.w.min(r.h) / 14.0;
+    let c = r.center();
+    let body = 4.9 * u;
+    scene.fill_rounded(Rect::new(c.x - body, c.y - body, body * 2.0, body * 2.0), body, col);
+    let (ring, lobe) = (4.8 * u, 2.2 * u);
+    for i in 0..8 {
+        let (sin, cos) = (i as f32 * std::f32::consts::FRAC_PI_4).sin_cos();
+        let (x, y) = (c.x + cos * ring, c.y + sin * ring);
+        scene.fill_rounded(Rect::new(x - lobe, y - lobe, lobe * 2.0, lobe * 2.0), lobe, col);
+    }
+}
+
+/// The white `>_` of the Codex mark: the chevron left of centre, the bar right of its point
+/// and lower; round ends (a dot of the stroke's width at each end), the chevron's point left
+/// sharp so it reads as `>` and not `)` at 14 px.
+fn prompt(scene: &mut Scene, r: Rect, ink: Color) {
+    let u = r.w.min(r.h) / 14.0;
+    let w = (1.4 * u).max(1.0);
+    let at = |x: f32, y: f32| Point::new(r.x + x * u, r.y + y * u);
+    let (a, b, c) = (at(3.8, 4.1), at(6.9, 7.0), at(3.8, 9.9));
+    let (d, e) = (at(8.0, 9.9), at(10.5, 9.9));
+    scene.line(a, b, w, ink);
+    scene.line(b, c, w, ink);
+    scene.line(d, e, w, ink);
+    for p in [a, c, d, e] {
+        scene.fill_rounded(Rect::new(p.x - w * 0.5, p.y - w * 0.5, w, w), w * 0.5, ink);
     }
 }
 
@@ -316,14 +390,17 @@ mod tests {
         let c = mark_for(CLAUDE, Some("Something else"), None);
         assert_eq!((c.kind, c.shape, c.glyph, c.name.as_str()), (MarkKind::ClaudeCode, Shape::FilledSquare, 'C', "Claude Code"));
         let x = mark_for(CODEX, Some("Something else"), Some(("Other", Some('G'))));
-        assert_eq!((x.kind, x.shape, x.glyph, x.name.as_str()), (MarkKind::Codex, Shape::FilledSquare, 'X', "Codex"));
-        // nothing else is a filled square, whatever its id, name or icon
+        // Codex is drawn after its own logo (a cloud with `>_`) by the
+        assert_eq!((x.kind, x.shape, x.glyph, x.name.as_str()), (MarkKind::Codex, Shape::Cloud, 'X', "Codex"));
+        assert_ne!(x.shape, Shape::FilledSquare);
+        // nothing else is a filled square or the Codex cloud, whatever its id, name or icon
         let others = ["claude", "Claude-Code", "claude-code ", "codex-acp", "openai-codex", "gemini", "", "term:claude-code", "term:codex", "term:x"];
         for id in others {
             for name in [None, Some("Claude Code"), Some("Codex")] {
                 for icon in icons() {
                     let k = mark_for(id, name, name.map(|n| (n, icon)));
                     assert_ne!(k.shape, Shape::FilledSquare, "{id:?} {name:?} {icon:?}");
+                    assert_ne!(k.shape, Shape::Cloud, "{id:?} {name:?} {icon:?}");
                     assert!(!matches!(k.kind, MarkKind::ClaudeCode | MarkKind::Codex), "{id:?} {name:?} {icon:?}");
                 }
             }
@@ -348,6 +425,7 @@ mod tests {
             let k = mark_for("my-agent", None, Some((name, None)));
             assert_eq!((k.kind, k.shape), (MarkKind::Acp, Shape::Circle), "{name}");
             assert_ne!(k.shape, Shape::FilledSquare, "{name}");
+            assert_ne!(k.shape, Shape::Cloud, "{name}");
             assert_eq!(k.name, name);
         }
         // an icon reaching an ACP agent is not used: the glyph comes from the name
@@ -408,6 +486,8 @@ mod tests {
                     assert_ne!(j["glyph"], b["glyph"], "{icon:?} {name}");
                 }
                 assert_eq!(k.shape, Shape::TerminalWindow, "{icon:?} {name}");
+                assert_ne!(k.shape, Shape::Cloud, "{icon:?} {name}");
+                assert_ne!(json(&k, None)["shape"], "cloud", "{icon:?} {name}");
                 assert!(!matches!(k.glyph, 'C' | 'c' | 'X' | 'x'), "{icon:?} {name}: {}", k.glyph);
                 assert_ne!(k, builtins[0]);
                 assert_ne!(k, builtins[1]);
@@ -471,6 +551,8 @@ mod tests {
         let j = json(&mark_for(CLAUDE, None, None), Some(Rect::new(1.0, 2.0, 14.0, 14.0)));
         assert_eq!(j, serde_json::json!({"kind": "claudeCode", "shape": "filledSquare", "glyph": "C", "name": "Claude Code", "rect": [1.0, 2.0, 14.0, 14.0]}));
         assert_eq!(json(&mark_for(CODEX, None, None), None)["kind"], "codex");
+        assert_eq!(json(&mark_for(CODEX, None, None), None)["shape"], "cloud");
+        assert_eq!(json(&mark_for(CODEX, None, None), None)["glyph"], "X");
         assert_eq!(json(&mark_for("z", None, Some(("Zeta", None))), None)["shape"], "circle");
     }
 
@@ -574,6 +656,120 @@ mod tests {
                     // a circle's letter stays in the square inside its ring
                     let side = (SIZE - 2.0) * std::f32::consts::FRAC_1_SQRT_2;
                     assert!(w <= side + 0.01, "{g}: {w} wider than {side}");
+                }
+            }
+        }
+    }
+
+    /// Whether `p` is inside a filled rounded rect `rect` with corner radius `rad`.
+    fn in_rounded(rect: Rect, rad: f32, p: Point) -> bool {
+        if !rect.contains(p) {
+            return false;
+        }
+        let rad = rad.min(rect.w * 0.5).min(rect.h * 0.5);
+        let cx = p.x.clamp(rect.x + rad, (rect.right() - rad).max(rect.x + rad));
+        let cy = p.y.clamp(rect.y + rad, (rect.bottom() - rad).max(rect.y + rad));
+        (p.x - cx).powi(2) + (p.y - cy).powi(2) <= rad * rad
+    }
+
+    /// Whether any filled shape painted in `p` covers `pt`.
+    fn filled(p: &[Painted], pt: Point) -> bool {
+        p.iter().any(|q| matches!(q, Painted::Rect { rect, style, .. } if style.fill.a > 0.0 && in_rounded(*rect, style.radius, pt)))
+    }
+
+    #[test]
+    fn the_codex_mark_is_a_cloud_with_the_prompt() {
+        let k = mark_for(CODEX, None, None);
+        assert_eq!((k.kind, k.shape), (MarkKind::Codex, Shape::Cloud));
+        let p = frame_of(&k);
+        let r = rect();
+        // filled, no outline, and never the whole square: no fill is the square itself
+        assert!(!p.iter().any(|q| matches!(q, Painted::Rect { style, .. } if style.border_width > 0.0)), "no outline: {p:?}");
+        assert!(!p.iter().any(|q| matches!(q, Painted::Rect { rect, .. } if *rect == r)), "not the square: {p:?}");
+        // a silhouette of several overlapping rounded lobes
+        let lobes = p.iter().filter(|q| matches!(q, Painted::Rect { style, .. } if style.fill.a > 0.0 && style.radius > 0.0)).count();
+        assert!(lobes >= 5, "lobes: {p:?}");
+        // the centre and the middle of each side are inside, the four corners outside (not
+        // a square), and the outline is scalloped: between two lobes on the diagonal the
+        // edge comes in further than a circle's would (not a circle)
+        let c = r.center();
+        for pt in [c, Point::new(c.x, r.y + 1.0), Point::new(c.x, r.bottom() - 1.0), Point::new(r.x + 1.0, c.y), Point::new(r.right() - 1.0, c.y)] {
+            assert!(filled(&p, pt), "{pt:?} inside: {p:?}");
+        }
+        for pt in [Point::new(r.x + 1.0, r.y + 1.0), Point::new(r.right() - 1.0, r.y + 1.0), Point::new(r.x + 1.0, r.bottom() - 1.0), Point::new(r.right() - 1.0, r.bottom() - 1.0)] {
+            assert!(!filled(&p, pt), "{pt:?} outside: {p:?}");
+        }
+        // along each ray from the centre, how far the silhouette reaches
+        let reach = |deg: f32| -> f32 {
+            let (s, co) = deg.to_radians().sin_cos();
+            let mut d = 0.0;
+            while d < SIZE && filled(&p, Point::new(c.x + co * d, c.y + s * d)) {
+                d += 0.05;
+            }
+            d
+        };
+        let reaches: Vec<f32> = (0..72).map(|i| reach(i as f32 * 5.0)).collect();
+        let (lo, hi) = reaches.iter().fold((f32::MAX, 0.0f32), |(lo, hi), &d| (lo.min(d), hi.max(d)));
+        assert!(hi - lo >= 0.5, "scallops: the reach varies by {} ({reaches:?})", hi - lo);
+        // the reach rises and falls at least eight times around (the lobes)
+        let peaks = (0..72).filter(|&i| reaches[i] > reaches[(i + 71) % 72] && reaches[i] >= reaches[(i + 1) % 72]).count();
+        assert!(peaks >= 6, "lobes around the outline: {peaks} ({reaches:?})");
+        // `>`: a stroke down to the right, then down to the left, meeting at its point, in the
+        // left half; `_`: one level stroke right of it and lower; all in the ink
+        let ink = Color::rgb(0xffffff);
+        let lines: Vec<_> = p.iter().filter_map(|q| if let Painted::Line { p0, p1, color, .. } = q { Some((*p0, *p1, *color)) } else { None }).collect();
+        assert!(lines.iter().all(|l| l.2 == ink), "{lines:?}");
+        let chevron = lines.windows(2).find(|w| w[0].1 == w[1].0 && w[0].0.x < w[0].1.x && w[0].0.y < w[0].1.y && w[1].1.x < w[1].0.x && w[1].1.y > w[1].0.y);
+        let chevron = chevron.unwrap_or_else(|| panic!("chevron: {lines:?}"));
+        assert!(chevron[0].1.x <= c.x + 0.5, "the chevron's point left of centre: {lines:?}");
+        let bar = lines.iter().find(|l| l.0.y == l.1.y && l.1.x > l.0.x).unwrap_or_else(|| panic!("bar: {lines:?}"));
+        assert!(bar.0.x >= chevron[0].1.x - 0.5 && bar.0.y > chevron[0].1.y, "the bar right of the point and lower: {lines:?}");
+        // every stroke inside the silhouette
+        for l in &lines {
+            assert!(filled(&p, l.0) && filled(&p, l.1), "stroke outside the cloud: {l:?}");
+        }
+    }
+
+    #[test]
+    fn the_codex_and_terminal_marks_differ_by_outline() {
+        let x = frame_of(&mark_for(CODEX, None, None));
+        let t = frame_of(&mark_for("term:codex", Some("Codex"), Some(("Codex", Some('X')))));
+        let r = rect();
+        // the terminal mark keeps its window: the square outline and the bar across its top
+        assert!(t.iter().any(|q| matches!(q, Painted::Rect { rect, style, .. } if *rect == r && style.border_width > 0.0)), "{t:?}");
+        let bar = |q: &Painted| matches!(q, Painted::Rect { rect, style, .. } if rect.y == r.y && rect.w >= r.w - 0.01 && rect.h < r.h * 0.5 && style.fill.a > 0.0);
+        assert!(t.iter().any(bar), "{t:?}");
+        // the Codex mark has neither: no outline, no bar, no straight top edge (along the
+        // top row the silhouette covers far less than the full width)
+        assert!(!x.iter().any(bar), "no title bar: {x:?}");
+        assert!(!x.iter().any(|q| matches!(q, Painted::Rect { style, .. } if style.border_width > 0.0)), "no window frame: {x:?}");
+        let top = (0..140).filter(|i| filled(&x, Point::new(r.x + (*i as f32 + 0.5) * 0.1, r.y + 0.5))).count() as f32 * 0.1;
+        assert!(top < r.w * 0.5, "the top edge is {top} px of {}", r.w);
+        // and the terminal mark's corners are painted where the cloud's are empty
+        let corner = Point::new(r.x + 0.5, r.y + 0.5);
+        assert!(t.iter().any(|q| matches!(q, Painted::Rect { rect, .. } if rect.contains(corner))) && !filled(&x, corner));
+    }
+
+    #[test]
+    fn the_codex_colours_hold_in_every_theme() {
+        let mut themes: Vec<UiTheme> = ferrum_syntax::Theme::BUILTIN_NAMES.iter().map(|n| UiTheme::new(ferrum_syntax::Theme::builtin(n).expect("built in"))).collect();
+        themes.push(UiTheme::new(ferrum_syntax::Theme::from_json_str(HIGH_CONTRAST).expect("high contrast")));
+        for th in &themes {
+            let k = mark_for(CODEX, None, None);
+            let p = painted(th, rect(), &k, CODEX);
+            let (shapes, text) = colours(&p);
+            // the mark's own colour, whatever the theme's participant colours; no letter
+            assert!(text.is_empty(), "{text:?}");
+            let fills = codex_fills(th);
+            assert!(shapes.iter().all(|c| fills.contains(c) || *c == CODEX_INK), "{shapes:?}");
+            assert!(shapes.contains(&CODEX_INK));
+            for fill in fills {
+                assert!(shapes.contains(&fill), "{fill:?} {shapes:?}");
+                // the prompt on the cloud, and the cloud on the side bar and every row state
+                assert!(contrast(CODEX_INK, fill) >= 3.0, "{fill:?}: {}", contrast(CODEX_INK, fill));
+                for bg in [th.sidebar_bg, th.list_active_bg, th.list_inactive_bg, th.list_hover_bg] {
+                    let bg = crate::theme::over(bg, th.sidebar_bg);
+                    assert!(contrast(fill, bg) >= 3.0, "{fill:?} on {bg:?}: {}", contrast(fill, bg));
                 }
             }
         }
