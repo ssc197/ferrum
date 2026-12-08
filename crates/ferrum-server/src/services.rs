@@ -639,8 +639,10 @@ impl Service for GitSvc {
                 GitEvent::Branches(b) => self.out.push(msg::GitBranches { list: b.iter().map(conv::branch_entry).collect(), error: None }),
                 GitEvent::HeadContent { path, content } => self.out.push(msg::GitHeadContent { path: rp(&path), content }),
                 GitEvent::OpDone { op, result } => self.out.push(msg::GitOpDone { op: conv::git_op(op), error: result.err() }),
-                // Not in the protocol yet: a remote window's Source Control view still shows
-                // "no repository" for a repository git refuses (never a load that never ends).
+                // Not in the protocol yet. Only a failed discovery ends well (the worker then
+                // sends `Repo(None)`: "no repository"); when discovery works and the status
+                // fails or is slow, the remote view keeps loading with no notice or Cancel
+                // (owed: the problem / slow / cancel messages).
                 GitEvent::Problem(_) | GitEvent::Slow(_) => {}
             }
         }

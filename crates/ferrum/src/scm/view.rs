@@ -232,6 +232,8 @@ pub fn notice(sh: &super::ScmShared, wsl: bool) -> Option<Notice> {
                 a.push(NoticeAct::ReopenWsl);
             }
             a.push(NoticeAct::Trust);
+            // After the user fixed Git's configuration outside Ferrum (nothing else reloads).
+            a.push(NoticeAct::Retry);
             n("unsafe", UNSAFE.into(), a)
         }
         Some(RepoProblem::GitMissing) => n("failed", "Git was not found. Install Git or add it to PATH, then retry.".into(), vec![NoticeAct::Retry]),
