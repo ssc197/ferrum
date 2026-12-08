@@ -780,6 +780,125 @@ fn idle_after_the_scan_costs_no_wakes() {
     assert_eq!(before["redraws"], after["redraws"], "idle frames");
 }
 
+// The notification when the total passes the limit (once per crossing).
+
+/// Warning notices sent so far (`/scm/worktrees/reminder/notices`).
+fn notices(st: &Value) -> u64 {
+    wt(st)["reminder"]["notices"].as_u64().unwrap_or_else(|| panic!("no reminder.notices: {}", wt(st)["reminder"]))
+}
+
+fn limit_toasts(st: &Value) -> Vec<&Value> {
+    st["toasts"].as_array().unwrap().iter().filter(|t| t["message"].as_str().is_some_and(|m| m.starts_with("Agent worktrees use "))).collect()
+}
+
+/// One window on a fixture whose limit sits 400 kB above the worktrees' size at the start. The
+/// fake agent runs one turn per entry of `grow`: each writes a file of that many bytes into an
+/// agent worktree (and a reflog line, which marks the worktree as changed) and ends the turn,
+/// which starts a scan. Returns the state after every scan (the repository-open one first).
+fn crossing_run(grow: &[usize]) -> Vec<Value> {
+    let fx = worktrees_fixture::repo();
+    let merged = fx.merged("m");
+    fx.with_target(&merged);
+    let one = fx.unmerged("one");
+    fx.with_target(&one);
+    let e = env(fx);
+    record_trust(&e.cfg, &e.fx.main, true);
+    settings(&e, json!({ "git.agentWorktrees.sizeReminder": 0.001 }));
+    let (code, err, st) = run(&e, &e.fx.main, &format!("wait-state 30000 /scm/worktrees/scans 1\n{WAIT_DONE}"));
+    assert_eq!(code, 0, "{err}");
+    let start = wt(&st)["agentTotal"].as_u64().unwrap();
+    let limit_gb = (start + 400_000) as f64 / 1e9;
+    let log = e.fx.main.join(".git/worktrees/one/logs/HEAD");
+    let mut content = std::fs::read_to_string(&log).unwrap();
+    let oid = e.fx.git(&one, &["rev-parse", "HEAD"]).trim().to_string();
+    let big = one.join("grow.bin");
+    let mut turns = Vec::new();
+    for (i, n) in grow.iter().enumerate() {
+        content.push_str(&format!("{oid} {oid} Agent <agent@example.com> {} +0000\tcommit: turn {i}\n", 1_700_000_000 + i));
+        turns.push(json!([
+            {"write_disk": {"path": big.to_string_lossy(), "content": "x".repeat(*n)}},
+            {"write_disk": {"path": log.to_string_lossy(), "content": content.clone()}},
+            {"text": "Done."}
+        ]));
+    }
+    agent_settings(&e, Value::Array(turns), limit_gb);
+    let mut script = format!("wait-state 30000 /scm/worktrees/scans 1\n{WAIT_DONE}{}", agent_env::OPEN);
+    let dump = |k: usize| e.root.join(format!("after-{k}.json"));
+    script.push_str(&format!("dump-state {}\n", dump(1).display()));
+    for i in 0..grow.len() {
+        script.push_str(&format!("type go\nkey enter\n{}wait-state 30000 /scm/worktrees/scans {}\n{WAIT_DONE}dump-state {}\n", agent_env::turn_done(i), i + 2, dump(i + 2).display()));
+    }
+    let (code, err, _) = run_raw(&e, &e.fx.main, &script);
+    assert_eq!(code, 0, "{err}");
+    (1..=grow.len() + 1).map(|k| serde_json::from_str(&std::fs::read_to_string(dump(k)).unwrap()).unwrap()).collect()
+}
+
+#[test]
+fn it_notifies_once_when_the_folder_opens_over_the_limit() {
+    let (e, _) = reminder_env(0.001);
+    let a = e.root.join("one.json");
+    let script = format!("wait-state 30000 /scm/worktrees/scans 1\n{WAIT_DONE}dump-state {}\ncmd git.worktrees.show\nwait-state 30000 /scm/worktrees/scans 2\n{WAIT_DONE}", a.display());
+    let (code, err, st) = run(&e, &e.fx.main, &script);
+    assert_eq!(code, 0, "{err}");
+    let first: Value = serde_json::from_str(&std::fs::read_to_string(&a).unwrap()).unwrap();
+    assert_eq!(notices(&first), 1, "{}", wt(&first)["reminder"]);
+    let t = limit_toasts(&first);
+    assert_eq!(t.len(), 1, "{}", first["toasts"]);
+    let total = wt(&first)["agentTotal"].as_u64().unwrap();
+    let want = format!("Agent worktrees use {}, more than the 0.001 GB limit.", ferrum_workspace::disk_usage::human_bytes(total));
+    assert_eq!(t[0]["message"], want.as_str());
+    assert_eq!(t[0]["level"], "Warning");
+    assert_eq!(t[0]["buttons"], json!(["Review worktrees"]));
+    // A second scan that still finds it over does not notify again.
+    assert_eq!(wt(&st)["scans"], 2);
+    assert_eq!(notices(&st), 1, "{}", wt(&st)["reminder"]);
+    assert_eq!(limit_toasts(&st).len(), 1, "{}", st["toasts"]);
+}
+
+#[test]
+fn the_notification_button_shows_the_worktrees() {
+    let (e, _) = reminder_env(0.001);
+    let script = format!("wait-state 30000 /scm/worktrees/scans 1\n{WAIT_DONE}click-toast Review worktrees\n{WAIT_DONE}");
+    let (code, err, st) = run(&e, &e.fx.main, &script);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(wt(&st)["expanded"], true, "{}", wt(&st));
+}
+
+#[test]
+fn no_notification_under_the_limit_or_with_the_reminder_off() {
+    let (e, _) = reminder_env(20.0);
+    let (code, err, st) = run(&e, &e.fx.main, &format!("wait-state 30000 /scm/worktrees/scans 1\n{WAIT_DONE}wait 300\n"));
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(notices(&st), 0);
+    assert!(limit_toasts(&st).is_empty(), "{}", st["toasts"]);
+    let (e, _) = reminder_env(0.0);
+    let (code, err, st) = run(&e, &e.fx.main, "wait 800\n");
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(notices(&st), 0);
+    assert!(limit_toasts(&st).is_empty(), "{}", st["toasts"]);
+    assert!(st["statusById"].get(REMINDER).is_none());
+}
+
+#[test]
+fn growing_over_the_limit_notifies_once() {
+    let s = crossing_run(&[1_000_000, 1_000_100]);
+    assert_eq!(notices(&s[0]), 0, "under the limit at open: {}", wt(&s[0])["reminder"]);
+    assert!(s[0]["statusById"].get(REMINDER).is_none());
+    assert_eq!(notices(&s[1]), 1, "crossed: {}", wt(&s[1])["reminder"]);
+    assert_eq!(limit_toasts(&s[1]).len(), 1, "{}", s[1]["toasts"]);
+    assert!(s[1]["statusById"].get(REMINDER).is_some());
+    assert_eq!(notices(&s[2]), 1, "still over: no second notice: {}", wt(&s[2])["reminder"]);
+}
+
+#[test]
+fn dropping_under_and_crossing_again_notifies_again() {
+    let s = crossing_run(&[1_000_000, 10, 1_000_000]);
+    assert_eq!(notices(&s[1]), 1, "{}", wt(&s[1])["reminder"]);
+    assert_eq!(notices(&s[2]), 1, "under again: {}", wt(&s[2])["reminder"]);
+    assert!(s[2]["statusById"].get(REMINDER).is_none());
+    assert_eq!(notices(&s[3]), 2, "crossed again: {}", wt(&s[3])["reminder"]);
+}
+
 /// Settings for a window whose fake agent runs `turns` (as the agent_env ones).
 fn agent_settings(e: &Env, turns: Value, reminder: f64) {
     let script = e.root.join("fake.json");

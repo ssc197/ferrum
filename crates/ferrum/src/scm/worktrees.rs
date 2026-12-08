@@ -66,6 +66,8 @@ pub struct WtState {
     opened_for: Option<(HostPath, Option<u64>)>,
     /// The agent worktrees' total as of the last scan, while the status bar reminder shows.
     pub reminder_total: Option<u64>,
+    /// How many "passed the limit" notifications were sent in this run (dump-state).
+    pub reminder_notices: u64,
     /// A turn end asked for a scan that has not answered yet.
     pub turn_end_pending: bool,
     /// The paths the last scan answer measured (dump-state).
@@ -870,6 +872,7 @@ pub fn on_agent_turn_end(wb: &mut Workbench) {
 pub fn update_reminder(wb: &mut Workbench, shared: &Shared) {
     let gb = reminder_gb(wb);
     let total = agent_total(&shared.borrow().wt);
+    let was_over = shared.borrow().wt.reminder_total.is_some();
     if gb == 0.0 || (total as f64) <= gb * 1e9 {
         shared.borrow_mut().wt.reminder_total = None;
         wb.status.remove(REMINDER_ID);
@@ -877,6 +880,14 @@ pub fn update_reminder(wb: &mut Workbench, shared: &Shared) {
     }
     shared.borrow_mut().wt.reminder_total = Some(total);
     let size = ferrum_workspace::disk_usage::human_bytes(total);
+    if !was_over {
+        // A crossing (not over before): one notification. Scans that still find it over say nothing.
+        shared.borrow_mut().wt.reminder_notices += 1;
+        let review = crate::notify::ToastAction::new("Review worktrees", "git.worktrees.show", serde_json::Value::Null);
+        let message = format!("Agent worktrees use {size}, more than the {gb} GB limit.");
+        log::warn!("{message}");
+        wb.toasts.push_keyed(REMINDER_ID, Level::Warning, &message, vec![review], false);
+    }
     let item = crate::statusbar::StatusItem::new(REMINDER_ID, format!("Agent worktrees {size}"))
         .left(98)
         .dot(wb.theme.state_warning)
@@ -933,7 +944,7 @@ pub fn dump(sh: &ScmShared) -> Value {
         "expanded": st.expanded,
         "message": st.message,
         "textsBuilt": st.texts_built,
-        "reminder": { "total": st.reminder_total, "turnEndPending": st.turn_end_pending },
+        "reminder": { "total": st.reminder_total, "notices": st.reminder_notices, "turnEndPending": st.turn_end_pending },
         "lastSized": st.last_sized.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
         "lastJudged": st.last_judged,
     })

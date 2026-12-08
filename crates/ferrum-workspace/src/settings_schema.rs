@@ -370,7 +370,7 @@ pub static SCHEMA: &[SettingDef] = &[
     d("git.rebaseWhenSync", SourceControl, "Rebase instead of merging when synchronising.", Bool),
     d("git.autofetch", SourceControl, "Fetch from the remote periodically.", Bool),
     d("git.autofetchPeriod", SourceControl, "Seconds between automatic fetches.", Number { min: 1.0, max: 86400.0, step: 1.0 }),
-    d("git.agentWorktrees.sizeReminder", SourceControl, "Show a reminder in the status bar when agent worktrees use more than this many gigabytes (0 turns it off).", Number { min: 0.0, max: 100000.0, step: 0.1 }),
+    d("git.agentWorktrees.sizeReminder", SourceControl, "Show a status bar reminder and send a notification when agent worktrees use more than this many gigabytes (0 turns it off).", Number { min: 0.0, max: 100000.0, step: 0.1 }),
     d("git.showActionButton", SourceControl, "Which action buttons the Source Control view shows.", Json),
     // ---- Remote
     d("ferrum.dialogs.wslWindowsPicker", Remote, "In WSL, use the Windows file dialogs.", Bool),
