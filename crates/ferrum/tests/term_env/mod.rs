@@ -168,7 +168,7 @@ pub fn run_raw(e: &Env, script_path: &Path, opts: &[&str], extra_env: &[(&str, &
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_ferrum"));
     cmd.arg("--no-render").arg("--script").arg(script_path).args(opts).arg(&e.ws);
     cmd.env_clear()
-        .env("PATH", format!("{}:/usr/bin:/bin", e.bin.display()))
+        .env("PATH", test_path(e))
         .env("HOME", &e.home)
         .env("USERPROFILE", &e.home)
         .env("LANG", "C.UTF-8")
@@ -180,11 +180,32 @@ pub fn run_raw(e: &Env, script_path: &Path, opts: &[&str], extra_env: &[(&str, &
         .env("FERRUM_SCRATCH_DIR", &e.scratch)
         .env("FERRUM_LOG", "warn")
         .env("FERRUM_ROUTINES_OS_LOG", e.dir.path().join("os.log"));
+    // Windows: what a process cannot run without (no value of the real profile or home)
+    #[cfg(windows)]
+    for k in ["SystemRoot", "windir", "SystemDrive", "ComSpec", "PATHEXT"] {
+        if let Some(v) = std::env::var_os(k) {
+            cmd.env(k, v);
+        }
+    }
+    #[cfg(windows)]
+    cmd.env("TEMP", e.dir.path()).env("TMP", e.dir.path());
     for (k, v) in extra_env {
         cmd.env(k, v);
     }
     let out = common::output(&mut cmd);
     (out.status.code().unwrap_or(-1), format!("{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)))
+}
+
+/// The editor's `PATH`: [`Env::bin`] first, then the system's program folders (Unix:
+/// `/usr/bin:/bin`; Windows: `System32` and the Windows folder).
+pub fn test_path(e: &Env) -> String {
+    #[cfg(unix)]
+    let rest: Vec<PathBuf> = vec!["/usr/bin".into(), "/bin".into()];
+    #[cfg(not(unix))]
+    let rest: Vec<PathBuf> = std::env::var_os("SystemRoot").map(PathBuf::from).map(|r| vec![r.join("System32"), r]).unwrap_or_default();
+    let mut all = vec![e.bin.clone()];
+    all.extend(rest);
+    std::env::join_paths(all).expect("a PATH").to_string_lossy().into_owned()
 }
 
 /// `/agent/terminal/chats/i` of a dump.
@@ -263,3 +284,8 @@ pub fn kill_leftovers(root: &Path) {
         }
     }
 }
+
+/// Not built without `/proc` and signals: Windows ends a terminal's processes with its Job
+/// Object when the editor exits.
+#[cfg(not(unix))]
+pub fn kill_leftovers(_root: &Path) {}

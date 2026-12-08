@@ -442,8 +442,8 @@ pub fn install(wb: &mut Workbench, f: Feature) {
             // Agent Mode's own commands belong to Agents; its first-run commands stay core.
             crate::agent_mode::register_agents(wb);
         }
-        // `terminalAgents`.
-        Feature::TerminalAgents => {}
+        // The terminal chats' commands, tagged `terminalAgents`.
+        Feature::TerminalAgents => crate::agent::termchat::register(wb),
         // The Collaboration commands are registered, tagged, with the built-in ones.
         Feature::Collaboration => {}
         // Vault is installed on its own, with Agents on or off.
@@ -617,6 +617,7 @@ fn ends(wb: &Workbench, f: Feature) -> Vec<(&'static str, &'static str)> {
         }
         Feature::Collaboration if wb.collab.host.is_some() || wb.collab.guest.is_some() => out.push(SESSION),
         Feature::Agents if turn_running(wb) => out.push(TURN),
+        Feature::TerminalAgents if crate::agent::termchat::running(wb) > 0 => out.push(("The running terminal agents stop.", "The running terminal agents were stopped.")),
         Feature::Remote if remote_window(wb) => {
             out.push(("The remote folder is closed.", "The remote folder was closed."));
             // Closing the folder also ends what this window hosts and runs.
@@ -679,7 +680,13 @@ pub fn in_use(wb: &Workbench, f: Feature) -> Vec<Ask> {
                 out.push(Ask { message: "Turning Remote development off closes the remote folder of this window.".into(), detail: more.join(" "), button: "Close folder and turn off" });
             }
         }
-        Feature::TerminalAgents => {}
+        Feature::TerminalAgents => {
+            let n = crate::agent::termchat::running(wb);
+            if n > 0 {
+                let message = if n == 1 { "Stop the running terminal agent?" } else { "Stop the running terminal agents?" };
+                out.push(Ask { message: message.into(), detail: "Terminal agents is being turned off.".into(), button: "Stop and turn off" });
+            }
+        }
         Feature::Vault => out.extend(vault_ask(wb, "Vault is being turned off.")),
         Feature::LanguageServers => {}
     }
@@ -878,7 +885,7 @@ fn turn_off(wb: &mut Workbench, cx: &mut Cx, f: Feature, announce: bool) {
             // (Turning Agents off reaches this too: Terminal agents is not in effect without it.
             // Its own key is never written here.)
             set_state(wb, wb.features.with(f, false));
-            // nothing of the setting is read any more
+            // every terminal chat ends; nothing of the setting is read any more
             crate::agent::terminal_agents_changed(wb, cx, false);
         }
         Feature::Vault => {

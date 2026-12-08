@@ -1168,6 +1168,8 @@ impl Workbench {
         // Vault before Agents: a window that turns Agents on live then has the same view order as a start.
         crate::features::install(self, crate::features::Feature::Vault);
         crate::features::install(self, crate::features::Feature::Agents);
+        // (the terminal chats' commands; needs Agents)
+        crate::features::install(self, crate::features::Feature::TerminalAgents);
         crate::features::install(self, crate::features::Feature::Collaboration);
         // Agents may have been turned off while Ferrum was closed (a settings edit): its routines leave
         // the system scheduler, as they do when the switch is turned off in a window.

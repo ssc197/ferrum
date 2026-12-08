@@ -6,6 +6,7 @@
 #[path = "term_env/mod.rs"]
 mod term_env;
 
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -679,4 +680,605 @@ fn check_again_resolves_a_terminal_agent_anew() {
     );
     let st = run(&e, &script);
     assert_eq!(st["agent"]["terminal"]["agents"][0]["state"], "ready", "{}", st["agent"]["terminal"]);
+}
+
+// ------------------------------------------------------------------ the process
+
+/// Pick `agent` in the agents list: a new terminal chat, started.
+fn pick(agent: &str) -> String {
+    format!("cmd agent.test.welcome {{\"do\": \"pick\", \"agent\": \"{agent}\"}}\n")
+}
+
+/// Read the first-run dialog to its end with the wheel, then click Start after its guard.
+const READ_AND_START: &str = "advance 500\nscroll-at /modal/summary/listRect 20\nsettle\nscroll-at /modal/summary/listRect 20\nsettle\nscroll-at /modal/summary/listRect 20\nsettle\nadvance 500\nclick-at /modal/rects/0\nsettle\n";
+
+/// The folder's first-start question is up (and settled).
+const GATE_UP: &str = "wait-for 20000 /modal/message contains \"Ferrum does not know which files\"\nsettle\n";
+
+/// Answer the folder's question with Start.
+const GATE_START: &str = "wait-for 20000 /modal/message contains \"Ferrum does not know which files\"\nsettle\nadvance 500\nclick-at /modal/rects/0\nsettle\n";
+
+/// The first-run dialog of agent `name` (its printed name without the words) is up.
+fn dialog_up(name: &str) -> String {
+    format!("wait-for 20000 /modal/message == \"Start {name} (terminal agent) in this folder?\"\nsettle\n")
+}
+
+/// The first start of agent number `i` (`id`, `name`) in this run: the first-run dialog, the
+/// folder's question, and chat `chat` running.
+fn first_start_of(i: usize, id: &str, name: &str, chat: usize) -> String {
+    format!("{}{}{}{READ_AND_START}{GATE_START}{}", resolved(i), pick(&format!("term:{id}")), dialog_up(name), running(chat))
+}
+
+/// A later start of an agent already approved in this run (no dialog): chat `chat` running.
+fn again_start_of(id: &str, chat: usize) -> String {
+    format!("{}{}", pick(&format!("term:{id}")), running(chat))
+}
+
+fn running(chat: usize) -> String {
+    format!("wait-for 30000 /agent/terminal/chats/{chat}/state == \"running\"\n")
+}
+
+/// A terminal agent entry: the fake on `steps`, more arguments, environment.
+fn agent_def(e: &Env, id: &str, name: &str, steps: &str, args: &[&str], env: serde_json::Value) -> serde_json::Value {
+    let script = script_file(e, steps);
+    let mut all = vec![script.to_string_lossy().into_owned()];
+    all.extend(args.iter().map(|a| a.to_string()));
+    serde_json::json!({"id": id, "name": name, "command": FAKE_TERM, "args": all, "env": env})
+}
+
+fn write_agents(e: &Env, agents: serde_json::Value, extra: serde_json::Value) {
+    let mut s = serde_json::json!({ "ferrum.agent.terminalAgents": agents });
+    if let (Some(s), Some(x)) = (s.as_object_mut(), extra.as_object()) {
+        for (k, v) in x {
+            s.insert(k.clone(), v.clone());
+        }
+    }
+    std::fs::write(&e.user, s.to_string()).unwrap();
+}
+
+/// Two agents ("fake", "fake2") whose fakes write their pid, wait for the hangup (writing `hup` to
+/// their own file) and then block: (pid files, hup files).
+fn two_waiting_for_hangup(e: &Env, extra: serde_json::Value) -> ([PathBuf; 2], [PathBuf; 2]) {
+    let d = e.dir.path();
+    let pids = [d.join("pid-1"), d.join("pid-2")];
+    let hups = [d.join("hup-1"), d.join("hup-2")];
+    let defs: Vec<serde_json::Value> = (0..2)
+        .map(|i| {
+            let (id, name) = [("fake", "Fake CLI"), ("fake2", "Fake CLI two")][i];
+            let steps = format!("pid-to {}\nwait-hup\nblock\n", pids[i].display());
+            agent_def(e, id, name, &steps, &[], serde_json::json!({"FAKE_TERM_HUP": hups[i].to_string_lossy()}))
+        })
+        .collect();
+    write_agents(e, serde_json::Value::Array(defs), extra);
+    (pids, hups)
+}
+
+/// Both of [`two_waiting_for_hangup`]'s agents started (chats 0 and 1 running).
+fn start_both() -> String {
+    format!("{}{}", first_start_of(0, "fake", "Fake CLI", 0), first_start_of(1, "fake2", "Fake CLI two", 1))
+}
+
+fn pid_of(f: &Path) -> u32 {
+    wait_file(f).expect("the fake wrote its pid").trim().parse().expect("a pid")
+}
+
+/// Runs `script` while the test watches: `watch` runs on this thread while the editor still runs
+/// the script (which should end with a long `wait`), and gets whether the run is over yet.
+fn run_watching<T>(e: &Env, script: &str, extra_env: &[(&str, &str)], watch: impl FnOnce(&dyn Fn() -> bool) -> T) -> (serde_json::Value, T) {
+    std::thread::scope(|s| {
+        let h = s.spawn(|| run_args(e, script, &[], extra_env));
+        let over = || h.is_finished();
+        let t = watch(&over);
+        (h.join().expect("the run"), t)
+    })
+}
+
+/// The names of the environment the fake wrote with `env-to`.
+fn env_names(text: &str) -> std::collections::BTreeSet<String> {
+    text.lines().filter_map(|l| l.split_once('=').map(|(k, _)| k.to_string())).collect()
+}
+
+fn env_value(text: &str, name: &str) -> Option<String> {
+    text.lines().find_map(|l| l.split_once('=').filter(|(k, _)| *k == name).map(|(_, v)| v.to_string()))
+}
+
+#[test]
+fn the_child_gets_the_folder_the_real_argv_and_the_env() {
+    let e = env();
+    let d = e.dir.path();
+    let (cwdf, argf, envf) = (d.join("cwd"), d.join("args"), d.join("env"));
+    let def = agent_def(&e, "fake", "Fake CLI", &format!("cwd-to {}\nargs-to {}\nenv-to {}\nread-key\n", cwdf.display(), argf.display(), envf.display()), &["--alpha", "beta gamma"], serde_json::json!({"FAKE_PLAIN": "plain-value"}));
+    let script = def["args"][0].as_str().unwrap().to_string();
+    write_agents(&e, serde_json::json!([def]), serde_json::json!({}));
+    let st = run(&e, &first_start_of(0, "fake", "Fake CLI", 0));
+    assert_eq!(chat(&st, 0)["state"], "running", "{}", chat(&st, 0));
+    assert!(chat(&st, 0)["pid"].as_u64().is_some_and(|p| p > 0), "{}", chat(&st, 0));
+    assert_eq!(chat(&st, 0)["remote"], false);
+    assert_eq!(chat(&st, 0)["host"], "local");
+    assert_eq!(st["agent"]["terminal"]["counts"]["spawns"], 1);
+    assert_eq!(wait_file(&cwdf).unwrap().trim_end(), e.ws.to_string_lossy());
+    assert_eq!(wait_file(&argf).unwrap(), format!("{script}\n--alpha\nbeta gamma\n"));
+    let env_text = wait_file(&envf).unwrap();
+    assert_eq!(env_value(&env_text, "FAKE_PLAIN").as_deref(), Some("plain-value"));
+    assert_eq!(env_value(&env_text, "TERM").as_deref(), Some("xterm-256color"));
+}
+
+/// Ferrum started with exactly [`CHILD_ENV`] (and nothing else): the child gets exactly that set
+/// without its `FERRUM_` names, plus the terminal's own (`TERM`, `COLORTERM`, `TERM_PROGRAM`), the
+/// pty's own (`USER`, `ALACRITTY_WINDOW_ID`, `WINDOWID`: `alacritty_terminal` sets them for every
+/// terminal) and the entry's environment.
+#[test]
+fn the_child_environment_is_exactly_ferrums_plus_the_entry() {
+    let e = env();
+    let envf = e.dir.path().join("env");
+    let def = agent_def(&e, "fake", "Fake CLI", &format!("env-to {}\nread-key\n", envf.display()), &[], serde_json::json!({"FAKE_PLAIN": "plain-value", "NO_COLOR": "1"}));
+    write_agents(&e, serde_json::json!([def]), serde_json::json!({}));
+    run(&e, &first_start_of(0, "fake", "Fake CLI", 0));
+    let env_text = wait_file(&envf).unwrap();
+    let mut want: std::collections::BTreeSet<String> = CHILD_ENV.iter().filter(|n| !n.starts_with("FERRUM_")).map(|n| n.to_string()).collect();
+    for n in ["TERM", "COLORTERM", "TERM_PROGRAM", "USER", "ALACRITTY_WINDOW_ID", "WINDOWID", "FAKE_PLAIN", "NO_COLOR"] {
+        want.insert(n.to_string());
+    }
+    assert_eq!(env_names(&env_text), want);
+    assert_eq!(env_value(&env_text, "PATH"), Some(format!("{}:/usr/bin:/bin", e.bin.display())));
+    assert_eq!(env_value(&env_text, "HOME"), Some(e.home.to_string_lossy().into_owned()));
+    assert!(!env_text.lines().any(|l| l.to_ascii_uppercase().starts_with("FERRUM_")), "{env_text}");
+}
+
+#[test]
+fn a_relative_path_entry_is_not_in_the_childs_path() {
+    let e = env();
+    let envf = e.dir.path().join("env");
+    let def = agent_def(&e, "fake", "Fake CLI", &format!("env-to {}\nread-key\n", envf.display()), &[], serde_json::json!({}));
+    write_agents(&e, serde_json::json!([def]), serde_json::json!({}));
+    let path = format!("{}::.:rel/bin:/usr/bin::/bin:", e.bin.display());
+    run_args(&e, &first_start_of(0, "fake", "Fake CLI", 0), &[], &[("PATH", &path)]);
+    let env_text = wait_file(&envf).unwrap();
+    assert_eq!(env_value(&env_text, "PATH"), Some(format!("{}:/usr/bin:/bin", e.bin.display())), "{env_text}");
+}
+
+#[test]
+fn nothing_is_started_through_a_shell() {
+    let e = env();
+    let d = e.dir.path();
+    let (argf, marker) = (d.join("args"), d.join("marker"));
+    let hostile = [format!("$(touch {})", marker.display()), "%PATH%".into(), "!x!".into(), "\"q\"".into(), format!("a;touch {}", marker.display()), format!("`touch {}`", marker.display()), "& echo x".into()];
+    let refs: Vec<&str> = hostile.iter().map(String::as_str).collect();
+    let def = agent_def(&e, "fake", "Fake CLI", &format!("args-to {}\nread-key\n", argf.display()), &refs, serde_json::json!({}));
+    let script = def["args"][0].as_str().unwrap().to_string();
+    write_agents(&e, serde_json::json!([def]), serde_json::json!({}));
+    run(&e, &first_start_of(0, "fake", "Fake CLI", 0));
+    let got = wait_file(&argf).unwrap();
+    let mut want = format!("{script}\n");
+    for h in &hostile {
+        want.push_str(h);
+        want.push('\n');
+    }
+    assert_eq!(got, want, "every argument exactly as written");
+    assert!(!marker.exists(), "something ran a shell");
+}
+
+#[test]
+fn stop_ends_the_process() {
+    let e = env();
+    let (pids, hups) = two_waiting_for_hangup(&e, serde_json::json!({}));
+    let script = format!("{}cmd workbench.action.chat.terminal.stop\nwait-for 20000 /agent/terminal/chats/0/state == \"exited\"\nwait 6000\n", first_start_of(0, "fake", "Fake CLI", 0));
+    let (st, ()) = run_watching(&e, &script, &[], |over| {
+        let pid = pid_of(&pids[0]);
+        assert_eq!(wait_file(&hups[0]).as_deref(), Some("hup"), "the program got the hangup");
+        assert!(pid_gone(pid, DEADLINE), "the program ended");
+        assert!(!over(), "it ended before the window closed: the stop ended it");
+    });
+    assert_eq!(chat(&st, 0)["state"], "exited");
+    assert_eq!(chat(&st, 0)["stopped"], "Stopped.");
+    assert_eq!(chat(&st, 0)["pid"], serde_json::Value::Null);
+    assert_eq!(st["agent"]["terminal"]["counts"]["stops"], 1);
+    assert_eq!(chat(&st, 0)["id"], st["agent"]["terminal"]["current"], "the chat keeps its place");
+}
+
+#[test]
+fn stop_ends_a_process_that_ignores_hangup() {
+    let e = env();
+    let d = e.dir.path();
+    let (pidf, hupf, gcf, gcpid) = (d.join("pid"), d.join("hup"), d.join("gc.script"), d.join("gcpid"));
+    std::fs::write(&gcf, "ignore-hup\nblock\n").unwrap();
+    let steps = format!("ignore-hup\npid-to {}\nspawn {} {}\nwait-hup\nblock\n", pidf.display(), gcpid.display(), gcf.display());
+    let def = agent_def(&e, "fake", "Fake CLI", &steps, &[], serde_json::json!({"FAKE_TERM_HUP": hupf.to_string_lossy()}));
+    write_agents(&e, serde_json::json!([def]), serde_json::json!({}));
+    let script = format!("{}cmd workbench.action.chat.terminal.stop\nwait 6000\n", first_start_of(0, "fake", "Fake CLI", 0));
+    run_watching(&e, &script, &[], |over| {
+        let (pid, gc) = (pid_of(&pidf), pid_of(&gcpid));
+        assert_eq!(wait_file(&hupf).as_deref(), Some("hup"), "the hangup came first");
+        assert!(pid_gone(pid, Duration::from_secs(2)), "the program that ignores the hangup was killed within 2 s");
+        assert!(pid_gone(gc, Duration::from_secs(2)), "and its process group with it");
+        assert!(!over(), "by the stop, not by the window closing");
+    });
+}
+
+/// The two chats of [`two_waiting_for_hangup`] are started, then `end` runs; both programs got
+/// the hangup and ended while the window was still open. Returns the dump after `end`.
+fn both_end_by(e: &Env, end: &str, extra: serde_json::Value) -> serde_json::Value {
+    let (pids, hups) = two_waiting_for_hangup(e, extra);
+    let script = format!("{}{end}wait 6000\n", start_both());
+    let (st, ()) = run_watching(e, &script, &[], |over| {
+        let p = [pid_of(&pids[0]), pid_of(&pids[1])];
+        for i in 0..2 {
+            assert_eq!(wait_file(&hups[i]).as_deref(), Some("hup"), "chat {i} got the hangup");
+            assert!(pid_gone(p[i], DEADLINE), "chat {i} ended");
+        }
+        assert!(!over(), "they ended while the window was open");
+    });
+    st
+}
+
+#[test]
+fn a_folder_switch_ends_every_terminal_chat() {
+    let e = env();
+    let other = e.dir.path().join("other");
+    std::fs::create_dir_all(&other).unwrap();
+    ferrum::trust::record_to(&e.cfg.join("workspace-trust.json"), &other, true).unwrap();
+    let st = both_end_by(&e, &format!("cmd workbench.action.files.openFolder\nwait-for 5000 /dialog/open == true\ndialog pick {}\nwait-for 20000 /agent/terminal/chats == []\n", other.display()), serde_json::json!({}));
+    assert_eq!(st["agent"]["terminal"]["chats"], serde_json::json!([]), "the chats went with the folder");
+    assert_eq!(st["agent"]["terminal"]["counts"]["stops"], 2);
+}
+
+#[test]
+fn revoking_trust_ends_every_terminal_chat() {
+    let e = env();
+    let st = both_end_by(&e, "cmd workbench.trust.set {\"trusted\": false}\nwait-for 20000 /agent/terminal/chats == []\n", serde_json::json!({}));
+    assert_eq!(st["agent"]["terminal"]["counts"]["stops"], 2);
+}
+
+#[test]
+fn turning_agents_off_ends_every_terminal_chat() {
+    let e = env();
+    let st = both_end_by(&e, "cmd ferrum.features.disable {\"id\": \"agents\"}\nwait-for 20000 /features/agents/on == false\n", serde_json::json!({}));
+    assert_eq!(st["agent"]["terminal"]["chats"], serde_json::json!([]));
+    assert_eq!(st["agent"]["terminal"]["counts"]["stops"], 2);
+}
+
+/// The fake ACP agent beside the terminal agents, whose turn keeps running until it is cancelled;
+/// `AGENTS.md` makes its gate ask ("Start Agent").
+fn acp_def(e: &Env, turns: serde_json::Value) -> serde_json::Value {
+    let script = e.dir.path().join("acp.json");
+    std::fs::write(&script, serde_json::json!({"profile": "claude", "turns": turns}).to_string()).unwrap();
+    std::fs::write(e.ws.join("AGENTS.md"), "be nice\n").unwrap();
+    serde_json::json!({"ferrum.agent.defaultAgent": "acp", "ferrum.agent.customAgents": [{"id": "acp", "name": "Fake ACP", "command": env!("CARGO_BIN_EXE_ferrum-fake-acp-agent"), "args": [script.to_string_lossy()], "preferredMode": "default", "usesClientFs": false, "usesClientTerminal": false}]})
+}
+
+/// The ACP chat opened and its message sent.
+const ACP_SEND: &str = "cmd workbench.action.chat.open\nwait-for 60000 /agent/availKind/acp == \"ready\"\ncmd workbench.action.chat.submit {\"text\": \"go\"}\nsettle\n";
+/// The ACP chat opened and its agent found.
+const ACP_OPEN: &str = "cmd workbench.action.chat.open\nwait-for 60000 /agent/availKind/acp == \"ready\"\n";
+/// The ACP chat's message sent.
+const ACP_SUBMIT: &str = "cmd workbench.action.chat.submit {\"text\": \"go\"}\nsettle\n";
+/// The ACP agent's own question about the folder is up.
+const ACP_GATE_UP: &str = "wait-for 20000 /modal/buttons/0 == \"Start Agent\"\nsettle\n";
+
+#[test]
+fn turning_terminal_agents_off_asks_once_and_ends_every_terminal_chat() {
+    let e = env();
+    let acp = acp_def(&e, serde_json::json!([[{"text": "working"}, {"wait_cancel": true}]]));
+    let asked = e.dir.path().join("asked.json");
+    let cancelled = e.dir.path().join("cancelled.json");
+    let end = format!(
+        "{ACP_SEND}{ACP_GATE_UP}advance 500\nclick-at /modal/rects/0\nsettle\nwait-for 20000 /agent/conns/0/turns/0/running == true\n\
+         cmd ferrum.features.disable {{\"id\": \"terminalAgents\"}}\nwait-for 20000 /modal/message contains \"Stop the running terminal\"\nsettle\ndump-state {}\nadvance 500\nclick-at /modal/rects/1\nsettle\nwait 300\nsettle\ndump-state {}\n\
+         cmd ferrum.features.disable {{\"id\": \"terminalAgents\"}}\nwait-for 20000 /modal/message contains \"Stop the running terminal\"\nsettle\nadvance 500\nclick-at /modal/rects/0\nsettle\nwait-for 20000 /agent/terminal/feature == \"off\"\n",
+        asked.display(),
+        cancelled.display()
+    );
+    let st = both_end_by(&e, &end, acp);
+    let asked: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&asked).unwrap()).unwrap();
+    assert_eq!(asked["modal"]["message"], "Stop the running terminal agents?");
+    assert_eq!(asked["modal"]["detail"], "Terminal agents is being turned off.");
+    assert_eq!(asked["modal"]["buttons"], serde_json::json!(["Stop and turn off", "Cancel"]));
+    let cancelled: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&cancelled).unwrap()).unwrap();
+    assert_eq!(cancelled["agent"]["terminal"]["chats"].as_array().unwrap().iter().filter(|c| c["state"] == "running").count(), 2, "Cancel: both still run");
+    assert_eq!(cancelled["features"]["terminalAgents"]["on"], true);
+    assert_eq!(cancelled["agent"]["terminal"]["counts"]["stops"], 0);
+    // Stop and turn off: both stopped (by `stop`, with the reason), their toasts gone
+    assert_eq!(st["agent"]["terminal"]["counts"]["stops"], 2);
+    assert_eq!(st["features"]["terminalAgents"]["on"], false);
+    let settings: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&e.user).unwrap()).unwrap();
+    assert_eq!(settings["ferrum.features.terminalAgents"], false);
+    assert!(!st["toasts"].as_array().unwrap().iter().any(|t| t["key"].as_str().is_some_and(|k| k.starts_with("agent.terminal."))), "{}", st["toasts"]);
+    // the ACP agent's turn in the same window runs on
+    assert_eq!(st["agent"]["conns"][0]["turns"][0]["running"], true, "{}", st["agent"]["conns"]);
+}
+
+#[test]
+fn nothing_starts_while_the_feature_is_off() {
+    let e = env_with(serde_json::Value::Null, serde_json::json!({"ferrum.features.terminalAgents": false, "ferrum.agent.defaultAgent": "term:fake"}));
+    let mark = e.dir.path().join("mark");
+    std::fs::write(&e.fake_script, format!("mark {}\nread-key\n", mark.display())).unwrap();
+    let st = run(
+        &e,
+        &format!(
+            "settle\ntry-cmd workbench.action.chat.terminal.startAgain {{\"continue\": true}}\ntry-cmd workbench.action.chat.terminal.stop\ncmd workbench.action.chat.newChat\nsettle\n{}settle\ntry-cmd workbench.action.chat.terminal.startAgain {{\"continue\": true}}\nwait 500\nsettle\n",
+            pick("term:fake")
+        ),
+    );
+    let t = &st["agent"]["terminal"];
+    assert_eq!(t["counts"]["spawns"], 0);
+    assert_eq!(t["counts"]["startResolves"], 0, "nothing was even resolved");
+    assert!(!mark.exists(), "no process");
+    let off = ferrum::features::Feature::TerminalAgents.off_text();
+    for c in t["chats"].as_array().unwrap() {
+        assert_eq!(c["state"], "ended", "{c}");
+        assert_eq!(c["error"], off, "{c}");
+    }
+}
+
+#[test]
+fn the_feature_turned_off_between_the_dialog_and_the_spawn_starts_nothing() {
+    let e = env();
+    let mark = e.dir.path().join("mark");
+    std::fs::write(&e.fake_script, format!("mark {}\nread-key\n", mark.display())).unwrap();
+    let st = run(
+        &e,
+        &format!(
+            // the dialog is withdrawn with the feature (no decision), so there is no Start left to
+            // click: the start's own command is tried instead (hidden while off)
+            "{}{}{}cmd ferrum.features.disable {{\"id\": \"terminalAgents\"}}\nwait-for 20000 /agent/terminal/feature == \"off\"\nsettle\ntry-cmd workbench.action.chat.terminal.startAgain\nwait 500\nsettle\n",
+            resolved(0),
+            pick("term:fake"),
+            dialog_up("Fake CLI")
+        ),
+    );
+    assert!(st["modal"].is_null(), "the first-run dialog was withdrawn: {}", st["modal"]);
+    assert_eq!(st["agent"]["terminal"]["counts"]["spawns"], 0);
+    assert!(!mark.exists(), "no process");
+}
+
+#[test]
+fn the_vault_address_is_never_inherited() {
+    let e = env();
+    let envf = e.dir.path().join("env");
+    let def = agent_def(&e, "fake", "Fake CLI", &format!("env-to {}\nread-key\n", envf.display()), &[], serde_json::json!({}));
+    write_agents(&e, serde_json::json!([def]), serde_json::json!({}));
+    let fake = "http://127.0.0.1:9/k/zq7canary-vault";
+    run_args(
+        &e,
+        &first_start_of(0, "fake", "Fake CLI", 0),
+        &[],
+        &[("FERRUM_VAULT_URL", fake), ("ferrum_vault_url", fake), ("Ferrum_Vault_Url", fake), ("FERRUM_OTHER_SETTING", "zq7canary-other"), ("ferrum_lower", "zq7canary-lower")],
+    );
+    let env_text = wait_file(&envf).unwrap();
+    assert!(!env_text.lines().any(|l| l.to_ascii_uppercase().starts_with("FERRUM_")), "a FERRUM_ name reached the child: {:?}", env_names(&env_text));
+    assert!(!env_text.contains(CANARY), "a value reached the child");
+}
+
+#[test]
+fn quit_ends_every_terminal_chat() {
+    let e = env();
+    let (pids, hups) = two_waiting_for_hangup(&e, serde_json::json!({}));
+    let st = run(&e, &start_both());
+    assert_eq!(st["agent"]["terminal"]["chats"].as_array().unwrap().iter().filter(|c| c["state"] == "running").count(), 2);
+    for i in 0..2 {
+        assert_eq!(std::fs::read_to_string(&hups[i]).ok().as_deref(), Some("hup"), "chat {i} got the hangup before the window closed");
+        assert!(pid_gone(pid_of(&pids[i]), DEADLINE), "chat {i} ended");
+    }
+}
+
+/// The quit itself ends the chats and waits for them within its bound (`shutdown_services`): a
+/// program that ignores the hangup holds the quit until it is killed (about 300 ms), instead of
+/// being left to the window's drop and the watcher after Ferrum exited.
+#[test]
+fn quit_waits_for_a_terminal_chat_that_ignores_hangup() {
+    let e = env();
+    let d = e.dir.path();
+    let (pidf, waited) = (d.join("pid"), d.join("quit-ms"));
+    let def = agent_def(&e, "fake", "Fake CLI", &format!("ignore-hup\npid-to {}\nwait-hup\nblock\n", pidf.display()), &[], serde_json::json!({}));
+    write_agents(&e, serde_json::json!([def]), serde_json::json!({}));
+    run_args(&e, &first_start_of(0, "fake", "Fake CLI", 0), &[], &[("FERRUM_REPORT_QUIT_MS_TO", &waited.to_string_lossy())]);
+    let ms: u64 = std::fs::read_to_string(&waited).unwrap().trim().parse().unwrap();
+    assert!(ms >= 250, "the quit waited for the terminal chat ({ms} ms)");
+    assert!(pid_gone(pid_of(&pidf), DEADLINE));
+}
+
+#[test]
+fn an_exit_keeps_the_chat_with_its_code() {
+    let e = env();
+    std::fs::write(&e.fake_script, "print bye\nexit 7\n").unwrap();
+    let st = run(&e, &format!("{}{}{}{READ_AND_START}{GATE_START}wait-for 20000 /agent/terminal/chats/0/state == \"exited\"\nsettle\n", resolved(0), pick("term:fake"), dialog_up("Fake CLI")));
+    let c = chat(&st, 0);
+    assert_eq!(c["state"], "exited");
+    assert_eq!(c["code"], 7);
+    assert_eq!(c["stopped"], serde_json::Value::Null, "its own exit");
+    assert_eq!(st["agent"]["terminal"]["counts"]["exits"], 1);
+    assert_eq!(st["agent"]["terminal"]["chats"].as_array().unwrap().len(), 1, "the chat stays");
+}
+
+#[test]
+fn start_again_goes_through_the_dialog_and_the_gate() {
+    let e = env();
+    let argf = e.dir.path().join("args");
+    std::fs::write(&e.fake_script, format!("args-to {}\nexit 0\n", argf.display())).unwrap();
+    let mut def = fake_agent(&e.fake_script);
+    def["resumeArgs"] = serde_json::json!([e.fake_script.to_string_lossy(), "--resume"]);
+    write_agents(&e, serde_json::json!([def.clone()]), serde_json::json!({}));
+    let exited = "wait-for 20000 /agent/terminal/chats/0/state == \"exited\"\nsettle\n";
+    // the same definition again: no dialog, the gate scans again; Continue runs resumeArgs
+    let again = e.dir.path().join("again.json");
+    let mut changed = def.clone();
+    changed["args"] = serde_json::json!([e.fake_script.to_string_lossy(), "--changed"]);
+    let st = run(
+        &e,
+        &format!(
+            "{}{}{}{READ_AND_START}{GATE_START}{exited}cmd workbench.action.chat.terminal.startAgain {{\"continue\": true}}\nwait-for 20000 /agent/terminal/counts/spawns == 2\n{exited}dump-state {}\n\
+             write-file {} {}\nwait-for 20000 /agent/terminal/agents/0/args/1 == \"--changed\"\nsettle\ncmd workbench.action.chat.terminal.startAgain\n{}",
+            resolved(0),
+            pick("term:fake"),
+            dialog_up("Fake CLI"),
+            again.display(),
+            e.user.display(),
+            serde_json::json!({"ferrum.agent.terminalAgents": [changed]}),
+            dialog_up("Fake CLI"),
+        ),
+    );
+    let again: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&again).unwrap()).unwrap();
+    assert_eq!(again["agent"]["gate"]["scans"], 2, "the gate scanned again for the second start");
+    assert_eq!(again["agent"]["terminal"]["confirm"]["shown"], 1, "no dialog for the same definition");
+    assert_eq!(chat(&again, 0)["resumed"], true);
+    assert_eq!(std::fs::read_to_string(&argf).unwrap(), format!("{}\n--resume\n", e.fake_script.display()), "Continue ran resumeArgs");
+    // a changed definition: the dialog again, nothing started
+    assert_eq!(st["agent"]["terminal"]["counts"]["spawns"], 2);
+    assert_eq!(chat(&st, 0)["state"], "confirming");
+    assert_eq!(st["agent"]["terminal"]["confirm"]["shown"], 2);
+}
+
+#[test]
+fn the_ninth_running_chat_is_refused() {
+    let e = env();
+    let mut script = first_start_of(0, "fake", "Fake CLI", 0);
+    for i in 1..8 {
+        script.push_str(&again_start_of("fake", i));
+    }
+    script.push_str(&format!("{}wait-for 20000 /agent/terminal/chats/8/state == \"ended\"\n", pick("term:fake")));
+    let st = run(&e, &script);
+    let c = st["agent"]["terminal"]["chats"].as_array().unwrap();
+    assert_eq!(c.iter().filter(|c| c["state"] == "running").count(), 8);
+    assert_eq!(c[8]["error"], "Stop one of the running terminal chats first.");
+    assert_eq!(st["agent"]["terminal"]["counts"]["spawns"], 8);
+    let pids: Vec<u32> = c.iter().filter_map(|c| c["pid"].as_u64()).map(|p| p as u32).collect();
+    assert_eq!(pids.len(), 8);
+    for p in pids {
+        assert!(pid_gone(p, DEADLINE), "every program ended with the window");
+    }
+}
+
+// ------------------------------------------------------------------ the endings
+
+/// The folder's question for a terminal start is withdrawn when the feature goes off, also
+/// while an inline request waits for the gate; the inline request then goes on to its own gate.
+#[test]
+fn the_terminal_question_is_withdrawn_while_an_inline_request_waits() {
+    let e = env();
+    let acp = acp_def(&e, serde_json::json!([[{"text": "Here:\n```rust\nfn b() { 2 }\n```\n"}]]));
+    std::fs::write(e.ws.join("b.rs"), "fn b() { 1 }\n").unwrap();
+    write_agents(&e, serde_json::json!([fake_agent(&e.fake_script)]), acp);
+    let up = e.dir.path().join("up.json");
+    let st = run(
+        &e,
+        &format!(
+            "{ACP_OPEN}cmd workbench.test.open {{\"path\": \"{}\"}}\nsettle\nkey ctrl+i\nsettle\ntype return 2\nsettle\n\
+             {}{}{}{READ_AND_START}{GATE_UP}cmd inlineChat.regenerate\nsettle\nwait-for 20000 /agent/inline/phase == \"Waiting\"\ndump-state {}\n\
+             cmd ferrum.features.disable {{\"id\": \"terminalAgents\"}}\nwait-for 20000 /agent/terminal/feature == \"off\"\nsettle\n{ACP_GATE_UP}",
+            e.ws.join("b.rs").display(),
+            resolved(0),
+            pick("term:fake"),
+            dialog_up("Fake CLI"),
+            up.display(),
+        ),
+    );
+    let up: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&up).unwrap()).unwrap();
+    assert!(up["modal"]["message"].as_str().unwrap().contains("Ferrum does not know which files"), "{}", up["modal"]);
+    assert_eq!(st["modal"]["buttons"], serde_json::json!(["Start Agent", "Cancel"]), "the inline request went on to its own question: {}", st["modal"]);
+    assert!(!st["modalQueue"].to_string().contains("Ferrum does not know which files"), "the terminal question is gone: {}", st["modalQueue"]);
+    assert_eq!(st["agent"]["terminal"]["counts"]["spawns"], 0);
+}
+
+/// A terminal agent's folder check that times out ends the terminal start with a sentence;
+/// the ACP chat's message that waited behind it goes on to its own question.
+#[test]
+fn a_terminal_check_that_times_out_lets_the_waiting_message_go_on() {
+    let e = env();
+    let acp = acp_def(&e, serde_json::json!([[{"text": "hello from acp"}]]));
+    write_agents(&e, serde_json::json!([fake_agent(&e.fake_script)]), acp);
+    let st = run_args(
+        &e,
+        &format!(
+            "{ACP_OPEN}{}{}{}{READ_AND_START}wait-for 20000 /agent/terminal/chats/0/state == \"gating\"\n{ACP_SUBMIT}wait-for 30000 /agent/terminal/chats/0/state == \"ended\"\nsettle\n{ACP_GATE_UP}",
+            resolved(0),
+            pick("term:fake"),
+            dialog_up("Fake CLI"),
+        ),
+        &[],
+        &[("FERRUM_TEST_TERMINAL_GATE_TIMES_OUT_MS", "3000")],
+    );
+    assert_eq!(chat(&st, 0)["error"], "Ferrum could not check this folder's agent configuration in time; nothing was started. Start it again to retry.");
+    assert_eq!(st["modal"]["buttons"], serde_json::json!(["Start Agent", "Cancel"]), "the ACP message went on: {}", st["modal"]);
+    assert_eq!(st["agent"]["terminal"]["counts"]["spawns"], 0);
+}
+
+/// The ACP chat's message that waited behind the terminal agent's question goes on when the
+/// feature Terminal agents is turned off (Agents stays on).
+#[test]
+fn turning_the_feature_off_lets_the_waiting_message_go_on() {
+    let e = env();
+    let acp = acp_def(&e, serde_json::json!([[{"text": "hello from acp"}]]));
+    write_agents(&e, serde_json::json!([fake_agent(&e.fake_script)]), acp);
+    let st = run(
+        &e,
+        &format!(
+            "{}{}{}{READ_AND_START}{GATE_UP}{ACP_SEND}cmd ferrum.features.disable {{\"id\": \"terminalAgents\"}}\nwait-for 20000 /agent/terminal/feature == \"off\"\nsettle\n{ACP_GATE_UP}",
+            resolved(0),
+            pick("term:fake"),
+            dialog_up("Fake CLI"),
+        ),
+    );
+    assert_eq!(st["modal"]["buttons"], serde_json::json!(["Start Agent", "Cancel"]), "{}", st["modal"]);
+    assert_eq!(st["agent"]["terminal"]["counts"]["spawns"], 0);
+}
+
+/// A start withdrawn while the folder's question was up (trust revoked): no process, and once
+/// trusted again the next start asks again (its answer was not kept).
+#[test]
+fn a_start_withdrawn_at_the_gate_starts_nothing_and_keeps_no_answer() {
+    let e = env();
+    let mark = e.dir.path().join("mark");
+    std::fs::write(&e.fake_script, format!("mark {}\nread-key\n", mark.display())).unwrap();
+    let st = run(
+        &e,
+        &format!(
+            "{}{}{}{READ_AND_START}{GATE_UP}cmd workbench.trust.set {{\"trusted\": false}}\nwait-for 20000 /agent/terminal/chats == []\nsettle\ncmd workbench.trust.set {{\"trusted\": true}}\nsettle\n{}{}{GATE_UP}",
+            resolved(0),
+            pick("term:fake"),
+            dialog_up("Fake CLI"),
+            resolved(0),
+            pick("term:fake"),
+        ),
+    );
+    assert_eq!(chat(&st, 0)["state"], "gating", "asked again");
+    assert_eq!(st["agent"]["terminal"]["counts"]["spawns"], 0);
+    assert!(!mark.exists(), "no process");
+}
+
+/// The stop command while the folder's question is up for that start: the question stays (no
+/// command answers or withdraws it), nothing starts; its Cancel ends the start.
+#[test]
+fn stop_does_not_answer_a_waiting_question() {
+    let e = env();
+    let mark = e.dir.path().join("mark");
+    std::fs::write(&e.fake_script, format!("mark {}\nread-key\n", mark.display())).unwrap();
+    let st = run(
+        &e,
+        &format!(
+            "{}{}{}{READ_AND_START}{GATE_UP}cmd workbench.action.chat.terminal.stop\nsettle\ndump-state {}\nadvance 500\nclick-at /modal/rects/1\nsettle\nwait-for 20000 /agent/terminal/chats/0/state == \"ended\"\n",
+            resolved(0),
+            pick("term:fake"),
+            dialog_up("Fake CLI"),
+            e.dir.path().join("stopped.json").display(),
+        ),
+    );
+    let stopped: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(e.dir.path().join("stopped.json")).unwrap()).unwrap();
+    assert!(stopped["modal"]["message"].as_str().is_some_and(|m| m.contains("Ferrum does not know which files")), "the question stays: {}", stopped["modal"]);
+    assert_eq!(chat(&stopped, 0)["state"], "gating");
+    assert_eq!(chat(&st, 0)["error"], "Not started: you chose Cancel.");
+    assert_eq!(st["agent"]["terminal"]["counts"]["spawns"], 0);
+    assert!(!mark.exists(), "no process");
+}
+
+/// A start refused at step 1 (Restricted Mode): no process.
+#[test]
+fn a_refused_start_starts_no_process() {
+    let e = env();
+    let mark = e.dir.path().join("mark");
+    std::fs::write(&e.fake_script, format!("mark {}\nread-key\n", mark.display())).unwrap();
+    ferrum::trust::record_to(&e.cfg.join("workspace-trust.json"), &e.ws, false).unwrap();
+    let st = run(&e, &format!("{}wait-for 20000 /agent/terminal/chats/0/state == \"ended\"\nsettle\n", pick("term:fake")));
+    assert!(chat(&st, 0)["error"].as_str().is_some_and(|x| !x.is_empty()), "{}", chat(&st, 0));
+    assert_eq!(st["agent"]["terminal"]["counts"]["spawns"], 0);
+    assert!(!mark.exists(), "no process");
 }

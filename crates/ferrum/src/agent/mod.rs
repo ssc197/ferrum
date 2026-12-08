@@ -975,8 +975,9 @@ impl ferrum_agent::bridge::paths::FileView for PolicyFileView {
 /// folder is ever sent in another.
 pub fn stop_all(wb: &mut Workbench, why: &str) {
     log::info!("stopping agents / resetting agent state: {why}");
-    // a terminal agent's start waiting for an answer: its dialog goes without a decision
-    termchat::withdraw_all(wb);
+    // every terminal chat ends (hangup, then kill), a start waiting for an answer without one,
+    // and their toasts go (`agent.terminal.`)
+    termchat::stop_all(wb, why);
     // the vault service lets go of every chat's calls
     crate::vault::hub::all_ended(wb);
     for (_, mut c) in std::mem::take(&mut wb.agent.conns) {
@@ -1021,8 +1022,12 @@ pub fn stop_all(wb: &mut Workbench, why: &str) {
 }
 
 /// The feature Terminal agents (or Agents, which it needs) was turned on or off
-/// (`features::turn_on` / `turn_off`): the terminal agents are read again, or emptied without
-pub fn terminal_agents_changed(wb: &mut Workbench, _cx: &mut Cx, _on: bool) {
+/// (`features::turn_on` / `turn_off`): the terminal agents are read again, or every terminal
+/// chat ends (hangup, then kill) and the list is emptied without reading the setting.
+pub fn terminal_agents_changed(wb: &mut Workbench, _cx: &mut Cx, on: bool) {
+    if !on {
+        termchat::stop_all_resuming(wb, termchat::TURNED_OFF_TEXT);
+    }
     termchat::reload(wb, false);
     wb.agent.chat_dirty = true;
 }

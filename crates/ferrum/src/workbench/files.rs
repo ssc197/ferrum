@@ -2822,7 +2822,9 @@ Raising the Linux limits (as root; lasts until reboot, put the same lines in\n\
         crate::collab::window_closing(self);
         // Never waits: the dialog thread is detached and its helper / window is closed.
         crate::dialogs::cancel_open(self);
-        let terms = crate::terminal::take_terminals(self);
+        let mut terms = crate::terminal::take_terminals(self);
+        // the terminal agents' programs stop with the shells (hangup, kill, joined in the bound)
+        terms.extend(crate::agent::termchat::take_terminals(self));
         let mgr = crate::lsp::take_manager(self);
         let agents = crate::agent::begin_shutdown(self);
         let (tx, rx) = crossbeam_channel::unbounded::<()>();

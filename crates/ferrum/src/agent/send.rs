@@ -566,7 +566,10 @@ pub fn facts(wb: &Workbench) -> Facts {
     let agent = wb.agent.send.message.as_ref().map(|m| m.agent.clone());
     let conn = agent.as_ref().and_then(|a| wb.agent.conns.get(a));
     Facts {
-        gate_busy: wb.agent.project.busy(),
+        // a terminal agent's start that holds the gate (its scan came back, its program is being
+        // resolved again) keeps it busy too: the message waiting behind it goes on when it ends
+        // (`guard::terminal_attempt_over`)
+        gate_busy: wb.agent.project.busy() || (wb.agent.term.gating.is_some() && wb.agent.project.queued.is_some()),
         starting: conn.is_some_and(|c| c.exited.is_none() && (!c.ready || c.creating_session)) || wb.agent.scans.session_gate_busy(),
         prompt_waiting: wb.agent.scans.busy(),
         turn_running: wb.agent.any_running(),

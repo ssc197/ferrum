@@ -3,7 +3,8 @@
 //! end before Start answers; the approval is remembered per host and definition; the folder's
 //! gate asks on the first start in a folder; what starts is what was shown.
 //!
-//! (`/agent/terminal/counts/spawns`): "no process" here is `spawns == 0` and no chat `starting`.
+//! The spawn starts the real process (the chat is `running`); "no process" here is
+//! `spawns == 0` and no chat `starting` or `running`.
 #![cfg(unix)]
 
 mod term_env;
@@ -45,7 +46,7 @@ const GATE_START: &str = "wait-for 20000 /modal/message contains \"Ferrum does n
 
 /// The whole first start of the default fake in a fresh world.
 fn first_start() -> String {
-    format!("{}{}{GATE_START}wait-for 20000 /agent/terminal/chats/0/state == \"starting\"\n", open_dialog(), read_and_start(3))
+    format!("{}{}{GATE_START}wait-for 20000 /agent/terminal/chats/0/state == \"running\"\n", open_dialog(), read_and_start(3))
 }
 
 fn chats(st: &Value) -> &Vec<Value> {
@@ -92,7 +93,7 @@ fn the_first_start_shows_the_real_program_and_starts_only_after_start() {
     let script = env_script_wrapper(&e, "fakeint");
     write_settings(&e, json!([{"id": "fake", "name": "Fake CLI", "command": script.to_string_lossy(), "args": ["--alpha", "beta gamma"]}]));
     let shown = e.dir.path().join("shown.json");
-    let st = run(&e, &format!("{}dump-state {}\n{}{GATE_START}wait-for 20000 /agent/terminal/chats/0/state == \"starting\"\n", open_dialog(), shown.display(), read_and_start(3)));
+    let st = run(&e, &format!("{}dump-state {}\n{}{GATE_START}wait-for 20000 /agent/terminal/chats/0/state == \"running\"\n", open_dialog(), shown.display(), read_and_start(3)));
     let before: Value = serde_json::from_str(&std::fs::read_to_string(&shown).unwrap()).unwrap();
     let r = rows(&before);
     let ws = e.ws.to_string_lossy().into_owned();
@@ -109,7 +110,7 @@ fn the_first_start_shows_the_real_program_and_starts_only_after_start() {
     assert_eq!(chats(&before)[0]["state"], "confirming");
     // after Start and the folder's question: started, from what was shown
     assert_eq!(spawns(&st), 1);
-    assert_eq!(chats(&st)[0]["state"], "starting");
+    assert_eq!(chats(&st)[0]["state"], "running");
     assert_eq!(chats(&st)[0]["approved"]["program"], e.bin.join("fakeint").to_string_lossy().as_ref());
     assert_eq!(st["agent"]["terminal"]["confirm"]["shown"], 1);
 }
@@ -257,7 +258,7 @@ fn a_confirmed_definition_starts_without_the_dialog_next_time() {
     let e = env();
     run(&e, &first_start());
     wait_store(&e);
-    let st = run(&e, &format!("{}{}wait-for 20000 /agent/terminal/chats/0/state == \"starting\"\n", resolved(0), pick("term:fake")));
+    let st = run(&e, &format!("{}{}wait-for 20000 /agent/terminal/chats/0/state == \"running\"\n", resolved(0), pick("term:fake")));
     assert_eq!(st["agent"]["terminal"]["confirm"]["shown"], 0, "no first-run dialog");
     assert_eq!(st["agent"]["gate"]["dialogs"], 0, "the folder's answer is remembered too");
     assert_eq!(spawns(&st), 1);
@@ -379,7 +380,7 @@ fn a_folder_switch_with_the_dialog_open_starts_nothing() {
     let st = run(
         &e,
         &format!(
-            "{}cmd workbench.action.files.openFolder\nwait-for 5000 /dialog/open == true\ndialog pick {}\nwait-for 15000 /agent/terminal/chats/0/state == \"ended\"\nsettle\nwait 300\nsettle\n",
+            "{}cmd workbench.action.files.openFolder\nwait-for 5000 /dialog/open == true\ndialog pick {}\nwait-for 15000 /agent/terminal/chats == []\nsettle\nwait 300\nsettle\n", // the folder switch drops the terminal chats (`termchat::stop_all`); was chats/0 "ended"
             open_dialog(),
             other.display()
         ),
@@ -398,7 +399,7 @@ fn a_forged_approval_record_is_accepted_and_the_doc_says_so() {
     let program = ferrum_agent::registry::launch_terminal(FAKE_TERM, std::slice::from_ref(&e.ws), &ferrum_agent::registry::resolve_terminal).expect("the fake resolves");
     let fp = ferrum_agent::sha256::hex(&agent.fingerprint("local", &program));
     std::fs::write(e.state.join("terminal-agents.json"), json!({"confirmed": {"local": {"term:fake": fp}}}).to_string()).unwrap();
-    let st = run(&e, &format!("{}{}{GATE_START}wait-for 20000 /agent/terminal/chats/0/state == \"starting\"\n", resolved(0), pick("term:fake")));
+    let st = run(&e, &format!("{}{}{GATE_START}wait-for 20000 /agent/terminal/chats/0/state == \"running\"\n", resolved(0), pick("term:fake")));
     assert_eq!(st["agent"]["terminal"]["confirm"]["shown"], 0, "a record written by anything that can write the state folder is accepted");
     assert_eq!(spawns(&st), 1);
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
@@ -414,7 +415,7 @@ fn the_gate_always_asks_on_the_first_start_in_a_folder() {
     let st = run(&e, &first_start());
     assert_eq!(st["agent"]["gate"]["dialogs"], 1, "an empty folder: asked");
     wait_store(&e);
-    let st = run(&e, &format!("{}{}wait-for 20000 /agent/terminal/chats/0/state == \"starting\"\n", resolved(0), pick("term:fake")));
+    let st = run(&e, &format!("{}{}wait-for 20000 /agent/terminal/chats/0/state == \"running\"\n", resolved(0), pick("term:fake")));
     assert_eq!(st["agent"]["gate"]["dialogs"], 0, "remembered for the second start");
 }
 
@@ -444,7 +445,7 @@ fn the_gate_asks_again_when_those_files_change() {
     run(&e, &first_start());
     wait_store(&e);
     std::fs::write(e.ws.join(".env"), "A=2\n").unwrap();
-    let st = run(&e, &format!("{}{}{GATE_START}wait-for 20000 /agent/terminal/chats/0/state == \"starting\"\n", resolved(0), pick("term:fake")));
+    let st = run(&e, &format!("{}{}{GATE_START}wait-for 20000 /agent/terminal/chats/0/state == \"running\"\n", resolved(0), pick("term:fake")));
     assert_eq!(st["agent"]["terminal"]["confirm"]["shown"], 0, "the definition is approved");
     assert_eq!(st["agent"]["gate"]["dialogs"], 1, "the folder's files changed: asked again");
 }
@@ -465,7 +466,7 @@ fn the_ninth_running_chat_is_refused() {
     let e = env();
     let mut script = first_start();
     for i in 1..9 {
-        let want = if i < 8 { "starting" } else { "ended" };
+        let want = if i < 8 { "running" } else { "ended" };
         script.push_str(&format!("{}wait-for 20000 /agent/terminal/chats/{i}/state == \"{want}\"\n", pick("term:fake")));
     }
     let st = run(&e, &script);
@@ -544,13 +545,13 @@ fn a_folder_with_a_large_aider_history_is_remembered_after_one_answer() {
     std::fs::write(e.ws.join(".aider.chat.history.md"), vec![b'x'; 2 << 20]).unwrap();
     std::fs::write(e.ws.join(".aider.model.settings.yml"), "- name: m\n").unwrap();
     let asked = e.dir.path().join("asked.json");
-    run(&e, &format!("{}{}{GATE_UP}dump-state {}\n{GATE_START}wait-for 20000 /agent/terminal/chats/0/state == \"starting\"\n", open_dialog(), read_and_start(3), asked.display()));
+    run(&e, &format!("{}{}{GATE_UP}dump-state {}\n{GATE_START}wait-for 20000 /agent/terminal/chats/0/state == \"running\"\n", open_dialog(), read_and_start(3), asked.display()));
     let asked: Value = serde_json::from_str(&std::fs::read_to_string(&asked).unwrap()).unwrap();
     let r = rows(&asked);
     assert!(r.iter().any(|x| x == ".aider.model.settings.yml"), "{r:?}");
     assert!(!r.iter().any(|x| x.contains("history")), "{r:?}");
     wait_store(&e);
-    let st = run(&e, &format!("{}{}wait-for 20000 /agent/terminal/chats/0/state == \"starting\"\n", resolved(0), pick("term:fake")));
+    let st = run(&e, &format!("{}{}wait-for 20000 /agent/terminal/chats/0/state == \"running\"\n", resolved(0), pick("term:fake")));
     assert_eq!(st["agent"]["gate"]["dialogs"], 0, "remembered");
 }
 
@@ -564,7 +565,7 @@ fn two_terminal_agents_in_turn_each_keep_their_answer() {
     two["name"] = json!("Fake CLI two");
     write_settings(&e, json!([fake_agent(&e.fake_script), two]));
     let second = format!(
-        "{}{}wait-for 20000 /modal/message == \"Start Fake CLI two (terminal agent) in this folder?\"\nsettle\n{}{GATE_START}wait-for 20000 /agent/terminal/chats/1/state == \"starting\"\n",
+        "{}{}wait-for 20000 /modal/message == \"Start Fake CLI two (terminal agent) in this folder?\"\nsettle\n{}{GATE_START}wait-for 20000 /agent/terminal/chats/1/state == \"running\"\n",
         resolved(1),
         pick("term:fake2"),
         read_and_start(3)
@@ -572,7 +573,7 @@ fn two_terminal_agents_in_turn_each_keep_their_answer() {
     let st = run(
         &e,
         &format!(
-            "{}{second}{}wait-for 20000 /agent/terminal/chats/2/state == \"starting\"\n{}wait-for 20000 /agent/terminal/chats/3/state == \"starting\"\nwrite-file {} A=1\n{}{GATE_UP}",
+            "{}{second}{}wait-for 20000 /agent/terminal/chats/2/state == \"running\"\n{}wait-for 20000 /agent/terminal/chats/3/state == \"running\"\nwrite-file {} A=1\n{}{GATE_UP}",
             first_start(),
             pick("term:fake"),
             pick("term:fake2"),
@@ -627,7 +628,7 @@ fn a_terminal_start_while_another_agents_question_is_up_ends_with_a_sentence() {
 /// after either answer (it is never dropped by the terminal question's Cancel).
 #[test]
 fn an_acp_message_waiting_behind_the_terminal_question_goes_on_after_either_answer() {
-    for (button, then) in [(1, "wait-for 20000 /agent/terminal/chats/0/state == \"ended\"\n"), (0, "wait-for 20000 /agent/terminal/chats/0/state == \"starting\"\n")] {
+    for (button, then) in [(1, "wait-for 20000 /agent/terminal/chats/0/state == \"ended\"\n"), (0, "wait-for 20000 /agent/terminal/chats/0/state == \"running\"\n")] {
         let e = env();
         with_acp(&e);
         let st = run(&e, &format!("{}{}{GATE_UP}{ACP_SEND}advance 500\nclick-at /modal/rects/{button}\nsettle\n{then}{ACP_GATE_UP}", open_dialog(), read_and_start(3)));

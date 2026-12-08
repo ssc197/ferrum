@@ -61,6 +61,10 @@ pub struct ProjectGate {
     pass_once: Option<(String, Option<[u8; 32]>)>,
     /// The chat message that waits for the decision.
     pub queued: Option<(String, Vec<Value>)>,
+    /// A live connection whose bridge asked the gate again ([`regate`]) while another agent's
+    /// scan or question held it: driven again when that agent is done with the gate
+    /// ([`resume_waiting`]).
+    waiting_live: Option<String>,
     /// Scans started (tests, diagnostics).
     pub scans: u64,
     /// Project-configuration dialogs shown (tests, diagnostics).
@@ -356,6 +360,12 @@ pub fn project_gate(wb: &mut Workbench, id: &str) -> Result<Option<[u8; 32]>, St
             // the check did not finish within its cap: not sent, no consent dialog (sending
             // again is the retry)
             g.force_ask = false;
+            if super::termchat::is_terminal(id) {
+                // a terminal agent's start ends with the sentence (`termchat::fail`); the chat
+                // message or inline request waiting behind it is another agent's and goes on to
+                // its own gate when this start is done with it
+                return Err(TIMED_OUT_ERROR.into());
+            }
             let waiting = g.queued.take().is_some();
             if wb.agent.inline.pending {
                 wb.agent.inline.pending = false;
@@ -383,7 +393,13 @@ pub fn project_gate(wb: &mut Workbench, id: &str) -> Result<Option<[u8; 32]>, St
         return Err(format!("{GATE_PENDING}."));
     }
     if g.asking {
+        if g.asking_for.as_deref() != Some(id) && super::termchat::is_terminal(g.asking_for.as_deref().unwrap_or("")) {
+            g.waiting_live = Some(id.to_string());
+        }
         return Err(format!("{GATE_PENDING}."));
+    }
+    if g.job.as_ref().is_some_and(|(a, _, _)| a != id && super::termchat::is_terminal(a)) {
+        g.waiting_live = Some(id.to_string());
     }
     if g.job.is_none() {
         // a decision remembered from an earlier run of the app about a folder too slow to
@@ -405,6 +421,10 @@ pub fn project_gate(wb: &mut Workbench, id: &str) -> Result<Option<[u8; 32]>, St
         let (scan, runner) = (scanner(wb), super::probe_runner(wb));
         // a local folder only: Codex in a remote window gets no address anyway
         let look = (!super::hostfs::folder_is_remote(wb)).then(home_dir);
+        // tests: a terminal agent's scan that takes this long and then did not finish in time
+        let times_out = (wb.start.test_mode && super::termchat::is_terminal(id))
+            .then(|| std::env::var("FERRUM_TEST_TERMINAL_GATE_TIMES_OUT_MS").ok().and_then(|v| v.parse::<u64>().ok()))
+            .flatten();
         let g = &mut wb.agent.project;
         if std::thread::Builder::new()
             .name("ferrum-agent-projcfg".into())
@@ -415,7 +435,13 @@ pub fn project_gate(wb: &mut Workbench, id: &str) -> Result<Option<[u8; 32]>, St
                     let _ = ferrum_agent::bridge::claude::limits_probe_blocking_on(&program, &limits, &*runner);
                 }
                 let near = look.is_some_and(|home| codex_config_near(&r, home.as_deref()));
-                let _ = tx.send((scan(&r, &p), near));
+                let mut cfg = scan(&r, &p);
+                if let Some(ms) = times_out {
+                    std::thread::sleep(std::time::Duration::from_millis(ms));
+                    cfg.key = None;
+                    cfg.walk_stopped = Some(project_config::cap_note(std::time::Duration::from_millis(ms)));
+                }
+                let _ = tx.send((cfg, near));
                 waker();
             })
             .is_ok()
@@ -709,12 +735,22 @@ pub fn terminal_attempt_over(wb: &mut Workbench, id: &str, resume: bool) {
     }
 }
 
-/// The chat message that waited while a terminal agent held the gate goes on (its own gate).
+/// The chat message that waited while a terminal agent held the gate goes on (its own gate);
+/// so does a live connection whose bridge asked the gate again meanwhile: its
+/// scan starts now, and `poll_gate` goes on with it as for any live connection.
 fn resume_waiting(wb: &mut Workbench) {
     if !wb.agent.project.busy()
         && let Some((text, blocks)) = wb.agent.project.queued.take()
     {
         super::resume(wb, text, blocks);
+    }
+    if !wb.agent.project.busy()
+        && let Some(id) = wb.agent.project.waiting_live.take()
+        && wb.agent.conns.get(&id).is_some_and(|c| c.exited.is_none())
+        && !wb.agent.inline.pending
+        && let Ok(key) = project_gate(wb, &id)
+    {
+        allow_next(wb, &id, key, false);
     }
 }
 
@@ -751,6 +787,8 @@ fn show_terminal_dialog(wb: &mut Workbench, root: PathBuf, id: String, cfg: Arc<
     let detail = format!("{message}\n\n{}", cfg.summary(40));
     let (key, bound, complete) = (cfg.key, cfg.searched.clone(), untimed(&cfg));
     let r2 = root.clone();
+    // the definition (fingerprint) of the start this question is shown for
+    let shown_for = super::termchat::gate_fingerprint(wb, &id);
     let mut m = crate::modal::Modal::new(&message, &detail, &["Start", "Cancel"], 1, move |wb, cx, choice| {
         wb.agent.project.asking = false;
         if super::root(wb).as_ref() != Some(&r2) {
@@ -764,8 +802,9 @@ fn show_terminal_dialog(wb: &mut Workbench, root: PathBuf, id: String, cfg: Arc<
             }
             // the start that waits for this answer passes the gate once (it resolves the program
             // again and compares it with what the first-run dialog showed before anything runs);
-            // with no start waiting any more (withdrawn while this dialog stayed) nothing is kept
-            if super::termchat::gate_waits(wb, &id) {
+            // with no start waiting any more (withdrawn while this dialog stayed) nothing is kept,
+            // nor for a start of another definition than the one this question was shown for
+            if super::termchat::gate_waits(wb, &id) && shown_for.is_some() && super::termchat::gate_fingerprint(wb, &id) == shown_for {
                 wb.agent.project.pass_once = Some((id.clone(), key));
             }
             super::termchat::gate_answered(wb, cx, &id, true);
@@ -935,6 +974,23 @@ pub fn withdraw_dialog(wb: &mut Workbench) -> bool {
     if wb.agent.inline.pending {
         return false;
     }
+    remove_gate_dialog(wb)
+}
+
+/// A terminal agent's question about this folder goes without a decision (its start was
+/// withdrawn or stopped): unlike [`withdraw_dialog`], also while an inline request waits, which
+/// waits for the gate's slot and not for this question. Nothing when the
+/// question up is not a terminal agent's.
+pub fn withdraw_terminal_dialog(wb: &mut Workbench) -> bool {
+    let g = &wb.agent.project;
+    if !(g.asking && g.asking_for.as_deref().is_some_and(super::termchat::is_terminal)) {
+        return false;
+    }
+    remove_gate_dialog(wb)
+}
+
+/// The gate's dialog closes (or leaves the queue) without its callback.
+fn remove_gate_dialog(wb: &mut Workbench) -> bool {
     let tagged = |m: &crate::modal::Modal| m.tag == Some(GATE_DIALOG);
     let before = wb.modal_queue.len();
     wb.modal_queue.retain(|m| !tagged(m));

@@ -21,14 +21,22 @@
 //!   and before the spawn the program resolved again and compared with what the dialog showed
 //!   ([`still_what_was_shown`]): a difference starts nothing and asks again. The spawn uses the
 //!   [`Approved`] copy only.
+//! * **One process per chat**: [`spawn`] starts the approved program itself (never a
+//!   shell) in the window's folder with the entry's environment, Ferrum's `PATH` without empty
+//!   or relative entries, and no inherited `FERRUM_` name ([`child_config`]); the child and its
+//!   process group die with Ferrum (`die_with_parent`). [`stop`], [`stop_all`] (a folder switch,
+//!   trust, Agents off, the feature off) and the quit ([`take_terminals`]) end it: hangup, then
+//!   kill after 500 ms. Its exit is noticed on the wake its own pty thread sends (no timer).
 //! * Terminal agents are not `AgentEntry`s: no ACP connection, probe or runtime exists for
 //!   them, and they are not offered where a chat is handed off, for inline chat or for
 //!   routines.
 
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::path::PathBuf;
 
 pub mod confirm;
+pub mod review;
 
 use crossbeam_channel::{Receiver, TryRecvError, unbounded};
 use ferrum_agent::registry;
@@ -38,6 +46,7 @@ use ferrum_platform::program::ResolveError;
 use serde_json::{Value, json};
 
 use super::welcome::{self, RowState};
+use crate::host::term::{HostTermEvent, HostTerminal};
 use crate::notify::{Level, ToastAction};
 use crate::workbench::Workbench;
 use ferrum_gfx::Cx;
@@ -71,6 +80,25 @@ pub const BUSY_TEXT: &str = "Another terminal agent is waiting for your answer. 
 pub const GATE_BUSY_TEXT: &str = "Another agent is waiting for your answer about this folder. Answer it first, then start this one again.";
 /// A start dropped by a folder switch, `agent::stop_all` or the feature going off.
 pub const WITHDRAWN_TEXT: &str = "Not started: the folder or the agents of this window changed.";
+/// Why a chat ended when the user stopped it (`workbench.action.chat.terminal.stop`).
+pub const STOPPED_TEXT: &str = "Stopped.";
+/// Why every chat ended when the feature was turned off.
+pub const TURNED_OFF_TEXT: &str = "Terminal agents was turned off.";
+/// This system cannot make sure the program stops when Ferrum stops (`die_with_parent`: Linux
+/// before 5.3, no `/proc`, a sandbox that refuses `pidfd_open`): the same sentence as the
+/// server's `NO_WATCHER`, never the raw error.
+pub const NO_WATCHER_TEXT: &str = "This system cannot make sure a terminal agent stops when Ferrum stops (Linux 5.3 or later is needed), so terminal agents are not started.";
+/// Windows: Ferrum's own environment holds a `FERRUM_` name, which a terminal agent must not
+/// get, and the Windows start cannot leave an inherited name out yet: nothing starts
+pub const WINDOWS_ENV_TEXT: &str = "Ferrum was started with settings in its environment whose names start with FERRUM_. A terminal agent must not get them, and on Windows Ferrum cannot leave them out yet, so it was not started. Start Ferrum without them to use terminal agents.";
+/// The program's path or an argument is not valid Unicode (a terminal starts with text only).
+pub const NOT_UNICODE_TEXT: &str = "The program's path or one of its arguments is not valid Unicode, so Ferrum cannot start it.";
+/// The folder's check did not finish within its cap (`guard::TIMED_OUT_ERROR`, in a terminal
+/// agent's words).
+pub const GATE_TIMED_OUT_TEXT: &str = "Ferrum could not check this folder's agent configuration in time; nothing was started. Start it again to retry.";
+/// The prefix of every toast key of the terminal chats (`agent::stop_all` dismisses them); a
+/// chat's own toasts are keyed [`toast_prefix`].
+pub const TOAST_PREFIX: &str = "agent.terminal.";
 
 /// Where a terminal chat is.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -124,10 +152,19 @@ pub struct TermChat {
     pub surface: Option<crate::terminal::surface::Surface>,
     pub title: Option<String>,
     pub started_ms: i64,
+    /// Why a running chat was ended by Ferrum or the user ([`stop`]); `None` after an exit of
+    /// the program's own.
+    pub stopped: Option<String>,
     pub error: Option<String>,
-    /// The start's resolution of the program on its way (one at a time).
-    job: Option<Receiver<Result<Program, ResolveError>>>,
+    /// The child's `PATH`: Ferrum's own without empty or relative entries, computed with the
+    /// start's resolution (on its thread); `None`: Ferrum has no `PATH`.
+    child_path: Option<OsString>,
+    /// The start's resolution of the program on its way (one at a time), with [`Self::child_path`].
+    job: Option<Receiver<StartResolution>>,
 }
+
+/// A start's resolution of the program, and the child's `PATH` computed on the same thread.
+type StartResolution = (Result<Program, ResolveError>, Option<OsString>);
 
 /// Whether a terminal agent can start here.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -160,8 +197,12 @@ impl TermAvail {
 pub struct Counts {
     /// Notices that the setting changed outside Ferrum.
     pub changed_outside: u64,
-    /// Spawns.
+    /// Processes started ([`spawn`]).
     pub spawns: u64,
+    /// Running chats ended by [`stop`] (the user, a folder switch, trust, Agents or the feature off).
+    pub stops: u64,
+    /// Programs that exited on their own (or whose session was lost).
+    pub exits: u64,
     /// Starts that went back to the first-run dialog because the definition or the program
     /// changed since the dialog showed it.
     pub restarts_from_change: u64,
@@ -188,6 +229,8 @@ pub struct TermChats {
     pub dialog: Option<String>,
     /// The chat whose start waits for the folder's gate.
     pub gating: Option<String>,
+    /// The terminal chat the commands act on when they name none (the newest one).
+    pub current: Option<String>,
     /// Each agent's program as the last start resolved it (the resolution of NOW for
     /// [`still_what_was_shown`]; never what is spawned).
     last_resolved: BTreeMap<String, Program>,
@@ -242,8 +285,11 @@ pub fn host_key(wb: &Workbench) -> String {
 /// notice that it changed outside Ferrum.
 pub fn reload(wb: &mut Workbench, from_file_event: bool) {
     if !on(wb) {
-        // a start waiting for an answer is dropped without one
-        withdraw_all(wb);
+        // a start waiting for an answer is dropped without one; a chat message that waited behind
+        // it goes on to its own gate (Agents may still be on). (A running chat was
+        // stopped by `stop_all` / `stop_all_resuming` before; one left would be ended by the drop
+        // below: hangup, then kill.)
+        withdraw_all(wb, true);
         // nothing of the setting is read while the feature is not in effect
         let counts = std::mem::take(&mut wb.agent.term.counts);
         let skipped = std::mem::take(&mut wb.agent.term.skipped_custom);
@@ -390,7 +436,8 @@ fn avail_of(r: Result<Program, ResolveError>) -> TermAvail {
 /// The resolution thread ended (on the wake it sent): the lists' and the starts'. True when
 /// something shown changed.
 pub fn on_wake(wb: &mut Workbench, cx: &mut Cx) -> bool {
-    let mut changed = starts_on_wake(wb, cx);
+    let mut changed = surfaces_on_wake(wb);
+    changed |= starts_on_wake(wb, cx);
     if let Some(rx) = &wb.agent.term.resolve_rx
         && let Ok(results) = rx.try_recv()
     {
@@ -510,7 +557,11 @@ pub fn dump(wb: &Workbench) -> Value {
             "name": c.name,
             "state": c.state.name(),
             "code": match &c.state { State::Exited(code) => json!(code), _ => Value::Null },
+            "pid": c.surface.as_ref().map(|s| s.term.pid()),
+            "remote": c.surface.as_ref().is_some_and(|s| s.term.is_remote()),
+            "host": c.approved.as_ref().map(|a| a.host.clone()),
             "resumed": c.resumed,
+            "stopped": c.stopped,
             "error": c.error,
             "resolving": c.job.is_some(),
             // what was approved: never a value of the definition
@@ -518,10 +569,11 @@ pub fn dump(wb: &Workbench) -> Value {
         })).collect::<Vec<_>>(),
         "dialog": t.dialog,
         "gating": t.gating,
+        "current": t.current,
         "confirm": confirm::dump(wb),
         "resolving": t.resolve_rx.is_some(),
         "queued": t.queued,
-        "counts": {"changedOutside": t.counts.changed_outside, "resolveJobs": t.counts.resolve_jobs, "spawns": t.counts.spawns, "restartsFromChange": t.counts.restarts_from_change, "refusedLimit": t.counts.refused_limit, "startResolves": t.counts.start_resolves},
+        "counts": {"changedOutside": t.counts.changed_outside, "resolveJobs": t.counts.resolve_jobs, "spawns": t.counts.spawns, "stops": t.counts.stops, "exits": t.counts.exits, "restartsFromChange": t.counts.restarts_from_change, "refusedLimit": t.counts.refused_limit, "startResolves": t.counts.start_resolves},
     })
 }
 
@@ -560,9 +612,12 @@ pub fn new_chat(wb: &mut Workbench, cx: &mut Cx, agent_id: &str) {
         surface: None,
         title: None,
         started_ms: 0,
+        stopped: None,
         error: None,
+        child_path: None,
         job: None,
     });
+    wb.agent.term.current = Some(id.clone());
     wb.agent.chat_dirty = true;
     start(wb, cx, &id, false);
 }
@@ -642,7 +697,11 @@ pub fn start(wb: &mut Workbench, cx: &mut Cx, chat: &str, resume: bool) {
     let waker = wb.waker.clone();
     let command = def.command.clone();
     let spawned = std::thread::Builder::new().name("ferrum-agent-term-start".into()).spawn(move || {
-        let _ = tx.send(registry::launch_terminal(&command, &roots, &registry::resolve_terminal));
+        let program = registry::launch_terminal(&command, &roots, &registry::resolve_terminal);
+        // the child's PATH (here: `sanitize_path` looks at the file system); a PATH that cannot
+        // be sanitized is given empty, never as it is
+        let path = ferrum_agent::transport::sanitized_path().or_else(|| std::env::var_os("PATH").map(|_| OsString::new()));
+        let _ = tx.send((program, path));
         waker();
     });
     if let Err(e) = spawned {
@@ -662,20 +721,21 @@ pub fn start(wb: &mut Workbench, cx: &mut Cx, chat: &str, resume: bool) {
 
 /// The starts' resolutions that came back (on their wake).
 fn starts_on_wake(wb: &mut Workbench, cx: &mut Cx) -> bool {
-    let mut done: Vec<(String, Result<Program, ResolveError>)> = Vec::new();
+    let mut done: Vec<(String, Result<Program, ResolveError>, Option<OsString>)> = Vec::new();
     for c in &wb.agent.term.chats {
         if let Some(rx) = &c.job {
             match rx.try_recv() {
-                Ok(r) => done.push((c.id.clone(), r)),
-                Err(TryRecvError::Disconnected) => done.push((c.id.clone(), Err(ResolveError::Refused("Ferrum could not look for the program.".into())))),
+                Ok((r, path)) => done.push((c.id.clone(), r, path)),
+                Err(TryRecvError::Disconnected) => done.push((c.id.clone(), Err(ResolveError::Refused("Ferrum could not look for the program.".into())), None)),
                 Err(TryRecvError::Empty) => {}
             }
         }
     }
     let any = !done.is_empty();
-    for (chat, r) in done {
+    for (chat, r, path) in done {
         if let Some(c) = chat_mut(wb, &chat) {
             c.job = None;
+            c.child_path = path;
         }
         resolved(wb, cx, &chat, r);
     }
@@ -752,6 +812,7 @@ fn resolved(wb: &mut Workbench, cx: &mut Cx, chat: &str, r: Result<Program, Reso
         }
         // the scan's wake ([`gate_polled`]) or the gate dialog's answer ([`gate_answered`]) goes on
         Err(e) if e.starts_with(super::guard::GATE_PENDING) => {}
+        Err(e) if e == super::guard::TIMED_OUT_ERROR => fail(wb, chat, GATE_TIMED_OUT_TEXT),
         Err(e) => fail(wb, chat, &e),
     }
     wb.agent.chat_dirty = true;
@@ -766,23 +827,276 @@ pub(crate) fn still_what_was_shown(wb: &Workbench, a: &Approved) -> bool {
     *def == a.agent && *program == a.program && host == a.host && def.fingerprint(&host, program) == a.fingerprint
 }
 
-/// Step 6: called
-/// only by [`resolved`], right after the check of [`still_what_was_shown`] with a fresh
-/// resolution and the gate. Uses the chat's `Approved` copy only.
+/// Step 6: the process. Called only by [`resolved`], right after the check of
+/// [`still_what_was_shown`] with a fresh resolution and the gate. Asks the feature again and
+/// checks the approved copy once more first; starts the [`Approved`] copy only, through
+/// [`child_config`] (never a shell). A refusal or a failed start ends the start with a sentence.
 pub(crate) fn spawn(wb: &mut Workbench, cx: &mut Cx, chat: &str) {
     let _ = cx;
-    if !on(wb) {
-        return fail(wb, chat, crate::features::terminal_agents_off_text(wb));
+    // the feature (and everything else of step 1) asked again right before the spawn
+    if let Some(why) = refusal(wb) {
+        return fail(wb, chat, &why);
     }
-    let now = ferrum_agent::util::now_ms() as i64;
-    let Some(c) = chat_mut(wb, chat) else { return };
-    if c.approved.is_none() {
+    let Some(c) = wb.agent.term.chats.iter().find(|c| c.id == chat) else { return };
+    if !matches!(c.state, State::Confirming | State::Gating) {
         return;
     }
-    c.state = State::Starting;
-    c.started_ms = now;
-    wb.agent.term.counts.spawns += 1;
+    let Some(a) = c.approved.clone() else { return fail(wb, chat, WITHDRAWN_TEXT) };
+    // what starts is what was shown (the resolution of the same step; cheap, no file system)
+    if a.resume != c.resumed || !still_what_was_shown(wb, &a) {
+        wb.agent.term.counts.restarts_from_change += 1;
+        return fail(wb, chat, WITHDRAWN_TEXT);
+    }
+    let path = c.child_path.clone();
+    if running(wb) >= MAX_RUNNING {
+        wb.agent.term.counts.refused_limit += 1;
+        return fail(wb, chat, LIMIT_TEXT);
+    }
+    let Some(cwd) = super::hostfs::root_display(wb) else { return fail(wb, chat, NO_FOLDER_TEXT) };
+    // Windows: an inherited FERRUM_ name cannot be left out there yet, so none may exist
+    if cfg!(windows) && inherits_a_removed_name(std::env::vars_os().map(|(k, _)| k)) {
+        return fail(wb, chat, WINDOWS_ENV_TEXT);
+    }
+    let cfg = match child_config(&a, cwd, path, crate::terminal::read_settings(wb).scrollback) {
+        Ok(cfg) => cfg,
+        Err(why) => return fail(wb, chat, &why),
+    };
+    let name = a.agent.printed();
+    match HostTerminal::spawn_local(cfg, wb.waker.clone()) {
+        Ok(term) => {
+            let mut surface = crate::terminal::surface::Surface::new(term);
+            // not shown yet: output wakes nothing; the exit still does
+            surface.set_visibility(ferrum_term::Visibility::Hidden);
+            let now = ferrum_agent::util::now_ms() as i64;
+            if let Some(c) = chat_mut(wb, chat) {
+                c.surface = Some(surface);
+                c.state = State::Running;
+                c.started_ms = now;
+                c.stopped = None;
+                c.error = None;
+            }
+            wb.agent.term.counts.spawns += 1;
+            review::started(wb, chat);
+        }
+        Err(e) => fail(wb, chat, &spawn_error(&name, &e)),
+    }
     wb.agent.chat_dirty = true;
+}
+
+/// The variables the child does not inherit from Ferrum: every `FERRUM_` name
+/// (`terminal_agent::INHERITED_ENV_REMOVED`). Windows: empty, as the Windows start
+/// cannot remove an inherited name; [`spawn`] refuses there when one exists
+/// ([`inherits_a_removed_name`]).
+fn env_remove() -> Vec<String> {
+    match cfg!(windows) {
+        true => Vec::new(),
+        false => terminal_agent::INHERITED_ENV_REMOVED.iter().map(|n| n.to_string()).collect(),
+    }
+}
+
+/// Does any of `names` (Ferrum's own environment) match `terminal_agent::removed_from_inherited`?
+pub(crate) fn inherits_a_removed_name(names: impl Iterator<Item = OsString>) -> bool {
+    names.into_iter().any(|n| terminal_agent::removed_from_inherited(&n.to_string_lossy()))
+}
+
+/// The terminal of an approved start (step 6): `program.exec` executed
+/// directly (never a shell, never `cmd.exe`), with `program.pre` and the definition's arguments
+/// (Continue's when `resume`), in `cwd`; the entry's environment, then (Windows)
+/// `NoDefaultCurrentDirectoryInExePath=1` and `PATH` = `path` (Ferrum's own without empty or
+/// relative entries); every inherited `FERRUM_` name removed ([`env_remove`]); notifications
+/// on; the child's process group killed when Ferrum dies; OSC 52 refused; `scrollback` lines.
+pub(crate) fn child_config(a: &Approved, cwd: PathBuf, path: Option<OsString>, scrollback: usize) -> Result<ferrum_term::TerminalConfig, String> {
+    let text = |s: &std::ffi::OsStr| s.to_str().map(str::to_string).ok_or_else(|| NOT_UNICODE_TEXT.to_string());
+    let shell = text(a.program.exec.as_os_str())?;
+    let mut args = a.program.pre.iter().map(|p| text(p)).collect::<Result<Vec<String>, String>>()?;
+    args.extend(a.agent.argv(a.resume).iter().cloned());
+    let mut env = a.agent.env.clone();
+    if cfg!(windows) {
+        env.push(("NoDefaultCurrentDirectoryInExePath".into(), "1".into()));
+    }
+    if let Some(p) = path {
+        env.push(("PATH".into(), text(&p)?));
+    }
+    // (the definition refuses every FERRUM_ name; nothing of this function adds one)
+    env.retain(|(k, _)| !terminal_agent::removed_from_inherited(k));
+    Ok(ferrum_term::TerminalConfig {
+        shell: Some(shell),
+        args,
+        cwd: Some(cwd),
+        env,
+        env_remove: env_remove(),
+        notify: true,
+        die_with_parent: true,
+        scrollback_lines: scrollback,
+        osc52: ferrum_term::Osc52Policy::Deny,
+        ..Default::default()
+    })
+}
+
+/// The sentence of a start that failed: never the raw text of a refused removal or watcher.
+fn spawn_error(name: &str, e: &anyhow::Error) -> String {
+    let raw = format!("{e:#}");
+    if cfg!(windows) && raw.contains("env_remove") {
+        WINDOWS_ENV_TEXT.to_string()
+    } else if raw.contains("die_with_parent") {
+        NO_WATCHER_TEXT.to_string()
+    } else {
+        format!("Ferrum could not start {name}: {}.", ferrum_agent::policy::reveal(&raw))
+    }
+}
+
+/// The key prefix of chat `chat`'s own toasts.
+pub fn toast_prefix(chat: &str) -> String {
+    format!("{TOAST_PREFIX}{chat}.")
+}
+
+/// Dismiss every toast whose key starts with `prefix`.
+fn dismiss_toasts(wb: &mut Workbench, prefix: &str) {
+    let keys: Vec<String> = wb.toasts.list.iter().filter_map(|t| t.key.clone()).filter(|k| k.starts_with(prefix) && k != CHANGED_OUTSIDE).collect();
+    for k in keys {
+        wb.toasts.dismiss_key(&k);
+    }
+}
+
+/// End chat `chat` (`why`: what the chat says). A running program gets the hangup now and is
+/// killed 500 ms later with its process group (`Terminal`'s drop: on its reaper thread, never
+/// waited for here); the chat is `Exited` and keeps its place. The chat's toasts go. A start that
+/// waits for the first-run dialog or the folder's question is left to that dialog: no command
+/// answers or withdraws it (`stop_all` withdraws it without a decision).
+pub fn stop(wb: &mut Workbench, chat: &str, why: &str) {
+    let Some(state) = wb.agent.term.chats.iter().find(|c| c.id == chat).map(|c| c.state.clone()) else { return };
+    match state {
+        State::Confirming | State::Gating => return,
+        State::Starting | State::Running => {
+            let surface = chat_mut(wb, chat).and_then(|c| {
+                c.state = State::Exited(None);
+                c.stopped = Some(why.to_string());
+                c.surface.take()
+            });
+            // hangup now, kill after 500 ms (the process group); also for a remote session
+            drop(surface);
+            wb.agent.term.counts.stops += 1;
+            review::ended(wb, chat);
+        }
+        State::Exited(_) | State::Lost(_) | State::Ended => {}
+    }
+    dismiss_toasts(wb, &toast_prefix(chat));
+    wb.agent.chat_dirty = true;
+}
+
+/// Every terminal chat ends (a folder switch, trust, Agents off: `agent::stop_all`): the
+/// running ones as with [`stop`], the starts waiting for an answer without one (their dialogs
+/// withdrawn); then the chats, their surfaces and the dialogs are dropped, and every toast of
+/// the terminal chats goes. Nothing that waited behind a terminal start resumes (everything
+/// stops).
+pub fn stop_all(wb: &mut Workbench, why: &str) {
+    end_all(wb, why, false);
+}
+
+/// [`stop_all`] for the feature Terminal agents turned off while Agents stays on: a chat message
+/// of another agent that waited behind a terminal start goes on to its own gate.
+pub fn stop_all_resuming(wb: &mut Workbench, why: &str) {
+    end_all(wb, why, true);
+}
+
+fn end_all(wb: &mut Workbench, why: &str, resume: bool) {
+    withdraw_all(wb, resume);
+    let ids: Vec<String> = wb.agent.term.chats.iter().map(|c| c.id.clone()).collect();
+    for id in &ids {
+        stop(wb, id, why);
+    }
+    let t = &mut wb.agent.term;
+    t.chats.clear();
+    t.dialog = None;
+    t.gating = None;
+    t.current = None;
+    // (the notice that the setting changed outside Ferrum stays: it is about the settings)
+    dismiss_toasts(wb, TOAST_PREFIX);
+    wb.agent.chat_dirty = true;
+}
+
+/// Quit: the terminals of the running chats, for the shutdown threads (hangup, kill, joined
+/// within the quit's bound). The chats are `Exited`.
+pub fn take_terminals(wb: &mut Workbench) -> Vec<HostTerminal> {
+    let mut out = Vec::new();
+    for c in wb.agent.term.chats.iter_mut() {
+        if let Some(s) = c.surface.take() {
+            if matches!(c.state, State::Starting | State::Running) {
+                c.state = State::Exited(None);
+            }
+            out.push(s.term);
+        }
+    }
+    out
+}
+
+/// The terminal events of every chat (on any wake; a hidden chat's output wakes nothing, its exit
+/// does): an exit is the chat's state with its code; a lost session says why. `OSC 7` folder
+/// changes are dropped. True when something changed.
+fn surfaces_on_wake(wb: &mut Workbench) -> bool {
+    let mut ended: Vec<String> = Vec::new();
+    for c in wb.agent.term.chats.iter_mut() {
+        let Some(s) = c.surface.as_mut() else { continue };
+        for ev in s.poll() {
+            match ev {
+                HostTermEvent::Exit(code) if matches!(c.state, State::Starting | State::Running) => {
+                    c.state = State::Exited(code);
+                    ended.push(c.id.clone());
+                }
+                HostTermEvent::Failed(why) if matches!(c.state, State::Starting | State::Running) => {
+                    c.state = State::Lost(ferrum_agent::policy::reveal(&why));
+                    ended.push(c.id.clone());
+                }
+                // the program's folder is not the chat's: dropped
+                HostTermEvent::CwdChanged(_) => {}
+                _ => {}
+            }
+        }
+    }
+    wb.agent.term.counts.exits += ended.len() as u64;
+    for id in &ended {
+        review::ended(wb, id);
+    }
+    !ended.is_empty()
+}
+
+/// The chat a command acts on: `{"chat": "<id>"}`, else [`TermChats::current`].
+fn chat_arg(wb: &Workbench, args: &Value) -> Option<String> {
+    let id = args.get("chat").and_then(Value::as_str).map(str::to_string).or_else(|| wb.agent.term.current.clone())?;
+    wb.agent.term.chats.iter().any(|c| c.id == id).then_some(id)
+}
+
+/// `workbench.action.chat.terminal.startAgain`: the chat starts again from step 1 (`{"continue":
+/// true}`: with `resumeArgs`): the program resolved anew, the first-run dialog unless that
+/// definition is approved, the folder's gate. Nothing while it runs or waits for an answer.
+fn start_again(wb: &mut Workbench, cx: &mut Cx, args: &Value) {
+    let Some(chat) = chat_arg(wb, args) else { return };
+    let resume = args.get("continue").and_then(Value::as_bool).unwrap_or(false);
+    let Some(c) = chat_mut(wb, &chat) else { return };
+    if matches!(c.state, State::Confirming | State::Gating | State::Starting | State::Running) {
+        return;
+    }
+    // the dialog showed both argument lists: which one runs is not a change of what was approved
+    if let Some(a) = c.approved.as_mut() {
+        a.resume = resume;
+    }
+    start(wb, cx, &chat, resume);
+}
+
+/// The commands of the terminal chats (registered by `features::install` inside the feature's
+/// scope: tagged `terminalAgents`). No command answers a dialog, and none is externally callable.
+pub fn register(wb: &mut Workbench) {
+    use crate::commands::Command;
+    let c = &mut wb.commands;
+    c.register(
+        Command::new("workbench.action.chat.terminal.stop", "Stop Terminal Agent", |wb, _cx, a| {
+            if let Some(chat) = chat_arg(wb, a) {
+                stop(wb, &chat, STOPPED_TEXT);
+            }
+        })
+        .category("Chat"),
+    );
+    c.register(Command::new("workbench.action.chat.terminal.startAgain", "Start Terminal Agent Again", start_again).category("Chat"));
 }
 
 /// The fingerprint in the gate's launch profile of `agent_id`: the approved definition of the
@@ -827,16 +1141,17 @@ pub fn gate_answered(wb: &mut Workbench, cx: &mut Cx, agent_id: &str, go: bool) 
 }
 
 /// A folder switch, `agent::stop_all`, the feature going off: the first-run dialog and the
-/// gate's dialog of a terminal start are withdrawn without a decision, and no start waiting for
-/// an answer goes on.
-pub fn withdraw_all(wb: &mut Workbench) {
+/// gate's dialog of a terminal start are withdrawn without a decision (the gate's also while an
+/// inline request waits), and no start waiting for an answer goes on. `resume`: a
+/// chat message of another agent that waited behind the terminal start goes on to its own gate
+/// (not while everything stops). (The running chats: [`stop_all`].)
+pub fn withdraw_all(wb: &mut Workbench, resume: bool) {
     confirm::withdraw(wb);
     if let Some(g) = wb.agent.term.gating.take() {
-        super::guard::withdraw_dialog(wb);
-        // nothing of that start's gate is kept for a later one; nothing resumes
-        // while everything stops
+        super::guard::withdraw_terminal_dialog(wb);
+        // nothing of that start's gate is kept for a later one
         if let Some(a) = wb.agent.term.chats.iter().find(|c| c.id == g).map(|c| c.agent.clone()) {
-            super::guard::terminal_attempt_over(wb, &a, false);
+            super::guard::terminal_attempt_over(wb, &a, resume);
         }
     }
     let mut any = false;
@@ -870,5 +1185,59 @@ mod tests {
         assert!(apply_results(&mut t, vec![("term:a".into(), TermAvail::NotFound { hint: "new".into() }), ("term:gone".into(), TermAvail::TooOld)]));
         assert_eq!(t.avail.get("term:a"), Some(&TermAvail::NotFound { hint: "new".into() }));
         assert!(!t.avail.contains_key("term:gone"), "an answer for an agent no longer listed is dropped");
+    }
+
+    fn approved(resume: bool) -> Approved {
+        let def = json!([{"id": "g", "name": "Gem CLI", "command": "gem", "args": ["--yolo", "$(touch x)"], "resumeArgs": ["--resume"], "env": {"NO_COLOR": "1"}}]);
+        let agent = terminal_agent::parse(Some(&def), &[]).0.remove(0);
+        let program = Program { exec: PathBuf::from("/usr/bin/node"), pre: vec![OsString::from("/opt/gem/index.js")] };
+        let fingerprint = agent.fingerprint("local", &program);
+        Approved { agent, program, host: "local".into(), fingerprint, resume }
+    }
+
+    /// The child is the approved program itself (interpreter, script, the definition's
+    /// arguments as they are), never a shell; the entry's environment, then the sanitized `PATH`;
+    /// every inherited FERRUM_ name removed (Unix); notifications, the death with Ferrum, OSC 52
+    /// refused.
+    #[test]
+    fn the_child_is_the_approved_program_with_its_arguments_and_no_shell() {
+        let c = child_config(&approved(false), PathBuf::from("/w"), Some(OsString::from("/usr/bin:/bin")), 500).unwrap();
+        assert_eq!(c.shell.as_deref(), Some("/usr/bin/node"));
+        assert_eq!(c.args, ["/opt/gem/index.js", "--yolo", "$(touch x)"]);
+        assert_eq!(c.cwd, Some(PathBuf::from("/w")));
+        let mut want = vec![("NO_COLOR".to_string(), "1".to_string())];
+        if cfg!(windows) {
+            want.push(("NoDefaultCurrentDirectoryInExePath".into(), "1".into()));
+        }
+        want.push(("PATH".into(), "/usr/bin:/bin".into()));
+        assert_eq!(c.env, want);
+        let removed: Vec<String> = if cfg!(windows) { Vec::new() } else { vec!["FERRUM_*".into()] };
+        assert_eq!(c.env_remove, removed);
+        assert!(c.notify && c.die_with_parent);
+        assert_eq!(c.osc52, ferrum_term::Osc52Policy::Deny);
+        assert_eq!(c.scrollback_lines, 500);
+        let r = child_config(&approved(true), PathBuf::from("/w"), None, 500).unwrap();
+        assert_eq!(r.args, ["/opt/gem/index.js", "--resume"], "Continue runs resumeArgs");
+        assert!(!r.env.iter().any(|(k, _)| k == "PATH"), "no PATH of Ferrum's: none set");
+    }
+
+    /// On Windows a FERRUM_ name in Ferrum's own environment, in any case,
+    /// refuses the start there.
+    #[test]
+    fn a_ferrum_name_in_any_case_is_one_the_child_must_not_inherit() {
+        let names = |v: &[&str]| v.iter().map(OsString::from).collect::<Vec<_>>().into_iter();
+        assert!(!inherits_a_removed_name(names(&["PATH", "HOME", "FERRUMX", "XFERRUM_A"])));
+        for n in ["FERRUM_VAULT_URL", "ferrum_vault_url", "Ferrum_Log"] {
+            assert!(inherits_a_removed_name(names(&["PATH", n])), "{n}");
+        }
+    }
+
+    /// A start that failed shows a sentence, never the raw text of the watcher's refusal.
+    #[test]
+    fn a_refused_watcher_is_said_in_a_sentence() {
+        let e = anyhow::anyhow!("die_with_parent: pidfd_open failed");
+        assert_eq!(spawn_error("Gem CLI (terminal agent)", &e), NO_WATCHER_TEXT);
+        let other = spawn_error("Gem CLI (terminal agent)", &anyhow::anyhow!("No such file or directory (os error 2)"));
+        assert!(other.starts_with("Ferrum could not start Gem CLI (terminal agent): "), "{other}");
     }
 }
