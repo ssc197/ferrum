@@ -679,6 +679,38 @@ fn slash_model_codex_models_are_a_config_option_applied_from_the_next_turn() {
     assert!(matches!(n, RuntimeEvent::Notice(_)));
 }
 
+/// The effort picker for Codex: the option comes from `model/list` (`supportedReasoningEfforts`);
+/// a pick goes with the next `turn/start` as `effort`; Default sends no field; a model
+/// without levels offers none.
+#[test]
+fn effort_option_from_model_list_goes_with_turn_start() {
+    let eff = |l: &str| json!({"reasoningEffort": l, "description": "d"});
+    let mut h = start(json!({"models": [
+        {"id": "gpt-test", "model": "gpt-test", "displayName": "GPT Test", "description": "d", "hidden": false, "isDefault": true,
+         "supportedReasoningEfforts": [eff("low"), eff("medium"), eff("high")], "defaultReasoningEffort": "medium"},
+        {"id": "gpt-mini", "model": "gpt-mini", "displayName": "GPT Mini", "description": "d", "hidden": false, "isDefault": false}
+    ], "turns": [[{"text": "a"}], [{"text": "b"}], [{"text": "c"}]]}));
+    let sid = h.session();
+    h.rt.prompt(&sid, "1").unwrap();
+    h.turn_end();
+    let opt = h.rt.session(&sid).unwrap().config_options.iter().find(|o| o.id == "effort").cloned().expect("an effort option");
+    let vals: Vec<&str> = opt.values.iter().map(|(v, _)| v.as_str()).collect();
+    assert_eq!(vals, ["default", "low", "medium", "high"]);
+    assert_eq!(opt.current.as_deref(), Some("default"));
+    h.rt.set_config_option(&sid, "effort", "high");
+    h.rt.prompt(&sid, "2").unwrap();
+    h.turn_end();
+    h.rt.set_config_option(&sid, "model", "gpt-mini");
+    h.rt.prompt(&sid, "3").unwrap();
+    h.turn_end();
+    let turns: Vec<Value> = native_log(&h).into_iter().filter(|v| v["method"] == "turn/start").collect();
+    assert!(turns[0]["params"].get("effort").is_none());
+    assert_eq!(turns[1]["params"]["effort"], "high");
+    // the model without levels: the option is gone and the old level is not sent again
+    assert!(h.rt.session(&sid).unwrap().config_options.iter().all(|o| o.id != "effort"));
+    assert_ne!(turns[2]["params"]["effort"], "high");
+}
+
 // ---------------------------------------------------------------- the Vault address
 
 use std::net::{TcpListener, TcpStream};

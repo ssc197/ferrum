@@ -310,6 +310,12 @@ enum Ctl {
     Interrupt,
     SetMode { req: Option<Value>, mode: Mode },
     SetModel { req: Option<Value>, model: String },
+    /// `apply_flag_settings` with `effortLevel` (`None`: the model's own default, sent as
+    /// null). `req`: the client's pick; none for the bridge's own (a level carried over to a
+    /// new process, or the fall-back after a model change).
+    /// `own`: the bridge's own request (a level carried over, the fall-back); a client's pick
+    /// whose request was cancelled has `req` none and `own` false.
+    SetEffort { req: Option<Value>, effort: Option<String>, own: bool },
     /// A live change from the Agent Customizations view (`_ferrum/customize`).
     Custom { what: &'static str },
     /// The context meter after a turn (`get_context_usage`).
@@ -369,6 +375,11 @@ struct Sess {
     streamed: HashSet<String>,
     stream_msg: Option<String>,
     models: Vec<(String, String)>,
+    /// Per model value: the effort levels it lists (`supportedEffortLevels` of `initialize`,
+    /// only where `supportsEffort` is not false). A model not here offers no effort option.
+    effort_levels: Vec<(String, Vec<String>)>,
+    /// The user's effort level (`None`: the model's own default).
+    effort: Option<String>,
     /// (name, description, argument hint, built into the CLI) from `initialize`.
     commands: Vec<(String, String, String, bool)>,
     notes: Vec<String>,
@@ -422,6 +433,53 @@ pub fn vault_env(meta: &Value) -> Vec<(OsString, OsString)> {
         Some([Value::String(k), Value::String(v)]) if k == VAULT_URL_VAR && vault_url_port(v).is_some() => vec![(k.into(), v.into())],
         _ => Vec::new(),
     }
+}
+
+fn next_ctl_id(next: &mut u64) -> String {
+    let n = *next;
+    *next += 1;
+    format!("ferrum-{n}")
+}
+
+
+/// One `initialize` model entry's effort levels: only where `supportsEffort` is not false and
+/// `supportedEffortLevels` lists names (letters, digits, `-`, `_`: they are sent in a settings
+/// object). Anything else: the model offers no effort option.
+fn effort_levels_listed(m: &Value) -> Option<(String, Vec<String>)> {
+    let val = str_of(m, "value")?;
+    if m.get("supportsEffort").and_then(Value::as_bool) == Some(false) {
+        return None;
+    }
+    let mut levels: Vec<String> = Vec::new();
+    for l in m.get("supportedEffortLevels").and_then(Value::as_array)?.iter().filter_map(Value::as_str) {
+        if super::valid_effort(l) && !levels.iter().any(|x| x == l) && levels.len() < super::MAX_EFFORT_LEVELS {
+            levels.push(l.to_string());
+        }
+    }
+    (!levels.is_empty()).then(|| (cap(val, 200), levels))
+}
+
+/// The effort levels the session's CURRENT model lists.
+fn effort_levels_of(s: &Sess) -> &[String] {
+    let current = s.model.as_deref().unwrap_or("default");
+    s.effort_levels.iter().find(|(m, _)| m == current).map(|(_, l)| l.as_slice()).unwrap_or(&[])
+}
+
+/// The user's level is not one of the current model's: back to the model's own default.
+/// True when that changed something.
+fn effort_falls_back(s: &mut Sess) -> bool {
+    match &s.effort {
+        Some(e) if !effort_levels_of(s).contains(e) => {
+            s.effort = None;
+            true
+        }
+        _ => false,
+    }
+}
+
+/// The control request that sets the effort level (`null`: the model's own default).
+fn effort_line(ctl: &str, level: Option<&str>) -> String {
+    control_line(ctl, json!({ "subtype": "apply_flag_settings", "settings": { "effortLevel": level } }))
 }
 
 /// A process that switches into an unattended mode this often is stopped: a CLI that
@@ -658,9 +716,7 @@ impl ClaudeBridge {
     }
 
     fn ctl_id(&mut self) -> String {
-        let n = self.next_ctl;
-        self.next_ctl += 1;
-        format!("ferrum-{n}")
+        next_ctl_id(&mut self.next_ctl)
     }
 
     fn modes_value(&self, current: Mode) -> Value {
@@ -674,14 +730,23 @@ impl ClaudeBridge {
             return json!([]);
         }
         let opts: Vec<Value> = s.models.iter().map(|(v, n)| json!({ "value": v, "name": n })).collect();
-        json!([{
+        let mut all = vec![json!({
             "id": "model",
             "name": "Model",
             "category": "model",
             "type": "select",
             "currentValue": s.model.clone().unwrap_or_else(|| "default".into()),
             "options": opts,
-        }])
+        })];
+        // the effort levels of the CURRENT model; none listed: no option at all
+        let levels = effort_levels_of(s);
+        if !levels.is_empty() {
+            let mut opts = vec![json!({ "value": "default", "name": "Default" })];
+            opts.extend(levels.iter().map(|l| json!({ "value": l, "name": super::effort_name(l) })));
+            let current = s.effort.as_ref().filter(|e| levels.contains(e)).cloned().unwrap_or_else(|| "default".into());
+            all.push(json!({ "id": "effort", "name": "Effort", "category": "thought_level", "type": "select", "currentValue": current, "options": opts }));
+        }
+        Value::Array(all)
     }
 
     // ------------------------------------------------------------------ processes
@@ -731,6 +796,9 @@ impl ClaudeBridge {
             },
         );
         let mut spec = plan.spec;
+        // the user's effort level is never a launch argument or the environment variable
+        // (the flag is unverified, the variable would beat every later pick): it is applied by
+        // a control request once the process is ready ([`Self::became_ready`])
         // the Vault address: only with the safe launch (no project setting can pre-allow a
         // command that uses it) and never with the project's setting source (the folder's "Load
         // this project's skills"); every start of the session's
@@ -942,6 +1010,8 @@ impl ClaudeBridge {
                 streamed: HashSet::new(),
                 stream_msg: None,
                 models: Vec::new(),
+                effort_levels: Vec::new(),
+                effort: None,
                 commands: Vec::new(),
                 notes,
                 last_used: self.tick,
@@ -1049,8 +1119,10 @@ impl ClaudeBridge {
 
     fn session_set_config(&mut self, id: Value, p: &Value, out: &mut Vec<ClaudeOut>) {
         let Some(sid) = self.sess_param(p) else { return out.push(rpc_error(&id, code::RESOURCE_NOT_FOUND, "unknown session")) };
-        if str_of(p, "configId") != Some("model") {
-            return out.push(rpc_error(&id, code::INVALID_PARAMS, "unknown config option"));
+        match str_of(p, "configId") {
+            Some("model") => {}
+            Some("effort") => return self.session_set_effort(id, &sid, p, out),
+            _ => return out.push(rpc_error(&id, code::INVALID_PARAMS, "unknown config option")),
         }
         let ctl = self.ctl_id();
         let Some(s) = self.sessions.get_mut(&sid) else { return };
@@ -1064,6 +1136,32 @@ impl ClaudeBridge {
             }
             _ => {
                 s.model = Some(model);
+                // the next process starts with a level its model lists
+                effort_falls_back(s);
+                out.push(rpc_result(&id, json!({ "configOptions": Self::config_options(s) })));
+            }
+        }
+    }
+
+    /// `session/set_config_option` for `effort`: one of the CURRENT model's levels, or
+    /// `default` (the model's own: `effortLevel: null`). A running process gets
+    /// `apply_flag_settings` (the level applies from its next call to the model) and the
+    /// answer waits for it; otherwise the pick is kept for the next start.
+    fn session_set_effort(&mut self, id: Value, sid: &str, p: &Value, out: &mut Vec<ClaudeOut>) {
+        let ctl = self.ctl_id();
+        let Some(s) = self.sessions.get_mut(sid) else { return };
+        let level = match str_of(p, "value") {
+            Some("default") => None,
+            Some(v) if effort_levels_of(s).iter().any(|l| l == v) => Some(v.to_string()),
+            _ => return out.push(rpc_error(&id, code::INVALID_PARAMS, "Claude Code does not offer that effort level for this model")),
+        };
+        match (s.proc == Proc::Ready, s.child) {
+            (true, Some(child)) => {
+                s.controls.insert(ctl.clone(), Ctl::SetEffort { req: Some(id), effort: level.clone(), own: false });
+                out.push(ClaudeOut::ToChild { child, line: effort_line(&ctl, level.as_deref()) });
+            }
+            _ => {
+                s.effort = level;
                 out.push(rpc_result(&id, json!({ "configOptions": Self::config_options(s) })));
             }
         }
@@ -1262,7 +1360,7 @@ impl ClaudeBridge {
                 return out;
             }
             for c in s.controls.values_mut() {
-                if let Ctl::SetMode { req, .. } | Ctl::SetModel { req, .. } = c
+                if let Ctl::SetMode { req, .. } | Ctl::SetModel { req, .. } | Ctl::SetEffort { req, .. } = c
                     && req.as_ref() == Some(target)
                 {
                     *req = None;
@@ -1373,6 +1471,13 @@ impl ClaudeBridge {
                             .collect()
                     })
                     .unwrap_or_default();
+                s.effort_levels = body
+                    .get("models")
+                    .and_then(Value::as_array)
+                    .map(|a| a.iter().take(MAX_MODELS).filter_map(effort_levels_listed).collect())
+                    .unwrap_or_default();
+                // a level kept from before the restart that this process does not list is dropped
+                effort_falls_back(s);
                 s.commands = body
                     .get("commands")
                     .and_then(Value::as_array)
@@ -1420,6 +1525,14 @@ impl ClaudeBridge {
             Ctl::SetModel { req, model } => {
                 if ok {
                     s.model = Some(model);
+                    // a level the new model does not list: back to its own default, sent
+                    if effort_falls_back(s)
+                        && let Some(child) = s.child
+                    {
+                        let ectl = next_ctl_id(&mut self.next_ctl);
+                        s.controls.insert(ectl.clone(), Ctl::SetEffort { req: None, effort: None, own: true });
+                        out.push(ClaudeOut::ToChild { child, line: effort_line(&ectl, None) });
+                    }
                     let opts = Self::config_options(s);
                     match req {
                         Some(id) => out.push(rpc_result(&id, json!({ "configOptions": opts }))),
@@ -1428,6 +1541,33 @@ impl ClaudeBridge {
                 } else if let Some(id) = req {
                     out.push(rpc_error(&id, code::INTERNAL_ERROR, format!("Claude Code did not switch the model: {}", err())));
                 }
+            }
+            Ctl::SetEffort { req, effort, own } => {
+                if ok {
+                    s.effort = effort;
+                    // the model may have changed since the pick (its answer came first): a
+                    // level it lacks goes back to the model's own default, sent
+                    if effort_falls_back(s)
+                        && let Some(child) = s.child
+                    {
+                        let ectl = next_ctl_id(&mut self.next_ctl);
+                        s.controls.insert(ectl.clone(), Ctl::SetEffort { req: None, effort: None, own: true });
+                        out.push(ClaudeOut::ToChild { child, line: effort_line(&ectl, None) });
+                    }
+                    let opts = Self::config_options(s);
+                    match req {
+                        Some(id) => out.push(rpc_result(&id, json!({ "configOptions": opts }))),
+                        None => out.push(update(sid, json!({ "sessionUpdate": "config_option_update", "configOptions": opts }))),
+                    }
+                } else if let Some(id) = req {
+                    // the old value stays
+                    out.push(rpc_error(&id, code::INTERNAL_ERROR, format!("Claude Code did not set the effort: {}", err())));
+                } else if own {
+                    out.push(notice(sid, &format!("Claude Code did not apply the effort level ({}); it uses its own default for this model.", err())));
+                    s.effort = None;
+                    out.push(update(sid, json!({ "sessionUpdate": "config_option_update", "configOptions": Self::config_options(s) })));
+                }
+                // a cancelled pick that was refused: the CLI kept what it had, so does the chip
             }
             Ctl::ContextUsage => {
                 let body = r.get("response").cloned().unwrap_or(Value::Null);
@@ -1470,6 +1610,16 @@ impl ClaudeBridge {
         };
         let Some(s) = self.sessions.get_mut(sid) else { return };
         s.proc = Proc::Ready;
+        // the user's effort level (picked while the process was down or starting) is applied
+        // now, before any prompt: a new process starts with the model's own default
+        let effort_send = s.effort.clone().zip(s.child);
+        if let Some((effort, child)) = effort_send {
+            let ectl = next_ctl_id(&mut self.next_ctl);
+            let s = self.sessions.get_mut(sid).expect("session");
+            s.controls.insert(ectl.clone(), Ctl::SetEffort { req: None, effort: Some(effort.clone()), own: true });
+            out.push(ClaudeOut::ToChild { child, line: effort_line(&ectl, Some(&effort)) });
+        }
+        let Some(s) = self.sessions.get_mut(sid) else { return };
         if let Some(id) = s.pending_new.take() {
             out.push(rpc_result(&id, json!({ "sessionId": sid, "modes": modes, "configOptions": Self::config_options(s) })));
             for n in &s.notes {
@@ -2094,7 +2244,7 @@ impl ClaudeBridge {
             }
         }
         for (_, c) in s.controls.drain() {
-            if let Ctl::SetMode { req: Some(id), .. } | Ctl::SetModel { req: Some(id), .. } | Ctl::Command { req: id, .. } = c {
+            if let Ctl::SetMode { req: Some(id), .. } | Ctl::SetModel { req: Some(id), .. } | Ctl::SetEffort { req: Some(id), .. } | Ctl::Command { req: id, .. } = c {
                 out.push(rpc_error(&id, code::AGENT_EXITED, why.to_string()));
             }
         }

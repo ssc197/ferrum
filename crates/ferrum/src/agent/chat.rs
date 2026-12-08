@@ -1352,7 +1352,8 @@ impl SidebarView for ChatView {
                 ferrum_agent::policy::reveal(&o.values.iter().find(|v| v.0 == cur).map(|v| v.1.clone()).unwrap_or(cur))
             };
             for o in s.config_options.iter().filter(|o| !is_model(o) && !is_mode(o) && !o.values.is_empty()) {
-                drops.push((Act::PickOption(o.id.clone()), label(o)));
+                // "Effort: High": a bare "Default" or "High" would not say which control it is
+                drops.push((Act::PickOption(o.id.clone()), option_chip_label(&ferrum_agent::policy::reveal(&o.name), &label(o))));
             }
             if let Some(o) = s.config_options.iter().find(|o| is_model(o)) {
                 drops.push((Act::PickModel, label(o)));
@@ -5485,6 +5486,14 @@ fn option_choice(wb: &Workbench, oid: &str) -> Option<Choice3> {
     ))
 }
 
+/// The chip text of a select option other than mode and model: "<name>: <value>". The agent's
+/// name is cut to 12 characters (with an ellipsis) BEFORE the value, so the value stays readable
+/// in a chip of at most 150 px.
+fn option_chip_label(name: &str, value: &str) -> String {
+    let name: String = if name.chars().count() > 12 { name.chars().take(11).chain(std::iter::once('\u{2026}')).collect() } else { name.to_string() };
+    format!("{name}: {value}")
+}
+
 pub fn pick_option(wb: &mut Workbench, _cx: &mut Cx, oid: &str) {
     if let Some((title, items, cb)) = option_choice(wb, oid) {
         crate::quick_input::open_pick(wb, &title, items, cb);
@@ -5842,6 +5851,19 @@ fn type_into(typed: &mut String, shown_at: &mut Option<Duration>, text: Option<&
         *shown_at = Some(now);
     }
     true
+}
+
+#[cfg(test)]
+mod chip_label_tests {
+    use super::option_chip_label;
+
+    #[test]
+    fn a_long_option_name_is_cut_before_the_value() {
+        assert_eq!(option_chip_label("Effort", "High"), "Effort: High");
+        let l = option_chip_label("A very long option name from an agent", "High");
+        assert_eq!(l, "A very long\u{2026}: High");
+        assert!(l.ends_with(": High"));
+    }
 }
 
 #[cfg(test)]

@@ -419,6 +419,57 @@ fn chat_and_inline_sessions_are_separate_processes() {
     assert_eq!(h.turn_end().0, Some(StopReason::EndTurn));
 }
 
+/// The effort picker end to end: the option comes from the model's own levels in the
+/// `initialize` answer; a pick is `apply_flag_settings` (`effortLevel`), Default is null; a
+/// refusal keeps the old value; a model without levels offers none.
+#[test]
+fn effort_option_is_offered_and_applied_live() {
+    let models = json!([
+        {"value":"default","displayName":"Default","supportsEffort":true,"supportedEffortLevels":["low","medium","high","xhigh","max"]},
+        {"value":"haiku","displayName":"Haiku"}]);
+    let mut h = start(json!({"models": models}), |_| {});
+    let sid = h.session();
+    let opt = |h: &H| h.rt.session(&sid).unwrap().config_options.iter().find(|o| o.id == "effort").cloned();
+    // polls until the session's effort option shows `want` (None: no effort option)
+    let settle = |h: &mut H, want: Option<&str>| {
+        let end = Instant::now() + Duration::from_secs(10);
+        while opt(h).and_then(|o| o.current).as_deref() != want {
+            assert!(Instant::now() < end, "the effort option never showed {want:?}");
+            let evs = h.rt.poll_blocking(&mut h.host, Duration::from_millis(100));
+            h.events.extend(evs);
+        }
+    };
+    let o = opt(&h).expect("an effort option");
+    let vals: Vec<&str> = o.values.iter().map(|(v, _)| v.as_str()).collect();
+    assert_eq!(vals, ["default", "low", "medium", "high", "xhigh", "max"]);
+    assert_eq!(o.current.as_deref(), Some("default"));
+    h.rt.set_config_option(&sid, "effort", "high");
+    settle(&mut h, Some("high"));
+    assert!(h.cli_got(|v| v["request"] == json!({"subtype":"apply_flag_settings","settings":{"effortLevel":"high"}})));
+    assert_eq!(opt(&h).unwrap().current.as_deref(), Some("high"));
+    h.rt.set_config_option(&sid, "effort", "default");
+    settle(&mut h, Some("default"));
+    assert!(h.cli_got(|v| v["request"] == json!({"subtype":"apply_flag_settings","settings":{"effortLevel":null}})));
+    assert_eq!(opt(&h).unwrap().current.as_deref(), Some("default"));
+    // a model without levels: the option goes (and the level resets)
+    h.rt.set_config_option(&sid, "effort", "max");
+    settle(&mut h, Some("max"));
+    h.rt.set_config_option(&sid, "model", "haiku");
+    settle(&mut h, None);
+}
+
+#[test]
+fn effort_refusal_keeps_the_old_value() {
+    let models = json!([{"value":"default","displayName":"Default","supportsEffort":true,"supportedEffortLevels":["low","high"]}]);
+    let mut h = start(json!({"models": models, "live": "error"}), |_| {});
+    let sid = h.session();
+    h.rt.set_config_option(&sid, "effort", "high");
+    let n = h.until("refused", Duration::from_secs(10), |e| matches!(e, RuntimeEvent::Notice(_)));
+    assert_eq!(n, RuntimeEvent::Notice("Claude Code refused setting effort = high: Claude Code did not set the effort: not now (-32603)".into()));
+    let cur = h.rt.session(&sid).unwrap().config_options.iter().find(|o| o.id == "effort").and_then(|o| o.current.clone());
+    assert_eq!(cur.as_deref(), Some("default"));
+}
+
 #[test]
 fn idle_session_costs_no_wakes() {
     let mut h = start(json!({}), |_| {});

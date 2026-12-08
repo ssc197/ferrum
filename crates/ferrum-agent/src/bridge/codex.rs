@@ -247,6 +247,14 @@ struct Session {
     model: Option<String>,
     /// The user chose `model`: it goes with every `turn/start` from now on.
     model_chosen: bool,
+    /// Per model: its reasoning efforts (`supportedReasoningEfforts`, `model/list`) and its
+    /// `defaultReasoningEffort`. A model not here offers no effort option.
+    efforts: Vec<(String, Vec<String>, Option<String>)>,
+    /// The user's effort (`None`: the model's own default): it goes with `turn/start`.
+    effort: Option<String>,
+    /// The effort the last `turn/start` carried. Codex keeps an effort for "this turn and
+    /// subsequent turns", so a return to Default sends the model's own default level once.
+    effort_sent: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -490,11 +498,34 @@ impl CodexBridge {
                     return vec![BridgeOut::ToClient(error_response(&id, codes::RESOURCE_NOT_FOUND, "unknown session"))];
                 };
                 let value = params.get("value").and_then(Value::as_str).unwrap_or("");
+                if params.get("configId").and_then(Value::as_str) == Some("effort") {
+                    // one of the current model's levels, or `default` (no override); kept for
+                    // the next `turn/start`
+                    if value == "default" && s.effort_sent.is_some() && effort_default_of(s).is_none() {
+                        // a level was sent and the model reports no default to send in its
+                        // place: the chip stays on what Codex really has, and says why
+                        let kept = s.effort_sent.clone().unwrap_or_default();
+                        s.effort = s.effort_sent.clone();
+                        let note = format!("This model reports no default effort, so Default cannot be restored; the effort stays at {kept}.");
+                        return vec![
+                            BridgeOut::ToClient(response(&id, json!({ "configOptions": model_options(s) }))),
+                            BridgeOut::ToClient(session_update(sid, json!({ "sessionUpdate": "notice", "severity": "info", "title": note }))),
+                        ];
+                    } else if value == "default" {
+                        s.effort = None;
+                    } else if effort_levels_of(s).iter().any(|l| l == value) {
+                        s.effort = Some(value.to_string());
+                    } else {
+                        return vec![BridgeOut::ToClient(error_response(&id, codes::INVALID_PARAMS, "Codex does not offer that effort for this model"))];
+                    }
+                    return vec![BridgeOut::ToClient(response(&id, json!({ "configOptions": model_options(s) })))];
+                }
                 if params.get("configId").and_then(Value::as_str) != Some("model") || !s.models.iter().any(|m| m.0 == value) {
                     return vec![BridgeOut::ToClient(error_response(&id, codes::INVALID_PARAMS, "Codex does not offer that model"))];
                 }
                 s.model = Some(value.to_string());
                 s.model_chosen = true;
+                effort_falls_back(s);
                 vec![BridgeOut::ToClient(response(&id, json!({ "configOptions": model_options(s) })))]
             }
             crate::bridge::STEER_METHOD => self.steer(id, &params),
@@ -605,6 +636,15 @@ impl CodexBridge {
                 });
                 if let Some(m) = s.model.as_ref().filter(|_| s.model_chosen) {
                     p["model"] = json!(m);
+                }
+                // the user's effort; Default sends nothing, except once after a level was sent
+                // (then the model's own default level, never the word "default")
+                let effort = s.effort.clone().filter(|e| effort_levels_of(s).contains(e)).or_else(|| s.effort_sent.is_some().then(|| effort_default_of(s)).flatten());
+                if let Some(e) = &effort {
+                    p["effort"] = json!(e);
+                }
+                if let Some(s) = self.sessions.get_mut(&sid) {
+                    s.effort_sent = effort.filter(|_| s.effort.is_some());
                 }
                 if let Some(s) = self.sessions.get_mut(&sid) {
                     s.applied = mode;
@@ -854,7 +894,7 @@ impl CodexBridge {
                         let thread_model = r.get("model").and_then(Value::as_str).filter(|m| !m.is_empty() && m.len() <= 200).map(str::to_string);
                         self.sessions.insert(
                             tid.clone(),
-                            Session { cwd, mode: Mode::Ask, next_mode: None, turn: None, noted: HashSet::new(), applied: Mode::Ask, project_skills, skills: Vec::new(), skills_known: false, held: None, models: Vec::new(), model: thread_model, model_chosen: false },
+                            Session { cwd, mode: Mode::Ask, next_mode: None, turn: None, noted: HashSet::new(), applied: Mode::Ask, project_skills, skills: Vec::new(), skills_known: false, held: None, models: Vec::new(), model: thread_model, model_chosen: false, efforts: Vec::new(), effort: None, effort_sent: None },
                         );
                         let modes: Vec<Value> = MODES.iter().map(|m| json!({ "id": m.id(), "name": m.name(), "description": m.description() })).collect();
                         out.push(BridgeOut::ToClient(response(
@@ -911,6 +951,11 @@ impl CodexBridge {
                                     .collect()
                             })
                             .unwrap_or_default();
+                        s.efforts = r
+                            .get("data")
+                            .and_then(Value::as_array)
+                            .map(|a| a.iter().take(100).filter(|m| m.get("hidden").and_then(Value::as_bool) != Some(true)).filter_map(efforts_listed).collect())
+                            .unwrap_or_default();
                         if s.model.as_ref().is_none_or(|m| !s.models.iter().any(|x| x.0 == *m))
                             && let Some(d) = r.get("data").and_then(Value::as_array).and_then(|a| a.iter().find(|m| m.get("isDefault").and_then(Value::as_bool) == Some(true)))
                             && let Some(id) = d.get("model").or_else(|| d.get("id")).and_then(Value::as_str)
@@ -918,6 +963,7 @@ impl CodexBridge {
                         {
                             s.model = Some(id.to_string());
                         }
+                        effort_falls_back(s);
                         let opts = model_options(s);
                         out.push(BridgeOut::ToClient(session_update(&session, json!({ "sessionUpdate": "config_option_update", "configOptions": opts }))));
                     }
@@ -2125,5 +2171,47 @@ fn model_options(s: &Session) -> Value {
         return json!([]);
     }
     let opts: Vec<Value> = s.models.iter().map(|(v, n)| json!({ "value": v, "name": n })).collect();
-    json!([{ "id": "model", "name": "Model", "category": "model", "type": "select", "currentValue": s.model.clone().unwrap_or_default(), "options": opts }])
+    let mut all = vec![json!({ "id": "model", "name": "Model", "category": "model", "type": "select", "currentValue": s.model.clone().unwrap_or_default(), "options": opts })];
+    // the efforts of the CURRENT model; none listed: no option at all
+    let levels = effort_levels_of(s);
+    if !levels.is_empty() {
+        let mut opts = vec![json!({ "value": "default", "name": "Default" })];
+        opts.extend(levels.iter().map(|l| json!({ "value": l, "name": super::effort_name(l) })));
+        let current = s.effort.as_ref().filter(|e| levels.contains(e)).cloned().unwrap_or_else(|| "default".into());
+        all.push(json!({ "id": "effort", "name": "Effort", "category": "thought_level", "type": "select", "currentValue": current, "options": opts }));
+    }
+    Value::Array(all)
+}
+
+/// One `model/list` row's efforts: `(model, supportedReasoningEfforts[].reasoningEffort,
+/// defaultReasoningEffort)`; a row without a usable list offers none.
+fn efforts_listed(m: &Value) -> Option<(String, Vec<String>, Option<String>)> {
+    let id = m.get("model").or_else(|| m.get("id")).and_then(Value::as_str).filter(|v| !v.is_empty() && v.len() <= 200)?;
+    let mut levels: Vec<String> = Vec::new();
+    for l in m.get("supportedReasoningEfforts").and_then(Value::as_array)?.iter().filter_map(|e| e.get("reasoningEffort").and_then(Value::as_str)) {
+        if super::valid_effort(l) && !levels.iter().any(|x| x == l) && levels.len() < super::MAX_EFFORT_LEVELS {
+            levels.push(l.to_string());
+        }
+    }
+    let default = m.get("defaultReasoningEffort").and_then(Value::as_str).filter(|d| levels.iter().any(|l| l == d)).map(str::to_string);
+    (!levels.is_empty()).then(|| (id.to_string(), levels, default))
+}
+
+/// The efforts the session's current model lists.
+fn effort_levels_of(s: &Session) -> &[String] {
+    let Some(m) = s.model.as_deref() else { return &[] };
+    s.efforts.iter().find(|e| e.0 == m).map(|e| e.1.as_slice()).unwrap_or(&[])
+}
+
+/// The current model's own default effort, when it lists one.
+fn effort_default_of(s: &Session) -> Option<String> {
+    let m = s.model.as_deref()?;
+    s.efforts.iter().find(|e| e.0 == m).and_then(|e| e.2.clone())
+}
+
+/// The user's effort is not one the current model lists: back to its own default.
+fn effort_falls_back(s: &mut Session) {
+    if s.effort.as_ref().is_some_and(|e| !effort_levels_of(s).contains(e)) {
+        s.effort = None;
+    }
 }

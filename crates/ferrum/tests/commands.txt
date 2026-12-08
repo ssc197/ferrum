@@ -491,6 +491,7 @@ workbench.action.chat.renameChat agents
 workbench.action.chat.saveHandoff agents
 workbench.action.chat.selectAgent agents
 workbench.action.chat.selectAll agents
+workbench.action.chat.selectEffort agents
 workbench.action.chat.selectMode agents
 workbench.action.chat.selectModel agents
 workbench.action.chat.sendNow agents

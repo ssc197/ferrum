@@ -470,6 +470,23 @@ fn the_palette_routes_still_open_the_quick_pick() {
     }
 }
 
+/// The palette entry for the effort option opens its Quick Pick (nothing without the option).
+#[test]
+fn the_palette_entry_for_effort_opens_its_quick_pick_only_with_the_option() {
+    let e = env_fake();
+    effort(&e);
+    let s = format!("{}cmd workbench.action.chat.selectEffort\nwait-for 5000 /quickInput != null\n{}", started(), dump(&e, "eff.json"));
+    plain_run(&e, &s);
+    let d = state(&e, "eff.json");
+    assert!(d["quickInput"] != Value::Null);
+    assert_eq!(d["dropdown"], Value::Null);
+    assert_eq!(d["quickInput"]["items"], json!(["Low", "Medium", "High"]), "the effort values");
+    let e2 = env_fake();
+    let s = format!("{}cmd workbench.action.chat.selectEffort\nsettle\n{}", started(), dump(&e2, "none.json"));
+    plain_run(&e2, &s);
+    assert_eq!(state(&e2, "none.json")["quickInput"], Value::Null, "no effort option: nothing opens");
+}
+
 #[test]
 fn an_effort_option_the_agent_offers_gets_the_same_dropdown() {
     let e = env_fake();
@@ -484,6 +501,40 @@ fn an_effort_option_the_agent_offers_gets_the_same_dropdown() {
     assert_eq!(labels, ["Low", "Medium", "High"]);
     assert_eq!(o["dropdown"]["rows"][1]["checked"], true);
     assert_eq!(state(&e, "done.json")["dropdown"], Value::Null);
+}
+
+/// The effort control sits between the mode and the model (the composer's order), and its
+/// dropdown opens right above it, not as the top Quick Pick.
+#[test]
+fn the_effort_control_sits_between_mode_and_model_and_its_dropdown_is_anchored_at_it() {
+    let e = env_fake();
+    effort(&e);
+    let s = format!("{}{}click-at /chat/composer/chips/2/rect\nsettle\n{}", started(), dump(&e, "pre.json"), dump(&e, "open.json"));
+    plain_run(&e, &s);
+    let pre = state(&e, "pre.json");
+    let chips = pre["chat"]["composer"]["chips"].as_array().unwrap();
+    let acts: Vec<&str> = chips.iter().map(|c| c["act"].as_str().unwrap()).collect();
+    let (mode, eff, model) = (acts.iter().position(|a| *a == "PickMode").unwrap(), acts.iter().position(|a| *a == "PickOption(\"effort\")").unwrap(), acts.iter().position(|a| *a == "PickModel").unwrap());
+    assert!(mode < eff && eff < model, "mode, effort, model: {acts:?}");
+    let o = state(&e, "open.json");
+    assert_eq!(o["quickInput"], Value::Null, "no Quick Pick");
+    let (a, r) = (rect(&pre["chat"]["composer"]["chips"][eff]["rect"]), rect(&o["dropdown"]["rect"]));
+    assert!(r[1] + r[3] <= a[1] && a[1] - (r[1] + r[3]) <= 12.0, "directly above the control: popup {r:?} control {a:?}");
+}
+
+/// The remembered effort of the agent (`ferrum.agent.agents.<id>.effort`) is applied to a new
+/// chat like the remembered model, only when the session lists that level.
+#[test]
+fn a_remembered_effort_is_applied_to_a_new_chat_when_the_session_lists_it() {
+    for (level, want) in [("high", "high"), ("ultra", "medium")] {
+        let e = agent_env::env_with(true, "claude", json!([[{"text": "hello"}]]), json!({ "ferrum.agent.agents.fake.effort": level }));
+        effort(&e);
+        let s = format!("{OPEN}{}{}settle\nwait 300\nsettle\n{}", submit("hi"), turn_done(0), dump(&e, "done.json"));
+        plain_run(&e, &s);
+        let d = state(&e, "done.json");
+        let cur = d["agent"]["conns"][0]["configOptions"][0]["current"].clone();
+        assert_eq!(cur, want, "remembered {level}: {}", d["agent"]["conns"][0]["configOptions"]);
+    }
 }
 
 // ---- the dropdown's scrolling, lifecycle and overlay rules ----

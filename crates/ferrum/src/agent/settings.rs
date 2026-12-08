@@ -161,6 +161,13 @@ impl AgentSettings {
         self.raw.get("agents").and_then(|a| a.get(id)).and_then(|a| a.get("model")).and_then(Value::as_str).map(str::to_string)
     }
 
+    /// Per-agent `effort` (`ferrum.agent.agents.<id>.effort`): a value of the agent's effort
+    /// option (`default` is the model's own); applied to a new or resumed chat only when the
+    /// session's current model lists it.
+    pub fn effort_for(&self, id: &str) -> Option<String> {
+        self.raw.get("agents").and_then(|a| a.get(id)).and_then(|a| a.get("effort")).and_then(Value::as_str).filter(|e| !e.is_empty() && e.len() <= 32).map(str::to_string)
+    }
+
     /// Policy inputs from the user layer (allowlist, sensitive paths, limits, shell lines).
     pub fn apply_policy(&self, cfg: &mut PolicyConfig) {
         cfg.from_user_settings(&self.nested());
