@@ -291,6 +291,10 @@ pub struct ChatView {
     /// Where the focus was last placed (only to tell equal actions apart).
     focus_slot: usize,
     focused: bool,
+    /// The body of a terminal chat: what the view keeps between frames, and whether the
+    /// last paint was a terminal chat's (the composer's acts do not exist then).
+    term_ui: super::termchat::view::Ui,
+    term_body: bool,
     pressed: Option<(usize, Duration)>,
     expanded_tools: HashSet<String>,
     expanded_thoughts: HashSet<usize>,
@@ -447,6 +451,8 @@ impl ChatView {
             focus: None,
             focus_slot: 0,
             focused: false,
+            term_ui: super::termchat::view::Ui::new(),
+            term_body: false,
             pressed: None,
             expanded_tools: HashSet::new(),
             expanded_thoughts: HashSet::new(),
@@ -1048,16 +1054,27 @@ impl SidebarView for ChatView {
 
     fn context_keys(&self, focused: bool, keys: &mut ContextKeys) {
         keys.set("chatFocus", focused);
-        keys.set("chatInputFocus", focused && self.focus.is_none());
+        // a terminal chat has no input box; its terminal has the keys
+        keys.set("chatInputFocus", focused && self.focus.is_none() && !self.term_body);
         keys.set("inChat", focused);
+        let term = self.term_body && focused && self.focus.is_none() && self.term_ui.terminal_focused();
+        keys.set("chatTerminalFocus", term);
+        if term {
+            // (never set to false here: the panel's terminal sets this key for itself)
+            keys.set("terminalFocus", true);
+        }
     }
 
     fn paint(&mut self, wb: &mut Workbench, scene: &mut Scene, cx: &mut Cx, rect: Rect, focused: bool) {
         self.focused = focused;
+        self.term_body = false;
         // on screen: what waited for the user while it was hidden is seen now
         super::clear_attention(wb);
         wb.agent.chat_paints += 1;
         wb.agent.chat_frame = wb.frame_count;
+        // The shown terminal chat's program is looked at (a program of another chat, or of
+        // a History tab or choice in its place, is not)
+        super::termchat::sync_visibility(wb, true);
         if std::mem::take(&mut wb.agent.chat_layout_due) {
             self.layout_due = true;
         }
@@ -1116,6 +1133,8 @@ impl SidebarView for ChatView {
         // ---- header: Chat / Review / History, then the eye while
         // following, `+` and `···`; 44 px with the divider at its bottom
         let header = super::review::header_rect(&m, rect);
+        // a terminal chat's body is the whole area under the header, also in Agent Mode
+        let full_body = super::review::below_header(&m, rect);
         // Agent Mode: the header spans the panel; the transcript and the composer sit in a
         // centred column. The IDE paints as before.
         let rect = crate::agent_mode::layout::column(wb, super::review::below_header(&m, rect));
@@ -1192,6 +1211,27 @@ impl SidebarView for ChatView {
                 self.focus_at(at);
             }
             self.mirror(wb, None);
+            return;
+        }
+
+        // ---- a terminal chat: the body is the program's terminal; no composer, gauge, mode,
+        // model, attach, queue or run control is painted and none of their acts is registered
+        if super::termchat::shown(wb).is_some() {
+            self.term_body = true;
+            // a button of the page this replaces had the focus: it is gone, the terminal has it
+            if self.focus.is_some() && self.focus_index().is_none() {
+                self.focus = None;
+            }
+            self.transcript_rect = Rect::ZERO;
+            self.content_h = 0.0;
+            self.input.set_focused(false);
+            scene.push_clip(full_body);
+            self.term_ui.paint(wb, scene, cx, full_body, focused && self.focus.is_none());
+            scene.pop_clip();
+            self.mirror(wb, None);
+            wb.agent.view_state["inputShown"] = json!(false);
+            wb.agent.view_state["forge"]["composer"] = Value::Null;
+            wb.agent.view_state["forge"]["terminal"] = self.term_ui.dump.clone();
             return;
         }
 
@@ -1680,6 +1720,21 @@ impl SidebarView for ChatView {
                 return true;
             } else if super::history_tab::event(wb, ev, cx) {
                 return true;
+            }
+        }
+        // a terminal chat: its body is the program's terminal: keys and the pointer in the
+        // body are its own; the header's buttons go on as for every chat
+        if super::termchat::shown(wb).is_some() {
+            match self.term_ui.event(wb, ev, cx, self.focus.is_none()) {
+                super::termchat::view::Out::Handled => return true,
+                super::termchat::view::Out::ToHeader { first } => {
+                    let mut order = (0..self.acts.len()).filter(|&i| self.acts[i].1.focusable());
+                    let to = if first { order.next() } else { order.next_back() };
+                    self.focus_at(to);
+                    cx.request_redraw();
+                    return true;
+                }
+                super::termchat::view::Out::Pass => {}
             }
         }
         match ev {
@@ -2202,6 +2257,13 @@ impl SidebarView for ChatView {
     }
 
     fn tooltip_at(&mut self, wb: &Workbench, pos: Point) -> Option<crate::tooltip::Target> {
+        // a terminal chat's strip
+        if self.term_body
+            && super::termchat::shown(wb).is_some()
+            && let Some(t) = self.term_ui.tooltip_at(pos)
+        {
+            return Some(t);
+        }
         if let Some((r, t)) = self.queued_tips.iter().find(|(r, _)| r.contains(pos)) {
             return Some(crate::tooltip::Target::new(*r, t.clone(), crate::tooltip::Place::Above));
         }
@@ -5359,7 +5421,8 @@ fn submit_from_view_inner(v: &mut ChatView, wb: &mut Workbench, cx: &mut Cx, tex
 /// Is a drop now aimed at the chat? The pointer is over the chat view (VS Code: drop on
 /// the chat to attach). An unknown pointer position (no pointer event yet) is not.
 pub fn is_drop_target(wb: &Workbench) -> bool {
-    if !super::chat_visible(wb) || super::unavailable(wb).is_some() {
+    // (a terminal chat takes no attachments)
+    if !super::chat_visible(wb) || super::unavailable(wb).is_some() || super::termchat::shown(wb).is_some() {
         return false;
     }
     match wb.pointer {

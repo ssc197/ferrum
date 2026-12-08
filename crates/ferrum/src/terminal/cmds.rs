@@ -124,6 +124,11 @@ pub fn register_commands(r: &mut CommandRegistry) {
     }));
     let scroll = |r: &mut CommandRegistry, id: &str, title: &str, f: fn(&mut Surface)| {
         r.register(cmd(id, title, move |wb, cx, _| {
+            // the focused terminal is a terminal chat's: it takes the command
+            if crate::agent::termchat::view::act(wb, |_, s| f(s)) {
+                cx.request_redraw();
+                return;
+            }
             with_view(wb, |v, _| {
                 if let Some(t) = v.active_tab() {
                     f(&mut t.surface);
@@ -139,12 +144,28 @@ pub fn register_commands(r: &mut CommandRegistry) {
     scroll(r, "workbench.action.terminal.scrollUpPage", "Scroll Up (Page)", |t| t.scroll(t.buf.rows.saturating_sub(1).max(1) as i32));
     scroll(r, "workbench.action.terminal.scrollDownPage", "Scroll Down (Page)", |t| t.scroll(-(t.buf.rows.saturating_sub(1).max(1) as i32)));
     r.register(cmd("workbench.action.terminal.copySelection", "Copy Selection", |wb, cx, _| {
+        // a terminal chat's selection when it has the focus
+        if crate::agent::termchat::view::act(wb, |wb, s| {
+            s.copy(wb, cx);
+        }) {
+            return;
+        }
         with_view(wb, |v, wb| v.copy_selection(wb, cx));
     }));
     r.register(cmd("workbench.action.terminal.paste", "Paste into Active Terminal", |wb, cx, _| {
+        // the focused terminal chat's program gets the paste (stripped)
+        if crate::agent::termchat::view::act(wb, |wb, s| {
+            s.paste(wb, cx);
+        }) {
+            return;
+        }
         with_view(wb, |v, wb| v.paste_clipboard(wb, cx));
     }));
     r.register(cmd("workbench.action.terminal.selectAll", "Select All", |wb, _, _| {
+        // the focused terminal chat's screen
+        if crate::agent::termchat::view::act(wb, |_, s| s.select_all()) {
+            return;
+        }
         with_view(wb, |v, _| {
             if let Some(t) = v.active_tab() {
                 t.surface.select_all();
@@ -187,7 +208,9 @@ pub fn add_default_bindings(k: &mut Keymap) {
         ("ctrl+pagedown", "workbench.action.terminal.focusNext"),
         ("ctrl+f", "workbench.action.terminal.focusFind"),
     ] {
-        k.add(keys, command, W, Value::Null, false);
+        // Ctrl+F is the shell's (and a terminal agent's) own key in a terminal chat: no find there in v1
+        let when = if keys == "ctrl+f" { "terminalFocus && !chatTerminalFocus" } else { W };
+        k.add(keys, command, when, Value::Null, false);
     }
     k.add("escape", "workbench.action.terminal.hideFind", "terminalFindFocus", Value::Null, false);
 }

@@ -22,6 +22,7 @@
 //! `fire-timer <id>` (fire that workbench timer now, as a due one fires; fails when it is not armed),
 //! `dialog pick <path>... | pick-noconfirm <path>... | cancel | unavailable` (answer the fake
 //! system file dialog: scripted runs never open a real one).
+//! `chat-term-send <text>` (debug builds only): text to the newest terminal chat's program, as a paste.
 //! `mark-sheet [theme]` (debug builds only): the screen becomes the agent mark sheet
 //! (`mark::sheet`) in that theme (a built-in name, `High Contrast`, or the window's).
 
@@ -986,6 +987,16 @@ impl Runner {
             #[cfg(debug_assertions)]
             "mark-sheet" => {
                 self.mark_sheet = Some(rest.to_string());
+                self.layout_pass();
+            }
+            // chat-term-send <text>: text sent to the newest terminal chat's program through the one
+            // function that sends text (`termchat::send_text`: the paste path); `\n` a line break
+            // (debug builds only; the test `send_text_goes_through_the_paste_path`)
+            #[cfg(debug_assertions)]
+            "chat-term-send" => {
+                if let Some(id) = self.wb.agent.term.current.clone() {
+                    crate::agent::termchat::send_text(&mut self.wb, &id, &unescape(rest));
+                }
                 self.layout_pass();
             }
             "blur" => self.event(Event::Focus(false)),

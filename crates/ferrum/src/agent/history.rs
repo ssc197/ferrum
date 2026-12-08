@@ -542,6 +542,8 @@ fn open_list(wb: &mut Workbench, purpose: Purpose2, all: Vec<Summary>, notes: Ve
 /// Show past chat `s` (its transcript from the agent's store); it resumes with the next
 /// message. A chat of this window that still runs is simply shown again.
 pub(crate) fn open_past(wb: &mut Workbench, cx: &mut Cx, s: Summary) {
+    // another chat is the body now; a terminal chat's program keeps running, hidden
+    super::termchat::unshow(wb);
     if wb.agent.entry(&s.agent).is_none() {
         wb.notify(Level::Warning, &format!("{} is not an agent of this Ferrum.", s.agent));
         return;
@@ -778,6 +780,8 @@ pub fn on_turn_started(wb: &mut Workbench, agent: &str, session: &str) {
 /// New Chat: no past chat is shown and none reopens after a restart.
 pub fn on_new_chat(wb: &mut Workbench) {
     wb.agent.history.restored = None;
+    // a new chat is not a terminal chat's body
+    super::termchat::unshow(wb);
     if let Some((key, _)) = folder(wb) {
         index(wb).set_open(&key, None);
         if crate::agent_mode::is_agent(wb) {

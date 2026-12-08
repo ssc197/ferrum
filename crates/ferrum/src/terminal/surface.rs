@@ -60,6 +60,11 @@ pub struct Surface {
     pub(crate) show_find: bool,
     /// The program ended (the host keeps how): no input reaches it and no cursor is drawn.
     pub(crate) exited: bool,
+    /// A chat's surface: every paste and every sent text, bracketed or not, loses ESC,
+    /// the C1 controls and the bidirectional and invisible characters ([`strip_paste`]) before
+    /// it is sent, so a hostile clipboard cannot send what an agent's interface reads as keys.
+    /// The panel's surface leaves this off and keeps its paste as it was.
+    pub strict_paste: bool,
     /// A Ctrl+hover link target is in the status bar (`terminal.link`).
     pub(crate) link_shown: bool,
     pub(crate) scrollbar: Scrollbar,
@@ -198,6 +203,25 @@ pub(crate) fn clipboard_blocked(wb: &mut Workbench, notified: &mut bool) {
     }
 }
 
+/// `text` as a chat's paste sends it: everything that is a control character
+/// except tab, line feed and carriage return is removed (ESC, so a pasted sequence cannot
+/// start; the C0 controls and DEL, which are keys; the C1 controls U+0080 to U+009F, which a
+/// terminal may read as the same sequences), and so is every character `policy::reveal` calls
+/// hidden (bidirectional controls, zero-width and filler characters, separators, variation
+/// selectors, tags). Removed, not shown: a paste is no place for an escape written out.
+pub fn strip_paste(text: &str) -> String {
+    text.chars()
+        .filter(|&c| {
+            if matches!(c, '\t' | '\n' | '\r') {
+                return true;
+            }
+            let mut buf = [0u8; 4];
+            let one: &str = c.encode_utf8(&mut buf);
+            ferrum_agent::policy::reveal(one) == one
+        })
+        .collect()
+}
+
 /// Encode a key press for the shell. Returns false when the key has no encoding.
 fn send_key(term: &HostTerminal, key: Key, mods: Modifiers, text: Option<&str>) -> bool {
     if mods.meta {
@@ -271,6 +295,7 @@ impl Surface {
             find_match: None,
             show_find: false,
             exited: false,
+            strict_paste: false,
             link_shown: false,
             scrollbar: Scrollbar::vertical(),
             seps: powerline::Cache::default(),
@@ -478,7 +503,20 @@ impl Surface {
     /// Send `text` as a paste: bracketed when the program asked, ESC removed inside the
     /// brackets (`HostTerminal::paste`).
     pub fn send_text(&mut self, text: &str) {
-        self.term.paste(text);
+        // nothing reaches a program that exited
+        if self.exited {
+            return;
+        }
+        self.paste_text(text);
+    }
+
+    /// The paste path of [`Surface::send_text`] and [`Surface::paste`].
+    fn paste_text(&mut self, text: &str) {
+        if self.strict_paste {
+            self.term.paste(&strip_paste(text));
+        } else {
+            self.term.paste(text);
+        }
     }
 
     /// Ask for the selected text for `why` (answered now locally, by a later reply remotely).
@@ -513,7 +551,7 @@ impl Surface {
             && !text.is_empty()
             && !self.exited
         {
-            self.term.paste(&text);
+            self.paste_text(&text);
             return true;
         }
         false
@@ -882,5 +920,15 @@ mod tests {
         assert!(!s.key_event(&a));
         let Surface { term, .. } = s;
         term.shutdown_blocking(Duration::from_millis(300));
+    }
+
+    /// A chat's paste keeps text, tab and line breaks and loses ESC, the other control
+    /// characters, the C1 controls and the bidirectional and invisible characters.
+    #[test]
+    fn a_chats_paste_loses_escape_c1_and_invisible_characters() {
+        assert_eq!(strip_paste("a\u{1b}[31mb\u{9b}c\u{202e}d\u{200b}e\u{85}f"), "a[31mbcdef");
+        assert_eq!(strip_paste("x\ty\nz\r\n"), "x\ty\nz\r\n");
+        assert_eq!(strip_paste("\u{3}\u{4}\u{7f}\u{80}\u{9f}\u{2066}\u{feff}\u{2028}ok \u{e9}\u{1f600}"), "ok \u{e9}\u{1f600}");
+        assert_eq!(strip_paste(""), "");
     }
 }

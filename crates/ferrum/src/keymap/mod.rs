@@ -352,6 +352,9 @@ mod self_check {
         ("inSnippetMode", "editorFocus"),
         ("chatFocus", "auxiliaryBarFocus"),
         ("chatInputFocus", "chatFocus"),
+        // a terminal chat's terminal has the keys; `terminalFocus` is set with it too (the
+        // skip-shell rule applies), which `terminalFocus => panelFocus` above does not describe
+        ("chatTerminalFocus", "chatFocus"),
         ("inlineChatVisible", "editorFocus"),
     ];
 

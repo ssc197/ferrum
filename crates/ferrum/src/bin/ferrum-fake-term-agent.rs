@@ -22,6 +22,10 @@
 //! * `read-key`: waits for one byte of input (the terminal in raw mode meanwhile) and prints
 //!   `key:<hex>` and a newline (`key:eof` at end of input).
 //! * `read-line`: waits for a line and prints `line:<text>` and a newline.
+//! * `read-bytes <n> [file]`: waits for exactly `n` bytes of input (the terminal in raw mode
+//!   the whole time, so nothing is echoed or edited between them) and prints `bytes:<hex>` and
+//!   a newline; with a file, the hex is written there too (what a paste or a key
+//!   chord really sent, byte for byte).
 //! * `size`: prints `size:<cols>x<rows>` and a newline, from the terminal.
 //! * `env-to <file>`: its environment, one `NAME=value` per line, mode 0600.
 //! * `args-to <file>`: its arguments after the program name, one per line.
@@ -257,6 +261,28 @@ fn step(line: &str) {
                 Some(b) => out(format!("key:{b:02x}\n").as_bytes()),
                 None => out(b"key:eof\n"),
             }
+        }
+        "read-bytes" => {
+            flush();
+            let (n, file) = rest.split_once(' ').unwrap_or((rest, ""));
+            let n: usize = n.parse().unwrap_or_else(|_| die(FAILED, "read-bytes needs a count"));
+            let got = sys::raw(|| {
+                let mut all = Vec::with_capacity(n);
+                let mut stdin = std::io::stdin().lock();
+                while all.len() < n {
+                    let mut b = [0u8; 1];
+                    match stdin.read(&mut b) {
+                        Ok(1) => all.push(b[0]),
+                        _ => break,
+                    }
+                }
+                all
+            });
+            let hex: String = got.iter().map(|b| format!("{b:02x}")).collect();
+            if !file.is_empty() {
+                write_file(file, hex.as_bytes(), false);
+            }
+            out(format!("bytes:{hex}\n").as_bytes());
         }
         "read-line" => {
             flush();

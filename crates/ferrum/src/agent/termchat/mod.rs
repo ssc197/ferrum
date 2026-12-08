@@ -37,6 +37,7 @@ use std::path::PathBuf;
 
 pub mod confirm;
 pub mod review;
+pub mod view;
 
 use crossbeam_channel::{Receiver, TryRecvError, unbounded};
 use ferrum_agent::registry;
@@ -158,6 +159,8 @@ pub struct TermChat {
     /// Why a running chat was ended by Ferrum or the user ([`stop`]); `None` after an exit of
     /// the program's own.
     pub stopped: Option<String>,
+    /// The program tried to set the clipboard (OSC 52) and the chat said so: once per chat.
+    pub osc52_told: bool,
     pub error: Option<String>,
     /// The child's `PATH`: Ferrum's own without empty or relative entries, computed with the
     /// start's resolution (on its thread); `None`: Ferrum has no `PATH`.
@@ -234,6 +237,11 @@ pub struct TermChats {
     pub gating: Option<String>,
     /// The terminal chat the commands act on when they name none (the newest one).
     pub current: Option<String>,
+    /// The terminal chat the chat view shows: its body is the program's terminal. Set
+    /// by a new chat, cleared when another chat opens ([`unshow`]).
+    pub shown: Option<String>,
+    /// The cell size (width, height) of the last painted chat terminal, for a debounced resize.
+    pub cell: (f32, f32),
     /// Each agent's program as the last start resolved it (the resolution of NOW for
     /// [`still_what_was_shown`]; never what is spawned).
     last_resolved: BTreeMap<String, Program>,
@@ -439,7 +447,10 @@ fn avail_of(r: Result<Program, ResolveError>) -> TermAvail {
 /// The resolution thread ended (on the wake it sent): the lists' and the starts'. True when
 /// something shown changed.
 pub fn on_wake(wb: &mut Workbench, cx: &mut Cx) -> bool {
+    // who is looked at now (a hidden chat's output wakes nothing; its exit still does)
+    sync_visibility(wb, super::chat_visible(wb) && !cx.is_occluded());
     let mut changed = surfaces_on_wake(wb);
+    changed |= view::apply_pending_resize(wb);
     changed |= starts_on_wake(wb, cx);
     if let Some(rx) = &wb.agent.term.resolve_rx
         && let Ok(results) = rx.try_recv()
@@ -566,6 +577,11 @@ pub fn dump(wb: &Workbench) -> Value {
             "resumed": c.resumed,
             "stopped": c.stopped,
             "error": c.error,
+            "shown": t.shown.as_deref() == Some(c.id.as_str()),
+            "visibility": c.surface.as_ref().map(|s| format!("{:?}", s.term.visibility())),
+            "wakes": c.surface.as_ref().map(|s| s.term.wake_count()),
+            "cols": c.surface.as_ref().map(|s| s.dims.0),
+            "rows": c.surface.as_ref().map(|s| s.dims.1),
             "resolving": c.job.is_some(),
             // what was approved: never a value of the definition
             "approved": c.approved.as_ref().map(|a| json!({"fingerprint": ferrum_agent::sha256::hex(&a.fingerprint), "host": a.host, "resume": a.resume, "program": a.program.exec.to_string_lossy()})),
@@ -616,11 +632,15 @@ pub fn new_chat(wb: &mut Workbench, cx: &mut Cx, agent_id: &str) {
         title: None,
         started_ms: 0,
         stopped: None,
+        osc52_told: false,
         error: None,
         child_path: None,
         job: None,
     });
     wb.agent.term.current = Some(id.clone());
+    // the new chat is the one on screen: its body is the terminal
+    wb.agent.term.shown = Some(id.clone());
+    super::history_tab::close(wb);
     wb.agent.chat_dirty = true;
     start(wb, cx, &id, false);
 }
@@ -878,7 +898,10 @@ pub(crate) fn spawn(wb: &mut Workbench, cx: &mut Cx, chat: &str) {
     match HostTerminal::spawn_local(cfg, wb.waker.clone()) {
         Ok(term) => {
             let mut surface = crate::terminal::surface::Surface::new(term);
-            // not shown yet: output wakes nothing; the exit still does
+            surface.strict_paste = true;
+            // the first size (the first paint of the shown chat) is applied at once, not debounced
+            surface.last_resize = std::time::Instant::now().checked_sub(std::time::Duration::from_millis(500)).unwrap_or_else(std::time::Instant::now);
+            // not shown yet: output wakes nothing (the chat view's paint or the next wake shows it); the exit still does
             surface.set_visibility(ferrum_term::Visibility::Hidden);
             let now = ferrum_agent::util::now_ms() as i64;
             if let Some(c) = chat_mut(wb, chat) {
@@ -1030,6 +1053,7 @@ fn end_all(wb: &mut Workbench, why: &str, resume: bool) {
     t.dialog = None;
     t.gating = None;
     t.current = None;
+    t.shown = None;
     // (the notice that the setting changed outside Ferrum stays: it is about the settings)
     dismiss_toasts(wb, TOAST_PREFIX);
     wb.agent.chat_dirty = true;
@@ -1055,18 +1079,24 @@ pub fn take_terminals(wb: &mut Workbench) -> Vec<HostTerminal> {
 /// changes are dropped. True when something changed.
 fn surfaces_on_wake(wb: &mut Workbench) -> bool {
     let mut ended: Vec<String> = Vec::new();
+    let mut blocked: Vec<String> = Vec::new();
     for c in wb.agent.term.chats.iter_mut() {
         let Some(s) = c.surface.as_mut() else { continue };
         for ev in s.poll() {
             match ev {
                 HostTermEvent::Exit(code) if matches!(c.state, State::Starting | State::Running) => {
                     c.state = State::Exited(code);
+                    // from now on nothing typed, pasted or sent reaches the program (the surface's own check)
+                    s.exited = true;
                     ended.push(c.id.clone());
                 }
                 HostTermEvent::Failed(why) if matches!(c.state, State::Starting | State::Running) => {
                     c.state = State::Lost(ferrum_agent::policy::reveal(&why));
+                    s.exited = true;
                     ended.push(c.id.clone());
                 }
+                // the program tried to set the clipboard (refused): said once per chat
+                HostTermEvent::ClipboardStoreBlocked => blocked.push(c.id.clone()),
                 // the program's folder is not the chat's: dropped
                 HostTermEvent::CwdChanged(_) => {}
                 _ => {}
@@ -1077,7 +1107,104 @@ fn surfaces_on_wake(wb: &mut Workbench) -> bool {
     for id in &ended {
         review::ended(wb, id);
     }
+    // the notice of a refused OSC 52 write: once per chat (a window can run several programs, and
+    // each one that tries is told on; never what it sent)
+    for id in &blocked {
+        let mut told = chat_mut(wb, id).is_some_and(|c| c.osc52_told);
+        crate::terminal::surface::clipboard_blocked(wb, &mut told);
+        if let Some(c) = chat_mut(wb, id) {
+            c.osc52_told = told;
+        }
+    }
     !ended.is_empty()
+}
+
+// ---------------------------------------------------------------- the chat's body
+
+/// The id of the terminal chat the chat view shows: the feature is on and neither the History tab
+/// nor a handoff's choice replaces the chat. (Whether the view itself is on screen is another
+/// question: [`super::chat_visible`].)
+fn shown_id(wb: &Workbench) -> Option<&str> {
+    if !on(wb) {
+        return None;
+    }
+    if wb.agent.history.tab.is_some() && !crate::agent_mode::is_agent(wb) {
+        return None;
+    }
+    if wb.agent.choice == Some(super::ChoicePurpose::Handoff) {
+        return None;
+    }
+    wb.agent.term.shown.as_deref()
+}
+
+/// The terminal chat whose terminal is the chat's body now, if any. When it is some the chat view
+/// paints and handles events through [`view`], and nothing of the composer exists.
+pub fn shown(wb: &Workbench) -> Option<&TermChat> {
+    let id = shown_id(wb)?;
+    wb.agent.term.chats.iter().find(|c| c.id == id)
+}
+
+/// Another chat opens (a new ACP chat, a past one): no terminal chat is the body any more. The
+/// program keeps running, hidden.
+pub fn unshow(wb: &mut Workbench) {
+    if wb.agent.term.shown.take().is_some() {
+        wb.agent.chat_dirty = true;
+    }
+}
+
+/// The one function that sends text to the program of `chat`: through
+/// [`Surface::send_text`](crate::terminal::surface::Surface::send_text), the paste path (bracketed
+/// when the program asked, ESC, C1 controls and invisible characters removed). Used by a paste
+/// and by the debug script step now, by a later "send to terminal" field then. Nothing reaches a
+/// program that exited.
+pub fn send_text(wb: &mut Workbench, chat: &str, text: &str) {
+    if let Some(c) = chat_mut(wb, chat)
+        && matches!(c.state, State::Starting | State::Running)
+        && let Some(s) = c.surface.as_mut()
+    {
+        s.send_text(text);
+    }
+}
+
+/// Tell each program whether its output is looked at: the shown chat is `Visible` while the
+/// window has the focus and `Throttled` while it has not; every other chat, and every chat while
+/// the chat view is not on screen (`on_screen` false), is `Hidden` (its output wakes nothing).
+pub fn sync_visibility(wb: &mut Workbench, on_screen: bool) {
+    use ferrum_term::Visibility;
+    let shown = shown_id(wb).map(str::to_string);
+    let focused = wb.window_focused;
+    for c in wb.agent.term.chats.iter_mut() {
+        let Some(s) = c.surface.as_mut() else { continue };
+        let v = match (on_screen && shown.as_deref() == Some(c.id.as_str()), focused) {
+            (false, _) => Visibility::Hidden,
+            (true, true) => Visibility::Visible,
+            (true, false) => Visibility::Throttled,
+        };
+        if s.term.visibility() != v {
+            s.set_visibility(v);
+        }
+    }
+}
+
+/// "Learn more" in the strip under a terminal chat: what Ferrum does and does not do for a terminal
+/// agent, as a read-only page in the editor.
+pub fn learn_more(wb: &mut Workbench, cx: &mut Cx) {
+    let name = shown(wb).map_or_else(|| "A terminal agent".to_string(), |c| ferrum_agent::policy::reveal(&c.name));
+    let mut text = String::new();
+    text.push_str("About terminal agents in Ferrum\n===============================\n\n");
+    text.push_str(&format!("{name} runs as a program in a terminal that is the body of this chat. Type in the terminal: your keys go to the program.\n\n"));
+    text.push_str("What Ferrum does\n----------------\n\n");
+    text.push_str("- It starts the program you named in your user settings (ferrum.agent.terminalAgents), after showing it to you once per computer and asking before the first start in a folder.\n");
+    text.push_str("- It ends the program when you stop the chat, switch folders, turn terminal agents off or quit.\n");
+    text.push_str("- It does not give the program Ferrum's own environment variables or the Vault.\n\n");
+    text.push_str("What Ferrum does not do\n-----------------------\n\n");
+    text.push_str("Ferrum does not see or control what the program does: there are no permission cards, modes, attachments or edit attribution for a terminal agent. What it changes in the folder is found by Review from a snapshot of the folder.\n\n");
+    let id = wb.docs.open_virtual("agent-about-terminal", "About Terminal Agents in Ferrum", "Read-only");
+    let _ = wb.replace_text(id, &ferrum_text::Rope::from(text.as_str()), crate::docs::bus::EditOrigin::Virtual);
+    wb.docs.mark_clean(id);
+    wb.open_doc(cx, id, crate::workbench::OpenOptions { preview: false, focus: true, ..Default::default() });
+    wb.agent.learn_more_opened += 1;
+    cx.request_redraw();
 }
 
 /// The chat a command acts on: `{"chat": "<id>"}`, else [`TermChats::current`].
@@ -1089,7 +1216,7 @@ fn chat_arg(wb: &Workbench, args: &Value) -> Option<String> {
 /// `workbench.action.chat.terminal.startAgain`: the chat starts again from step 1 (`{"continue":
 /// true}`: with `resumeArgs`): the program resolved anew, the first-run dialog unless that
 /// definition is approved, the folder's gate. Nothing while it runs or waits for an answer.
-fn start_again(wb: &mut Workbench, cx: &mut Cx, args: &Value) {
+pub(crate) fn start_again(wb: &mut Workbench, cx: &mut Cx, args: &Value) {
     let Some(chat) = chat_arg(wb, args) else { return };
     let resume = args.get("continue").and_then(Value::as_bool).unwrap_or(false);
     let Some(c) = chat_mut(wb, &chat) else { return };

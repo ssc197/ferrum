@@ -1,0 +1,616 @@
+//! The chat's body when it is a terminal chat.
+//! The program's terminal fills the body, a one-line strip under it says where to type
+//! and what Ferrum does not do, and an exited chat shows a banner with **Start Again** and
+//! **Continue**. There is no composer: keys go to the program.
+//!
+//! * One [`Ui`] per chat view keeps what the view needs between frames (the focus, the hover,
+//!   the rects of the last paint). The terminal itself is the chat's [`Surface`]: this
+//!   module takes it out of the chat for the length of one call, so the surface can borrow the
+//!   workbench, and puts it back.
+//! * **The banner's buttons take Enter or Space only after a focus move** (Tab, or a click on
+//!   the banner) made after the banner appeared: keys typed for the program that just exited are
+//!   dropped, and none of them starts it again.
+//! * Nothing here polls: a repaint follows an event or a wake, the one timer is the surface's
+//!   resize debounce, and a chat that is not shown is `Hidden` (its output wakes nothing).
+//! * No screen text, and nothing typed, is logged or written down. The dump holds the screen
+//!   only in test mode.
+
+use std::time::{Duration, Instant};
+
+use ferrum_gfx::{Cx, Event, FontId, Key, Modifiers, MouseButton, Point, Rect, Scene};
+use serde_json::{Value, json};
+
+use super::{State, TermChat, agent as agent_of, shown, shown_id};
+use crate::menu::MenuEntry;
+use crate::terminal::surface::{StyleCache, Surface, SurfaceGeo};
+use crate::workbench::{TIMER_USER_BASE, Workbench};
+
+/// The surface's resize debounce fires this timer (the wake applies the pending size).
+pub const TIMER_RESIZE: u64 = TIMER_USER_BASE + 0x7E20;
+
+/// What the strip under the terminal says, the whole of it.
+pub const STRIP_TEXT: &str = "Terminal agent \u{b7} type in the terminal above \u{b7} Ferrum does not see or control what it does. Learn more";
+/// The link at its end.
+pub const LEARN_MORE: &str = "Learn more";
+/// The banner's buttons.
+pub const START_AGAIN: &str = "Start Again";
+pub const CONTINUE: &str = "Continue";
+
+/// Where the parts of the body are (logical px, from [`layout`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Layout {
+    /// The program's terminal.
+    pub terminal: Rect,
+    /// The slot of a later one-line "send to terminal" field: always `None` in v1. Adding the
+    /// field changes this function and one paint call, nothing else.
+    pub input: Option<Rect>,
+    /// The strip under everything.
+    pub strip: Rect,
+    /// The line with Start Again and Continue, while the program is not running.
+    pub banner: Option<Rect>,
+}
+
+/// The body `body` (the chat view under its header) split into its parts: padding 12, the
+/// terminal on top, the banner (when there is one) and the strip below it.
+pub fn layout(wb: &Workbench, body: Rect) -> Layout {
+    let m = wb.m;
+    let (pad, gap) = (m.px(12.0), m.px(8.0));
+    let (strip_h, banner_h) = (m.px(28.0), m.px(40.0));
+    let inner = Rect::new(body.x + pad, body.y + pad, (body.w - pad * 2.0).max(m.px(40.0)), (body.h - pad * 2.0).max(m.px(40.0)));
+    let strip = Rect::new(inner.x, (inner.bottom() - strip_h).max(inner.y), inner.w, strip_h);
+    let mut bottom = strip.y - gap;
+    let banner = shown(wb).and_then(banner_text).map(|_| {
+        let r = Rect::new(inner.x, (bottom - banner_h).max(inner.y), inner.w, banner_h);
+        bottom = r.y - gap;
+        r
+    });
+    let terminal = Rect::new(inner.x, inner.y, inner.w, (bottom - inner.y).max(m.px(40.0)));
+    Layout { terminal, input: None, strip, banner }
+}
+
+/// The banner's sentence while `c` is not running: the name and "exited." or
+/// "exited with code N.", the reason a session was lost, or why a start did not happen.
+pub fn banner_text(c: &TermChat) -> Option<String> {
+    let name = ferrum_agent::policy::reveal(&c.name);
+    match &c.state {
+        State::Exited(Some(code)) if *code != 0 => Some(format!("{name} exited with code {code}.")),
+        State::Exited(_) => Some(format!("{name} exited.")),
+        State::Lost(why) => Some(why.clone()),
+        State::Ended => c.error.as_deref().map(ferrum_agent::policy::reveal),
+        _ => None,
+    }
+}
+
+/// What the pointer is over.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Hit {
+    StartAgain,
+    Continue,
+    LearnMore,
+}
+
+/// The keyboard focus inside the body (a header button's focus is the chat view's own).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Focus {
+    Terminal,
+    /// A banner button: 0 Start Again, 1 Continue.
+    Banner(usize),
+}
+
+/// What the chat view does with an event after [`Ui::event`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Out {
+    /// Taken here.
+    Handled,
+    /// Not for the body: the chat view goes on (its header buttons, the hover).
+    Pass,
+    /// Tab went past the banner's last button (or Shift+Tab before the first): the keyboard goes to
+    /// the first (last) header button.
+    ToHeader { first: bool },
+}
+
+/// What the chat view keeps for the terminal body between frames.
+pub struct Ui {
+    focus: Focus,
+    /// A focus move was made after the banner appeared: only then Enter and Space press a button.
+    armed: bool,
+    /// The banner as last painted (chat, state, start): a different one resets the focus and the
+    /// arming, so the keys of the moment the program exited start nothing.
+    banner_key: Option<(String, String, i64)>,
+    hover: Option<Hit>,
+    style: StyleCache,
+    /// The palette was given to this program's terminal (chat, start, style epoch).
+    palette_key: Option<(String, i64, u64)>,
+    /// The program's terminal was told whether it has the focus.
+    pty_focus: Option<(String, i64, bool)>,
+    layout: Option<Layout>,
+    geo: SurfaceGeo,
+    learn_more: Rect,
+    start_again: Rect,
+    cont: Rect,
+    /// The strip's text was cut: its tooltip says all of it.
+    strip_cut: bool,
+    ring: bool,
+    /// The dump of the last paint (`/chat/terminal`).
+    pub dump: Value,
+}
+
+impl Default for Ui {
+    fn default() -> Ui {
+        Ui::new()
+    }
+}
+
+impl Ui {
+    pub fn new() -> Ui {
+        Ui {
+            focus: Focus::Terminal,
+            armed: false,
+            banner_key: None,
+            hover: None,
+            style: StyleCache::new(),
+            palette_key: None,
+            pty_focus: None,
+            layout: None,
+            geo: SurfaceGeo::default(),
+            learn_more: Rect::ZERO,
+            start_again: Rect::ZERO,
+            cont: Rect::ZERO,
+            strip_cut: false,
+            ring: false,
+            dump: Value::Null,
+        }
+    }
+
+    /// Does the terminal itself (not a banner button) have the keyboard? The context keys
+    /// `chatTerminalFocus` and `terminalFocus` follow this while the chat view is focused.
+    pub fn terminal_focused(&self) -> bool {
+        self.focus == Focus::Terminal
+    }
+
+    // ------------------------------------------------------------------ paint
+
+    /// Paint the body into `body` (the chat view under its header). `focused`: the keyboard is in
+    /// the body (the chat view has the focus and no header button holds it).
+    pub fn paint(&mut self, wb: &mut Workbench, scene: &mut Scene, cx: &mut Cx, body: Rect, focused: bool) {
+        let Some(chat) = shown(wb) else { return };
+        let (id, started) = (chat.id.clone(), chat.started_ms);
+        let name = ferrum_agent::policy::reveal(&chat.name);
+        let banner = banner_text(chat);
+        let has_continue = agent_of(wb, &chat.agent).is_some_and(|a| a.resume_args.as_ref().is_some_and(|r| !r.is_empty()));
+        let (agent_id, state_name) = (chat.agent.clone(), chat.state.name().to_string());
+        let lay = layout(wb, body);
+        // a banner that is new (or another chat's) starts unfocused and unarmed
+        let key = banner.as_ref().map(|_| (id.clone(), state_name.clone(), started));
+        if key != self.banner_key {
+            self.banner_key = key;
+            self.focus = Focus::Terminal;
+            self.armed = false;
+        }
+        if banner.is_none() && self.focus != Focus::Terminal {
+            self.focus = Focus::Terminal;
+        }
+        let term_focus = focused && self.focus == Focus::Terminal;
+        let theme_changed = self.style.update(wb, cx);
+        let m = wb.m;
+        let th = wb.theme.clone();
+        let (cw, ch) = (self.style.style.grid.cw, self.style.style.grid.ch);
+        wb.agent.term.cell = (cw, ch);
+        // the surface is out of the chat for the length of the paint
+        let mut surface = wb.agent.term.chats.iter_mut().find(|c| c.id == id).and_then(|c| c.surface.take());
+        let mut screen = Value::Null;
+        let mut selection = Value::Null;
+        self.ring = false;
+        match surface.as_mut() {
+            Some(s) => {
+                if theme_changed || self.palette_key.as_ref() != Some(&(id.clone(), started, self.style.style.grid.epoch)) {
+                    s.term.set_palette(self.style.style.grid.pal.clone());
+                    self.palette_key = Some((id.clone(), started, self.style.style.grid.epoch));
+                }
+                self.geo = s.paint(wb, scene, cx, lay.terminal, &self.style.style, term_focus, true);
+                // the size follows the body (debounced while it keeps changing; a chat that is
+                // not shown is sized when it is shown, here)
+                // (a size already waiting is not pushed back by every frame: the timer is armed for it)
+                let want = (((self.geo.grid.w / self.geo.cw).floor() as u16).max(2), ((self.geo.grid.h / self.geo.ch).floor() as u16).max(1));
+                if s.pending.is_none_or(|(d, _)| d != want) && s.fit(&self.geo, Instant::now()).is_some() {
+                    wb.timers.request(cx, crate::terminal::surface::RESIZE_DEBOUNCE + Duration::from_millis(5), TIMER_RESIZE);
+                }
+                let f = Some((id.clone(), started, term_focus));
+                if self.pty_focus != f {
+                    s.term.focus(term_focus);
+                    self.pty_focus = f;
+                }
+                if wb.commands.test_mode {
+                    screen = Value::String(s.screen_text());
+                    if s.term.has_selection() {
+                        selection = s.dump()["selection"].clone();
+                    }
+                }
+            }
+            None => {
+                // no program yet (the question is up) or none any more: the terminal's own colour, empty
+                scene.fill_rect(lay.terminal, ferrum_gfx::Color::from_u8(self.style.style.grid.pal.bg));
+                self.geo = SurfaceGeo { rect: lay.terminal, grid: lay.terminal, track: Rect::ZERO, cw, ch };
+                screen = if wb.commands.test_mode { Value::String(String::new()) } else { Value::Null };
+                self.pty_focus = None;
+            }
+        }
+        if let Some(c) = wb.agent.term.chats.iter_mut().find(|c| c.id == id) {
+            c.surface = surface;
+        }
+        // the focused terminal has the 2 px `focusBorder` ring, also while its screen is empty
+        if term_focus {
+            scene.border(lay.terminal, m.px(2.0), 0.0, th.focus_border);
+            self.ring = true;
+        }
+
+        // ---- the banner
+        self.start_again = Rect::ZERO;
+        self.cont = Rect::ZERO;
+        let mut banner_dump = Value::Null;
+        if let (Some(r), Some(text)) = (lay.banner, banner.as_ref()) {
+            let pad = m.px(12.0);
+            scene.fill_rounded(r, m.px(8.0), th.surface_raised);
+            scene.border(r, 1.0, m.px(8.0), th.popup_border);
+            let bh = m.px(28.0);
+            let by = r.y + (r.h - bh) * 0.5;
+            let bw = |cx: &mut Cx, label: &str| cx.text().shape(label, FontId::UI, m.ui, th.fg).width() + m.px(24.0);
+            let mut right = r.right() - pad;
+            if has_continue {
+                let w = bw(cx, CONTINUE);
+                self.cont = Rect::new(right - w, by, w, bh);
+                right = self.cont.x - m.px(8.0);
+            }
+            let w = bw(cx, START_AGAIN);
+            self.start_again = Rect::new(right - w, by, w, bh);
+            let text_w = (self.start_again.x - m.px(12.0) - (r.x + pad)).max(m.px(20.0));
+            let l = crate::view_kit::ellipsize(cx, text, FontId::UI, m.ui, text_w, th.fg);
+            scene.draw_text_line(&l, Point::new(r.x + pad, r.y), r.h);
+            let again_hot = self.hover == Some(Hit::StartAgain);
+            crate::view_kit::paint_button(scene, cx, &th, &m, self.start_again, START_AGAIN, again_hot, true);
+            if self.focus == Focus::Banner(0) && focused {
+                crate::view_kit::focus_ring(scene, &th, &m, self.start_again, m.px(8.0));
+            }
+            if has_continue {
+                crate::view_kit::paint_secondary_button(scene, cx, &th, &m, self.cont, CONTINUE, self.hover == Some(Hit::Continue));
+                if self.focus == Focus::Banner(1) && focused {
+                    crate::view_kit::focus_ring(scene, &th, &m, self.cont, m.px(8.0));
+                }
+            }
+            banner_dump = json!({
+                "text": text,
+                "startAgain": crate::script::rect_json(self.start_again),
+                "continue": has_continue.then(|| crate::script::rect_json(self.cont)),
+                "focus": match self.focus { Focus::Banner(0) => json!("startAgain"), Focus::Banner(_) => json!("continue"), Focus::Terminal => Value::Null },
+            });
+        }
+
+        // ---- the strip: the terminal mark, the name, the statement, "Learn more"
+        let mark = crate::mark::mark_for(&agent_id, Some(&name), agent_of(wb, &agent_id).map(|a| (a.name.as_str(), a.icon)));
+        let sr = lay.strip;
+        let ms = m.px(crate::mark::SIZE);
+        let mark_r = Rect::new(sr.x, sr.y + (sr.h - ms) * 0.5, ms, ms);
+        crate::mark::paint(scene, cx, &th, &m, mark_r, &mark, &agent_id);
+        let mut x = mark_r.right() + m.px(8.0);
+        let fs = m.ui_small;
+        let learn = cx.text().shape(LEARN_MORE, FontId::UI, fs, th.link_fg);
+        let learn_r = Rect::new(sr.right() - learn.width(), sr.y, learn.width(), sr.h);
+        let name_l = cx.text().shape(&name, FontId::UI_SEMIBOLD, fs, th.fg);
+        scene.draw_text_line(&name_l, Point::new(x, sr.y), sr.h);
+        x += name_l.width() + m.px(8.0);
+        let body_text = STRIP_TEXT.strip_suffix(LEARN_MORE).unwrap_or(STRIP_TEXT).trim_end();
+        let room = (learn_r.x - m.px(8.0) - x).max(0.0);
+        let full = cx.text().shape(body_text, FontId::UI, fs, th.desc_fg);
+        self.strip_cut = full.width() > room;
+        if room > m.px(24.0) {
+            let l = crate::view_kit::ellipsize(cx, body_text, FontId::UI, fs, room, th.desc_fg);
+            scene.draw_text_line(&l, Point::new(x, sr.y), sr.h);
+        }
+        scene.draw_text_line(&learn, Point::new(learn_r.x, sr.y), sr.h);
+        if self.hover == Some(Hit::LearnMore) {
+            scene.fill_rect(Rect::new(learn_r.x, learn_r.bottom() - m.px(6.0), learn_r.w, 1.0), th.link_fg);
+        }
+        self.learn_more = learn_r;
+        self.layout = Some(lay);
+        self.dump = json!({
+            "rect": crate::script::rect_json(lay.terminal),
+            "grid": crate::script::rect_json(self.geo.grid),
+            "focused": term_focus,
+            "ring": self.ring,
+            "strip": {
+                "text": STRIP_TEXT,
+                "name": name,
+                "learnMore": crate::script::rect_json(learn_r),
+                "mark": crate::mark::json(&mark, Some(mark_r)),
+            },
+            "banner": banner_dump,
+            "input": Value::Null,
+            "screen": screen,
+            "selection": selection,
+        });
+    }
+
+    // ------------------------------------------------------------------ events
+
+    /// An event for the body. `keys_here`: no header button of the chat view holds the keyboard.
+    pub fn event(&mut self, wb: &mut Workbench, ev: &Event, cx: &mut Cx, keys_here: bool) -> Out {
+        let Some(chat) = shown(wb) else { return Out::Pass };
+        let id = chat.id.clone();
+        let banner = banner_text(chat).is_some();
+        let has_continue = agent_of(wb, &chat.agent).is_some_and(|a| a.resume_args.as_ref().is_some_and(|r| !r.is_empty()));
+        match ev {
+            Event::KeyDown { key, mods, .. } => {
+                if !keys_here {
+                    return Out::Pass;
+                }
+                if key.is_modifier() {
+                    return Out::Handled;
+                }
+                self.key(wb, cx, &id, banner, has_continue, *key, *mods, ev)
+            }
+            Event::TextInput(_) => {
+                if !keys_here {
+                    return Out::Pass;
+                }
+                // text typed while the program is gone is dropped
+                if !banner && self.focus == Focus::Terminal {
+                    self.send(wb, cx, &id, ev);
+                }
+                Out::Handled
+            }
+            Event::MouseMove { pos, .. } => {
+                let hit = self.hit(*pos, banner, has_continue);
+                if hit != self.hover {
+                    self.hover = hit;
+                    cx.request_redraw();
+                }
+                if self.pointer_active(wb, &id, *pos) {
+                    self.pointer(wb, cx, &id, ev);
+                    return Out::Handled;
+                }
+                Out::Pass
+            }
+            Event::MouseDown { button, pos, .. } => {
+                if let Some(hit) = self.hit(*pos, banner, has_continue)
+                    && *button == MouseButton::Left
+                {
+                    // a click on the banner is a focus move, and presses the button
+                    match hit {
+                        Hit::StartAgain => self.press(wb, cx, &id, 0),
+                        Hit::Continue => self.press(wb, cx, &id, 1),
+                        Hit::LearnMore => super::learn_more(wb, cx),
+                    }
+                    return Out::Handled;
+                }
+                let in_banner = self.layout.and_then(|l| l.banner).is_some_and(|b| b.contains(*pos));
+                if in_banner && banner {
+                    // the banner itself: a focus move that arms its buttons
+                    self.focus = Focus::Banner(0);
+                    self.armed = true;
+                    cx.request_redraw();
+                    return Out::Handled;
+                }
+                let in_term = self.layout.is_some_and(|l| l.terminal.contains(*pos));
+                if !in_term {
+                    return Out::Pass;
+                }
+                self.focus = Focus::Terminal;
+                if *button == MouseButton::Right {
+                    wb.open_context_menu(*pos, vec![MenuEntry::item("Copy", "workbench.action.terminal.copySelection"), MenuEntry::item("Paste", "workbench.action.terminal.paste"), MenuEntry::Separator, MenuEntry::item("Select All", "workbench.action.terminal.selectAll")]);
+                } else {
+                    self.pointer(wb, cx, &id, ev);
+                }
+                cx.request_redraw();
+                Out::Handled
+            }
+            Event::MouseUp { pos, .. } => {
+                // a release that ends a selection or a reported press also outside the terminal
+                if self.pointer_active(wb, &id, *pos) {
+                    self.pointer(wb, cx, &id, ev);
+                    return Out::Handled;
+                }
+                Out::Pass
+            }
+            Event::Scroll { pos, .. } => {
+                if self.layout.is_some_and(|l| l.terminal.contains(*pos)) {
+                    self.pointer(wb, cx, &id, ev);
+                    cx.request_redraw();
+                    return Out::Handled;
+                }
+                Out::Pass
+            }
+            _ => Out::Pass,
+        }
+    }
+
+    /// A key press: to the program, or (while the program is gone) to the banner.
+    #[allow(clippy::too_many_arguments)]
+    fn key(&mut self, wb: &mut Workbench, cx: &mut Cx, id: &str, banner: bool, has_continue: bool, key: Key, mods: Modifiers, ev: &Event) -> Out {
+        if !banner {
+            if self.focus != Focus::Terminal {
+                self.focus = Focus::Terminal;
+            }
+            self.send(wb, cx, id, ev);
+            return Out::Handled;
+        }
+        let buttons = if has_continue { 2 } else { 1 };
+        match (self.focus, key) {
+            // a key for the program that just exited: dropped, but Tab is the focus move that arms the buttons
+            (Focus::Terminal, Key::Tab) if !mods.ctrl && !mods.alt && !mods.shift => {
+                self.focus = Focus::Banner(0);
+                self.armed = true;
+                cx.request_redraw();
+            }
+            (Focus::Terminal, Key::Tab) if mods.shift && !mods.ctrl && !mods.alt => return Out::ToHeader { first: false },
+            (Focus::Terminal, _) => {}
+            (Focus::Banner(i), Key::Tab) if !mods.ctrl && !mods.alt => {
+                let next = if mods.shift { i.checked_sub(1) } else { (i + 1 < buttons).then_some(i + 1) };
+                match next {
+                    Some(n) => self.focus = Focus::Banner(n),
+                    None if mods.shift => self.focus = Focus::Terminal,
+                    None => {
+                        self.focus = Focus::Terminal;
+                        return Out::ToHeader { first: true };
+                    }
+                }
+                self.armed = true;
+                cx.request_redraw();
+            }
+            (Focus::Banner(i), Key::Left) if i > 0 => {
+                self.focus = Focus::Banner(i - 1);
+                cx.request_redraw();
+            }
+            (Focus::Banner(i), Key::Right) if i + 1 < buttons => {
+                self.focus = Focus::Banner(i + 1);
+                cx.request_redraw();
+            }
+            (Focus::Banner(i), Key::Enter | Key::Space) => {
+                // only after a focus move made since the banner appeared
+                if self.armed {
+                    self.press(wb, cx, id, i);
+                }
+            }
+            (Focus::Banner(_), Key::Escape) => {
+                self.focus = Focus::Terminal;
+                cx.request_redraw();
+            }
+            _ => {}
+        }
+        Out::Handled
+    }
+
+    /// A banner button is pressed: Start Again (0) or Continue (1).
+    fn press(&mut self, wb: &mut Workbench, cx: &mut Cx, id: &str, which: usize) {
+        self.focus = Focus::Terminal;
+        self.armed = false;
+        super::start_again(wb, cx, &json!({"chat": id, "continue": which == 1}));
+        cx.request_redraw();
+    }
+
+    fn hit(&self, pos: Point, banner: bool, has_continue: bool) -> Option<Hit> {
+        if banner && self.start_again.contains(pos) {
+            return Some(Hit::StartAgain);
+        }
+        if banner && has_continue && self.cont.contains(pos) {
+            return Some(Hit::Continue);
+        }
+        self.learn_more.contains(pos).then_some(Hit::LearnMore)
+    }
+
+    /// Is a pointer event at `pos` for the terminal (inside it, or while a selection, a reported
+    /// press or the scrollbar drags)?
+    fn pointer_active(&self, wb: &Workbench, id: &str, pos: Point) -> bool {
+        if self.layout.is_some_and(|l| l.terminal.contains(pos)) {
+            return true;
+        }
+        wb.agent.term.chats.iter().find(|c| c.id == id).and_then(|c| c.surface.as_ref()).is_some_and(|s| s.selecting || s.reported.is_some() || s.scrollbar.is_dragging())
+    }
+
+    /// The chat's surface with the workbench (the surface is out of the chat meanwhile).
+    fn with_surface<R>(wb: &mut Workbench, id: &str, f: impl FnOnce(&mut Workbench, &mut Surface) -> R) -> Option<R> {
+        let mut s = wb.agent.term.chats.iter_mut().find(|c| c.id == id)?.surface.take()?;
+        let r = f(wb, &mut s);
+        if let Some(c) = wb.agent.term.chats.iter_mut().find(|c| c.id == id) {
+            c.surface = Some(s);
+        }
+        Some(r)
+    }
+
+    /// A key press or typed text for the program (its surface refuses it once the program exited).
+    fn send(&mut self, wb: &mut Workbench, cx: &mut Cx, id: &str, ev: &Event) {
+        let style = self.style.style.clone();
+        Self::with_surface(wb, id, |wb, s| s.key(wb, ev, cx, &style));
+        cx.request_redraw();
+    }
+
+    fn pointer(&mut self, wb: &mut Workbench, cx: &mut Cx, id: &str, ev: &Event) {
+        let (geo, style) = (self.geo, self.style.style.clone());
+        Self::with_surface(wb, id, |wb, s| s.pointer(wb, ev, cx, &geo, &style));
+    }
+
+    /// The tooltip of the body: the strip's whole text when it was cut.
+    pub fn tooltip_at(&self, pos: Point) -> Option<crate::tooltip::Target> {
+        let strip = self.layout?.strip;
+        if self.strip_cut && strip.contains(pos) && !self.learn_more.contains(pos) {
+            return Some(crate::tooltip::Target::new(strip, STRIP_TEXT, crate::tooltip::Place::Above));
+        }
+        None
+    }
+}
+
+/// The chat terminal has the keyboard (the context key `chatTerminalFocus`).
+pub fn focused(wb: &Workbench) -> bool {
+    wb.context().get("chatTerminalFocus")
+}
+
+/// Run `f` on the focused chat terminal's surface, for the commands of the integrated terminal
+/// (copy, paste, select all, the scroll commands act on the focused terminal, panel or
+/// chat). Returns false when no chat terminal has the focus (the panel's own handling goes on);
+/// true when the chat's has it, also when there is nothing to act on (never the panel then).
+pub fn act(wb: &mut Workbench, f: impl FnOnce(&mut Workbench, &mut Surface)) -> bool {
+    if !focused(wb) {
+        return false;
+    }
+    if let Some(id) = shown_id(wb).map(str::to_string) {
+        Ui::with_surface(wb, &id, f);
+    }
+    true
+}
+
+/// The pending (debounced) resize of the shown chat's terminal is due: apply it. True when it was.
+pub fn apply_pending_resize(wb: &mut Workbench) -> bool {
+    let Some(id) = shown_id(wb).map(str::to_string) else { return false };
+    let (cw, ch) = wb.agent.term.cell;
+    let now = Instant::now();
+    let Some(s) = wb.agent.term.chats.iter_mut().find(|c| c.id == id).and_then(|c| c.surface.as_mut()) else { return false };
+    match s.pending {
+        Some((dims, due)) if now >= due && cw > 0.0 => {
+            s.apply_resize(dims, cw, ch);
+            true
+        }
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn chat(state: State, error: Option<&str>) -> TermChat {
+        TermChat {
+            id: "t-1".into(),
+            agent: "term:g".into(),
+            name: "Gem CLI (terminal agent)".into(),
+            state,
+            resumed: false,
+            approved: None,
+            surface: None,
+            title: None,
+            started_ms: 0,
+            stopped: None,
+            osc52_told: false,
+            error: error.map(str::to_string),
+            child_path: None,
+            job: None,
+        }
+    }
+
+    /// The banner's sentences.
+    #[test]
+    fn the_banner_says_how_the_program_ended() {
+        assert_eq!(banner_text(&chat(State::Exited(Some(0)), None)).as_deref(), Some("Gem CLI (terminal agent) exited."));
+        assert_eq!(banner_text(&chat(State::Exited(None), None)).as_deref(), Some("Gem CLI (terminal agent) exited."));
+        assert_eq!(banner_text(&chat(State::Exited(Some(3)), None)).as_deref(), Some("Gem CLI (terminal agent) exited with code 3."));
+        assert_eq!(banner_text(&chat(State::Lost("[The terminal process is gone: x]".into()), None)).as_deref(), Some("[The terminal process is gone: x]"));
+        assert_eq!(banner_text(&chat(State::Ended, Some("Not started: you chose Cancel."))).as_deref(), Some("Not started: you chose Cancel."));
+        assert_eq!(banner_text(&chat(State::Running, None)), None);
+        assert_eq!(banner_text(&chat(State::Confirming, None)), None);
+    }
+
+    /// The strip's whole text ends with the link and is fixed, word for word.
+    #[test]
+    fn the_strip_ends_with_its_link() {
+        assert!(STRIP_TEXT.ends_with(LEARN_MORE));
+        assert_eq!(STRIP_TEXT, "Terminal agent \u{b7} type in the terminal above \u{b7} Ferrum does not see or control what it does. Learn more");
+    }
+}
