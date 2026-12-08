@@ -46,8 +46,16 @@ pub const VAULT_HUB_VERIFIED: bool = true;
 /// The name of Ferrum's own tool server; no other server may use it (the name
 /// `customize` reserves; [`crate::customize::is_reserved_mcp_name`] also covers `ferrum__*`).
 pub const RESERVED_SERVER: &str = crate::customize::RESERVED_MCP_NAME;
-/// The tools of the `ferrum` server as Claude Code names them.
-pub const HUB_TOOLS: [&str; 3] = ["mcp__ferrum__list_connections", "mcp__ferrum__describe_connection", "mcp__ferrum__fetch"];
+/// The tools of the `ferrum` server as Claude Code names them (no `propose_plan`; propose
+/// key: `propose_connection`). The bridge allows each by
+/// its exact name only ([`auto_allow`]).
+pub const HUB_TOOLS: [&str; 4] = ["mcp__ferrum__list_connections", "mcp__ferrum__describe_connection", "mcp__ferrum__fetch", PROPOSE_TOOL];
+/// The hub tool by which an agent proposes a key setup. Its agent row
+/// is the fixed [`PROPOSE_ROW`] and carries no argument text ([`hide_input`]): the row with the
+/// facts is Ferrum's own, drawn from the checked proposal.
+pub const PROPOSE_TOOL: &str = "mcp__ferrum__propose_connection";
+/// The title of the agent's row of a [`PROPOSE_TOOL`] call: fixed, never built from the call.
+pub const PROPOSE_ROW: &str = "Proposed a key setup";
 /// The per-call timeout Ferrum asks Claude Code for (30 minutes).
 pub const TOOL_TIMEOUT_MS: u64 = 1_800_000;
 /// `tools/call`s of one session waiting for the client at once; over it a call is refused.
@@ -150,7 +158,7 @@ pub struct State {
     /// Client id (`claude-mcp-<n>`) → the call.
     waiting: HashMap<String, Waiting>,
     /// (session, tool use id) → the display members of a hub tool's input.
-    rows: HashMap<(String, String), Value>,
+    pub(super) rows: HashMap<(String, String), Value>,
     /// The hub tools' `tool_use`s not paired yet, oldest first: one per (session, id), at most
     /// [`MAX_ROWS`] (the oldest dropped).
     pub(super) unpaired: VecDeque<Unpaired>,
@@ -256,7 +264,9 @@ impl State {
         if self.rows.len() >= MAX_ROWS {
             self.rows.clear();
         }
-        self.rows.insert((sid.to_string(), tool_use_id.to_string()), json!({ "name": name, "input": row_input(input) }));
+        // a proposal's row keeps nothing of its arguments (its title never needs them)
+        let shown = if name == PROPOSE_TOOL { json!({}) } else { row_input(input) };
+        self.rows.insert((sid.to_string(), tool_use_id.to_string()), json!({ "name": name, "input": shown }));
         // the link: queued once per (session, id); a full queue drops its
         // oldest entry, never the rest. An id the runtime would refuse, or an input no
         // `tools/call` message can carry, is never queued (its call goes through unpaired).
@@ -569,9 +579,38 @@ pub fn tool_row(tool_name: &str, input: &Value) -> Option<String> {
             }
             r
         }
+        // fixed: no member of the agent's arguments, checked or not, is in it
+        "propose_connection" => PROPOSE_ROW.to_string(),
         _ => format!("{} {} {}", g("method"), g("connection"), g("path")),
     };
     Some(fit(row.trim(), ROW_CHARS))
+}
+
+/// The agent's row (or permission card) of a [`PROPOSE_TOOL`] call shows no argument text: its
+/// title is [`PROPOSE_ROW`], its `content` (the arguments as text) is dropped and its
+/// `rawInput` emptied, whether the hub is attached or not. Other tools' rows are unchanged.
+pub(super) fn hide_input(tool_name: &str, fields: &mut Value) {
+    if tool_name != PROPOSE_TOOL {
+        return;
+    }
+    if let Some(f) = fields.as_object_mut() {
+        f.insert("title".into(), json!(PROPOSE_ROW));
+        f.remove("content");
+        f.insert("rawInput".into(), json!({}));
+    }
+}
+
+/// The result row of a [`PROPOSE_TOOL`] call carries no result text (an error text could quote
+/// the arguments): only its status, and the title [`State::row_done`] gives (the fixed title
+/// and an error code). Other tools' results are unchanged.
+pub(super) fn hide_result(tool_name: Option<&str>, update: &mut Value) {
+    if tool_name != Some(PROPOSE_TOOL) {
+        return;
+    }
+    if let Some(u) = update.as_object_mut() {
+        u.remove("content");
+        u.remove("rawOutput");
+    }
 }
 
 /// A small JSON member of the result text, read without parsing the whole text.

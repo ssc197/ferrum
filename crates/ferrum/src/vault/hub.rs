@@ -98,7 +98,8 @@ pub fn hub_server() -> HubServer {
     HubServer {
         name: vhub::SERVER_NAME.to_string(),
         tools: vhub::tools_list(),
-        instructions: vhub::INSTRUCTIONS.to_string(),
+        // as `initialize_result` serves them (the propose sentence after the instructions)
+        instructions: init["instructions"].as_str().unwrap_or(vhub::INSTRUCTIONS).to_string(),
         versions: vhub::PROTOCOL_VERSIONS.iter().map(|v| v.to_string()).collect(),
         server_version: init["serverInfo"]["version"].as_str().unwrap_or_default().to_string(),
     }
@@ -232,11 +233,13 @@ enum Tool {
 }
 
 impl Tool {
-    fn of(c: &ToolCall) -> Tool {
+    /// None for a proposal: it is no service call and owes no record.
+    fn of(c: &ToolCall) -> Option<Tool> {
         match c {
-            ToolCall::List(_) => Tool::List,
-            ToolCall::Describe(_) => Tool::Describe,
-            ToolCall::Fetch(_) => Tool::Fetch,
+            ToolCall::List(_) => Some(Tool::List),
+            ToolCall::Describe(_) => Some(Tool::Describe),
+            ToolCall::Propose(_) => None,
+            ToolCall::Fetch(_) => Some(Tool::Fetch),
         }
     }
 
@@ -725,6 +728,24 @@ fn answer(wb: &mut Workbench, conn: &str, req: McpReqId, message: Value) -> bool
     crate::agent::with_rt(wb, conn, |rt, _| rt.answer_mcp(req, message)).unwrap_or(false)
 }
 
+/// The answer to a proposal call (`vault::propose::taken`): the one answer path of every call,
+/// so a local call's client gets it as HTTP. A proposal owes no record, so none is made.
+pub(super) fn answer_proposal(wb: &mut Workbench, conn: &str, req: McpReqId, message: Value) {
+    answer(wb, conn, req, message);
+}
+
+/// The kind of agent of connection `conn`, from the connection (never from a call).
+pub(super) fn proposer_of(wb: &Workbench, conn: &str) -> ferrum_vault::model::Proposer {
+    use ferrum_vault::model::Proposer;
+    if codex_native(wb, conn) {
+        Proposer::Codex
+    } else if claude_native(wb, conn) {
+        Proposer::ClaudeCode
+    } else {
+        Proposer::Other
+    }
+}
+
 /// A record with no facts (the app's own: nothing of the agent's arguments is in it).
 fn bare_record(tool: RecordTool) -> CallRecord {
     CallRecord { tool, connection: String::new(), method: String::new(), write: false, path: String::new(), status: None, ms: None, masked: 0, outcome: String::new(), count: None }
@@ -1105,9 +1126,12 @@ pub fn on_mcp_request(wb: &mut Workbench, conn: &str, req: McpReqId, session: &s
         return on_local_request(wb, conn, req, session, held, turn, server, message);
     }
     let route = vhub::route(&message);
-    // a tool call: its record is owed from here (a refusal below is the app's answer)
-    if let Route::Call { call, .. } = &route {
-        owe_record(wb, conn, req, session, turn.0, tool_use, Tool::of(call));
+    // a tool call: its record is owed from here (a refusal below is the app's answer); a
+    // proposal owes none
+    if let Route::Call { call, .. } = &route
+        && let Some(tool) = Tool::of(call)
+    {
+        owe_record(wb, conn, req, session, turn.0, tool_use, tool);
     }
     let ended = super::ui(wb).hub.ended.contains(&format!("{conn}/{session}"));
     if let Some(why) = refusal(wb, conn, server, Door::Sdk).or(ended.then_some(CHAT_ENDED)) {
@@ -1123,6 +1147,9 @@ pub fn on_mcp_request(wb: &mut Workbench, conn: &str, req: McpReqId, session: &s
         Route::Notification(_) | Route::Ignore => {
             answer(wb, conn, req, json!({"jsonrpc": "2.0", "result": {}, "id": 0}));
         }
+        // a proposal: after the door, before any record, never to the
+        // service; answered at once by the app
+        Route::Call { id, call: ToolCall::Propose(p) } => super::propose::taken(wb, conn, req, session, turn, &id, p, false),
         Route::Call { id, call } => {
             let arrived = wb.clock.now();
             call_service(wb, conn, req, session, held, arrived, turn, id, call, false)
@@ -1152,6 +1179,9 @@ fn on_local_request(wb: &mut Workbench, conn: &str, req: McpReqId, session: &str
         return;
     }
     let call = match call {
+        // a proposal (its route's own refusals included: the translator never makes a response
+        // of one): after the door, before any record, never to the service
+        Ok(ToolCall::Propose(p)) => return super::propose::taken(wb, conn, req, session, turn, &id, p, true),
         Ok(c) => c,
         Err(refusal) => {
             // the translator's own refusal (a bare query name, an index address with a body):
@@ -1165,7 +1195,9 @@ fn on_local_request(wb: &mut Workbench, conn: &str, req: McpReqId, session: &str
             return;
         }
     };
-    owe_record(wb, conn, req, session, turn.0, None, Tool::of(&call));
+    if let Some(tool) = Tool::of(&call) {
+        owe_record(wb, conn, req, session, turn.0, None, tool);
+    }
     let arrived = wb.clock.now();
     call_service(wb, conn, req, session, held, arrived, turn, id, call, true)
 }
@@ -1198,7 +1230,13 @@ pub const TURN_LIMIT: u32 = 200;
 /// a call the turn's limit held keeps its first time).
 #[allow(clippy::too_many_arguments)]
 fn call_service(wb: &mut Workbench, conn: &str, req: McpReqId, session: &str, held: Duration, arrived: Duration, turn: TurnId, id: Value, call: ToolCall, local: bool) {
-    let tool = Tool::of(&call);
+    // a proposal never reaches the service (fail closed: no `HubCall` is built for one, and
+    // nothing is sent)
+    let Some(tool) = Tool::of(&call) else {
+        let r = ferrum_vault::propose::Refused::Unreadable;
+        answer(wb, conn, req, vhub::tool_error(&id, r.code(), r.sentence()));
+        return;
+    };
     // the key taken when the connection started (`started`), never the agent's; none in a
     // scratch folder
     // (a Codex connection's from when it started with the address)
@@ -1803,6 +1841,7 @@ pub fn turn_ended(wb: &mut Workbench, conn: &str, turn: TurnId) {
     let h = hub(wb);
     h.turn_calls.remove(&(conn.to_string(), turn.0));
     h.turn_fetches.remove(&(conn.to_string(), turn.0));
+    super::propose::turn_ended(wb, conn, turn);
 }
 
 /// The agent's answer to a call the app ends (a closed chat, Vault off).
@@ -2019,6 +2058,8 @@ pub fn end_session(wb: &mut Workbench, conn: &str, session: &str) {
     hub(wb).ended.insert(format!("{conn}/{session}"));
     close_session(wb, conn, session);
     drop_records(wb, conn, session);
+    // (its proposals' rows stay with the chat, which History can show again: they go only when
+    // the chat is deleted, `propose::chat_gone`)
     // its local address stops working at once
     super::endpoint::chat_ended(wb, conn, session);
 }
@@ -2167,6 +2208,7 @@ pub fn conn_ended(wb: &mut Workbench, conn: &str) {
     }
     // its chats' local addresses go with it
     super::endpoint::conn_ended(wb, conn);
+    super::propose::conn_ended(wb, conn);
 }
 
 /// The service lets go of everything of `chat` (a service that does not run holds nothing).
@@ -2186,6 +2228,7 @@ pub fn all_ended(wb: &mut Workbench) {
     }
     hub(wb).ended.clear();
     super::endpoint::all_ended(wb);
+    super::propose::all_ended(wb);
 }
 
 /// `/vault/hub`: switches and counts, never a value or an argument.
@@ -2315,6 +2358,7 @@ mod tests {
             protected: false,
             treated_as_read: false,
             auth_fact: "zz-card-auth".into(),
+            proposed: None, // (the new CardFacts member proposed, before reason)
             reason: Some("zz-card-reason".into()),
             added_after_grant: false, // (the new CardFacts member added_after_grant, before offer_reads_grant)
             offer_reads_grant: false,

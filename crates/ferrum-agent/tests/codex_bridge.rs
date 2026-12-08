@@ -920,3 +920,49 @@ fn the_registry_s_codex_entry_gets_no_buffer_note() {
     let ts = native_log(&h).into_iter().find(|v| v["method"] == "thread/start").unwrap();
     assert!(ts["params"].get("developerInstructions").is_none(), "{ts}");
 }
+
+// ---------------------------------------------------------------- Propose key
+
+use ferrum_agent::runtime::{VAULT_NOTE, VAULT_NOTE_PROPOSE};
+
+/// A Codex chat whose connection's process got the address (`local_calls`) gets the note the
+/// app gives it, the propose sentence last, as its developer instructions; a Codex connection
+/// without the address gets no note at all, so never the sentence.
+#[test]
+fn codex_gets_the_propose_sentence_after_its_note_and_never_without_the_address() {
+    let note = format!("{VAULT_NOTE}\n\n{VAULT_NOTE_PROPOSE}");
+    let extras = |id: u64| SessionExtras { id, env: vec![("FERRUM_VAULT_URL".into(), format!("http://127.0.0.1:4242/k/{QTOKEN}"))], note: Some(note.clone()) };
+    let served = Served::start("hello");
+    let mut h = start_env(json!({"turns": [[{"text": "one"}]]}), ConnectionConfig::default(), vec![], vec![("FERRUM_VAULT_URL", served.url())], |c| {
+        c.uses_client_fs = false; // as the registry's Codex entry
+        c.local_calls = true; // the connection's process got the address at its start
+    });
+    let sid = session_with_extras(&mut h, Some(extras(21)));
+    h.rt.prompt(&sid, "hi").unwrap();
+    h.turn_end();
+    let starts: Vec<Value> = native_log(&h).into_iter().filter(|v| v["method"] == "thread/start").collect();
+    assert_eq!(starts.len(), 1);
+    let di = starts[0]["params"]["developerInstructions"].as_str().expect("the note reached thread/start").to_string();
+    assert_eq!(di, note);
+    assert!(di.ends_with(VAULT_NOTE_PROPOSE), "the sentence comes last");
+    assert!(di.find(VAULT_NOTE).unwrap() < di.find(VAULT_NOTE_PROPOSE).unwrap(), "after the note");
+    let wire = native_log(&h).iter().map(Value::to_string).collect::<String>();
+    assert!(!wire.contains("zq7leak") && !wire.contains("127.0.0.1"), "no address on Codex's wire");
+    // a Codex connection whose process has no address: the same extras send nothing
+    let mut h = start_cfg(json!({"turns": [[{"text": "one"}]]}), |c| c.uses_client_fs = false);
+    h.ready();
+    let root = h.root.clone();
+    h.rt.new_session_with(&root, Purpose::Chat, Some(extras(22))).unwrap();
+    let sid = match h.until("session", Duration::from_secs(60), |e| matches!(e, RuntimeEvent::SessionReady { .. } | RuntimeEvent::SessionFailed { .. })) {
+        // the extras were not used at all
+        RuntimeEvent::SessionReady { extras: None, session } => session,
+        other => panic!("{other:?}"),
+    };
+    h.rt.prompt(&sid, "hi").unwrap();
+    h.turn_end();
+    let log = native_log(&h);
+    let starts: Vec<&Value> = log.iter().filter(|v| v["method"] == "thread/start").collect();
+    assert_eq!(starts.len(), 1);
+    assert!(starts[0]["params"].get("developerInstructions").is_none(), "{}", starts[0]);
+    assert!(!log.iter().any(|v| v.to_string().contains("_propose")), "the sentence is nowhere on Codex's wire");
+}

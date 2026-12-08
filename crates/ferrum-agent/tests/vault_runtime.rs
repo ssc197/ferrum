@@ -1811,3 +1811,63 @@ fn a_connection_s_own_address_sends_the_note_and_never_a_chat_s_environment() {
     w.next_from_client("session/prompt");
     assert_eq!(w.rt.local_call(&s, "ferrum", 4), Err("the tool server is not switched on for this chat"));
 }
+
+// ---------------------------------------------------------------- Propose key
+
+use ferrum_agent::runtime::{VAULT_NOTE, VAULT_NOTE_PROPOSE};
+
+const PROPOSE_TEXT: &str = "To set up a key the user does not have in the Vault yet, never ask for the key: send `POST` with a JSON body (`name`, `address`, `sent_as`: `bearer`, `basic`, `basic_user`, `header` or `query`, and `header_name` or `parameter_name` when needed; in PowerShell the body in a file, as above) to the variable's address followed by `/_propose`; the user checks it and types the key in Ferrum, and you are not told what they did.";
+
+#[test]
+fn the_propose_sentence_holds_no_address_no_token_and_no_key() {
+    assert_eq!(VAULT_NOTE_PROPOSE, PROPOSE_TEXT);
+    let s = VAULT_NOTE_PROPOSE;
+    for bad in ["127.0.0.1", "localhost", "/k/", "http://", "https://", "zq7", "FERRUM_VAULT_URL=", TOKEN] {
+        assert!(!s.contains(bad), "the sentence holds {bad:?}");
+    }
+    // it names the route, never an address of its own, and tells the agent not to ask
+    assert!(s.contains("never ask for the key") && s.contains("`/_propose`") && s.contains("the variable's address"));
+    // no member that could carry a key is named: only the facts of a setup
+    for member in ["`key`", "`token`", "`secret`", "`password`", "`value`"] {
+        assert!(!s.contains(member), "{member}");
+    }
+    // no word of it has a key's shape (a long run of letters and digits)
+    assert!(s.split(|c: char| !c.is_ascii_alphanumeric()).all(|w| w.len() < 20), "{s}");
+    assert!(s.len() + VAULT_NOTE.len() + 2 <= MAX_SESSION_NOTE);
+    // the other notes keep their bytes
+    assert_eq!(VAULT_NOTE_SLICE_1, NOTE_TEXT);
+    assert!(!VAULT_NOTE.contains("_propose") && !VAULT_NOTE_SLICE_1.contains("_propose") && !VAULT_NOTE_PREFER_TOOLS.contains("_propose"));
+}
+
+#[test]
+fn a_note_that_ends_with_the_propose_sentence_passes_the_runtimes_check() {
+    let note = format!("{VAULT_NOTE}\n\n{VAULT_NOTE_PROPOSE}");
+    let mut w = note_wire();
+    let root = w.root.clone();
+    w.rt.new_session_with(&root, Purpose::Chat, Some(SessionExtras { note: Some(note.clone()), ..extras(61) })).unwrap();
+    let p = w.next_from_client("session/new")["params"].clone();
+    let text = prompt_text(&p).unwrap();
+    assert_eq!(text, format!("{BUFFER_NOTE}\n\n{note}"));
+    assert!(text.ends_with(VAULT_NOTE_PROPOSE));
+    assert_eq!(vault_env(&p), Some(json!([["FERRUM_VAULT_URL", vault_url()]])));
+    // the check still covers it: the sentence with the address, the token or 127.0.0.1 after
+    // it sends neither the note nor the variable
+    let bad = [format!("{note} {}", vault_url()), format!("{note} {TOKEN}"), format!("{note} 127.0.0.1")];
+    for (i, n) in bad.into_iter().enumerate() {
+        w.rt.new_session_with(&root, Purpose::Chat, Some(SessionExtras { note: Some(n), ..extras(70 + i as u64) })).unwrap();
+        let p = w.next_from_client("session/new")["params"].clone();
+        assert_eq!(prompt_text(&p).unwrap(), BUFFER_NOTE, "case {i}");
+        assert_eq!(vault_env(&p), None, "case {i}");
+        assert!(!p.to_string().contains("_propose"), "case {i}");
+    }
+}
+
+#[test]
+fn the_propose_sentence_says_how_to_send_the_body_from_powershell() {
+    // "as above" is true: the note it follows says how PowerShell sends a JSON body
+    assert!(VAULT_NOTE_PROPOSE.contains("in PowerShell the body in a file, as above"));
+    assert!(VAULT_NOTE.contains("In PowerShell put a JSON body in a file and send it with `--data-binary \"@file\"` and `-H \"Content-Type: application/json\"`."));
+    assert!(VAULT_NOTE_PROPOSE.contains("send `POST` with a JSON body"));
+    // the first note has no such sentence: the propose sentence never follows it
+    assert!(!VAULT_NOTE_SLICE_1.contains("--data-binary"));
+}

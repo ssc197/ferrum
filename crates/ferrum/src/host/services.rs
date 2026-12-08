@@ -596,7 +596,16 @@ pub enum HostGit {
         /// Discovery found no repository (`GitEvent::Repo(None)`).
         no_repo: bool,
     },
-    Remote { svc: ferrum_remote::RemoteGit, state: Option<Arc<HostRepoState>>, results: Vec<HostGitResult>, no_repo: bool },
+    Remote {
+        svc: ferrum_remote::RemoteGit,
+        state: Option<Arc<HostRepoState>>,
+        /// Why the repository could not be read (`RemoteGitEvent::Problem`, protocol 18).
+        problem: Option<ferrum_workspace::git::RepoProblem>,
+        /// The first read is slow (`RemoteGitEvent::Slow`, protocol 18).
+        slow: bool,
+        results: Vec<HostGitResult>,
+        no_repo: bool,
+    },
     /// Agent Mode: no repository, no watch, never a `git` process.
     Dormant,
 }
@@ -612,7 +621,7 @@ impl HostGit {
     }
 
     pub fn remote(svc: ferrum_remote::RemoteGit) -> HostGit {
-        HostGit::Remote { svc, state: None, results: Vec::new(), no_repo: false }
+        HostGit::Remote { svc, state: None, problem: None, slow: false, results: Vec::new(), no_repo: false }
     }
 
     pub fn set_trusted(&mut self, trusted: bool) {
@@ -674,10 +683,18 @@ impl HostGit {
                 }
                 !same || other
             }
-            HostGit::Remote { svc, state, results, no_repo } => {
+            HostGit::Remote { svc, state, problem, slow, results, no_repo } => {
                 let mut changed = false;
                 for ev in svc.poll() {
                     match ev {
+                        ferrum_remote::RemoteGitEvent::Problem(p) => {
+                            changed |= *problem != p;
+                            *problem = p;
+                        }
+                        ferrum_remote::RemoteGitEvent::Slow(s) => {
+                            changed |= *slow != s;
+                            *slow = s;
+                        }
                         ferrum_remote::RemoteGitEvent::State(s) => {
                             *state = Some(Arc::new(HostRepoState::from_remote(&s)));
                             changed = true;
@@ -709,26 +726,29 @@ impl HostGit {
     /// The service said the folder is not in a repository (git answered "not a git
     /// repository": also locally, where a `.git` up the tree made the view expect one).
     pub fn known_no_repo(&self) -> bool {
-        matches!(self, HostGit::Remote { no_repo: true, .. } | HostGit::Local { no_repo: true, problem: None, state: None, .. })
+        matches!(self, HostGit::Remote { no_repo: true, problem: None, .. } | HostGit::Local { no_repo: true, problem: None, state: None, .. })
     }
 
-    /// Why the repository could not be read (local; `None` while fine or loading).
+    /// Why the repository could not be read (`None` while fine or loading; a remote window
+    /// only against a server with the `git-problem` capability).
     pub fn problem(&self) -> Option<&ferrum_workspace::git::RepoProblem> {
         match self {
-            HostGit::Local { problem, .. } => problem.as_ref(),
-            _ => None,
+            HostGit::Local { problem, .. } | HostGit::Remote { problem, .. } => problem.as_ref(),
+            HostGit::Dormant => None,
         }
     }
 
-    /// The first read of the repository is taking long (local).
+    /// The first read of the repository is taking long.
     pub fn is_slow(&self) -> bool {
-        matches!(self, HostGit::Local { slow: true, .. })
+        matches!(self, HostGit::Local { slow: true, .. } | HostGit::Remote { slow: true, .. })
     }
 
     /// End the read in progress (the view's Cancel).
     pub fn cancel_load(&self) {
-        if let HostGit::Local { svc, .. } = self {
-            svc.cancel_load();
+        match self {
+            HostGit::Local { svc, .. } => svc.cancel_load(),
+            HostGit::Remote { svc, .. } => svc.cancel_load(),
+            HostGit::Dormant => {}
         }
     }
 

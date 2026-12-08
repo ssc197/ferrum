@@ -348,6 +348,9 @@ pub struct GitSvc {
     net: std::collections::HashMap<u64, ferrum_workspace::git::net::Cancel>,
     net_tx: crossbeam_channel::Sender<(u64, ferrum_workspace::git::net::NetOutcome)>,
     net_rx: Receiver<(u64, ferrum_workspace::git::net::NetOutcome)>,
+    /// Report problems and slow reads, honour `GitCancelLoad` (`git-problem`; off only for a
+    /// test server that answers like an older build).
+    problems: bool,
     /// The worktree requests' worker (protocol 16), started by the first request.
     wt: Option<Worktrees>,
 }
@@ -464,7 +467,7 @@ impl GitSvc {
         }
         let subs = o.server_events.then(|| cx.host.subscribe_fs(cx.chan, cx.waker.clone()));
         let (net_tx, net_rx) = crossbeam_channel::unbounded();
-        GitSvc { g, w, out: Outbox::default(), state: None, subs, env_pending, dir: np(&o.dir), init: None, net: Default::default(), net_tx, net_rx, wt: None }
+        GitSvc { g, w, out: Outbox::default(), state: None, subs, env_pending, dir: np(&o.dir), init: None, net: Default::default(), net_tx, net_rx, problems: !crate::switches::without_cap(ferrum_remote_proto::version::CAP_GIT_PROBLEM), wt: None }
     }
 }
 
@@ -531,6 +534,8 @@ impl Service for GitSvc {
         match m {
             Msg::GitSetTrusted(t) => self.g.set_trusted(t.trusted),
             Msg::GitRefresh(_) => self.g.refresh(),
+            // The view's Cancel of the first read (answered by `GitProblem(Cancelled)`).
+            Msg::GitCancelLoad(_) if self.problems => self.g.cancel_load(),
             Msg::GitListBranches(_) => self.g.list_branches(),
             Msg::GitHead(h) => self.g.head_content(&np(&h.path)),
             Msg::GitFsEvents(e) => self.g.handle_fs_events(&events_in(&e.events)),
@@ -639,10 +644,11 @@ impl Service for GitSvc {
                 GitEvent::Branches(b) => self.out.push(msg::GitBranches { list: b.iter().map(conv::branch_entry).collect(), error: None }),
                 GitEvent::HeadContent { path, content } => self.out.push(msg::GitHeadContent { path: rp(&path), content }),
                 GitEvent::OpDone { op, result } => self.out.push(msg::GitOpDone { op: conv::git_op(op), error: result.err() }),
-                // Not in the protocol yet. Only a failed discovery ends well (the worker then
-                // sends `Repo(None)`: "no repository"); when discovery works and the status
-                // fails or is slow, the remote view keeps loading with no notice or Cancel
-                // (owed: the problem / slow / cancel messages).
+                // Why the repository cannot be read and that its first read is slow (protocol 18,
+                // capability `git-problem`): the client's view shows a notice with Retry /
+                // Cancel instead of "Loading repository..." for ever. An older client skips both.
+                GitEvent::Problem(p) if self.problems => self.out.push(msg::GitProblem { problem: p.as_ref().map(conv::problem) }),
+                GitEvent::Slow(slow) if self.problems => self.out.push(msg::GitSlow { slow }),
                 GitEvent::Problem(_) | GitEvent::Slow(_) => {}
             }
         }

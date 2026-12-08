@@ -598,6 +598,7 @@ fn label_of(member: &str) -> &str {
         "agent_headers" => "agent headers",
         "test" => "test request",
         "notes" => "notes",
+        "proposed" => "proposal mark",
         "openapi" => "OpenAPI document",
         "allow_http" => "plain HTTP",
         "allow_encoded_slash" => "encoded slashes",

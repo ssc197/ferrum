@@ -158,6 +158,17 @@ pub fn net_done(id: u64, outcome: &ferrum_workspace::git::net::NetOutcome) -> fe
     ferrum_remote_proto::msg::GitNetDone { id, error, message, url, log: outcome.log.clone() }
 }
 
+/// The problem on the wire: the texts are already free of URL credentials (`RepoProblem`).
+pub fn problem(p: &ferrum_workspace::git::RepoProblem) -> RepoProblemW {
+    use ferrum_workspace::git::RepoProblem as P;
+    match p {
+        P::Unsafe { path } => RepoProblemW { kind: GitProblemKindW::Unsafe, text: path.clone() },
+        P::GitMissing => RepoProblemW { kind: GitProblemKindW::GitMissing, text: String::new() },
+        P::Cancelled => RepoProblemW { kind: GitProblemKindW::Cancelled, text: String::new() },
+        P::Failed { message } => RepoProblemW { kind: GitProblemKindW::Failed, text: message.clone() },
+    }
+}
+
 pub fn repo(r: &RepoInfo) -> RepoInfoW {
     RepoInfoW { root: rp(&r.root), git_dir: rp(&r.git_dir), opened_root: r.opened_root.as_deref().map(rp) }
 }

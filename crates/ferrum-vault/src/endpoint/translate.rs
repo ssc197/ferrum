@@ -15,6 +15,8 @@
 //! * Nothing of the request is put in a refusal, and a refusal from the service says only its
 //!   code's fixed sentence (or one of the service's fixed public sentences): a service message
 //!   can quote the agent's text (a header or parameter name, a connection name).
+//! * The proposal's route (`/_propose`) is the one place a request rule
+//!   lives here ([`to_call`]): every refusal of it is a refused proposal, never a response.
 //! * Of the service's answer only a fixed list of headers is passed (without
 //!   `content-length`); never a service header named `Ferrum-*`, so `Ferrum-Vault: refused` and
 //!   `Ferrum-Dropped` are always Ferrum's own.
@@ -30,6 +32,7 @@ use super::http::{Method, Response};
 use crate::engine::RESPONSE_TOO_LARGE;
 use crate::engine::request::{AgentRequest, MAX_RESPONSE_BYTES};
 use crate::hub::{DescribeArgs, FetchArgs, ListArgs, ToolCall};
+use crate::propose::{self, Refused};
 
 /// The answer to a tool message of any shape Ferrum does not know: `502` `connection_lost`.
 const UNREADABLE: &str = "Ferrum could not read its own answer; nothing can be said about the request";
@@ -96,9 +99,29 @@ const PASSED: [&str; 24] = [
 /// rest → `describe_connection`; both `GET` only, without a query or a body. A rest →
 /// `fetch` of the connection `name` (resolved by the service, never here), `path` the rest
 /// untouched, the query decoded once, every header as received, the body as
-/// `body_text`, lenient headers. The JSON-RPC id is not made here: the caller binds the call
-/// to an id of its own.
+/// `body_text`, lenient headers. The name [`propose::SEGMENT`] is the proposal's route
+/// ([`to_proposal`]): always a `propose_connection` call, never `Err`. The JSON-RPC id is not
+/// made here: the caller binds the call to an id of its own.
 pub fn to_call(method: Method, name: Option<&str>, rest: Option<&str>, raw_query: Option<&str>, headers: &[(String, String)], body: Option<String>) -> Result<ToolCall, Response> {
+    to_call_flagged(method, name, rest, raw_query, headers, body, false)
+}
+
+/// [`to_call`] with the listener's mark of the request (`listener::Request::key_in_header`,
+/// from [`key_in_credential_header`]): a proposal refused for its headers
+/// is then [`Refused::HeaderKey`] (the same answer, and the user's key notice). The app's call.
+pub fn to_call_flagged(
+    method: Method,
+    name: Option<&str>,
+    rest: Option<&str>,
+    raw_query: Option<&str>,
+    headers: &[(String, String)],
+    body: Option<String>,
+    key_in_header: bool,
+) -> Result<ToolCall, Response> {
+    // before the index addresses: else the segment would be described as a connection's name
+    if name == Some(propose::SEGMENT) {
+        return Ok(ToolCall::Propose(to_proposal(method, rest, raw_query, headers, body.as_deref(), key_in_header).map(Box::new)));
+    }
     let Some(rest) = rest else {
         if method != Method::Get {
             return Err(refusal("not_allowed", INDEX_GET_ONLY));
@@ -136,6 +159,79 @@ pub fn to_call(method: Method, name: Option<&str>, rest: Option<&str>, raw_query
         },
         reason: None,
     })))
+}
+
+/// The headers the proposal's route takes besides the [`CONSUMED`] ones.
+const PROPOSE_HEADERS: [&str; 2] = ["content-type", "accept"];
+
+/// `POST /k/<token>/_propose`: one JSON object by `POST`, no query, no
+/// header but the consumed ones, `Content-Type: application/json` (parameters allowed) and
+/// `Accept`, at most [`propose::MAX_ARGS_BYTES`] as received; then [`propose::check`]. Each
+/// refusal of the request itself is a refused proposal, never a response, so the
+/// app counts it and makes no `fetch` record of it. This route drops nothing silently.
+fn to_proposal(method: Method, rest: Option<&str>, raw_query: Option<&str>, headers: &[(String, String)], body: Option<&str>, key_in_header: bool) -> Result<propose::Checked, Refused> {
+    if method != Method::Post {
+        return Err(Refused::Method);
+    }
+    // the reader never gives the segment a rest; a caller that does is refused (fail closed)
+    if rest.is_some() {
+        return Err(Refused::Unreadable);
+    }
+    if raw_query.is_some() {
+        return Err(Refused::Query);
+    }
+    // the headers refusal; with a key in a credential-named header, the same answer and the
+    // user's key notice
+    let headers_refused = if key_in_header { Refused::HeaderKey } else { Refused::Headers };
+    let mut json = 0usize;
+    for (n, v) in headers {
+        let n = n.to_ascii_lowercase();
+        // the two headers the route takes are judged whole, parameters included: a key's shape
+        // there refuses the proposal as a key in a member does (the user's chat gets the
+        // key notice), never dropped unseen
+        if PROPOSE_HEADERS.contains(&n.as_str()) && propose::key_shaped(v, true) {
+            return Err(Refused::HoldsKey);
+        }
+        if CONSUMED.contains(&n.as_str()) || n == "accept" {
+            continue;
+        }
+        if !PROPOSE_HEADERS.contains(&n.as_str()) {
+            return Err(headers_refused);
+        }
+        let media = v.split(';').next().unwrap_or("").trim();
+        if !media.eq_ignore_ascii_case("application/json") {
+            return Err(headers_refused);
+        }
+        json = json.saturating_add(1);
+    }
+    if json != 1 {
+        return Err(headers_refused);
+    }
+    let Some(body) = body else {
+        return Err(Refused::Body);
+    };
+    if body.len() > propose::MAX_ARGS_BYTES {
+        return Err(Refused::TooLarge);
+    }
+    match serde_json::from_str::<Value>(body) {
+        Ok(Value::Object(args)) => propose::check(&args),
+        _ => Err(Refused::Body),
+    }
+}
+
+/// Whether a header of a proposal request named like a credential (`Authorization`,
+/// `Proxy-Authorization`, `Cookie`, or a name holding a part of
+/// [`crate::curl::CREDENTIAL_NAME_PARTS`]) holds a key's shape. Guard 1:
+/// only such a name (a `traceparent` has a key's shape too), never a consumed header or one of
+/// the two the route takes (judged in [`to_proposal`]). Guard 2: a piece equal to `own_token`,
+/// the request's own address token, is no key (a model may send it as a bearer). Called by the
+/// listener, the one place that holds the token; the value is read here and kept nowhere.
+pub fn key_in_credential_header(headers: &[(String, String)], own_token: &str) -> bool {
+    headers.iter().any(|(n, v)| {
+        let n = n.to_ascii_lowercase();
+        let credential = matches!(n.as_str(), "authorization" | "proxy-authorization" | "cookie") || crate::curl::CREDENTIAL_NAME_PARTS.iter().any(|p| n.contains(p));
+        credential && !CONSUMED.contains(&n.as_str()) && !PROPOSE_HEADERS.contains(&n.as_str()) && propose::key_shaped_but(v, true, Some(own_token))
+    })
 }
 
 /// The raw query (after `?`) as the `fetch` tool's `query`: split on `&`; an empty
@@ -242,6 +338,11 @@ const STATUS: [(&str, u16); 22] = [
 fn sentence(code: &str, message: &str) -> &'static str {
     if let Some(s) = PASSED_SENTENCES.iter().find(|s| **s == message) {
         return s;
+    }
+    // every refusal of a proposal: `Refused::ALL` is built from the enum's own list, so none can
+    // be missing here
+    if let Some(r) = Refused::ALL.iter().find(|r| r.sentence() == message) {
+        return r.sentence();
     }
     match code {
         "denied" => "Ferrum refused this request; nothing was sent",

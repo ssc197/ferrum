@@ -1500,3 +1500,149 @@ fn an_older_server_asks_to_reconnect() {
     let texts = painted_texts(&e, "painted.json");
     assert!(texts.iter().any(|t| t.contains("Reconnect to update")), "{texts:?}");
 }
+
+// ---- a repository the remote git finds but cannot read (protocol 18, `git-problem`) ----------
+
+/// A fake `git` for the server of a remote window: discovery works, `status` does what the file
+/// `<root>/mode` says (`unsafe`, `fail`, `sleep`; anything else: an empty clean repository).
+/// It is first on the server's PATH both from the start and through the login profile of the
+/// (temp) home, and the global config is a temp file: no real Git or config is touched.
+/// Returns the environment for [`run_full`].
+fn fake_remote_git(e: &Env, mode: &str) -> Vec<(String, String)> {
+    use std::os::unix::fs::PermissionsExt;
+    let bin = e.root.join("fake-bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let script = format!(
+        "#!/bin/sh\nwhile [ $# -gt 0 ]; do\n  case \"$1\" in\n    -c|-C) shift 2;;\n    --*) shift;;\n    *) break;;\n  esac\ndone\n\
+         sub=\"$1\"; WS='{ws}'; ROOT='{root}'\n\
+         case \"$sub\" in\n\
+           rev-parse)\n\
+             if [ \"$(cat \"$ROOT/mode\" 2>/dev/null)\" = revparse-unsafe ]; then\n\
+               printf \"fatal: detected dubious ownership in repository at '/srv/my repo'\\nTo add an exception for this directory, call:\\n\\n\\tgit config --global --add safe.directory '/srv/my repo'\\n\" >&2; exit 128\n\
+             fi\n\
+             printf '%s\\n%s\\n' \"$WS\" \"$WS/.git\"; exit 0;;\n\
+           status)\n\
+             case \"$(cat \"$ROOT/mode\" 2>/dev/null)\" in\n\
+               unsafe) printf \"fatal: detected dubious ownership in repository at '/srv/my repo'\\nTo add an exception for this directory, call:\\n\\n\\tgit config --global --add safe.directory '/srv/my repo'\\n\" >&2; exit 128;;\n\
+               fail) echo \"fatal: bad object HEAD of 'https://alice:s3cret@example.com/r.git'\" >&2; exit 128;;\n\
+               sleep) exec sleep 600;;\n\
+             esac\n\
+             printf '# branch.oid 0123456789012345678901234567890123456789\\000# branch.head main\\000'; exit 0;;\n\
+           *) exit 0;;\n\
+         esac\n",
+        ws = e.ws.display(),
+        root = e.root.display(),
+    );
+    std::fs::write(bin.join("git"), script).unwrap();
+    std::fs::set_permissions(bin.join("git"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(e.root.join("mode"), mode).unwrap();
+    let gc = e.root.join("gitconfig");
+    std::fs::write(e.home.join(".profile"), format!("export PATH=\"{}:$PATH\"\nexport GIT_CONFIG_GLOBAL=\"{}\"\n", bin.display(), gc.display())).unwrap();
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
+    vec![("PATH".into(), path), ("GIT_CONFIG_GLOBAL".into(), gc.display().to_string())]
+}
+
+fn run_fake(e: &Env, script: &str, mode: &str, caps: &[(&str, &str)]) -> Run {
+    let mut env = fake_remote_git(e, mode);
+    env.extend(caps.iter().map(|(k, v)| (k.to_string(), v.to_string())));
+    let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    run_full(e, script, &[], None, &env, true)
+}
+
+/// A refused repository in a remote window: the view says so (it used to load for ever, or
+/// offer Initialize Repository), with Retry only: the fix is on the remote host, and the
+/// editor changes no Git configuration there. After the fix, Retry reads the repository.
+#[test]
+fn a_remote_repository_git_refuses_shows_a_notice_with_retry_only() {
+    let e = env();
+    record_remote_trust(&e, true);
+    let script = format!(
+        "settle\ncmd workbench.view.scm\nwait-state 20000 {SCM}/notice/kind \"unsafe\"\n\
+         assert-state {SCM}/notice/actions [\"retry\"]\nassert-state {SCM}/repo null\n\
+         write-file {root}/mode ok\nwait 500\nassert-state {SCM}/notice/kind \"unsafe\"\n\
+         click-at {SCM}/noticeHits/retry\nwait-state 20000 {SCM}/branch \"main\"\nassert-state {SCM}/notice null",
+        root = e.root.display()
+    );
+    let r = run_fake(&e, &script, "unsafe", &[]);
+    assert_eq!(r.code, 0, "{}\n{}", tail(&r.err), r.state["sidebarViews"][2]["state"]["notice"]);
+}
+
+/// The wording: names the remote host and the exact command (quoted: the folder has a space),
+/// no Trust button and no Reopen in WSL.
+#[test]
+fn the_remote_refusal_notice_names_the_fix_on_the_remote_host() {
+    let e = env();
+    record_remote_trust(&e, true);
+    let r = run_fake(&e, &format!("settle\ncmd workbench.view.scm\nwait-state 20000 {SCM}/notice/kind \"unsafe\""), "unsafe", &[]);
+    assert_eq!(r.code, 0, "{}", tail(&r.err));
+    let nt = &r.state["sidebarViews"][2]["state"]["notice"];
+    assert_eq!(
+        nt["text"],
+        "Git on the remote host refused to open this repository because the folder is owned by someone else. To allow it, run: git config --global --add safe.directory '/srv/my repo' (on that host), then retry."
+    );
+    assert!(r.state["sidebarViews"][2]["state"]["noticeHits"].get("trust").is_none());
+    assert!(r.state["sidebarViews"][2]["state"]["noticeHits"].get("reopenWsl").is_none());
+}
+
+/// A failing status says why (URL credentials removed) with Retry.
+#[test]
+fn a_remote_repository_whose_status_fails_says_why() {
+    let e = env();
+    record_remote_trust(&e, true);
+    let script = format!(
+        "settle\ncmd workbench.view.scm\nwait-state 20000 {SCM}/notice/kind \"failed\"\n\
+         assert-state {SCM}/notice/text \"Git could not read this repository: fatal: bad object HEAD of 'https://example.com/r.git'\"\n\
+         assert-state {SCM}/notice/actions [\"retry\"]"
+    );
+    let r = run_fake(&e, &script, "fail", &[]);
+    assert_eq!(r.code, 0, "{}\n{}", tail(&r.err), r.state["sidebarViews"][2]["state"]["notice"]);
+}
+
+/// A slow first read: "still reading" with Cancel; Cancel ends it (the server kills git) and
+/// Retry is offered.
+#[test]
+fn a_slow_remote_read_can_be_cancelled() {
+    let e = env();
+    record_remote_trust(&e, true);
+    let script = format!(
+        "settle\ncmd workbench.view.scm\nwait-state 20000 {SCM}/notice/text \"Loading repository… (still reading; this folder is slow)\"\n\
+         assert-state {SCM}/notice/actions [\"cancel\"]\nclick-at {SCM}/noticeHits/cancel\n\
+         wait-state 20000 {SCM}/notice/text \"Reading the repository was cancelled.\"\nassert-state {SCM}/notice/actions [\"retry\"]"
+    );
+    let r = run_fake(&e, &script, "sleep", &[]);
+    assert_eq!(r.code, 0, "{}\n{}", tail(&r.err), r.state["sidebarViews"][2]["state"]["notice"]);
+}
+
+/// An older server (no `git-problem`) sends nothing about it: the view behaves as it always
+/// did (a repository whose status fails keeps "Loading repository…", no Cancel), and a
+/// readable repository still loads.
+#[test]
+fn an_older_server_leaves_todays_behaviour() {
+    let e = env();
+    record_remote_trust(&e, true);
+    let script = "settle\ncmd workbench.view.scm\nwait 3000\nassert-state /sidebarViews/2/state/notice/kind \"loading\"\n\
+                  assert-state /sidebarViews/2/state/notice/actions []";
+    let r = run_fake(&e, script, "fail", &[("FERRUM_SERVER_WITHOUT_CAPS", "git-problem")]);
+    assert_eq!(r.code, 0, "{}\n{}", tail(&r.err), r.state["sidebarViews"][2]["state"]["notice"]);
+    // A readable repository loads as before.
+    let r = run_fake(&e, &format!("settle\ncmd workbench.view.scm\nwait-state 20000 {SCM}/branch \"main\"\nassert-state {SCM}/notice null"), "ok", &[("FERRUM_SERVER_WITHOUT_CAPS", "git-problem")]);
+    assert_eq!(r.code, 0, "{}", tail(&r.err));
+}
+
+/// A real case: git refuses at DISCOVERY (`rev-parse`), so the server sends the
+/// problem and then "no repository". The view must show the refusal, never Initialize
+/// Repository (it would invite `git init` on an existing repository); after the fix on the
+/// remote host, Retry reads the repository.
+#[test]
+fn a_remote_refusal_at_discovery_never_offers_initialize() {
+    let e = env();
+    record_remote_trust(&e, true);
+    let script = format!(
+        "settle\ncmd workbench.view.scm\nwait-state 20000 {SCM}/notice/kind \"unsafe\"\nwait 1000\n\
+         assert-state {SCM}/notice/kind \"unsafe\"\nassert-state {SCM}/repo null\nassert-state {SCM}/notice/actions [\"retry\"]\n\
+         write-file {root}/mode ok\nclick-at {SCM}/noticeHits/retry\nwait-state 20000 {SCM}/branch \"main\"\nassert-state {SCM}/notice null",
+        root = e.root.display()
+    );
+    let r = run_fake(&e, &script, "revparse-unsafe", &[]);
+    assert_eq!(r.code, 0, "{}\n{}", tail(&r.err), r.state["sidebarViews"][2]["state"]["notice"]);
+}

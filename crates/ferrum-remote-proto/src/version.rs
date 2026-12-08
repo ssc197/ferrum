@@ -90,7 +90,13 @@
 /// without it answers `VaultRelayListen` `UNSUPPORTED` and an agent in that window gets no
 /// Vault address (reconnect to update). A client that never asked to listen closes any such
 /// channel at once.
-pub const PROTOCOL_VERSION: u16 = 17;
+/// 18 = a repository git cannot read (additive, behind [`CAP_GIT_PROBLEM`]): `GitProblem`
+/// (ownership refusal, git missing, cancelled, other failure), `GitSlow` and `GitCancelLoad`
+/// on the git channel. An older server never sends them and ignores the cancel (the client
+/// does not send it): the Source Control view of that window behaves as before (it may keep
+/// "Loading repository..." for a repository whose status fails, with no Cancel). An older
+/// client skips the two messages.
+pub const PROTOCOL_VERSION: u16 = 18;
 pub const MIN_COMPATIBLE: u16 = 1;
 
 /// What a server of this version implements (sent in `Welcome.caps`; the client hides
@@ -128,8 +134,13 @@ pub const CAPABILITIES: &[&str] = &[
     CAP_AGENT_PATHS,
     CAP_AGENT_SCRATCH,
     CAP_VAULT_RELAY,
+    CAP_GIT_PROBLEM,
     CAP_GIT_WORKTREES,
 ];
+
+/// The git channel reports why a repository cannot be read and answers `GitCancelLoad`
+/// (`GitProblem`, `GitSlow`; protocol 18).
+pub const CAP_GIT_PROBLEM: &str = "git-problem";
 
 /// The server relays a loopback port of its host to the editor's Vault endpoint
 /// (`VaultRelayListen`, `OpenVaultRelay`; protocol 17).

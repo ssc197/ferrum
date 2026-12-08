@@ -1191,3 +1191,84 @@ fn quick_add_beside_a_turning_on_that_stopped_halfway_is_never_lost() {
     assert!(f.drift().is_empty(), "{:?}", f.drift());
     f.assert_no_key_anywhere();
 }
+
+// ------------------------------------------------------------------- Propose key
+
+/// A proposal's arguments: a typical key.
+fn proposal_args() -> serde_json::Map<String, Value> {
+    json!({
+        "name": NAME,
+        "address": "https://api.example.com/public/v1",
+        "sent_as": "header",
+        "header_name": "api-key",
+        "version_headers": {"api-version": "2024-02-01"},
+        "example": {"method": "GET", "path": "/runs"}
+    })
+    .as_object()
+    .cloned()
+    .unwrap()
+}
+
+/// A proposal never reaches the vault: the app never sends one; a `HubCall` that holds
+/// one anyway is refused with a fixed sentence, writes no file, seals nothing, starts no request
+/// and makes no record.
+#[test]
+fn the_service_refuses_a_proposal_call_and_writes_nothing() {
+    let mut f = Fx::new();
+    let checked = ferrum_vault::propose::check(&proposal_args()).expect("the fixture is checked");
+    for (folder, call) in [
+        (Some("/w"), ToolCall::Propose(Ok(Box::new(checked.clone())))),
+        (Some("/w"), ToolCall::Propose(Err(ferrum_vault::propose::Refused::Name))),
+        (None, ToolCall::Propose(Ok(Box::new(checked.clone())))),
+    ] {
+        let before = f.bytes();
+        let generation = f.vault().generation();
+        let served = f.server.requests().len();
+        let said = f.said.len();
+        let hc = HubCall { chat: "chat-1".into(), who: "Claude Code · chat \"t\"".into(), turn: next_turn(), folder: folder.map(str::to_string), window: HubWindow::Editor, mode: ChatMode::Asking, tool: call };
+        let r = match f.run(Command::HubCall(Box::new(hc))) {
+            Ok(Outcome::Hub(r)) => r,
+            other => panic!("a hub call answers with Outcome::Hub, got {other:?}"),
+        };
+        assert_eq!(err(r), ("bad_request".to_string(), "proposals are not handled by the vault".to_string()));
+        assert_eq!(f.bytes(), before, "no file written");
+        assert_eq!(f.vault().generation(), generation, "nothing sealed");
+        assert_eq!(f.server.requests().len(), served, "no request");
+        assert!(f.said[said..].iter().all(|e| !e.contains("HubRecord")), "no record: {:?}", &f.said[said..]);
+    }
+    assert!(f.files().template(NAME).is_none());
+    assert!(!f.copy().templates.contains_key(NAME));
+    // and with an existing quick key of that name, it is not touched either
+    f.quick(Some("/w")).unwrap();
+    let before = f.bytes();
+    let r = f.hub("chat-1", next_turn(), ChatMode::Asking, ToolCall::Propose(Ok(Box::new(checked))));
+    assert_eq!(err(r).1, "proposals are not handled by the vault");
+    assert_eq!(f.bytes(), before);
+    f.assert_no_key_anywhere();
+}
+
+/// The mark is a member of the template: Add key's save keeps it in the file and in
+/// the sealed copy, and a later Load finds nothing to review.
+#[test]
+fn quick_add_keeps_the_mark_in_the_template_and_the_sealed_copy() {
+    let mut f = Fx::new();
+    let mark = model::Proposed { agent: model::Proposer::Codex, on: "2026-12-07".into(), used: false };
+    let mut t = model::quick_template(NAME, &f.base(), bearer(), false).expect("a quick template");
+    t.proposed = Some(mark.clone());
+    assert!(matches!(f.run(quick_cmd(t, KEY, Some("/w"))), Ok(Outcome::Done)));
+    let file = f.files();
+    let saved = file.template(NAME).expect("the template");
+    assert_eq!(saved.proposed.as_ref(), Some(&mark));
+    assert_eq!(saved.environments[0].reads, Reads::Ask);
+    assert_eq!(f.copy().templates.get(NAME).and_then(|t| t.proposed.as_ref()), Some(&mark));
+    let raw: Value = serde_json::from_slice(f.bytes()[0].as_deref().unwrap()).unwrap();
+    let t = raw["templates"].as_array().unwrap().iter().find(|t| t["name"] == NAME).unwrap();
+    assert_eq!(t["proposed"], json!({"agent": "codex", "on": "2026-12-07", "used": false}));
+    assert!(f.drift().is_empty(), "{:?}", f.drift());
+    // a key added without a proposal has no mark, and the file has no member for it
+    f.orders();
+    let raw: Value = serde_json::from_slice(f.bytes()[0].as_deref().unwrap()).unwrap();
+    let orders = raw["templates"].as_array().unwrap().iter().find(|t| t["name"] == "orders").unwrap();
+    assert!(orders.get("proposed").is_none(), "{orders}");
+    f.assert_no_key_anywhere();
+}

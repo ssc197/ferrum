@@ -33,6 +33,9 @@ fn request(r: &Value, hostport: &str, base: &str) -> Vec<u8> {
     for h in r.get("headers").and_then(Value::as_array).into_iter().flatten() {
         let (Some(k), Some(v)) = (h.get(0).and_then(Value::as_str), h.get(1).and_then(Value::as_str)) else { continue };
         has_length |= k.eq_ignore_ascii_case("content-length");
+        // `{TOKEN}` in a value: this process's own token (a model sending its address's token
+        // as a bearer)
+        let v = v.replace("{TOKEN}", base.rsplit('/').next().unwrap_or(""));
         head.push_str(&format!("{k}: {v}\r\n"));
     }
     if let Some(b) = body

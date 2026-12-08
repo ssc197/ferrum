@@ -2178,6 +2178,32 @@ fn an_agents_calls_do_not_keep_the_vault_unlocked() {
     assert_eq!(f.snap().idle_lock_at, None);
 }
 
+/// An agent's proposal of a key, at the service's door for it (a
+/// `HubCall` holding `ToolCall::Propose`, answered "proposals are not handled by the vault"), every
+/// 2 minutes against Lock When Idle of 5 minutes, never moves the deadline (a proposal is
+/// a use"); past the limit the vault is locked, and the agent's next call meets it locked.
+#[test]
+fn an_agents_proposals_do_not_keep_the_vault_unlocked() {
+    let mut f = Fx::passphrase();
+    f.auto_lock(Some(5));
+    let at = f.deadline().expect("a deadline");
+    let args = json!({"name": "proposed-key", "address": "https://api.example.com/v1", "sent_as": "bearer"});
+    let checked = ferrum_vault::propose::check(args.as_object().unwrap()).expect("the proposal is checked");
+    for minute in [2, 4, 6] {
+        f.advance(2 * MINUTE);
+        let (code, message) = hub_error(f.run(hub_call(ToolCall::Propose(Ok(Box::new(checked.clone()))))));
+        assert_eq!((code.as_str(), message.as_str()), ("bad_request", PROPOSE_NOT_HANDLED), "minute {minute}");
+        if minute < 6 {
+            assert_eq!(state(&f.snap()), (VaultState::Open, Some(KeyKind::Passphrase)), "minute {minute}: still open");
+            assert_eq!(f.deadline(), Some(at), "minute {minute}: never moved by a proposal");
+        } else {
+            assert_eq!(state(&f.snap()), (VaultState::Locked, Some(KeyKind::Passphrase)), "minute {minute}: locked after the limit");
+        }
+    }
+    assert_eq!(hub_error(f.run(list())).0, "vault_locked");
+    assert_eq!(f.snap().idle_lock_at, None);
+}
+
 /// An agent's call (an endpoint request too) after the deadline meets a locked vault: the service
 /// locks first, reads no store and sends nothing.
 #[test]

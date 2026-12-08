@@ -2381,7 +2381,8 @@ fn the_note_codex_gets_has_no_hub_sentence_no_token_and_no_address() {
     let starts = thread_starts(&e);
     assert_eq!(starts.len(), 1, "{starts:?}");
     let note = starts[0]["developerInstructions"].as_str().expect("the note").to_string();
-    assert_eq!(note, format!("{}\n\n{}stage-azure.", ferrum::vault::endpoint::NOTE, ferrum::vault::endpoint::NAMES_LINE));
+    // (the address-only note ends with the propose sentence)
+    assert_eq!(note, format!("{}\n\n{}stage-azure.\n\n{}", ferrum::vault::endpoint::NOTE, ferrum::vault::endpoint::NAMES_LINE, ferrum::vault::endpoint::NOTE_PROPOSE));
     assert!(!note.contains(ferrum::vault::endpoint::NOTE_PREFER_TOOLS) && !note.contains("`ferrum` tools"), "{note}");
     assert!(note.contains("stays open until the user approves it in Ferrum") && note.contains("timeout of 10 minutes"), "{note}");
     assert!(!note.contains("127.0.0.1") && !note.contains("/k/") && note.len() < 64 * 1024, "{note}");

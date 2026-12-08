@@ -302,6 +302,9 @@ pub static SCHEMA: &[SettingDef] = &[
     d("ferrum.agent.enabled", Agents, "Allow AI agents in Ferrum.", Bool).user_only(),
     d("ferrum.features.agents", Agents, "Agents. Also in the Extensions view, Built-in section.", Bool).user_only(),
     d("ferrum.features.vault", Agents, "Vault. Also in the Extensions view, Built-in section.", Bool).user_only(),
+    // (the user's switch for an agent's key proposals; user layer only, so a
+    // workspace file an agent can write never turns it on or off)
+    d("ferrum.vault.agentsProposeKeys", Agents, "An agent can propose a key setup in the chat. You check it and type the key yourself; the agent never sees it.", Bool).titled("Agents may propose keys").user_only(),
     d("ferrum.features.collaboration", Collaboration, "Collaboration. Also in the Extensions view, Built-in section.", Bool).user_only(),
     d("ferrum.features.remote", Remote, "Remote development. Also in the Extensions view, Built-in section.", Bool).user_only(),
     d("ferrum.features.languageServers", Editor, "Language servers. Also in the Extensions view, Built-in section.", Bool).user_only(),

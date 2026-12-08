@@ -67,7 +67,8 @@
 //! turn shows the text `http:<status> <body>` (`http:<error>`; none with `"quiet": true`).
 //! - `{"http": {"method", "path", "headers", "body", "read_timeout_ms"}}`: `<method>
 //!   <the address's path><path> HTTP/1.1`, `Host: 127.0.0.1:<port>`, the script's headers
-//!   (`[[name, value], ...]`) in order, `Content-Length` when there is a body and the headers
+//!   (`[[name, value], ...]`, `{TOKEN}` in a value replaced by the address's token) in order,
+//!   `Content-Length` when there is a body and the headers
 //!   name none; nothing else. The answer is read until the server closes (at most
 //!   `read_timeout_ms`, default 30 s);
 //! - `{"http_raw": "<bytes>"}` (a hostile client): exactly these bytes, `{URLPATH}` replaced

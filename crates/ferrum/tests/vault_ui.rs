@@ -22,6 +22,8 @@ mod log;
 mod migration;
 #[path = "vault_ui/protect.rs"]
 mod protect;
+#[path = "vault_ui/propose.rs"]
+mod propose;
 #[path = "vault_ui/quick.rs"]
 mod quick;
 #[path = "vault_ui/seal.rs"]

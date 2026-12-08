@@ -715,12 +715,22 @@ impl CallRecord {
     }
 }
 
-fn record_tool(t: &ToolCall) -> RecordTool {
+/// The record's tool; none for a proposal (it is never the service's: no record of it).
+fn record_tool(t: &ToolCall) -> Option<RecordTool> {
     match t {
-        ToolCall::List(_) => RecordTool::List,
-        ToolCall::Describe(_) => RecordTool::Describe,
-        ToolCall::Fetch(_) => RecordTool::Fetch,
+        ToolCall::List(_) => Some(RecordTool::List),
+        ToolCall::Describe(_) => Some(RecordTool::Describe),
+        ToolCall::Propose(_) => None,
+        ToolCall::Fetch(_) => Some(RecordTool::Fetch),
     }
+}
+
+/// The answer to a `HubCall` that holds a proposal: the app never
+/// sends one, so this is only the fail-closed arm; nothing is read or written for it.
+pub const PROPOSE_NOT_HANDLED: &str = "proposals are not handled by the vault";
+
+fn propose_refused() -> HubReply {
+    HubReply::Error { code: "bad_request".into(), message: PROPOSE_NOT_HANDLED.into() }
 }
 
 /// The user's answer on a request card.
@@ -766,6 +776,10 @@ pub struct CardFacts {
     pub treated_as_read: bool,
     /// "Ferrum adds the Basic credentials of catalogs/catalog/tst".
     pub auth_fact: String,
+    /// The template's mark when it was set up from an agent's proposal,
+    /// copied from the template the request was prepared with: the agent's kind, the
+    /// day and whether a request of the key was sent. None for a key the user added himself.
+    pub proposed: Option<model::Proposed>,
     /// The agent's words, as given and masked (the app reveals them).
     pub reason: Option<String>,
     /// A read that asks only because this instance was added after the folder's reads grant
@@ -1099,6 +1113,7 @@ fn card_facts(call: u64, p: &Prepared, r: &Reference, t: &Template, a: &FetchArg
         protected: p.protected,
         treated_as_read: read && p.method == "POST",
         auth_fact,
+        proposed: t.proposed.clone(),
         reason: a.reason.as_deref().map(mask),
         added_after_grant: added_after_grant && read && !p.protected,
         offer_reads_grant: read && !p.protected,
@@ -1495,6 +1510,10 @@ struct Running {
     /// Its call's window: an Agent Mode window's ends when Vault in Agent Mode goes off.
     window: HubWindow,
     write: bool,
+    /// The template whose proposal mark becomes used when this
+    /// request was sent: set only for a request the user allowed on a card while the mark was
+    /// unused.
+    mark_used: Option<String>,
     /// The header names the local door left out (`Prepared::dropped`): the answer says them.
     dropped: Vec<String>,
     /// Its record should the service end it (a cancel): the request as prepared, the outcome
@@ -1989,10 +2008,15 @@ impl State {
             Command::ConfirmSettings { allow, seen } => done(self.confirm_settings(&seen, &allow)),
             Command::RestoreSettings { seen } => done(self.restore_settings(&seen)),
             Command::HubCall(call) => {
+                // a proposal never reaches the vault: answered before the call is
+                // looked at, with no record, nothing written
+                let Some(tool) = record_tool(&call.tool) else {
+                    return Some(Ok(Outcome::Hub(propose_refused())));
+                };
                 self.hub_record = None;
                 let r = self.hub_call(id, &call);
                 if let Some(reply) = &r {
-                    self.send_record(id, record_tool(&call.tool), reply);
+                    self.send_record(id, tool, reply);
                 }
                 r.map(|r| Ok(Outcome::Hub(r)))
             }
@@ -2175,6 +2199,8 @@ impl State {
         let Some(running) = self.fetches.remove(&id) else {
             return;
         };
+        // a request the server answered was sent: a proposed key's first use
+        let answered = result.is_ok();
         let reply = match result {
             Ok(r) => HubReply::Result(fetch_result(reference, &r, &running.dropped)),
             Err(e) => engine_error(&e, running.write),
@@ -2191,6 +2217,20 @@ impl State {
         let before = (self.vault_state(), self.kind);
         if self.emit(before) {
             (self.waker)();
+        }
+        // The mark after the answer went out (its writes take no time the
+        // agent sees), and still before this thread takes its next message: the next call's
+        // card is decided on the mark as written (or as left unused), never in between.
+        if let (true, Some(t)) = (answered, running.mark_used.as_deref()) {
+            let before = (self.vault_state(), self.kind);
+            // Lock When Idle: the mark is a write into the open vault, so it passes the idle check
+            // first, as every command does (past the deadline the vault locks and the mark stays
+            // unused); it is an agent's write, never a use
+            self.lock_if_idle();
+            self.mark_used(t);
+            if self.emit(before) {
+                (self.waker)();
+            }
         }
     }
 
@@ -4991,7 +5031,7 @@ impl State {
         let strings: Vec<&str> = match &call.tool {
             ToolCall::List(a) => [&a.template, &a.project, &a.environment, &a.query, &a.cursor].into_iter().flatten().map(String::as_str).chain(a.headers.iter().flat_map(|(n, v)| [n.as_str(), v.as_str()])).collect(),
             ToolCall::Describe(a) => [Some(&a.template), a.search.as_ref(), a.operation.as_ref(), a.cursor.as_ref()].into_iter().flatten().map(String::as_str).chain(a.headers.iter().flat_map(|(n, v)| [n.as_str(), v.as_str()])).collect(),
-            ToolCall::Fetch(_) => Vec::new(),
+            ToolCall::Propose(_) | ToolCall::Fetch(_) => Vec::new(),
         };
         if !strings.is_empty()
             && let Ok(engine) = self.engine()
@@ -5017,6 +5057,8 @@ impl State {
                 let doc = if on { self.document(&copy, &a.template) } else { None };
                 hub_tools::describe(&model, &folders, folder, doc.as_deref(), a)
             }
+            // answered before `hub_call` (fail closed if it ever arrives here)
+            ToolCall::Propose(_) => return Some(propose_refused()),
             ToolCall::Fetch(a) => return self.fetch(id, call, a, &copy, &model, &folders),
         };
         // Both answers run without a card and carry text the user typed (descriptions, notes,
@@ -5040,9 +5082,12 @@ impl State {
                         (a.template.as_deref().and_then(|t| model.template(t)).map(|t| t.name.clone()), n)
                     }
                     ToolCall::Describe(a) => (model.template(&a.template).map(|t| t.name.clone()), None),
-                    ToolCall::Fetch(_) => (None, None),
+                    ToolCall::Propose(_) | ToolCall::Fetch(_) => (None, None),
                 };
-                let mut record = CallRecord::bare(record_tool(&call.tool), connection.as_deref().unwrap_or(""));
+                let Some(tool) = record_tool(&call.tool) else {
+                    return Some(propose_refused());
+                };
+                let mut record = CallRecord::bare(tool, connection.as_deref().unwrap_or(""));
                 (record.masked, record.count) = (masked, count);
                 self.hub_record = Some(record);
                 Ok(v)
@@ -5178,8 +5223,11 @@ impl State {
             self.hub_record = Some(CallRecord::of_entry(&engine.log_refused(&target, &a.request, &why("read-only mode"), &e), write));
             return Some(engine_error(&e, true));
         }
-        // 6. Everything but a read the sealed rule allows waits for the user's card.
-        if !read_by_rule(&prepared, folders, folder, &r) {
+        // 6. Everything but a read the sealed rule allows waits for the user's card; so does
+        // every request of a key set up from an agent's proposal until one of it was sent
+        // (the first card is the second look, whatever the rule says).
+        let first_of_proposed = t.proposed.as_ref().is_some_and(|m| !m.used);
+        if first_of_proposed || !read_by_rule(&prepared, folders, folder, &r) {
             if self.cards.len() >= MAX_CARDS {
                 return err(ToolCode::RateLimited, TOO_MANY_WAITING.to_string());
             }
@@ -5202,7 +5250,7 @@ impl State {
         }
         let cancel = Arc::new(AtomicBool::new(false));
         let cancel_record = Box::new(CallRecord::of_entry(&engine.entry_of(&target, &request, &approved.path_and_query, &CallError::new(Code::Cancelled, CANCELLED)), approved.access == Access::Write));
-        self.fetches.insert(id, Running { cancel: cancel.clone(), call, chat, window, write: approved.access == Access::Write, dropped: approved.dropped.clone(), cancel_record });
+        self.fetches.insert(id, Running { cancel: cancel.clone(), call, chat, window, write: approved.access == Access::Write, mark_used: None, dropped: approved.dropped.clone(), cancel_record });
         let ctx = CallContext { cancel: Some(cancel), ..ctx };
         let me = self.me.clone();
         let reference = approved.reference.clone();
@@ -5346,7 +5394,75 @@ impl State {
         // check above lets through, the worker sends only what the card showed.
         let approved_ctx = ctx(APPROVED);
         drop(prepared);
-        self.submit_fetch(id, call, (w.chat, w.window), &engine, target, w.request, approved_ctx, w.approved)
+        // the mark of a proposed key not used yet becomes used once this request was sent
+        let mark = t.proposed.as_ref().is_some_and(|m| !m.used).then(|| w.reference.template.clone());
+        let r = self.submit_fetch(id, call, (w.chat, w.window), &engine, target, w.request, approved_ctx, w.approved);
+        if let Some(running) = self.fetches.get_mut(&id) {
+            running.mark_used = mark;
+        }
+        r
+    }
+
+    /// A request of `template` the user allowed
+    /// was sent, so its proposal mark becomes used, in `connections.json` and in the sealed copy
+    /// (the files first, put back should the copy's write fail). Fail closed: when the copy or
+    /// the files cannot be read or written, or an entry of the files is changed, or removals
+    /// wait for `vault.bin`, nothing is written and the mark stays unused (the next card warns
+    /// again, and the next request allowed and answered tries again). Nothing of this reaches
+    /// the agent.
+    ///
+    /// This runs because an agent's request ended, so it is an agent's
+    /// call throughout: it never reads the key store and never applies what waits for the user's
+    /// command (the deferred list, the record of old grants' covered lists, which every vault
+    /// write would add). Nothing is reloaded or probed here: when any of the three files changed
+    /// since the last command, or old grants wait for their record, the mark stays unused.
+    fn mark_used(&mut self, template: &str) {
+        let was = std::mem::replace(&mut self.agent_call, true);
+        self.write_mark(template);
+        self.agent_call = was;
+    }
+
+    /// The body of [`State::mark_used`], as an agent's call.
+    fn write_mark(&mut self, template: &str) {
+        let (Some(c), Some(f), Some(v)) = (self.path(CONNECTIONS_FILE), self.path(FOLDERS_FILE), self.path(VAULT_FILE)) else {
+            return;
+        };
+        if stamp(&c) != self.stamps[0] || stamp(&f) != self.stamps[1] || stamp(&v) != self.stamps[2] {
+            return;
+        }
+        if !self.is_open() || !self.deferred.is_empty() || self.grants_to_record() {
+            return;
+        }
+        let Some(mut copy) = self.copy_now() else { return };
+        if self.unchanged(Some(&copy)).is_err() {
+            return;
+        }
+        match copy.templates.get_mut(template).and_then(|t| t.proposed.as_mut()) {
+            Some(m) if !m.used => m.used = true,
+            _ => return,
+        }
+        let mut next = self.conns.clone();
+        match next.template_mut(template).and_then(|t| t.proposed.as_mut()) {
+            Some(m) => m.used = true,
+            None => return,
+        }
+        let undo = match self.before_write(CONNECTIONS_FILE) {
+            Ok(b) => b,
+            Err(_) => return,
+        };
+        if let Err(e) = self.save_connections(next) {
+            log::warn!("vault: a proposal mark could not be written to {CONNECTIONS_FILE}: {}", e.message);
+            return;
+        }
+        let ours = self.read_plain(CONNECTIONS_FILE);
+        // never `with_vault`: nothing deferred goes with an agent's write (checked empty above)
+        if let Err(e) = self.write_vault(|v| seal::write_sealed(v, Vec::new(), Some(copy))) {
+            log::warn!("vault: a proposal mark could not be written to vault.bin: {}", e.message);
+            let notes = self.put_back(vec![(CONNECTIONS_FILE, undo, Some(ours))]);
+            if !notes.is_empty() {
+                log::warn!("vault: {notes}");
+            }
+        }
     }
 
     /// What `ready` needs and the effective model does not say: the secret fields stored in
