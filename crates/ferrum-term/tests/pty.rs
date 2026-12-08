@@ -468,3 +468,20 @@ fn flood_is_fast_bounded_and_coalesced() {
     assert!(h.term.total_lines() <= 10_000 + 24, "scrollback bounded");
     assert!(peak.saturating_sub(before) < 96 * 1024, "memory growth too large");
 }
+
+/// `end` ends the process as a drop does (it gets the hangup and is
+/// reaped, the pty thread finishes) and keeps the grid: the screen stays readable.
+#[test]
+fn end_ends_the_process_and_keeps_the_screen() {
+    let mut h = sh_c("echo kept-after-end; trap 'echo got-hup > /dev/null; exit 0' HUP; while :; do sleep 1; done");
+    h.wait_contains("kept-after-end");
+    assert!(!h.term.is_ended());
+    h.term.end();
+    assert!(h.term.is_ended());
+    h.wait("is_exited", |h| h.term.is_exited());
+    h.term.end();
+    h.term.snapshot(&mut h.buf);
+    assert!((0..h.buf.rows).any(|r| h.buf.row_text(r).contains("kept-after-end")), "the screen was dropped");
+    // nothing reaches a process any more, and nothing fails
+    h.term.write(b"x");
+}

@@ -2754,6 +2754,19 @@ fn register_commands(wb: &mut Workbench) {
         })
         .test_only(),
     );
+    c.register(
+        // Scripted tests only: the bridge of the live connection `agent` refused to start a
+        // process because the folder's configuration changed (`GATE_CHANGED`, as a turn that
+        // ended with it reports), with no message waiting: the gate asks again
+        Command::new("agent.test.regate", "Ask the Gate Again (test)", |wb, _cx, a| {
+            if let Some(id) = a.get("agent").and_then(Value::as_str).filter(|id| wb.agent.conns.get(*id).is_some_and(|c| c.exited.is_none())) {
+                let id = id.to_string();
+                guard::regate(wb, &id, None);
+                wb.agent.chat_dirty = true;
+            }
+        })
+        .test_only(),
+    );
     // scripted tests: end the selected agent's connection (stdin closed, as a bridge or agent
     // that goes away), so the app sees the agent exit
     c.register(

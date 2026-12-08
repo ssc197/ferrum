@@ -318,6 +318,9 @@ pub struct Terminal {
     sender: pty_loop::LoopSender,
     thread: Option<JoinHandle<()>>,
     child: Arc<sys::ChildControl>,
+    /// [`Terminal::end`] ran: the process is being (or was) ended and the pty closed; the grid
+    /// stays. A drop does nothing more.
+    ended: bool,
     search: Mutex<SearchState>,
 }
 
@@ -385,6 +388,7 @@ impl Terminal {
             sender,
             thread: Some(thread),
             child,
+            ended: false,
             search: Mutex::new(SearchState::default()),
         })
     }
@@ -1080,11 +1084,24 @@ impl Terminal {
     }
 }
 
-impl Drop for Terminal {
-    /// Never blocks the caller: the hangup is sent right away and a detached reaper
-    /// thread handles the kill escalation, reaping the child and joining the pty
-    /// thread. Use [`Terminal::shutdown_blocking`] to wait for that instead.
-    fn drop(&mut self) {
+impl Terminal {
+    /// Ends the process exactly as a drop does (the hangup now; on a detached reaper thread the
+    /// kill escalation, the group's leftovers, the reap and the pty's close) but keeps the grid:
+    /// the screen and the scrollback stay readable, and nothing reaches a process any more. Never
+    /// blocks. A second call, and the drop afterwards, do nothing.
+    pub fn end(&mut self) {
+        if std::mem::replace(&mut self.ended, true) {
+            return;
+        }
+        self.end_now();
+    }
+
+    /// Has [`Terminal::end`] run?
+    pub fn is_ended(&self) -> bool {
+        self.ended
+    }
+
+    fn end_now(&mut self) {
         if !self.shared.exited.load(Ordering::Acquire) {
             self.child.hangup(&self.sender);
         }
@@ -1100,6 +1117,17 @@ impl Drop for Terminal {
                 self.child.kill();
             }
             self.sender.send(Msg::Shutdown);
+        }
+    }
+}
+
+impl Drop for Terminal {
+    /// Never blocks the caller: the hangup is sent right away and a detached reaper
+    /// thread handles the kill escalation, reaping the child and joining the pty
+    /// thread. Use [`Terminal::shutdown_blocking`] to wait for that instead.
+    fn drop(&mut self) {
+        if !self.ended {
+            self.end_now();
         }
     }
 }

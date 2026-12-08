@@ -732,6 +732,10 @@ pub struct Workbench {
     /// Scripted `bench-type`: the last run's keypress-to-frame statistics.
     pub bench_type: Option<serde_json::Value>,
     pub window_focused: bool,
+    /// When (on [`Self::clock`]) the window last got the focus back: a terminal chat's banner
+    /// takes no click or focus move until its input guard has passed since then
+    /// as a dialog does.
+    pub window_focus_at: std::time::Duration,
     pub started: Instant,
     pub first_frame_done: bool,
     pub after_save: Vec<(DocId, AfterSave)>,
@@ -946,6 +950,7 @@ impl Workbench {
             skip_wsl_prompt: false,
             bench_type: None,
             window_focused: true,
+            window_focus_at: std::time::Duration::ZERO,
             started: Instant::now(),
             first_frame_done: false,
             after_save: Vec::new(),

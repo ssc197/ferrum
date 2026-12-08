@@ -213,12 +213,40 @@ pub fn neutral_dir() -> PathBuf {
 pub fn sanitize_path(p: &OsStr, roots: &[PathBuf]) -> Option<OsString> {
     let mut all: Vec<PathBuf> = roots.iter().filter(|r| !r.as_os_str().is_empty()).cloned().collect();
     all.extend(roots.iter().filter_map(|r| std::fs::canonicalize(r).ok()));
+    // (m3) an entry that does not exist yet is judged by where it will be
+    // (its longest existing ancestor resolved, the rest put back), and on systems whose file
+    // names ignore case, in any case
     let inside = |e: &Path| {
-        let real = std::fs::canonicalize(e).ok();
-        all.iter().any(|r| e.starts_with(r) || real.as_ref().is_some_and(|x| x.starts_with(r)))
+        let real = real_place(e);
+        all.iter().any(|r| under(e, r) || real.as_ref().is_some_and(|x| under(x, r)))
     };
     let keep: Vec<PathBuf> = std::env::split_paths(p).filter(|e| !e.as_os_str().is_empty() && e.is_absolute() && !inside(e)).collect();
     std::env::join_paths(keep).ok().filter(|j| !j.is_empty())
+}
+
+/// Where `e` is, or will be once it exists: the longest existing ancestor resolved (links
+/// followed) and the rest put back. `None` when no part resolves, or the rest has a `..` (which
+/// a later folder could turn anywhere).
+fn real_place(e: &Path) -> Option<PathBuf> {
+    let mut rest: Vec<&OsStr> = Vec::new();
+    let mut at = e;
+    loop {
+        if let Ok(real) = std::fs::canonicalize(at) {
+            return Some(rest.iter().rev().fold(real, |p, part| p.join(part)));
+        }
+        rest.push(at.file_name()?);
+        at = at.parent()?;
+    }
+}
+
+/// Is `e` the folder `root` or inside it? Component by component; on Windows and macOS (file
+/// names that ignore case by default) ignoring ASCII case.
+fn under(e: &Path, root: &Path) -> bool {
+    if !cfg!(any(windows, target_os = "macos")) {
+        return e.starts_with(root);
+    }
+    let mut ec = e.components();
+    root.components().all(|r| ec.next().is_some_and(|c| c.as_os_str().to_string_lossy().eq_ignore_ascii_case(&r.as_os_str().to_string_lossy())))
 }
 
 /// One invocation: exactly what is executed.
@@ -356,6 +384,45 @@ mod tests {
         assert_eq!(inv.path, None);
         let envs: Vec<_> = inv.command().get_envs().map(|(k, v)| (k.to_os_string(), v.map(OsStr::to_os_string))).collect();
         assert!(envs.contains(&(OsString::from("PATH"), None)), "PATH removed, never set empty: {envs:?}");
+    }
+
+    /// A `PATH` entry that does not exist yet is judged by where it will
+    /// be: its longest existing ancestor is resolved and the rest put back. A symlinked spelling
+    /// of the folder with a `node_modules/.bin` not made yet is removed; an unrelated entry that
+    /// does not exist is kept.
+    #[cfg(unix)]
+    #[test]
+    fn an_entry_that_does_not_exist_yet_is_judged_by_its_real_place() {
+        let d = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(d.path()).unwrap();
+        let (real, link) = (base.join("data/code"), base.join("code"));
+        std::fs::create_dir_all(real.join("proj")).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let root = real.join("proj");
+        let in_link = link.join("proj/node_modules/.bin");
+        let elsewhere = base.join("not-made-yet/bin");
+        let path = std::env::join_paths([in_link.as_path(), elsewhere.as_path(), Path::new("/usr/bin")]).unwrap();
+        let got = sanitize_path(&path, std::slice::from_ref(&root)).unwrap();
+        let kept: Vec<PathBuf> = std::env::split_paths(&got).collect();
+        assert_eq!(kept, vec![elsewhere.clone(), PathBuf::from("/usr/bin")], "the folder's own entry, spelled through the link, is removed");
+        // the root given through the link, the entry through the real folder: removed too
+        let path = std::env::join_paths([root.join("node_modules/.bin"), elsewhere.clone()]).unwrap();
+        assert_eq!(sanitize_path(&path, &[link.join("proj")]), Some(elsewhere.clone().into_os_string()));
+    }
+
+    /// On Windows and macOS (file names that ignore case) an entry spelled
+    /// in another case is inside the folder all the same.
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn an_entry_in_another_case_is_inside_the_folder() {
+        let d = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(d.path()).unwrap();
+        let root = base.join("Proj");
+        std::fs::create_dir_all(&root).unwrap();
+        let other_case = base.join("proj").join("bin");
+        let elsewhere = base.join("Other").join("bin");
+        let path = std::env::join_paths([other_case.as_path(), elsewhere.as_path()]).unwrap();
+        assert_eq!(sanitize_path(&path, std::slice::from_ref(&root)), Some(elsewhere.into_os_string()));
     }
 
     /// `env` options before the interpreter's name — with an argument

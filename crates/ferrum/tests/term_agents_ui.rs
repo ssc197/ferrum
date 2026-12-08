@@ -78,6 +78,16 @@ fn hostile() -> String {
 /// What is left of it.
 const CLEAN: &str = "a[31mbcdef";
 
+/// The fake's first steps for a test that types or pastes: the terminal in raw
+/// mode for the whole run, then the marker [`WAIT_READY`] waits for, so no key arrives while the
+/// program is still in cooked mode (where Ctrl+C is a signal).
+const READY: &str = "raw\nprint fake-ready\\n\n";
+/// [`READY`] for a paste: bracketed paste is asked for before the marker, so Ferrum has read
+/// the request when the test sees the marker.
+const READY_BRACKETED: &str = "raw\nprint \\e[?2004h\nprint fake-ready\\n\n";
+/// The marker of [`READY`] / [`READY_BRACKETED`] is on the chat's screen.
+const WAIT_READY: &str = "wait-for 20000 /chat/terminal/screen contains \"fake-ready\"\nsettle\n";
+
 #[test]
 fn the_chat_body_shows_the_programs_screen() {
     let e = env();
@@ -89,13 +99,15 @@ fn the_chat_body_shows_the_programs_screen() {
     assert!(term(&st)["input"].is_null());
     assert!(term(&st)["screen"].as_str().unwrap().contains("hello-from-the-fake"));
     // no composer part is registered as an action of a terminal chat
-    let acts = st["chat"]["acts"].as_array().or_else(|| st["chatView"]["acts"].as_array());
-    if let Some(acts) = acts {
-        for a in acts {
-            let name = a["act"].as_str().unwrap_or("");
-            assert!(!["Send", "Stop", "Attach", "Gauge", "Mode", "Model", "Input"].iter().any(|n| name.contains(n)), "{name}");
-        }
+    // the acts are at /agent/view/acts (the old paths did not exist, so nothing was checked)
+    let acts = st["agent"]["view"]["acts"].as_array().expect("/agent/view/acts");
+    assert!(!acts.is_empty(), "the header's acts are registered: {}", st["agent"]["view"]);
+    for a in acts {
+        let name = a["act"].as_str().unwrap_or("");
+        assert!(!["Send", "Stop", "Attach", "Gauge", "Mode", "Model", "Input"].iter().any(|n| name.contains(n)), "{name}");
     }
+    // the dump names the terminal chat's agent, not the ACP agent behind it
+    assert_eq!(st["chat"]["agent"], "term:fake", "{}", st["chat"]["agent"]);
     let rect = &term(&st)["rect"];
     assert!(rect[2].as_f64().unwrap() > 50.0 && rect[3].as_f64().unwrap() > 50.0, "{rect}");
     no_canary(&st);
@@ -105,9 +117,10 @@ fn the_chat_body_shows_the_programs_screen() {
 fn keys_go_to_the_program() {
     let e = env();
     let got = e.dir.path().join("keys");
-    set_script(&e, &format!("read-bytes 8 {}\nread-key\n", got.display()));
+    // the keys are typed once the program is in raw mode
+    set_script(&e, &format!("{READY}read-bytes 8 {}\nread-key\n", got.display()));
     // a, b, Tab, Escape, Up, Ctrl+C: the program gets them raw (it is the terminal's, not Ferrum's, Tab)
-    run(&e, &format!("{}type ab\nkey tab\nkey escape\nkey up\nkey ctrl+c\nsettle\n", open()));
+    run(&e, &format!("{}{WAIT_READY}type ab\nkey tab\nkey escape\nkey up\nkey ctrl+c\nsettle\n", open()));
     assert_eq!(bytes_of(&got), "6162091b1b5b4103");
 }
 
@@ -116,11 +129,12 @@ fn a_full_screen_program_gets_raw_keys_and_the_size() {
     let e = env();
     let got = e.dir.path().join("raw");
     // application cursor keys on the alternate screen; the program reports its size on each key
-    set_script(&e, &format!("alt on\nprint \\e[?1h\nread-key\nsize\nread-bytes 3 {}\nread-key\nsize\nread-key\n", got.display()));
+    // raw mode and the marker before the first key
+    set_script(&e, &format!("{READY}alt on\nprint \\e[?1h\nprint fake-alt-ready\\n\nread-key\nsize\nread-bytes 3 {}\nread-key\nsize\nread-key\n", got.display()));
     let st = run(
         &e,
         &format!(
-            "{}type x\nwait-for 20000 /chat/terminal/screen contains \"size:\"\nkey up\nresize 900 640\nsettle\nwait-for 20000 /agent/terminal/chats/0/cols != 0\nsettle\ntype y\nwait-for 20000 /chat/terminal/screen contains \"bytes:\"\nsettle\n",
+            "{}wait-for 20000 /chat/terminal/screen contains \"fake-alt-ready\"\nsettle\ntype x\nwait-for 20000 /chat/terminal/screen contains \"size:\"\nkey up\nresize 900 640\nsettle\nwait-for 20000 /agent/terminal/chats/0/cols != 0\nsettle\ntype y\nwait-for 20000 /chat/terminal/screen contains \"bytes:\"\nsettle\n",
             open()
         ),
     );
@@ -144,15 +158,17 @@ fn paste_is_bracketed_and_stripped() {
     let e = env();
     let got = e.dir.path().join("bracketed");
     let want = format!("\u{1b}[200~{CLEAN}\u{1b}[201~");
-    set_script(&e, &format!("print \\e[?2004h\nread-bytes {} {}\nread-key\n", want.len(), got.display()));
-    run(&e, &format!("{}clipboard-text {}\ncmd workbench.action.terminal.paste\nsettle\n", open(), hostile()));
+    // the paste waits for the marker printed after bracketed paste was asked for
+    set_script(&e, &format!("{READY_BRACKETED}read-bytes {} {}\nread-key\n", want.len(), got.display()));
+    run(&e, &format!("{}{WAIT_READY}clipboard-text {}\ncmd workbench.action.terminal.paste\nsettle\n", open(), hostile()));
     assert_eq!(bytes_of(&got), hex(&want));
     // not bracketed: the same text, newlines as the terminal's Enter; nothing of ESC reaches the program
     let e2 = env();
     let got2 = e2.dir.path().join("plain");
     let want2 = format!("{CLEAN}\r{CLEAN}");
-    set_script(&e2, &format!("read-bytes {} {}\nread-key\n", want2.len(), got2.display()));
-    run(&e2, &format!("{}clipboard-text {}\\n{}\ncmd workbench.action.terminal.paste\nsettle\n", open(), hostile(), hostile()));
+    // raw mode and the marker before the paste
+    set_script(&e2, &format!("{READY}read-bytes {} {}\nread-key\n", want2.len(), got2.display()));
+    run(&e2, &format!("{}{WAIT_READY}clipboard-text {}\\n{}\ncmd workbench.action.terminal.paste\nsettle\n", open(), hostile(), hostile()));
     assert_eq!(bytes_of(&got2), hex(&want2));
 }
 
@@ -161,8 +177,9 @@ fn send_text_goes_through_the_paste_path() {
     let e = env();
     let got = e.dir.path().join("sent");
     let want = format!("\u{1b}[200~{CLEAN}\u{1b}[201~");
-    set_script(&e, &format!("print \\e[?2004h\nread-bytes {} {}\nread-key\n", want.len(), got.display()));
-    run(&e, &format!("{}chat-term-send {}\nsettle\n", open(), hostile()));
+    // the text is sent once bracketed paste was asked for
+    set_script(&e, &format!("{READY_BRACKETED}read-bytes {} {}\nread-key\n", want.len(), got.display()));
+    run(&e, &format!("{}{WAIT_READY}chat-term-send {}\nsettle\n", open(), hostile()));
     assert_eq!(bytes_of(&got), hex(&want));
 }
 
@@ -170,7 +187,8 @@ fn send_text_goes_through_the_paste_path() {
 fn copy_takes_the_selection() {
     let e = env();
     let got = e.dir.path().join("pasted");
-    set_script(&e, &format!("print pick-this-text\nread-bytes 14 {}\nread-key\n", got.display()));
+    // raw mode before the text the test waits for (that text is the marker)
+    set_script(&e, &format!("raw\nprint pick-this-text\nread-bytes 14 {}\nread-key\n", got.display()));
     let st = run(
         &e,
         &format!(
@@ -186,13 +204,48 @@ fn copy_takes_the_selection() {
 #[test]
 fn the_strip_says_where_to_type_and_what_ferrum_does_not_do() {
     let e = env();
-    let st = run(&e, &open());
+    // what was painted is read too
+    let painted = e.dir.path().join("painted.json");
+    let st = run(&e, &format!("{}settle\ndump-painted {}\n", open(), painted.display()));
     let strip = &term(&st)["strip"];
     assert_eq!(strip["text"], STRIP);
     assert_eq!(strip["name"], "Fake CLI (terminal agent)");
     assert_eq!(strip["mark"]["kind"], "terminal");
     assert_eq!(strip["mark"]["shape"], "terminalWindow");
     assert!(strip["learnMore"].is_array(), "{strip}");
+    // the painted line: the name, the statement, "Learn more", on the strip's row; in the side
+    // panel the statement is cut with an ellipsis (its tooltip says all of it)
+    let body = STRIP.strip_suffix(" Learn more").unwrap();
+    let row = strip_row(&painted, term(&st));
+    assert_eq!(row.len(), 3, "{row:?}");
+    assert_eq!((row[0].as_str(), row[2].as_str()), ("Fake CLI (terminal agent)", "Learn more"), "{row:?}");
+    let cut = row[1].strip_suffix('\u{2026}').unwrap_or_else(|| panic!("cut with an ellipsis: {row:?}"));
+    assert!(!cut.is_empty() && body.starts_with(cut), "{row:?}");
+    // where there is room (Agent Mode: the chat is the window), the whole statement is painted
+    let e = env();
+    let painted = e.dir.path().join("painted.json");
+    let st = run_agent_mode(&e, &format!("{}settle\ndump-painted {}\n", open(), painted.display()));
+    let row = strip_row(&painted, term(&st));
+    assert_eq!(row, vec!["Fake CLI (terminal agent)".to_string(), body.to_string(), "Learn more".to_string()]);
+    assert_eq!(format!("{} {}", row[1], row[2]), STRIP, "the painted line is the whole text");
+}
+
+/// The texts painted on the strip's row (the row of its "Learn more", under the terminal of
+/// `/chat/terminal` `t`), left to right.
+fn strip_row(painted: &Path, t: &Value) -> Vec<String> {
+    let p: Value = serde_json::from_str(&std::fs::read_to_string(painted).unwrap()).unwrap();
+    let lm = &t["strip"]["learnMore"];
+    let (y0, y1) = (lm[1].as_f64().unwrap(), lm[1].as_f64().unwrap() + lm[3].as_f64().unwrap());
+    let x0 = t["rect"][0].as_f64().unwrap();
+    let mut row: Vec<(f64, String)> = p
+        .as_array()
+        .expect("painted items")
+        .iter()
+        .filter(|i| i["kind"] == "text" && i["y"].as_f64().is_some_and(|y| y >= y0 - 1.0 && y < y1) && i["x"].as_f64().is_some_and(|x| x >= x0))
+        .map(|i| (i["x"].as_f64().unwrap(), i["text"].as_str().unwrap().to_string()))
+        .collect();
+    row.sort_by(|a, b| a.0.total_cmp(&b.0));
+    row.into_iter().map(|(_, t)| t).collect()
 }
 
 #[test]
@@ -218,18 +271,21 @@ fn an_exited_chat_shows_the_banner_and_start_again() {
     // a click on Start Again starts the program again (a fresh world: the first run asks its questions)
     let e = env();
     set_script(&e, "print bye\\n\nexit 3\n");
-    let again = run(&e, &format!("{}click-at /chat/terminal/banner/startAgain\nsettle\nwait-for 20000 /agent/terminal/counts/spawns >= 2\n", open_until("exited")));
+    // the click comes after the banner's input guard
+    let again = run(&e, &format!("{}advance 500\nclick-at /chat/terminal/banner/startAgain\nsettle\nwait-for 20000 /agent/terminal/counts/spawns >= 2\n", open_until("exited")));
     assert_eq!(spawns(&again), 2, "{}", again["agent"]["terminal"]);
 }
 
 #[test]
 fn a_key_typed_as_the_program_exits_does_not_start_it_again() {
     let e = env();
-    // the default fake exits on its first key
+    // the fake exits on its first key
+    // the keys are typed once the program is in raw mode
+    set_script(&e, &format!("{READY}read-key\n"));
     let st = run(
         &e,
         &format!(
-            "{}key a enter enter space\nwait-for 20000 /agent/terminal/chats/0/state == \"exited\"\nsettle\nkey enter space enter\nsettle\n",
+            "{}{WAIT_READY}key a enter enter space\nwait-for 20000 /agent/terminal/chats/0/state == \"exited\"\nsettle\nkey enter space enter\nsettle\n",
             open()
         ),
     );
@@ -238,10 +294,12 @@ fn a_key_typed_as_the_program_exits_does_not_start_it_again() {
     assert!(term(&st)["banner"]["focus"].is_null(), "no button has the focus yet: {}", term(&st)["banner"]);
     // after a focus move (Tab) Enter starts it (a fresh world: the first run asks its questions)
     let e = env();
+    // raw mode and the marker first; the Tab after the banner's input guard
+    set_script(&e, &format!("{READY}read-key\n"));
     let st2 = run(
         &e,
         &format!(
-            "{}key a\nwait-for 20000 /agent/terminal/chats/0/state == \"exited\"\nsettle\nkey tab\nsettle\nkey enter\nsettle\nwait-for 20000 /agent/terminal/counts/spawns >= 2\n",
+            "{}{WAIT_READY}key a\nwait-for 20000 /agent/terminal/chats/0/state == \"exited\"\nsettle\nadvance 500\nkey tab\nsettle\nkey enter\nsettle\nwait-for 20000 /agent/terminal/counts/spawns >= 2\n",
             open()
         ),
     );
@@ -256,7 +314,8 @@ fn continue_runs_the_resume_arguments() {
     set_script(&e, "exit 0\n");
     let agent = json!({ "id": "fake", "name": "Fake CLI", "command": FAKE_TERM, "args": [e.fake_script.to_string_lossy()], "resumeArgs": [second.to_string_lossy()] });
     std::fs::write(&e.user, json!({ "ferrum.agent.terminalAgents": [agent] }).to_string()).unwrap();
-    let st = run(&e, &format!("{}click-at /chat/terminal/banner/continue\nsettle\nwait-for 20000 /agent/terminal/counts/spawns >= 2\n", open_until("exited")));
+    // the click comes after the banner's input guard
+    let st = run(&e, &format!("{}advance 500\nclick-at /chat/terminal/banner/continue\nsettle\nwait-for 20000 /agent/terminal/counts/spawns >= 2\n", open_until("exited")));
     assert_eq!(chats(&st)[0]["resumed"], true, "{}", st["agent"]["terminal"]);
     assert!(wait_file(&resumed).is_some(), "Continue did not run the resume arguments: {}", st["agent"]["terminal"]);
 }
@@ -265,12 +324,13 @@ fn continue_runs_the_resume_arguments() {
 fn a_hidden_chat_does_not_wake_the_window_for_output() {
     let e = env();
     // when told to, the program floods its screen and exits
-    set_script(&e, &format!("read-line\n{}exit 0\n", "print flooding-line\\n\n".repeat(300)));
+    // a marker before the line is sent (the line needs cooked mode: no raw step)
+    set_script(&e, &format!("print fake-ready\\n\nread-line\n{}exit 0\n", "print flooding-line\\n\n".repeat(300)));
     let before = e.dir.path().join("before.json");
     let st = run(
         &e,
         &format!(
-            "{}click-at /chat/header/tabs/2/rect\nsettle\nwait-for 20000 /agent/terminal/chats/0/visibility == \"Hidden\"\ndump-state {}\nchat-term-send go\\n\nwait-for 20000 /agent/terminal/chats/0/state == \"exited\"\nsettle\n",
+            "{}{WAIT_READY}click-at /chat/header/tabs/2/rect\nsettle\nwait-for 20000 /agent/terminal/chats/0/visibility == \"Hidden\"\ndump-state {}\nchat-term-send go\\n\nwait-for 20000 /agent/terminal/chats/0/state == \"exited\"\nsettle\n",
             open(),
             before.display()
         ),
@@ -324,7 +384,221 @@ fn the_terminal_panel_still_works_beside_it() {
 fn an_osc_52_write_is_refused_and_said_once_per_chat() {
     let e = env();
     set_script(&e, "osc 52;c;aGk=\nosc 52;c;aGk=\nprint after-osc52\\n\nread-key\n");
-    let st = run(&e, &format!("{}wait-for 20000 /chat/terminal/screen contains \"after-osc52\"\nsettle\n", open()));
-    let n = st["notifications"].as_array().unwrap().iter().filter(|t| t.as_str().is_some_and(|t| t.contains("(OSC 52)"))).count();
-    assert_eq!(n, 1, "{}", st["notifications"]);
+    // a second chat whose program also writes: once per chat tells again (the
+    // first notice is cleared in between, as equal toasts coalesce), once per window would not
+    let one = e.dir.path().join("one.json");
+    let st = run(
+        &e,
+        &format!(
+            "{}wait-for 20000 /chat/terminal/screen contains \"after-osc52\"\nsettle\ndump-state {}\ncmd notifications.clearAll\nsettle\ncmd workbench.action.chat.newChat\nsettle\ncmd agent.test.welcome {{\"do\": \"pick\", \"agent\": \"term:fake\"}}\nwait-for 60000 /agent/terminal/chats/1/state == \"running\"\nwait-for 20000 /chat/terminal/screen contains \"after-osc52\"\nsettle\n",
+            open(),
+            one.display()
+        ),
+    );
+    let osc52 = |st: &Value| st["notifications"].as_array().unwrap().iter().filter(|t| t.as_str().is_some_and(|t| t.contains("(OSC 52)"))).count();
+    let first: Value = serde_json::from_str(&std::fs::read_to_string(&one).unwrap()).unwrap();
+    assert_eq!(osc52(&first), 1, "{}", first["notifications"]);
+    assert_eq!(chats(&st).len(), 2, "{}", st["agent"]["terminal"]);
+    assert_eq!(osc52(&st), 1, "the second chat's program was told on too: {}", st["notifications"]);
+}
+
+
+/// A Tab or Shift+Tab typed for the program as it exits is no focus move: the banner's input
+/// guard drops it like every other key, so "Tab, Enter" typed as the program exits starts nothing
+/// and opens no header menu. After the guard, Tab then Enter starts it.
+#[test]
+fn a_tab_typed_as_the_program_exits_does_not_arm_the_banner() {
+    let e = env();
+    set_script(&e, &format!("{READY}read-key\n"));
+    let during = e.dir.path().join("during.json");
+    let st = run(
+        &e,
+        &format!(
+            "{}{WAIT_READY}key a\nwait-for 20000 /agent/terminal/chats/0/state == \"exited\"\nsettle\nkey tab enter\nsettle\nkey shift+tab enter\nsettle\ndump-state {}\nadvance 500\nkey tab\nsettle\nkey enter\nsettle\nwait-for 20000 /agent/terminal/counts/spawns >= 2\n",
+            open(),
+            during.display()
+        ),
+    );
+    let was: Value = serde_json::from_str(&std::fs::read_to_string(&during).unwrap()).unwrap();
+    assert_eq!(spawns(&was), 1, "a Tab typed as the program exited armed the banner: {}", was["agent"]["terminal"]["counts"]);
+    assert!(term(&was)["banner"]["focus"].is_null(), "no button has the focus: {}", term(&was)["banner"]);
+    assert!(was["contextMenu"].is_null() && was["dropdown"].is_null(), "Shift+Tab, Enter opened a header menu: {} {}", was["contextMenu"], was["dropdown"]);
+    assert_eq!(term(&was)["focused"], true, "the terminal keeps the keyboard: {}", term(&was));
+    assert_eq!(spawns(&st), 2, "after the guard Tab, Enter starts it: {}", st["agent"]["terminal"]);
+}
+
+/// The centre of rect `r` (`[x, y, w, h]`) as "x y".
+fn centre(r: &Value) -> String {
+    let n = |i: usize| r[i].as_f64().unwrap_or_else(|| panic!("a rect: {r}"));
+    format!("{} {}", n(0) + n(2) * 0.5, n(1) + n(3) * 0.5)
+}
+
+/// A click presses Start Again only when its press and its release are both on the button
+/// and the banner's input guard has passed; the click that brings the window back never presses.
+#[test]
+fn a_click_on_start_again_needs_the_guard_and_both_ends_on_the_button() {
+    let e = env();
+    set_script(&e, "exit 3\n");
+    // where the parts are (the same window, the same layout in the second run)
+    let first = run(&e, &open_until("exited"));
+    let (button, terminal) = (centre(&term(&first)["banner"]["startAgain"]), centre(&term(&first)["rect"]));
+    let e = env();
+    set_script(&e, "exit 3\n");
+    let d = e.dir.path();
+    let (early, refocus, off, onto) = (d.join("early.json"), d.join("refocus.json"), d.join("off.json"), d.join("onto.json"));
+    let st = run(
+        &e,
+        &format!(
+            "{}click-at /chat/terminal/banner/startAgain\nsettle\ndump-state {}\n\
+             advance 500\nblur\nfocus\nclick-at /chat/terminal/banner/startAgain\nsettle\ndump-state {}\n\
+             advance 500\nmousedown {button}\nmousemove {terminal}\nmouseup {terminal}\nsettle\ndump-state {}\n\
+             mousedown {terminal}\nmousemove {button}\nmouseup {button}\nsettle\ndump-state {}\n\
+             mousedown {button}\nmouseup {button}\nsettle\nwait-for 20000 /agent/terminal/counts/spawns >= 2\n",
+            open_until("exited"),
+            early.display(),
+            refocus.display(),
+            off.display(),
+            onto.display()
+        ),
+    );
+    for (f, what) in [(&early, "a click within the guard"), (&refocus, "the click that brought the window back"), (&off, "a press released off the button"), (&onto, "a release on the button pressed elsewhere")] {
+        let was: Value = serde_json::from_str(&std::fs::read_to_string(f).unwrap()).unwrap();
+        assert_eq!(spawns(&was), 1, "{what} started the program: {}", was["agent"]["terminal"]["counts"]);
+    }
+    assert_eq!(spawns(&st), 2, "a whole click after the guard starts it: {}", st["agent"]["terminal"]);
+}
+
+/// The sizes a program printed (`size:CxR` lines), in order.
+fn sizes(screen: &str) -> Vec<String> {
+    screen.lines().filter(|l| l.starts_with("size:")).map(str::to_string).collect()
+}
+
+/// A resize still waiting for its debounce when the History tab replaces the terminal is
+/// applied when the terminal is shown again: an idle program has the new size before it types.
+#[test]
+fn a_resize_waiting_while_the_history_tab_shows_is_applied_on_return() {
+    let e = env();
+    set_script(&e, &format!("{READY}size\nread-key\nsize\nread-key\n"));
+    let st = run(
+        &e,
+        &format!(
+            "{}{WAIT_READY}wait-for 20000 /chat/terminal/screen contains \"size:\"\nsettle\n\
+             resize 900 640\nresize 860 560\nclick-at /chat/header/tabs/2/rect\nwait 400\nsettle\nclick-at /chat/header/tabs/0/rect\nsettle\n\
+             type y\nwait-for 20000 /chat/terminal/screen contains \"key:79\"\nsettle\n",
+            open()
+        ),
+    );
+    let screen = term(&st)["screen"].as_str().unwrap().to_string();
+    let c = &chats(&st)[0];
+    let got = sizes(&screen);
+    assert_eq!(got.len(), 2, "{screen}");
+    assert_ne!(got[0], got[1], "the window got smaller: {screen}");
+    assert_eq!(got[1], format!("size:{}x{}", c["cols"], c["rows"]), "the program did not have the last size when it was shown again: {screen}");
+}
+
+/// A program that asked for focus events is told it lost the focus when its chat stops being
+/// shown (a new chat, the History tab), and that it has it again when the chat is shown and
+/// focused again.
+#[test]
+fn a_chat_that_stops_being_shown_tells_its_program_it_lost_the_focus() {
+    // a new chat replaces it: focus out (the program exits once it is told)
+    let e = env();
+    let out = e.dir.path().join("out");
+    // the key proves the chat was painted with the focus before focus events are asked for
+    set_script(&e, &format!("{READY}read-key\nprint \\e[?1004h\nprint focus-events-on\\n\nread-bytes 3 {}\nexit 0\n", out.display()));
+    run(
+        &e,
+        &format!(
+            "{}{WAIT_READY}type x\nwait-for 20000 /chat/terminal/screen contains \"focus-events-on\"\nsettle\ncmd workbench.action.chat.newChat\nsettle\nwait-for 20000 /agent/terminal/chats/0/state == \"exited\"\n",
+            open()
+        ),
+    );
+    assert_eq!(bytes_of(&out), "1b5b4f", "CSI O");
+    // the History tab and back: focus out, then focus in
+    let e = env();
+    let got = e.dir.path().join("focus");
+    set_script(&e, &format!("{READY}read-key\nprint \\e[?1004h\nprint focus-events-on\\n\nread-bytes 6 {}\nread-key\n", got.display()));
+    run(
+        &e,
+        &format!(
+            "{}{WAIT_READY}type x\nwait-for 20000 /chat/terminal/screen contains \"focus-events-on\"\nsettle\nclick-at /chat/header/tabs/2/rect\nsettle\nclick-at /chat/header/tabs/0/rect\nsettle\nwait-for 20000 /chat/terminal/screen contains \"bytes:\"\n",
+            open()
+        ),
+    );
+    // CSI O (focus out), then CSI I (focus in)
+    assert_eq!(bytes_of(&got), "1b5b4f1b5b49");
+}
+
+/// Ctrl+PageUp and Ctrl+PageDown in a chat's terminal are the program's keys (the panel's
+/// terminal tabs do not switch out of sight).
+#[test]
+fn ctrl_page_up_and_down_go_to_the_program() {
+    let e = env();
+    let got = e.dir.path().join("pages");
+    set_script(&e, &format!("{READY}read-bytes 12 {}\nread-key\n", got.display()));
+    run(&e, &format!("{}{WAIT_READY}key ctrl+pageup\nkey ctrl+pagedown\nsettle\n", open()));
+    assert_eq!(bytes_of(&got), hex("\u{1b}[5;5~\u{1b}[6;5~"));
+}
+
+/// Stop is an exit: the screen stays readable under the banner, nothing
+/// reaches the program, and the process is gone (`stop_ends_the_process` pins the hangup).
+#[test]
+fn a_stopped_chat_keeps_its_screen_under_the_banner() {
+    let e = env();
+    let pid = e.dir.path().join("pid");
+    set_script(&e, &format!("{READY}pid-to {}\nprint kept-after-the-stop\\n\nread-key\nread-key\n", pid.display()));
+    let st = run(
+        &e,
+        &format!(
+            "{}{WAIT_READY}wait-for 20000 /chat/terminal/screen contains \"kept-after-the-stop\"\ncmd workbench.action.chat.terminal.stop\nwait-for 20000 /agent/terminal/chats/0/state == \"exited\"\nsettle\ntype z\nsettle\n",
+            open()
+        ),
+    );
+    let c = &chats(&st)[0];
+    assert_eq!(c["stopped"], "Stopped.", "{c}");
+    assert_eq!(c["pid"], Value::Null, "no process: {c}");
+    assert_eq!(term(&st)["banner"]["text"], "Fake CLI (terminal agent) exited.", "{}", term(&st));
+    let screen = term(&st)["screen"].as_str().unwrap();
+    assert!(screen.contains("kept-after-the-stop"), "the screen stays: {screen:?}");
+    assert!(!screen.contains("key:"), "nothing typed reached the program: {screen:?}");
+    let p: u32 = wait_file(&pid).unwrap().trim().parse().unwrap();
+    assert!(pid_gone(p, DEADLINE), "the program ended");
+}
+
+/// In Agent Mode a focused terminal chat keeps Agent Mode's key policy: a chord of a command
+/// Agent Mode forbids (Go to File, the terminal panel, the panel, the explorer and search views)
+/// runs nothing, no refusal is shown for it, and the keys reach the program.
+#[test]
+fn in_agent_mode_a_terminal_chat_runs_no_command_agent_mode_forbids() {
+    let e = env();
+    let got = e.dir.path().join("keys");
+    set_script(&e, &format!("{READY}read-bytes 8 {}\nread-key\n", got.display()));
+    let st = run_agent_mode(
+        &e,
+        &format!(
+            "{}{WAIT_READY}key ctrl+p\nsettle\nkey ctrl+`\nsettle\nkey ctrl+shift+`\nsettle\nkey ctrl+j\nsettle\nkey ctrl+shift+e\nsettle\nkey ctrl+shift+f\nsettle\ntype ok\nsettle\n",
+            open()
+        ),
+    );
+    assert!(st["quickInput"].is_null(), "Go to File opened: {}", st["quickInput"]);
+    assert_eq!(st["panelVisible"], false, "the panel opened");
+    assert!(!st["notifications"].to_string().contains("not available in Agent Mode"), "{}", st["notifications"]);
+    assert_eq!(term(&st)["focused"], true, "the terminal keeps the keyboard: {}", term(&st));
+    // Ctrl+P, Ctrl+` (no control byte: the character), Ctrl+Shift+` (Ctrl+~), Ctrl+J, Ctrl+Shift+E,
+    // Ctrl+Shift+F, then the typed text: every key reached the program
+    assert_eq!(bytes_of(&got), "10601e0a05066f6b");
+}
+
+/// Found by the test above: a resolution queued while the previous one ran (the
+/// window's folder and trust settle as an Agent Mode window opens its chat) is not lost when a
+/// later call starts it first: its answer is used, and the agent is not "checking" for ever.
+#[test]
+fn in_agent_mode_the_terminal_agents_are_resolved() {
+    // (a race: several windows make it show)
+    for _ in 0..5 {
+        let e = env();
+        // (the window is left alone for a while first: no event makes it look again)
+        let st = run_agent_mode(&e, &format!("cmd workbench.action.chat.open\nwait 1000\n{}", resolved()));
+        assert_eq!(st["agent"]["terminal"]["agents"][0]["state"], "ready", "{}", st["agent"]["terminal"]["agents"]);
+    }
 }

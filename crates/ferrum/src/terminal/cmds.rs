@@ -209,7 +209,8 @@ pub fn add_default_bindings(k: &mut Keymap) {
         ("ctrl+f", "workbench.action.terminal.focusFind"),
     ] {
         // Ctrl+F is the shell's (and a terminal agent's) own key in a terminal chat: no find there in v1
-        let when = if keys == "ctrl+f" { "terminalFocus && !chatTerminalFocus" } else { W };
+        // so are Ctrl+PageUp / Ctrl+PageDown (the panel's tabs do not switch out of sight)
+        let when = if matches!(keys, "ctrl+f" | "ctrl+pageup" | "ctrl+pagedown") { "terminalFocus && !chatTerminalFocus" } else { W };
         k.add(keys, command, when, Value::Null, false);
     }
     k.add("escape", "workbench.action.terminal.hideFind", "terminalFindFocus", Value::Null, false);

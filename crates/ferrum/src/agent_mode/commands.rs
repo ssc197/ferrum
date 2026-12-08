@@ -119,7 +119,8 @@ pub fn gate(wb: &mut Workbench, cx: &mut Cx, id: &str, args: &Value) -> bool {
     if c.test_only {
         return false;
     }
-    if !c.agent_mode {
+    // a focused terminal chat's own terminal commands (copy, paste, ...)
+    if !allowed(wb, id, || crate::agent::termchat::view::focused(wb)) {
         let msg = refusal(&c.label(), wb.keymap.label_for(super::OPEN_IN_EDITOR).as_deref());
         log::info!("agent mode: refused {id}");
         wb.notify(crate::notify::Level::Info, &msg);
@@ -155,7 +156,22 @@ pub fn gate(wb: &mut Workbench, cx: &mut Cx, id: &str, args: &Value) -> bool {
 /// single key bound under `ferrumAgentMode` (`ctrl+k`, `ctrl+n`) beats the IDE chords that
 /// start with it, so it never waits for a second key.
 pub fn resolve(wb: &Workbench, pending: &[ferrum_gfx::Keystroke], ks: ferrum_gfx::Keystroke, ctx: &crate::keymap::ContextKeys) -> crate::keymap::Resolution {
-    let allow = |c: &str| wb.commands.get(c).is_some_and(|c| c.agent_mode);
+    resolve_where(wb, pending, ks, ctx, &|_| true)
+}
+
+/// Is command `id` allowed in Agent Mode now: flagged, or one of the integrated terminal's
+/// commands that act on a focused terminal chat (copy, paste, select all, scroll),
+/// while one has the keyboard?
+/// `chat_terminal`: the context key `chatTerminalFocus`.
+pub fn allowed(wb: &Workbench, id: &str, chat_terminal: impl FnOnce() -> bool) -> bool {
+    wb.commands.get(id).is_some_and(|c| c.agent_mode) || (crate::agent::termchat::view::CHAT_COMMANDS.contains(&id) && chat_terminal())
+}
+
+/// [`resolve`] with `also`: only commands it lets through take part as well (a terminal chat's
+/// terminal: the skip-shell list).
+pub fn resolve_where(wb: &Workbench, pending: &[ferrum_gfx::Keystroke], ks: ferrum_gfx::Keystroke, ctx: &crate::keymap::ContextKeys, also: &dyn Fn(&str) -> bool) -> crate::keymap::Resolution {
+    let chat_terminal = ctx.get("chatTerminalFocus");
+    let allow = |c: &str| allowed(wb, c, || chat_terminal) && also(c);
     if pending.is_empty()
         && let Some(b) = wb.keymap.bindings().iter().rev().find(|b| b.keys.len() == 1 && b.keys[0] == ks && b.when_src.contains(super::CONTEXT_KEY) && allow(&b.command) && b.when.eval(ctx))
     {

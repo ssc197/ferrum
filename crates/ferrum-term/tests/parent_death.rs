@@ -583,9 +583,35 @@ fn a_member_that_ignores_hangup_is_ended_by(close: impl FnOnce(Terminal)) {
     };
     let member = KillOnDrop(pidfd(member_pid, leader));
     let leader_fd = KillOnDrop(pidfd(leader, std::process::id() as i32));
+    // The kernel is asked whether it signals a group through a
+    // pidfd (Linux 6.9); before that the stated limit holds instead: once the child is reaped
+    // nothing is signalled, so the member survives (and is killed by its guard)
+    let group_signals = group_signals_through_a_pidfd(&leader_fd.0);
     close(t);
     assert!(exited_within(&leader_fd.0, DEADLINE), "the child itself ended on the hangup");
-    assert!(exited_within(&member.0, DEADLINE), "a member of the group that ignores hangup outlived the closed terminal");
+    if group_signals {
+        assert!(exited_within(&member.0, DEADLINE), "a member of the group that ignores hangup outlived the closed terminal");
+    } else {
+        eprintln!("this kernel ({}) cannot signal a process group through a pidfd (Linux 6.9): checking the stated limit", kernel_release());
+        assert!(!exited_within(&member.0, Duration::from_millis(1500)), "before Linux 6.9 nothing is signalled once the child is reaped: the member survives the grace");
+    }
+}
+
+/// Does this kernel signal a process group through a pidfd (`PIDFD_SIGNAL_PROCESS_GROUP`,
+/// Linux 6.9)? Asked with signal 0 through `leader`, a live group leader: an older kernel
+/// answers `EINVAL` for the unknown flag (m1).
+fn group_signals_through_a_pidfd(leader: &OwnedFd) -> bool {
+    if send(leader, 0, PIDFD_SIGNAL_PROCESS_GROUP) {
+        return true;
+    }
+    let err = std::io::Error::last_os_error();
+    assert_eq!(err.raw_os_error(), Some(libc::EINVAL), "the probe of PIDFD_SIGNAL_PROCESS_GROUP failed otherwise: {err}");
+    false
+}
+
+/// The running kernel's release (`uname -r`), for the message of an older kernel.
+fn kernel_release() -> String {
+    std::fs::read_to_string("/proc/sys/kernel/osrelease").map(|s| s.trim().to_string()).unwrap_or_else(|_| "unknown".into())
 }
 
 #[test]

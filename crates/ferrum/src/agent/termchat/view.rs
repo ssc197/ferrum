@@ -9,7 +9,11 @@
 //!   workbench, and puts it back.
 //! * **The banner's buttons take Enter or Space only after a focus move** (Tab, or a click on
 //!   the banner) made after the banner appeared: keys typed for the program that just exited are
-//!   dropped, and none of them starts it again.
+//!   dropped, and none of them starts it again. A Tab or Shift+Tab is a focus move only once the
+//!   banner's input guard has passed (the dialogs' [`INPUT_GUARD`], on the workbench clock, from
+//!   the banner's first paint and from the window's return): before that it is a key typed for
+//!   the program and dropped like the others. A click presses a button only when
+//!   its press and its release are both on it, after the guard.
 //! * Nothing here polls: a repaint follows an event or a wake, the one timer is the surface's
 //!   resize debounce, and a chat that is not shown is `Hidden` (its output wakes nothing).
 //! * No screen text, and nothing typed, is logged or written down. The dump holds the screen
@@ -22,6 +26,7 @@ use serde_json::{Value, json};
 
 use super::{State, TermChat, agent as agent_of, shown, shown_id};
 use crate::menu::MenuEntry;
+use crate::modal::INPUT_GUARD;
 use crate::terminal::surface::{StyleCache, Surface, SurfaceGeo};
 use crate::workbench::{TIMER_USER_BASE, Workbench};
 
@@ -117,12 +122,16 @@ pub struct Ui {
     /// The banner as last painted (chat, state, start): a different one resets the focus and the
     /// arming, so the keys of the moment the program exited start nothing.
     banner_key: Option<(String, String, i64)>,
+    /// When (workbench clock) the banner of `banner_key` was first painted: its input guard runs
+    /// from then.
+    banner_at: Option<Duration>,
+    /// The banner button a press (after the guard) landed on: its release on the same button
+    /// presses it.
+    pressed: Option<Hit>,
     hover: Option<Hit>,
     style: StyleCache,
     /// The palette was given to this program's terminal (chat, start, style epoch).
     palette_key: Option<(String, i64, u64)>,
-    /// The program's terminal was told whether it has the focus.
-    pty_focus: Option<(String, i64, bool)>,
     layout: Option<Layout>,
     geo: SurfaceGeo,
     learn_more: Rect,
@@ -147,10 +156,11 @@ impl Ui {
             focus: Focus::Terminal,
             armed: false,
             banner_key: None,
+            banner_at: None,
+            pressed: None,
             hover: None,
             style: StyleCache::new(),
             palette_key: None,
-            pty_focus: None,
             layout: None,
             geo: SurfaceGeo::default(),
             learn_more: Rect::ZERO,
@@ -168,6 +178,15 @@ impl Ui {
         self.focus == Focus::Terminal
     }
 
+    /// Has the input guard of the banner shown for `chat` passed (it was painted `INPUT_GUARD`
+    /// ago, and the window came back at least that long ago)? Before that a Tab is no focus move
+    /// and a click presses nothing.
+    fn guard_passed(&self, wb: &Workbench, chat: &TermChat) -> bool {
+        let now = wb.clock.now();
+        let key = Some((chat.id.clone(), chat.state.name().to_string(), chat.started_ms));
+        key == self.banner_key && self.banner_at.is_some_and(|t| now >= t + INPUT_GUARD) && now >= wb.window_focus_at + INPUT_GUARD
+    }
+
     // ------------------------------------------------------------------ paint
 
     /// Paint the body into `body` (the chat view under its header). `focused`: the keyboard is in
@@ -183,9 +202,12 @@ impl Ui {
         // a banner that is new (or another chat's) starts unfocused and unarmed
         let key = banner.as_ref().map(|_| (id.clone(), state_name.clone(), started));
         if key != self.banner_key {
+            // (the guard of a new banner starts at its first paint)
+            self.banner_at = key.as_ref().map(|_| wb.clock.now());
             self.banner_key = key;
             self.focus = Focus::Terminal;
             self.armed = false;
+            self.pressed = None;
         }
         if banner.is_none() && self.focus != Focus::Terminal {
             self.focus = Focus::Terminal;
@@ -196,6 +218,9 @@ impl Ui {
         let th = wb.theme.clone();
         let (cw, ch) = (self.style.style.grid.cw, self.style.style.grid.ch);
         wb.agent.term.cell = (cw, ch);
+        // what this program was last told about the focus (per chat, so a chat shown
+        // again after another is told again)
+        let told = wb.agent.term.chats.iter().find(|c| c.id == id).and_then(|c| c.focus_told);
         // the surface is out of the chat for the length of the paint
         let mut surface = wb.agent.term.chats.iter_mut().find(|c| c.id == id).and_then(|c| c.surface.take());
         let mut screen = Value::Null;
@@ -212,13 +237,24 @@ impl Ui {
                 // not shown is sized when it is shown, here)
                 // (a size already waiting is not pushed back by every frame: the timer is armed for it)
                 let want = (((self.geo.grid.w / self.geo.cw).floor() as u16).max(2), ((self.geo.grid.h / self.geo.ch).floor() as u16).max(1));
-                if s.pending.is_none_or(|(d, _)| d != want) && s.fit(&self.geo, Instant::now()).is_some() {
+                let now = Instant::now();
+                if s.pending.is_none_or(|(d, _)| d != want) && s.fit(&self.geo, now).is_some() {
                     wb.timers.request(cx, crate::terminal::surface::RESIZE_DEBOUNCE + Duration::from_millis(5), TIMER_RESIZE);
+                } else if let Some((dims, due)) = s.pending {
+                    // a size that waited while this chat was not shown (its timer
+                    // fired then and found no chat shown): applied now when due, else its timer is
+                    // armed again (never pushed back: the same deadline)
+                    if now >= due {
+                        s.apply_resize(dims, self.geo.cw, self.geo.ch);
+                    } else if !wb.timers.list.iter().any(|t| t.1 == TIMER_RESIZE) {
+                        wb.timers.request(cx, due.saturating_duration_since(now) + Duration::from_millis(5), TIMER_RESIZE);
+                    }
                 }
-                let f = Some((id.clone(), started, term_focus));
-                if self.pty_focus != f {
+                if told != Some(term_focus) {
                     s.term.focus(term_focus);
-                    self.pty_focus = f;
+                    if let Some(c) = wb.agent.term.chats.iter_mut().find(|c| c.id == id) {
+                        c.focus_told = Some(term_focus);
+                    }
                 }
                 if wb.commands.test_mode {
                     screen = Value::String(s.screen_text());
@@ -232,7 +268,6 @@ impl Ui {
                 scene.fill_rect(lay.terminal, ferrum_gfx::Color::from_u8(self.style.style.grid.pal.bg));
                 self.geo = SurfaceGeo { rect: lay.terminal, grid: lay.terminal, track: Rect::ZERO, cw, ch };
                 screen = if wb.commands.test_mode { Value::String(String::new()) } else { Value::Null };
-                self.pty_focus = None;
             }
         }
         if let Some(c) = wb.agent.term.chats.iter_mut().find(|c| c.id == id) {
@@ -337,6 +372,7 @@ impl Ui {
         let Some(chat) = shown(wb) else { return Out::Pass };
         let id = chat.id.clone();
         let banner = banner_text(chat).is_some();
+        let guard_passed = banner && self.guard_passed(wb, chat);
         let has_continue = agent_of(wb, &chat.agent).is_some_and(|a| a.resume_args.as_ref().is_some_and(|r| !r.is_empty()));
         match ev {
             Event::KeyDown { key, mods, .. } => {
@@ -346,7 +382,7 @@ impl Ui {
                 if key.is_modifier() {
                     return Out::Handled;
                 }
-                self.key(wb, cx, &id, banner, has_continue, *key, *mods, ev)
+                self.key(wb, cx, &id, (banner, guard_passed), has_continue, *key, *mods, ev)
             }
             Event::TextInput(_) => {
                 if !keys_here {
@@ -371,23 +407,29 @@ impl Ui {
                 Out::Pass
             }
             Event::MouseDown { button, pos, .. } => {
+                self.pressed = None;
                 if let Some(hit) = self.hit(*pos, banner, has_continue)
                     && *button == MouseButton::Left
                 {
-                    // a click on the banner is a focus move, and presses the button
+                    // a press on a banner button presses nothing yet: its release on
+                    // the same button does, and only after the banner's guard (a click aimed at
+                    // the terminal as the banner appeared, or the one that brought the window
+                    // back, starts nothing)
                     match hit {
-                        Hit::StartAgain => self.press(wb, cx, &id, 0),
-                        Hit::Continue => self.press(wb, cx, &id, 1),
+                        Hit::StartAgain | Hit::Continue if guard_passed => self.pressed = Some(hit),
+                        Hit::StartAgain | Hit::Continue => {}
                         Hit::LearnMore => super::learn_more(wb, cx),
                     }
                     return Out::Handled;
                 }
                 let in_banner = self.layout.and_then(|l| l.banner).is_some_and(|b| b.contains(*pos));
                 if in_banner && banner {
-                    // the banner itself: a focus move that arms its buttons
-                    self.focus = Focus::Banner(0);
-                    self.armed = true;
-                    cx.request_redraw();
+                    // the banner itself: a focus move that arms its buttons (after its guard)
+                    if guard_passed {
+                        self.focus = Focus::Banner(0);
+                        self.armed = true;
+                        cx.request_redraw();
+                    }
                     return Out::Handled;
                 }
                 let in_term = self.layout.is_some_and(|l| l.terminal.contains(*pos));
@@ -403,7 +445,14 @@ impl Ui {
                 cx.request_redraw();
                 Out::Handled
             }
-            Event::MouseUp { pos, .. } => {
+            Event::MouseUp { button, pos, .. } => {
+                if let Some(p) = self.pressed.take() {
+                    // the release of a press on a banner button: on the same button, it presses it
+                    if *button == MouseButton::Left && guard_passed && self.hit(*pos, banner, has_continue) == Some(p) {
+                        self.press(wb, cx, &id, if p == Hit::Continue { 1 } else { 0 });
+                    }
+                    return Out::Handled;
+                }
                 // a release that ends a selection or a reported press also outside the terminal
                 if self.pointer_active(wb, &id, *pos) {
                     self.pointer(wb, cx, &id, ev);
@@ -425,7 +474,7 @@ impl Ui {
 
     /// A key press: to the program, or (while the program is gone) to the banner.
     #[allow(clippy::too_many_arguments)]
-    fn key(&mut self, wb: &mut Workbench, cx: &mut Cx, id: &str, banner: bool, has_continue: bool, key: Key, mods: Modifiers, ev: &Event) -> Out {
+    fn key(&mut self, wb: &mut Workbench, cx: &mut Cx, id: &str, (banner, guard_passed): (bool, bool), has_continue: bool, key: Key, mods: Modifiers, ev: &Event) -> Out {
         if !banner {
             if self.focus != Focus::Terminal {
                 self.focus = Focus::Terminal;
@@ -436,12 +485,14 @@ impl Ui {
         let buttons = if has_continue { 2 } else { 1 };
         match (self.focus, key) {
             // a key for the program that just exited: dropped, but Tab is the focus move that arms the buttons
-            (Focus::Terminal, Key::Tab) if !mods.ctrl && !mods.alt && !mods.shift => {
+            // (only after the banner's guard; before it, a Tab or Shift+Tab is a key
+            // typed for the program, dropped like the others)
+            (Focus::Terminal, Key::Tab) if !mods.ctrl && !mods.alt && !mods.shift && guard_passed => {
                 self.focus = Focus::Banner(0);
                 self.armed = true;
                 cx.request_redraw();
             }
-            (Focus::Terminal, Key::Tab) if mods.shift && !mods.ctrl && !mods.alt => return Out::ToHeader { first: false },
+            (Focus::Terminal, Key::Tab) if mods.shift && !mods.ctrl && !mods.alt && guard_passed => return Out::ToHeader { first: false },
             (Focus::Terminal, _) => {}
             (Focus::Banner(i), Key::Tab) if !mods.ctrl && !mods.alt => {
                 let next = if mods.shift { i.checked_sub(1) } else { (i + 1 < buttons).then_some(i + 1) };
@@ -538,6 +589,27 @@ impl Ui {
     }
 }
 
+/// The integrated terminal's commands that act on a focused terminal chat and
+/// never on the panel then: Agent Mode lets them run while a chat terminal has the keyboard
+pub const CHAT_COMMANDS: &[&str] = &[
+    "workbench.action.terminal.copySelection",
+    "workbench.action.terminal.paste",
+    "workbench.action.terminal.selectAll",
+    "workbench.action.terminal.scrollToTop",
+    "workbench.action.terminal.scrollToBottom",
+    "workbench.action.terminal.scrollUp",
+    "workbench.action.terminal.scrollDown",
+    "workbench.action.terminal.scrollUpPage",
+    "workbench.action.terminal.scrollDownPage",
+];
+
+/// A key a terminal chat's terminal always gives its program, whatever is bound to it elsewhere:
+/// Ctrl+PageUp and Ctrl+PageDown (the panel's terminal tabs and the editors are not what the
+/// user looks at).
+pub fn program_key(ks: ferrum_gfx::Keystroke) -> bool {
+    matches!(ks.key, Key::PageUp | Key::PageDown) && ks.mods.ctrl && !ks.mods.shift && !ks.mods.alt && !ks.mods.meta
+}
+
 /// The chat terminal has the keyboard (the context key `chatTerminalFocus`).
 pub fn focused(wb: &Workbench) -> bool {
     wb.context().get("chatTerminalFocus")
@@ -589,6 +661,7 @@ mod tests {
             started_ms: 0,
             stopped: None,
             osc52_told: false,
+            focus_told: None,
             error: error.map(str::to_string),
             child_path: None,
             job: None,

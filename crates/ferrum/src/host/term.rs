@@ -84,6 +84,24 @@ impl HostTerminal {
         }
     }
 
+    /// End the program and keep the screen (a terminal chat's Stop is an
+    /// exit): local, the hangup now and the kill escalation, reap and pty close on a reaper
+    /// thread, as a drop does; remote, the channel closes (the server hangs it up). Never blocks.
+    pub fn end(&mut self) {
+        match self {
+            HostTerminal::Local(t) => t.end(),
+            HostTerminal::Remote { t, .. } => t.end(),
+        }
+    }
+
+    /// Has [`HostTerminal::end`] run?
+    pub fn is_ended(&self) -> bool {
+        match self {
+            HostTerminal::Local(t) => t.is_ended(),
+            HostTerminal::Remote { t, .. } => t.is_ended(),
+        }
+    }
+
     pub fn poll(&mut self) -> Vec<HostTermEvent> {
         match self {
             HostTerminal::Local(t) => t

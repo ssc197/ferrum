@@ -31,6 +31,7 @@ agent.test.expandCard agents
 agent.test.history agents
 agent.test.queueAction agents
 agent.test.refuseStarts agents
+agent.test.regate agents
 agent.test.skewClock agents
 agent.test.typeConfirm agents
 agent.test.welcome agents

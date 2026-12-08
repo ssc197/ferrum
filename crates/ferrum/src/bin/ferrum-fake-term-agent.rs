@@ -26,6 +26,9 @@
 //!   the whole time, so nothing is echoed or edited between them) and prints `bytes:<hex>` and
 //!   a newline; with a file, the hex is written there too (what a paste or a key
 //!   chord really sent, byte for byte).
+//! * `raw`: the terminal on standard input stays in raw mode from now on, except that a printed
+//!   newline still starts the next line at the left (never restored; a
+//!   test waits for a marker printed after this step before it types).
 //! * `size`: prints `size:<cols>x<rows>` and a newline, from the terminal.
 //! * `env-to <file>`: its environment, one `NAME=value` per line, mode 0600.
 //! * `args-to <file>`: its arguments after the program name, one per line.
@@ -172,6 +175,22 @@ mod sys {
         }
     }
 
+    /// The terminal on standard input in raw mode for the rest of the run.
+    pub fn raw_on() {
+        // SAFETY: termios calls on fd 0 with a zeroed, then filled, struct.
+        unsafe {
+            let mut t: libc::termios = std::mem::zeroed();
+            if libc::isatty(0) == 0 || libc::tcgetattr(0, &mut t) != 0 {
+                return;
+            }
+            libc::cfmakeraw(&mut t);
+            // the input is raw (no signal keys, no line editing, CR stays CR); what it prints
+            // keeps the terminal's newline (so screen lines start at the left)
+            t.c_oflag |= libc::OPOST | libc::ONLCR;
+            libc::tcsetattr(0, libc::TCSANOW, &t);
+        }
+    }
+
     /// Runs `f` with the terminal on standard input in raw mode (restored afterwards).
     pub fn raw<T>(f: impl FnOnce() -> T) -> T {
         // SAFETY: termios calls on fd 0 with a zeroed, then filled, struct.
@@ -219,6 +238,7 @@ mod sys {
     pub fn raw<T>(f: impl FnOnce() -> T) -> T {
         f()
     }
+    pub fn raw_on() {}
     pub fn size() -> Option<(u16, u16)> {
         None
     }
@@ -290,6 +310,7 @@ fn step(line: &str) {
             let _ = std::io::stdin().read_line(&mut l);
             out(format!("line:{}\n", l.trim_end_matches(['\r', '\n'])).as_bytes());
         }
+        "raw" => sys::raw_on(),
         "size" => match sys::size() {
             Some((c, r)) => out(format!("size:{c}x{r}\n").as_bytes()),
             None => out(b"size:none\n"),

@@ -104,6 +104,8 @@ pub struct RemoteTerminal {
     mirror: RenderBuf,
     pid: u32,
     exited: bool,
+    /// [`RemoteTerminal::end`] closed the channel: the mirror stays, nothing is sent any more.
+    ended: bool,
     frame_gen: u64,
     osc52: Osc52Policy,
     visibility: Visibility,
@@ -265,6 +267,7 @@ impl RemoteTerminal {
             mirror,
             pid: 0,
             exited: false,
+            ended: false,
             frame_gen: 0,
             osc52,
             visibility: Visibility::Visible,
@@ -289,6 +292,22 @@ impl RemoteTerminal {
     pub fn is_exited(&self) -> bool {
         self.exited
     }
+    /// Ends the session as a drop does (the channel closes and the server hangs the program up)
+    /// but keeps the mirror: the screen stays readable, and nothing is sent any more
+    /// Never blocks; a second call does nothing.
+    pub fn end(&mut self) {
+        if !std::mem::replace(&mut self.ended, true) {
+            self.chan.close();
+        }
+    }
+    /// Has [`RemoteTerminal::end`] run?
+    pub fn is_ended(&self) -> bool {
+        self.ended
+    }
+    /// A message on the channel, unless the session was ended.
+    fn send(&self, m: impl Into<Msg>) -> bool {
+        !self.ended && self.chan.send(m)
+    }
     /// Frames applied to the mirror so far (the remote counterpart of `Terminal::wake_count`).
     pub fn frames(&self) -> u64 {
         self.frame_gen
@@ -296,7 +315,7 @@ impl RemoteTerminal {
     pub fn set_visibility(&mut self, v: Visibility) {
         if v != self.visibility {
             self.visibility = v;
-            self.chan.send(msg::TermVisibility { v: self.visibility_value() });
+            self.send(msg::TermVisibility { v: self.visibility_value() });
         }
     }
 
@@ -325,7 +344,7 @@ impl RemoteTerminal {
         }
         self.title_wakes = on;
         if self.visibility == Visibility::Hidden {
-            self.chan.send(msg::TermVisibility { v: self.visibility_value() });
+            self.send(msg::TermVisibility { v: self.visibility_value() });
         }
     }
     pub fn visibility(&self) -> Visibility {
@@ -336,14 +355,14 @@ impl RemoteTerminal {
         let mut colors: Vec<u32> = p.ansi.iter().map(|x| c(*x)).collect();
         colors.push(c(p.fg));
         colors.push(c(p.bg));
-        self.chan.send(msg::TermPalette { colors });
+        self.send(msg::TermPalette { colors });
     }
     pub fn osc52_policy(&self) -> Osc52Policy {
         self.osc52
     }
     pub fn set_osc52_policy(&mut self, p: Osc52Policy) {
         self.osc52 = p;
-        self.chan.send(msg::TermOsc52 { policy: p as u8 });
+        self.send(msg::TermOsc52 { policy: p as u8 });
     }
 
     /// Apply received frames to the mirror; return the events. Acknowledges each frame.
@@ -389,7 +408,7 @@ impl RemoteTerminal {
             }
         }
         if let Some(seq) = last_seq {
-            self.chan.send(msg::TermAck { seq });
+            self.send(msg::TermAck { seq });
         }
         if !self.failed
             && let Some(r) = self.chan.dead()
@@ -488,7 +507,7 @@ impl RemoteTerminal {
     }
 
     pub fn write(&self, bytes: &[u8]) {
-        self.chan.send(msg::TermInput { bytes: Bytes(bytes.to_vec()), scroll_to_bottom: false });
+        self.send(msg::TermInput { bytes: Bytes(bytes.to_vec()), scroll_to_bottom: false });
     }
     pub fn try_write(&self, bytes: &[u8]) -> bool {
         if self.chan.queued() > INPUT_CAP {
@@ -501,7 +520,7 @@ impl RemoteTerminal {
         self.chan.queued()
     }
     pub fn paste(&self, text: &str) {
-        self.chan.send(msg::TermPaste { text: text.to_string() });
+        self.send(msg::TermPaste { text: text.to_string() });
     }
     pub fn key_input(&self, key: TermKey, mods: TermMods) -> bool {
         let f = self.mirror.flags;
@@ -509,7 +528,7 @@ impl RemoteTerminal {
         if bytes.is_empty() {
             return false;
         }
-        self.chan.send(msg::TermInput { bytes: Bytes(bytes), scroll_to_bottom: true });
+        self.send(msg::TermInput { bytes: Bytes(bytes), scroll_to_bottom: true });
         true
     }
     pub fn mouse_event(&self, ev: MouseEvent) -> bool {
@@ -526,31 +545,31 @@ impl RemoteTerminal {
         let f = self.mirror.flags;
         let consumed = f.mouse_mode || (f.alt_screen && matches!(ev.kind, MouseKind::ScrollUp | MouseKind::ScrollDown));
         if consumed {
-            self.chan.send(msg::TermMouse { kind, button, row: ev.row as u32, col: ev.col as u32, mods: mods_out(ev.mods) });
+            self.send(msg::TermMouse { kind, button, row: ev.row as u32, col: ev.col as u32, mods: mods_out(ev.mods) });
         }
         consumed
     }
     pub fn focus(&self, focused: bool) {
-        self.chan.send(msg::TermFocus { focused });
+        self.send(msg::TermFocus { focused });
     }
     pub fn resize(&self, cols: u16, rows: u16) {
         self.resize_px(cols, rows, 0, 0)
     }
     pub fn resize_px(&self, cols: u16, rows: u16, cell_w: u16, cell_h: u16) {
-        self.chan.send(msg::TermResize { cols, rows, cell_w, cell_h });
+        self.send(msg::TermResize { cols, rows, cell_w, cell_h });
     }
     /// Size of the mirrored grid (follows a resize once the server's next frame arrives).
     pub fn size(&self) -> (usize, usize) {
         (self.mirror.cols, self.mirror.rows)
     }
     pub fn scroll(&self, delta_lines: i32) {
-        self.chan.send(msg::TermScroll { mode: 0, delta: delta_lines });
+        self.send(msg::TermScroll { mode: 0, delta: delta_lines });
     }
     pub fn scroll_to_bottom(&self) {
-        self.chan.send(msg::TermScroll { mode: 1, delta: 0 });
+        self.send(msg::TermScroll { mode: 1, delta: 0 });
     }
     pub fn scroll_to_top(&self) {
-        self.chan.send(msg::TermScroll { mode: 2, delta: 0 });
+        self.send(msg::TermScroll { mode: 2, delta: 0 });
     }
     pub fn scroll_offset(&self) -> usize {
         self.mirror.scroll_offset
@@ -566,7 +585,7 @@ impl RemoteTerminal {
             SelectionKind::Line => 2,
             SelectionKind::Block => 3,
         };
-        self.chan.send(msg::TermSelect { op, kind, row: row as u32, col: col as u32, right_half });
+        self.send(msg::TermSelect { op, kind, row: row as u32, col: col as u32, right_half });
     }
     pub fn selection_start(&self, kind: SelectionKind, row: usize, col: usize, right_half: bool) {
         self.select(0, kind, row, col, right_half)
@@ -590,8 +609,8 @@ impl RemoteTerminal {
 
     fn query(&self, kind: u8, row: usize, col: usize, text: &str, backward: bool) -> u64 {
         let id = self.chan.conn.next_id();
-        if self.chan.is_detached() {
-            // never opened: no deadline armed on a channel that does not exist (no answer)
+        if self.chan.is_detached() || self.ended {
+            // never opened (or ended): no deadline armed on a channel that does not exist (no answer)
             return id;
         }
         self.chan.request(id, msg::TermQuery { id, kind, row: row as u32, col: col as u32, text: text.to_string(), backward });

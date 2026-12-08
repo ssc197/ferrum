@@ -1314,3 +1314,52 @@ fn a_refused_start_starts_no_process() {
     assert_eq!(st["agent"]["terminal"]["counts"]["spawns"], 0);
     assert!(!mark.exists(), "no process");
 }
+
+/// `/agent/gate/<name>` of a dump file.
+fn gate_count(f: &Path, name: &str) -> u64 {
+    let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(f).unwrap()).unwrap();
+    v["agent"]["gate"][name].as_u64().unwrap_or_else(|| panic!("/agent/gate/{name}: {}", v["agent"]["gate"]))
+}
+
+/// A live ACP connection whose bridge asked the gate
+/// again while a terminal agent's question held it is driven once that question is answered
+/// (Cancel): one fresh scan, its own question; a later terminal start that is cancelled drives it
+/// no more (no scan, no question of its own beyond the terminal's).
+#[test]
+fn a_live_connection_that_asked_again_behind_a_terminal_question_is_driven_once() {
+    let e = env();
+    let acp = acp_def(&e, serde_json::json!([[{"text": "hello from acp"}]]));
+    write_agents(&e, serde_json::json!([fake_agent(&e.fake_script)]), acp);
+    let d = e.dir.path();
+    let (before, regated, asked, second) = (d.join("before.json"), d.join("regated.json"), d.join("asked.json"), d.join("second.json"));
+    let st = run(
+        &e,
+        &format!(
+            "{ACP_SEND}{ACP_GATE_UP}advance 500\nclick-at /modal/rects/0\nsettle\nwait-for 20000 /agent/conns/0/turns/0/running == false\nsettle\n\
+             cmd workbench.action.chat.newChat\nsettle\n{}{}{}{READ_AND_START}{GATE_UP}dump-state {}\n\
+             cmd agent.test.regate {{\"agent\": \"acp\"}}\nsettle\ndump-state {}\n\
+             advance 500\nclick-at /modal/rects/1\nsettle\n{ACP_GATE_UP}dump-state {}\nadvance 500\nclick-at /modal/rects/0\nsettle\n\
+             cmd workbench.action.chat.newChat\nsettle\n{}{GATE_UP}dump-state {}\nadvance 500\nclick-at /modal/rects/1\nsettle\nwait-for 20000 /agent/terminal/chats/1/state == \"ended\"\nsettle\n",
+            resolved(0),
+            pick("term:fake"),
+            dialog_up("Fake CLI"),
+            before.display(),
+            regated.display(),
+            asked.display(),
+            pick("term:fake"),
+            second.display(),
+        ),
+    );
+    // nothing is driven while the terminal question is up
+    assert_eq!(gate_count(&regated, "scans"), gate_count(&before, "scans"), "a scan while the terminal question was up");
+    assert_eq!(gate_count(&regated, "dialogs"), gate_count(&before, "dialogs"));
+    // its Cancel drives the waiting connection: one scan, its own question
+    assert_eq!(gate_count(&asked, "scans"), gate_count(&before, "scans") + 1, "the waiting connection's scan");
+    assert_eq!(gate_count(&asked, "dialogs"), gate_count(&before, "dialogs") + 1, "the waiting connection's question");
+    // a later terminal start, cancelled: nothing more for the connection that already passed
+    let fin = d.join("final.json");
+    std::fs::write(&fin, st.to_string()).unwrap();
+    assert_eq!(gate_count(&fin, "scans"), gate_count(&second, "scans"), "the connection was driven again");
+    assert_eq!(gate_count(&fin, "dialogs"), gate_count(&second, "dialogs"), "the connection was asked again");
+    assert_eq!(st["agent"]["terminal"]["counts"]["spawns"], 0);
+}

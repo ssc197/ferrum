@@ -5790,7 +5790,8 @@ pub fn dump_chat(wb: &Workbench) -> Value {
     let mut v = wb.agent.view_state.get("forge").cloned().unwrap_or_else(|| json!({}));
     if let Some(o) = v.as_object_mut() {
         o.insert("view".into(), json!(if wb.aux.visible { wb.aux.active_id() } else { None }));
-        o.insert("agent".into(), json!(chat_agent(wb)));
+        // a terminal chat's agent (`term:<id>`), not the ACP agent behind it
+        o.insert("agent".into(), json!(super::termchat::shown(wb).map_or_else(|| chat_agent(wb), |c| c.agent.clone())));
         o.insert("pendingStatus".into(), json!(pending_status(wb)));
         o.insert("pendingStatusSeen".into(), json!(wb.agent.send.seen.join(" | ")));
         o.insert("available".into(), json!(super::available_agents(wb)));

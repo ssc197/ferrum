@@ -60,6 +60,11 @@ impl Workbench {
             }
             Event::Focus(f) => {
                 self.window_focused = *f;
+                if *f {
+                    // the click that brings the window back presses no
+                    // terminal chat's banner button
+                    self.window_focus_at = self.clock.now();
+                }
                 if !*f {
                     self.mouse_down = false;
                     self.clear_drag(cx);
@@ -427,7 +432,18 @@ impl Workbench {
                 // A binding of a command that does not exist (its feature is off) takes no part,
                 // as if its `when` were false: no toast, nothing runs.
                 let exists = |c: &str| self.commands.exists(c);
-                let resolution = if ctx.get("terminalFocus") {
+                let resolution = if self.chord.is_empty() && ctx.get("chatTerminalFocus") && crate::agent::termchat::view::program_key(ks) {
+                    // the program's own keys in a terminal chat: Ctrl+PageUp
+                    // and Ctrl+PageDown switch no panel terminal or editor out of sight
+                    Resolution::None
+                } else if ctx.get("terminalFocus") && self.mode == crate::agent_mode::WindowMode::Agent {
+                    // a terminal chat's terminal in Agent Mode: a chord runs
+                    // a command only when the skip-shell list lets it past the program AND Agent
+                    // Mode allows it (the chat terminal's own commands count as
+                    // allowed); every other chord is the program's
+                    let skip = crate::terminal::skip_shell_filter(self);
+                    crate::agent_mode::commands::resolve_where(self, &self.chord, ks, &ctx, &|c| exists(c) && skip(c))
+                } else if ctx.get("terminalFocus") {
                     // The shell owns every chord except the skip-shell commands.
                     let allow = crate::terminal::skip_shell_filter(self);
                     self.keymap.resolve_filtered(&self.chord, ks, &ctx, &|c| exists(c) && allow(c))

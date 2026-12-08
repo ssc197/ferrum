@@ -161,6 +161,10 @@ pub struct TermChat {
     pub stopped: Option<String>,
     /// The program tried to set the clipboard (OSC 52) and the chat said so: once per chat.
     pub osc52_told: bool,
+    /// What this program was last told about the keyboard focus (`CSI I` / `CSI O` when it asked
+    /// for focus events): in for the shown, focused chat, out for every other
+    /// `None` before the first paint of this process.
+    pub focus_told: Option<bool>,
     pub error: Option<String>,
     /// The child's `PATH`: Ferrum's own without empty or relative entries, computed with the
     /// start's resolution (on its thread); `None`: Ferrum has no `PATH`.
@@ -378,6 +382,9 @@ pub fn ensure_resolved(wb: &mut Workbench) {
         return;
     }
     t.resolved_for = Some(key);
+    // (found by the Agent Mode test) a resolution queued while the last thread
+    // ran is this one: its answer must not be dropped as one for an older list (`apply_results`)
+    t.queued = false;
     if ids.is_empty() {
         return;
     }
@@ -571,7 +578,8 @@ pub fn dump(wb: &Workbench) -> Value {
             "name": c.name,
             "state": c.state.name(),
             "code": match &c.state { State::Exited(code) => json!(code), _ => Value::Null },
-            "pid": c.surface.as_ref().map(|s| s.term.pid()),
+            // (a stopped chat keeps its screen, not its process: no pid)
+            "pid": c.surface.as_ref().filter(|s| !s.term.is_ended()).map(|s| s.term.pid()),
             "remote": c.surface.as_ref().is_some_and(|s| s.term.is_remote()),
             "host": c.approved.as_ref().map(|a| a.host.clone()),
             "resumed": c.resumed,
@@ -633,6 +641,7 @@ pub fn new_chat(wb: &mut Workbench, cx: &mut Cx, agent_id: &str) {
         started_ms: 0,
         stopped: None,
         osc52_told: false,
+        focus_told: None,
         error: None,
         child_path: None,
         job: None,
@@ -656,20 +665,26 @@ fn refusal(wb: &Workbench) -> Option<String> {
     if super::hostfs::root_display(wb).is_none() {
         return Some(NO_FOLDER_TEXT.into());
     }
+    // Nothing is resolved or started there yet
+    let remote = super::hostfs::folder_is_remote(wb).then(|| match wb.host.conn() {
+        None => REMOTE_OFFLINE_TEXT.into(),
+        Some(c) if !c.server_has(ferrum_remote::version::CAP_TERMINAL_AGENTS) => TOO_OLD_TEXT.into(),
+        Some(_) => REMOTE_NOT_YET_TEXT.into(),
+    });
     // Windows: known before the first question, so the user is not asked twice and then
     // refused; `spawn` asks again right before the start
-    if let Some(why) = windows_env_refusal(cfg!(windows), std::env::vars_os().map(|(k, _)| k)) {
-        return Some(why.into());
+    local_or_remote_refusal(remote, || windows_env_refusal(cfg!(windows), std::env::vars_os().map(|(k, _)| k)))
+}
+
+/// The last checks of [`refusal`] in their order (m2): a folder on a remote
+/// host is refused for that (`remote`); only a local start, whose child inherits Ferrum's own
+/// environment, is refused for a `FERRUM_` name (`windows_env`, asked only then). A remote start
+/// runs with the server's environment, never the client's.
+fn local_or_remote_refusal(remote: Option<String>, windows_env: impl FnOnce() -> Option<&'static str>) -> Option<String> {
+    match remote {
+        Some(why) => Some(why),
+        None => windows_env().map(str::to_string),
     }
-    if super::hostfs::folder_is_remote(wb) {
-        // Nothing is resolved or started there yet
-        return Some(match wb.host.conn() {
-            None => REMOTE_OFFLINE_TEXT.into(),
-            Some(c) if !c.server_has(ferrum_remote::version::CAP_TERMINAL_AGENTS) => TOO_OLD_TEXT.into(),
-            Some(_) => REMOTE_NOT_YET_TEXT.into(),
-        });
-    }
-    None
 }
 
 /// The start of `chat` ends here and says why (it can be started again).
@@ -906,6 +921,7 @@ pub(crate) fn spawn(wb: &mut Workbench, cx: &mut Cx, chat: &str) {
             let now = ferrum_agent::util::now_ms() as i64;
             if let Some(c) = chat_mut(wb, chat) {
                 c.surface = Some(surface);
+                c.focus_told = None;
                 c.state = State::Running;
                 c.started_ms = now;
                 c.stopped = None;
@@ -1002,8 +1018,8 @@ fn dismiss_toasts(wb: &mut Workbench, prefix: &str) {
 }
 
 /// End chat `chat` (`why`: what the chat says). A running program gets the hangup now and is
-/// killed 500 ms later with its process group (`Terminal`'s drop: on its reaper thread, never
-/// waited for here); the chat is `Exited` and keeps its place. The chat's toasts go. A start that
+/// killed 500 ms later with its process group (`Terminal::end`: on its reaper thread, never
+/// waited for here); the chat is `Exited` and keeps its place and its screen. The chat's toasts go. A start that
 /// waits for the first-run dialog or the folder's question is left to that dialog: no command
 /// answers or withdraws it (`stop_all` withdraws it without a decision).
 pub fn stop(wb: &mut Workbench, chat: &str, why: &str) {
@@ -1011,13 +1027,17 @@ pub fn stop(wb: &mut Workbench, chat: &str, why: &str) {
     match state {
         State::Confirming | State::Gating => return,
         State::Starting | State::Running => {
-            let surface = chat_mut(wb, chat).and_then(|c| {
+            if let Some(c) = chat_mut(wb, chat) {
                 c.state = State::Exited(None);
                 c.stopped = Some(why.to_string());
-                c.surface.take()
-            });
-            // hangup now, kill after 500 ms (the process group); also for a remote session
-            drop(surface);
+                // hangup now, kill after 500 ms (the process group), the pty closed; also for a
+                // remote session. (Stop is then as an exit:
+                // the screen and the scrollback stay under the banner; nothing reaches the program)
+                if let Some(s) = c.surface.as_mut() {
+                    s.exited = true;
+                    s.term.end();
+                }
+            }
             wb.agent.term.counts.stops += 1;
             review::ended(wb, chat);
         }
@@ -1175,13 +1195,20 @@ pub fn sync_visibility(wb: &mut Workbench, on_screen: bool) {
     let focused = wb.window_focused;
     for c in wb.agent.term.chats.iter_mut() {
         let Some(s) = c.surface.as_mut() else { continue };
-        let v = match (on_screen && shown.as_deref() == Some(c.id.as_str()), focused) {
+        let looked_at = on_screen && shown.as_deref() == Some(c.id.as_str());
+        let v = match (looked_at, focused) {
             (false, _) => Visibility::Hidden,
             (true, true) => Visibility::Visible,
             (true, false) => Visibility::Throttled,
         };
         if s.term.visibility() != v {
             s.set_visibility(v);
+        }
+        // a program that is not shown has not the focus: told so once (the chat
+        // view's paint tells the shown one, also when it is shown again)
+        if !looked_at && c.focus_told == Some(true) {
+            s.term.focus(false);
+            c.focus_told = Some(false);
         }
     }
 }
@@ -1388,6 +1415,21 @@ mod tests {
         assert_eq!(windows_env_refusal(true, names(&["PATH", "Ferrum_Log"])), Some(WINDOWS_ENV_TEXT));
         assert_eq!(windows_env_refusal(true, names(&["PATH", "FERRUMX"])), None);
         assert_eq!(windows_env_refusal(false, names(&["FERRUM_LOG"])), None);
+    }
+
+    /// A remote folder's start is refused for the remote host, never for
+    /// the client's own environment (that check is a local start's only, and is not even asked).
+    #[test]
+    fn the_windows_environment_refusal_is_for_a_local_start_only() {
+        let asked = std::cell::Cell::new(false);
+        let windows = || {
+            asked.set(true);
+            Some(WINDOWS_ENV_TEXT)
+        };
+        assert_eq!(local_or_remote_refusal(Some(REMOTE_NOT_YET_TEXT.into()), windows).as_deref(), Some(REMOTE_NOT_YET_TEXT));
+        assert!(!asked.get(), "a remote start does not look at the client's environment");
+        assert_eq!(local_or_remote_refusal(None, || Some(WINDOWS_ENV_TEXT)).as_deref(), Some(WINDOWS_ENV_TEXT));
+        assert_eq!(local_or_remote_refusal(None, || None), None);
     }
 
     /// A start that failed shows a sentence, never the raw text of the watcher's refusal.
