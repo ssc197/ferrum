@@ -2368,8 +2368,8 @@ fn an_odd_stored_time_counts_as_five_minutes() {
 
 /// The app's timer asks for `LockIfIdle` with the deadline it was armed for. A use
 /// that came in just before (its snapshot still on the way) moved the deadline: the vault stays
-/// open and the moved deadline is in the next snapshot. At the real deadline it locks, as it does
-/// where no deadline is known (fail closed). Never a use.
+/// open and the moved deadline is in the next snapshot. At the real deadline it locks; where no
+/// deadline is known it does nothing. Never a use.
 #[test]
 fn lock_if_idle_keeps_a_vault_used_just_before_the_deadline() {
     let mut f = Fx::passphrase();
@@ -2390,9 +2390,156 @@ fn lock_if_idle_keeps_a_vault_used_just_before_the_deadline() {
     let s = last(&f);
     assert_eq!(state(&s), (VaultState::Locked, Some(KeyKind::Passphrase)), "at the real deadline: locked");
     assert_eq!(s.idle_lock_at, None);
-    // no deadline known (Never, set meanwhile): fail closed
+    // no deadline known (Never, set meanwhile): a late timer does nothing
     f.run(Command::Unlock { passphrase: sv(PASS) }).unwrap();
     f.auto_lock(None);
     f.run(Command::LockIfIdle { at: t1 }).unwrap();
-    assert_eq!(state(&last(&f)), (VaultState::Locked, Some(KeyKind::Passphrase)), "no deadline: locked");
+    assert_eq!(state(&last(&f)), (VaultState::Open, Some(KeyKind::Passphrase)), "no deadline: stays open");
+}
+
+/// `LockIfIdle` where no deadline is known does nothing. A timer that fires
+/// late, while Lock When Idle is being set to Never or Stop Requiring a Passphrase runs, meets a
+/// vault without a deadline: the vault stays open (a real deadline is still checked before every
+/// command by the service's own idle check).
+#[test]
+fn lock_if_idle_without_a_deadline_does_nothing() {
+    // Never, set while the timer was armed
+    let mut f = Fx::passphrase();
+    f.auto_lock(Some(5));
+    let t0 = f.deadline().expect("a deadline");
+    f.auto_lock(None);
+    f.advance(6 * MINUTE);
+    f.run(Command::LockIfIdle { at: t0 }).unwrap();
+    let s = f.snap();
+    assert_eq!(state(&s), (VaultState::Open, Some(KeyKind::Passphrase)), "Never: stays open");
+    assert_eq!(s.idle_lock_at, None);
+    drop(f);
+    // a key-store vault after Stop Requiring a Passphrase
+    let mut f = Fx::passphrase();
+    f.auto_lock(Some(5));
+    let t0 = f.deadline().expect("a deadline");
+    f.run(Command::StopRequiringPassphrase { current: sv(PASS) }).unwrap();
+    f.advance(6 * MINUTE);
+    let loads = f.ks.loads();
+    f.run(Command::LockIfIdle { at: t0 }).unwrap();
+    assert_eq!(state(&last(&f)), (VaultState::Open, Some(KeyKind::KeyStore)), "off: stays open");
+    let s = f.snap();
+    assert_eq!(state(&s), (VaultState::Open, Some(KeyKind::KeyStore)));
+    assert_eq!(f.ks.loads(), loads, "not locked, so not opened from the store again");
+}
+
+// ------------------------------------------------------------------------- the proposal's mark
+
+impl Fx {
+    /// The answer to the command `id` sent earlier (snapshots kept as `run` keeps them).
+    fn wait(&mut self, id: u64) -> Result<Outcome, Failure> {
+        loop {
+            match self.rx.recv_timeout(Duration::from_secs(30)).expect("no event within 30 s") {
+                Event::Snapshot(s) => self.last = Some(s),
+                Event::Finished { id: got, result } if got == id => return result,
+                _ => {}
+            }
+        }
+    }
+
+    /// A passphrase vault with the template `stage-azure` set up from Claude Code's proposal and
+    /// not used yet, with its key, on for "/w".
+    fn proposed() -> Fx {
+        let mut f = Fx::with_store(true);
+        f.run(Command::SetPassphrase { new: sv(PASS) }).unwrap();
+        let mut v = serde_json::to_value(template(NAME, &f.server.origin())).unwrap();
+        v["proposed"] = json!({"agent": "claude-code", "on": "2026-12-07", "used": false});
+        let t: Template = serde_json::from_value(v).unwrap();
+        f.run(Command::SaveTemplate { template: t, based_on: None, ca_seen: None, seen: None, replaces: None }).unwrap();
+        // a key without the canary word: this test sends it, and the HTTP library's own TRACE
+        // lines (captured here for the whole binary) show the bytes it sent
+        f.run(save_key(REF, PROPOSED_KEY)).unwrap();
+        f.run(Command::SetFolder { folder: "/w".into(), template: NAME.into(), seen: None, on: true }).unwrap();
+        f
+    }
+
+    /// The proposal's mark says used: in the sealed copy, and in `connections.json`.
+    fn marks(&self) -> (Option<bool>, Option<bool>) {
+        let copy = self.open_pass(PASS).sealed().and_then(|c| c.templates.get(NAME)).and_then(|t| t.proposed.as_ref()).map(|p| p.used);
+        let doc: serde_json::Value = serde_json::from_slice(&std::fs::read(self.root().join("connections.json")).unwrap()).unwrap();
+        let file = doc["templates"].as_array().unwrap().iter().find(|t| t["name"] == NAME).and_then(|t| t.get("proposed")).map(|p| p["used"].as_bool().unwrap_or(false));
+        (copy, file)
+    }
+}
+
+/// The key of the proposed template (sent to the fake server; see [`Fx::proposed`]).
+const PROPOSED_KEY: &str = "sk-proposal-test-0123456789";
+
+/// A read through the local endpoint that the server answers after 1.5 s.
+fn slow_read() -> Command {
+    hub_call(translate::to_call(Method::Get, Some(NAME), Some("/slow"), Some("ms=1500"), &[], None).expect("a call"))
+}
+
+/// The card of a proposed key's first request: its call.
+fn proposal_card(f: &mut Fx) -> u64 {
+    match hub_reply(f.run(slow_read())) {
+        HubReply::NeedsCard(c) => {
+            assert!(c.proposed.as_ref().is_some_and(|p| !p.used), "the first-use card: {c:?}");
+            c.call
+        }
+        other => panic!("expected a card, got {other:?}"),
+    }
+}
+
+/// The user's Allow Once of `call`, sent; returns when the server got the request.
+fn allow_and_wait_for_the_request(f: &mut Fx, call: u64) -> u64 {
+    let before = f.server.requests().len();
+    let id = f.s.send(Command::HubDecide { call, decision: CardDecision::AllowOnce });
+    let t = std::time::Instant::now();
+    while f.server.requests().len() == before {
+        assert!(t.elapsed() < Duration::from_secs(10), "the request never arrived");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    id
+}
+
+/// `lock_if_idle()` runs before `mark_used` in the service's `fetched`: the user
+/// allows the first request of a proposed key; while the server holds the answer the wall clock
+/// passes the idle deadline. The answer still goes to the agent with its record (the user's
+/// allowed call), but the mark is an agent's write into the open vault: the vault locks first and
+/// the mark stays unused (`vault.bin` not written), so the next request shows the first-use card
+/// again. Control: without the clock moving the mark is written, and it moves no deadline.
+#[test]
+fn a_proposal_mark_after_the_idle_deadline_locks_and_stays_unused() {
+    let mut f = Fx::proposed();
+    f.auto_lock(Some(5));
+    assert_eq!(f.marks(), (Some(false), Some(false)));
+    let call = proposal_card(&mut f);
+    let id = allow_and_wait_for_the_request(&mut f, call);
+    let bytes = f.vault_bytes();
+    f.advance(6 * MINUTE);
+    match f.wait(id) {
+        Ok(Outcome::Hub(HubReply::Result(v))) => assert_eq!(v["status"], 200, "{v}"),
+        other => panic!("expected the answer, got {other:?}"),
+    }
+    let s = f.snap();
+    assert_eq!(state(&s), (VaultState::Locked, Some(KeyKind::Passphrase)), "{s:?}");
+    assert_eq!(s.idle_lock_at, None);
+    assert!(f.vault_bytes() == bytes, "vault.bin was written after the deadline");
+    assert_eq!(f.marks(), (Some(false), Some(false)), "the mark stays unused");
+    f.run(Command::Unlock { passphrase: sv(PASS) }).unwrap();
+    assert_eq!(f.marks(), (Some(false), Some(false)), "after Unlock too");
+    let call = proposal_card(&mut f);
+    assert_eq!(hub_error(f.run(Command::HubDecide { call, decision: CardDecision::Deny })).0, "denied");
+    drop(f);
+    // control: the clock does not move; the mark is written and is not a use
+    let mut f = Fx::proposed();
+    f.auto_lock(Some(5));
+    let call = proposal_card(&mut f);
+    let id = allow_and_wait_for_the_request(&mut f, call);
+    let arrived = SystemTime::now();
+    match f.wait(id) {
+        Ok(Outcome::Hub(HubReply::Result(v))) => assert_eq!(v["status"], 200, "{v}"),
+        other => panic!("expected the answer, got {other:?}"),
+    }
+    let s = f.snap();
+    assert_eq!(state(&s), (VaultState::Open, Some(KeyKind::Passphrase)), "{s:?}");
+    assert_eq!(f.marks(), (Some(true), Some(true)), "the mark is written");
+    let at = s.idle_lock_at.expect("a deadline");
+    assert!(at <= arrived + Duration::from_secs(5 * 60), "the mark (after the 1.5 s answer) moved the deadline: it is not a use");
 }

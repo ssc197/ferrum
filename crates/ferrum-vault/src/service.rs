@@ -170,8 +170,9 @@ pub enum Command {
     Lock,
     /// Lock When Idle's timer in the app fired for the deadline `at`: lock, unless a use of the
     /// user's moved the deadline later meanwhile (then nothing; the next snapshot carries the moved
-    /// deadline). No deadline known locks (fail closed). Never a use; the app sends it only from
-    /// its timer.
+    /// deadline). No deadline known (Never, a key-store vault, a locked vault): nothing
+    /// Never a
+    /// use; the app sends it only from its timer.
     LockIfIdle { at: SystemTime },
     ChangePassphrase { old: SecretValue, new: SecretValue },
     /// Leave the OS store. The vault must be a key-store vault; it is opened from the store here, not explicitly.
@@ -1945,12 +1946,15 @@ impl State {
                 done(Ok(()))
             }
             Command::LockIfIdle { at } => {
-                if self.idle_lock_at().is_some_and(|d| d > at) {
+                match self.idle_lock_at() {
                     // used since the timer was armed: the snapshot says the moved deadline, which
                     // arms the app's timer again
-                    self.dirty = true;
-                } else {
-                    self.lock();
+                    Some(d) if d > at => self.dirty = true,
+                    Some(_) => self.lock(),
+                    // no deadline known (Never, a key-store vault after Stop Requiring a
+                    // Passphrase, a locked vault): a late timer does nothing;
+                    // a time set with no use known was locked by the idle check before this
+                    None => {}
                 }
                 done(Ok(()))
             }

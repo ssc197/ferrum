@@ -62,7 +62,7 @@ pub const TIMER_LANE_STATUS: u64 = 9;
 /// (`workbench.hover.delay`, see `tooltip.rs`).
 pub const TIMER_TOOLTIP: u64 = 10;
 /// One shot, armed only while an open passphrase vault has Lock When Idle set: at the service's
-/// deadline, re-armed only when a snapshot moves it (`vault::idle_lock_fired` sends Lock).
+/// deadline, re-armed only when a snapshot moves it (`vault::idle_lock_fired` sends `LockIfIdle`).
 pub const TIMER_VAULT_IDLE_LOCK: u64 = 11;
 /// First timer id available to extensions / views.
 pub const TIMER_USER_BASE: u64 = 1000;

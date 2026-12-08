@@ -845,14 +845,21 @@ pub fn idle_lock_fired(wb: &mut Workbench, _cx: &mut Cx) {
     if c.svc.is_none() {
         return;
     }
-    // (no deadline known: plain Lock, fail closed)
-    let cmd = armed.map_or(Command::Lock, |at| Command::LockIfIdle { at });
+    let Some(cmd) = idle_fire_command(armed) else { return };
     send(wb, cmd, |wb, _, r| {
         if let Err(f) = r {
             fail(wb, &f);
         }
     });
 }
+
+/// What the fired idle timer sends: `LockIfIdle` with the deadline it was armed for; with nothing
+/// armed, nothing (never a plain Lock; the service's own idle check before
+/// every command covers a real deadline).
+fn idle_fire_command(armed: Option<std::time::SystemTime>) -> Option<Command> {
+    armed.map(|at| Command::LockIfIdle { at })
+}
+
 
 /// Forget a service whose thread ended; returns the callbacks of the commands in flight, in
 /// the order they were sent. From now on [`fail`] shows [`STOPPED`] once.
@@ -1166,5 +1173,14 @@ mod tests {
         // the next service that ends is shown again
         let _ = stop(&mut c);
         assert!(toast_once(&mut c, &stopped()));
+    }
+
+    /// The timer with nothing armed sends nothing; armed, `LockIfIdle` with its
+    /// deadline (never a plain Lock).
+    #[test]
+    fn a_fired_idle_timer_with_nothing_armed_sends_nothing() {
+        assert!(idle_fire_command(None).is_none());
+        let at = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000);
+        assert!(matches!(idle_fire_command(Some(at)), Some(Command::LockIfIdle { at: got }) if got == at));
     }
 }

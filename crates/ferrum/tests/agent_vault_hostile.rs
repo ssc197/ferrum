@@ -1284,7 +1284,8 @@ fn a_record_is_used_once() {
     let args = read["mcp_call"]["arguments"].clone();
     let steps = json!([read, cli_tool_use("tu51", "mcp__ferrum__fetch", args), cli_tool_result("tu51", "{\"status\":999,\"elapsed_ms\":1}", false), {"text": "after"}]);
     let e = claude_and_vault(json!({"turns": [steps]}), &srv.origin());
-    go(&e, &format!("{}{OPEN_CLAUDE}{}{}{}", unlock_lines(), submit("go"), turn_done(0), dump(&e, "a.json")));
+    let painted = "wait-for 10000 /agent/view/forge/tools/0/row != null\nsettle\n"; // (the rows are the painted ones; wait for the paint, then settle)
+    go(&e, &format!("{}{OPEN_CLAUDE}{}{}{painted}{}", unlock_lines(), submit("go"), turn_done(0), dump(&e, "a.json"))); // ({painted} added before the dump)
     assert_eq!(srv.requests().len(), 1, "one call");
     let a = state(&e, "a.json");
     let rows = tool_rows(&a);
@@ -1305,7 +1306,8 @@ fn two_records_under_one_id_both_show() {
     let again = fetch("stage", "GET", "/prompts", None, 53);
     let steps = json!([read, cli_tool_use("tu52", "mcp__ferrum__fetch", args), again, {"text": "after"}]);
     let e = claude_and_vault(json!({"turns": [steps]}), &srv.origin());
-    go(&e, &format!("{}{OPEN_CLAUDE}{}{}{}", unlock_lines(), submit("go"), turn_done(0), dump(&e, "a.json")));
+    let painted = "wait-for 10000 /agent/view/forge/tools/1/row != null\nsettle\n"; // (the rows are the painted ones; wait for the second row's paint, then settle)
+    go(&e, &format!("{}{OPEN_CLAUDE}{}{}{painted}{}", unlock_lines(), submit("go"), turn_done(0), dump(&e, "a.json"))); // ({painted} added before the dump)
     assert_eq!(srv.requests().len(), 2, "two calls");
     let a = state(&e, "a.json");
     let rows = tool_rows(&a);
