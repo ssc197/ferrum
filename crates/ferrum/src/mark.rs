@@ -310,6 +310,10 @@ fn prompt(scene: &mut Scene, r: Rect, ink: Color) {
 /// name, `High Contrast` (VS Code's high-contrast colours, no Ferrum keys), or the window's.
 #[cfg(debug_assertions)]
 pub fn sheet(scene: &mut Scene, cx: &mut Cx, current: &UiTheme, m: &Metrics, size: ferrum_gfx::Size, theme: &str) {
+    let (theme, variants) = match theme.trim_end().strip_suffix("variants") {
+        Some(t) if t.is_empty() || t.ends_with(' ') => (t.trim(), true),
+        _ => (theme, false),
+    };
     let hc;
     let built;
     let th = match theme {
@@ -324,6 +328,10 @@ pub fn sheet(scene: &mut Scene, cx: &mut Cx, current: &UiTheme, m: &Metrics, siz
         }
     };
     scene.fill_rect(Rect::new(0.0, 0.0, size.w, size.h), th.sidebar_bg);
+    if variants {
+        variants_sheet(scene, cx, th, m, size, theme);
+        return;
+    }
     // (id, configured name, icon); a built-in agent's name is its own whatever this says
     let rows: [(&str, &str, Option<char>); 10] = [
         (CLAUDE, "", None),
@@ -355,6 +363,159 @@ pub fn sheet(scene: &mut Scene, cx: &mut Cx, current: &UiTheme, m: &Metrics, siz
             paint(scene, cx, th, m, Rect::new(x, y + ((row_h - sq) * 0.5).round(), sq, sq), &mark, agent);
         }
         let l = cx.text().shape(&label(&mark), FontId::UI, m.ui, th.sidebar_fg);
+        scene.draw_text_line(&l, Point::new(x0 + cell * 4.0 + m.px(4.0), y), row_h);
+    }
+}
+
+#[cfg(debug_assertions)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Variant {
+    CodexA,
+    CodexB,
+    CodexC,
+    ClaudeA,
+    ClaudeB,
+    ClaudeC,
+}
+
+/// Blue-violet of the Codex variants per theme kind: lighter on a dark side bar, deeper on a
+/// light one (3:1 on the side bar and on a selected row, and under the cut-out prompt).
+#[cfg(debug_assertions)]
+fn variant_codex(th: &UiTheme) -> Color {
+    let (dark, light) = (Color::rgb(0x8F82F7), Color::rgb(0x5A48E0));
+    let bg = th.sidebar_bg;
+    if contrast(light, bg).min(contrast(light, th.list_active_bg)) > contrast(dark, bg).min(contrast(dark, th.list_active_bg)) { light } else { dark }
+}
+
+/// Claude Code's warm colour: Brass, as the real rows use, or `text_strong` when it does not
+/// reach 3:1 (as `paint` does).
+#[cfg(debug_assertions)]
+fn variant_claude(th: &UiTheme) -> Color {
+    legible(th, agent_colour(th, CLAUDE), th.sidebar_bg)
+}
+
+/// Fill the cells `(x, y, w, h)` of the 14 x 14 design grid of `r`, each edge rounded to a
+/// whole pixel (so 14 px is exact and 18 px stays crisp).
+#[cfg(debug_assertions)]
+fn cells(scene: &mut Scene, r: Rect, col: Color, list: &[(i32, i32, i32, i32)]) {
+    let u = r.w.min(r.h) / 14.0;
+    for &(x, y, w, h) in list {
+        let (x0, y0) = ((r.x + x as f32 * u).round(), (r.y + y as f32 * u).round());
+        let (x1, y1) = ((r.x + (x + w) as f32 * u).round(), (r.y + (y + h) as f32 * u).round());
+        scene.fill_rect(Rect::new(x0, y0, (x1 - x0).max(1.0), (y1 - y0).max(1.0)), col);
+    }
+}
+
+/// `>_` on the grid: a 2 px chevron (7 rows from `y`), then the 2 px prompt bar.
+#[cfg(debug_assertions)]
+fn prompt_cells(y: i32) -> Vec<(i32, i32, i32, i32)> {
+    let mut v: Vec<_> = [3, 4, 5, 6, 5, 4, 3].iter().enumerate().map(|(i, &x)| (x, y + i as i32, 2, 1)).collect();
+    v.push((8, y + 6, 3, 2));
+    v
+}
+
+/// One variant painted in `r` over a row background `under`.
+#[cfg(debug_assertions)]
+fn paint_variant(scene: &mut Scene, cx: &mut Cx, th: &UiTheme, r: Rect, v: Variant, under: Color) {
+    let s = r.w.min(r.h);
+    let codex = variant_codex(th);
+    let claude = variant_claude(th);
+    let ink = |fill: Color| legible(th, under, fill);
+    match v {
+        // the house style, the letter swapped for the prompt: a filled rounded square
+        Variant::CodexA => {
+            scene.fill_rounded(r, (s * 0.28).round(), codex);
+            cells(scene, r, ink(codex), &prompt_cells(3));
+        }
+        // a flat-topped hexagon pointing left and right, 14 x 12, the prompt cut out
+        Variant::CodexB => {
+            let insets = [3, 2, 2, 1, 1, 0, 0, 1, 1, 2, 2, 3];
+            let rows: Vec<_> = insets.iter().enumerate().map(|(i, &n)| (n, 1 + i as i32, 14 - 2 * n, 1)).collect();
+            cells(scene, r, codex, &rows);
+            cells(scene, r, ink(codex), &prompt_cells(3));
+        }
+        // no fill, no bar: four corner brackets and a large prompt in the colour
+        Variant::CodexC => {
+            let b = [(0, 0, 4, 1), (0, 0, 1, 4), (10, 0, 4, 1), (13, 0, 1, 4), (0, 13, 4, 1), (0, 10, 1, 4), (10, 13, 4, 1), (13, 10, 1, 4)];
+            cells(scene, r, codex, &b);
+            let mut v: Vec<_> = [3, 4, 5, 6, 6, 5, 4, 3].iter().enumerate().map(|(i, &x)| (x, 3 + i as i32, 2, 1)).collect();
+            v.push((9, 9, 3, 2));
+            cells(scene, r, codex, &v);
+        }
+        // the filled rounded square, an eight-ray spark cut out of it
+        Variant::ClaudeA => {
+            scene.fill_rounded(r, (s * 0.28).round(), claude);
+            cells(scene, r, ink(claude), &[(6, 2, 2, 4), (6, 8, 2, 4), (2, 6, 4, 2), (8, 6, 4, 2), (6, 6, 2, 2), (3, 3, 1, 1), (4, 4, 1, 1), (10, 3, 1, 1), (9, 4, 1, 1), (3, 10, 1, 1), (4, 9, 1, 1), (10, 10, 1, 1), (9, 9, 1, 1)]);
+        }
+        // the spark alone, filled, nothing behind it
+        Variant::ClaudeB => {
+            let c = [(6, 0, 2, 5), (6, 9, 2, 5), (0, 6, 5, 2), (9, 6, 5, 2), (5, 5, 4, 4), (2, 2, 2, 2), (10, 2, 2, 2), (2, 10, 2, 2), (10, 10, 2, 2), (4, 4, 1, 1), (9, 4, 1, 1), (4, 9, 1, 1), (9, 9, 1, 1)];
+            cells(scene, r, claude, &c);
+        }
+        // today's square with its cut-out C (a little smaller) and one small spark at the corner
+        Variant::ClaudeC => {
+            let u = s / 14.0;
+            let sq = Rect::new(r.x, (r.y + 3.0 * u).round(), (11.0 * u).round(), (11.0 * u).round());
+            scene.fill_rounded(sq, (3.0 * u).round(), claude);
+            let size = (sq.h * 0.72).round();
+            let l = cx.text().shape("C", FontId::UI_SEMIBOLD, size, ink(claude));
+            let (x, y) = ((sq.x + (sq.w - l.width()) * 0.5 - u * 0.5).round(), (sq.y + sq.h * 0.5 + size * 0.36).round());
+            scene.draw_text_color(&l, Point::new(x, y), ink(claude));
+            // the spark sits in a notch cut out of the square's corner, a pixel clear of it
+            cells(scene, r, under, &[(9, 0, 5, 5)]);
+            cells(scene, r, claude, &[(11, 0, 1, 5), (9, 2, 5, 1), (10, 1, 1, 1), (12, 1, 1, 1), (10, 3, 1, 1), (12, 3, 1, 1)]);
+        }
+    }
+}
+
+/// `mark-sheet <theme> variants`: the choice sheet. Left column Codex A, B, C then the
+/// terminal mark and a custom agent for comparison; right column Claude Code A, B, C then
+/// what the rows draw today (Claude Code's `C` square, HEAD's Codex cloud). Each row: 14 px,
+/// 18 px, then both on a selected row.
+#[cfg(debug_assertions)]
+fn variants_sheet(scene: &mut Scene, cx: &mut Cx, th: &UiTheme, m: &Metrics, size: ferrum_gfx::Size, theme: &str) {
+    enum Row {
+        V(Variant, &'static str),
+        Real(&'static str, &'static str, Option<char>, &'static str),
+    }
+    use Row::{Real, V};
+    let rows = [
+        V(Variant::CodexA, "Codex A"),
+        V(Variant::CodexB, "Codex B"),
+        V(Variant::CodexC, "Codex C"),
+        Real("term:gemini", "Gemini CLI", None, "terminal (today)"),
+        Real("custom", "Zeta", None, "custom agent (today)"),
+        V(Variant::ClaudeA, "Claude Code A"),
+        V(Variant::ClaudeB, "Claude Code B"),
+        V(Variant::ClaudeC, "Claude Code C"),
+        Real(CLAUDE, "", None, "Claude Code (today)"),
+        Real(CODEX, "", None, "Codex cloud (HEAD)"),
+    ];
+    let row_h = m.px(22.0);
+    let col_w = (size.w * 0.5).floor();
+    let cell = m.px(26.0);
+    let head = cx.text().shape(&format!("{} \u{b7} variants \u{b7} 14 px, 18 px; then selected", if theme.is_empty() { "Current theme" } else { theme }), FontId::UI, m.ui_small, th.text_subtle);
+    scene.draw_text_line(&head, Point::new(m.px(8.0), 0.0), row_h);
+    for (i, row) in rows.iter().enumerate() {
+        let x0 = (i / 5) as f32 * col_w + m.px(8.0);
+        let y = row_h * (1 + i % 5) as f32 + m.px(4.0);
+        let name = match row {
+            V(_, n) | Real(_, _, _, n) => *n,
+        };
+        for (j, (px, selected)) in [(SIZE, false), (18.0, false), (SIZE, true), (18.0, true)].into_iter().enumerate() {
+            let x = x0 + cell * j as f32;
+            let under = if selected { th.list_active_bg } else { th.sidebar_bg };
+            if selected {
+                scene.fill_rounded(Rect::new(x - m.px(3.0), y, cell, row_h), m.px(4.0), under);
+            }
+            let sq = m.px(px);
+            let r = Rect::new(x, y + ((row_h - sq) * 0.5).round(), sq, sq);
+            match row {
+                V(v, _) => paint_variant(scene, cx, th, r, *v, under),
+                Real(id, n, icon, _) => paint(scene, cx, th, m, r, &mark_for(id, None, Some((n, *icon))), id),
+            }
+        }
+        let l = cx.text().shape(name, FontId::UI, m.ui, th.sidebar_fg);
         scene.draw_text_line(&l, Point::new(x0 + cell * 4.0 + m.px(4.0), y), row_h);
     }
 }
