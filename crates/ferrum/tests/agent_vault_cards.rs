@@ -2148,3 +2148,38 @@ fn the_warning_never_says_the_key_was_not_used() {
         assert!(!k.contains("not used") && k.ends_with("; Ferrum has not recorded a use of this key yet."), "{k}");
     }
 }
+
+/// A waiting connection card scrolled so that its Allow Once lies under the chat's input: what the
+/// conversation registers is clipped to the conversation, so a click at the
+/// input's place reaches the input and allows nothing.
+#[test]
+fn a_cards_allow_under_the_chat_input_takes_no_click() {
+    let srv = server();
+    let long: String = (0..60).map(|i| format!("line {i} of the answer\n\n")).collect();
+    let script = json!({"turns": [[{"text": long}, fetch("tst", "GET", "/prompts", None, 41)]]});
+    let rect = |v: &Value| v.as_array().unwrap().iter().map(|x| x.as_f64().unwrap()).collect::<Vec<_>>();
+    // where Allow Once and the input are when the card is in view
+    let e = claude_and_vault(script.clone(), &srv.origin());
+    go(&e, &format!("{}{PAST_GUARD}settle\n{}{}{}", until_cards(1), dump(&e, "a.json"), cmd("agent.denyPermission", json!({"id": 1})), turn_done(0)));
+    let a = state(&e, "a.json");
+    let allow = rect(&option(&view_card(&a, 1), "Allow Once")["rect"]);
+    let text = rect(&a["agent"]["view"]["forge"]["composer"]["textRect"]);
+    let d = ((text[1] + text[3] / 2.0) - (allow[1] + allow[3] / 2.0)).round();
+    assert!(d > 0.0, "the card is above the input: {d}");
+    let (x, y) = (allow[0] + 10.0, text[1] + text[3] / 2.0);
+    let e = claude_and_vault(script, &srv.origin());
+    let s = format!("{}{PAST_GUARD}settle\nscroll 1000 300 -{d}\nsettle\n{PAST_GUARD}settle\n{}click {x} {y}\nsettle\n{PAST_GUARD}settle\n{}{}{}", until_cards(1), dump(&e, "b.json"), dump(&e, "c.json"), cmd("agent.denyPermission", json!({"id": 1})), turn_done(0));
+    go(&e, &s);
+    let b = state(&e, "b.json");
+    let moved = rect(&option(&view_card(&b, 1), "Allow Once")["rect"]);
+    assert!(moved[1] <= y && moved[1] + moved[3] >= y, "Allow Once is painted under the input's place: {moved:?} at {y}");
+    let tr = rect(&b["agent"]["view"]["transcriptRect"]);
+    for a in b["agent"]["view"]["acts"].as_array().unwrap().iter().filter(|a| a["act"].as_str().unwrap().starts_with("Card(")) {
+        let r = rect(&a["rect"]);
+        assert!(r[1] >= tr[1] - 0.5 && r[1] + r[3] <= tr[1] + tr[3] + 0.5, "{} lies outside the conversation {tr:?}", a);
+    }
+    let c = state(&e, "c.json");
+    assert!(card(&c, 0)["answer"].is_null(), "the click allowed: {}", card(&c, 0));
+    assert_eq!(c["agent"]["view"]["forge"]["composer"]["inputFocused"], true, "the click reached the input");
+    assert!(srv.requests().is_empty(), "a request was sent");
+}

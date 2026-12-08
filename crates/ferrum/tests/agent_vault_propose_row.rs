@@ -690,3 +690,40 @@ fn the_guard_starts_again_after_a_scroll_a_resize_and_a_chat_switch() {
         assert_eq!(rows(&d)[0]["state"], "opened", "{what}: after the guard the click works");
     }
 }
+
+/// The chat's `@` popup open over a waiting row: a click on a popup row that lies over the row's
+/// Review picks the file and presses nothing under it.
+#[test]
+fn the_at_popup_over_a_row_takes_the_click() {
+    // a long answer first, so the row sits right above the input, where the popup opens
+    let long: String = (0..60).map(|i| format!("line {i} of the answer\n\n")).collect();
+    let turns = json!([[{"text": long}], [propose(proposal("stage-azure"), 41), {"text": "done"}]]);
+    let head = format!("{WIDE}{OPEN_CLAUDE}{SUBMIT}{}settle\n{}{}settle\n", turn_done(0), submit("two"), turn_done(1));
+    let e = claude(turns.clone());
+    for i in 0..12 {
+        std::fs::write(e.ws.join(format!("file{i:02}.txt")), "x").unwrap();
+    }
+    let at = format!("{}{GUARD}click-at /agent/view/forge/composer/textRect\ntext @\nsettle\nwait 300\nsettle\n", head);
+    ok(&e, &format!("{at}{}", dump(&e, "b.json")));
+    let b = state(&e, "b.json");
+    let v = &b["agent"]["view"];
+    let (rx, ry, rw, rh) = rect4(&row_of(&b, 1)["review"]);
+    let hit = |r: (f64, f64, f64, f64)| r.0 < rx + rw && rx < r.0 + r.2 && r.1 < ry + rh && ry < r.1 + r.3;
+    let rows_at: Vec<(f64, f64, f64, f64)> = v["at"]["rows"].as_array().cloned().unwrap_or_default().iter().map(|r| rect4(&r["rect"])).collect();
+    let k = rows_at.iter().position(|r| hit(*r)).unwrap_or_else(|| panic!("Review {:?} lies under no row of the popup {}", (rx, ry, rw, rh), v["at"]));
+    let r = rows_at[k];
+    // a point in both the popup's row and the row's Review
+    let (x, y) = ((r.0.max(rx) + (r.0 + r.2).min(rx + rw)) / 2.0, (r.1.max(ry) + (r.1 + r.3).min(ry + rh)) / 2.0);
+    let e2 = claude(turns);
+    for i in 0..12 {
+        std::fs::write(e2.ws.join(format!("file{i:02}.txt")), "x").unwrap();
+    }
+    let at = format!("{}{GUARD}click-at /agent/view/forge/composer/textRect\ntext @\nsettle\nwait 300\nsettle\n", head);
+    ok(&e2, &format!("{at}{}click {x} {y}\nsettle\nwait 400\nsettle\n{}", dump(&e2, "b.json"), dump(&e2, "c.json")));
+    assert_eq!(state(&e2, "b.json")["agent"]["view"]["at"]["rows"], v["at"]["rows"], "the popup is where it was");
+    let c = state(&e2, "c.json");
+    assert_eq!(rows(&c)[0]["state"], "waiting", "the row under the popup was not pressed: {:?}", rows(&c));
+    assert!(c["vault"]["quick"].is_null(), "Add key opened");
+    assert_eq!(c["agent"]["view"]["at"]["open"], false, "the popup took the click: {}", c["agent"]["view"]["at"]);
+    assert!(c["agent"]["view"]["attachments"].to_string().contains("file"), "a file was picked: {}", c["agent"]["view"]);
+}
