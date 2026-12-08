@@ -538,6 +538,8 @@ pub fn reload_settings(wb: &mut Workbench) {
     if wb.agent.follow.mode_from_settings.is_none() {
         wb.agent.follow.set_default(s.follow);
     }
+    // the agent marks: Claude Code's and Codex's logos, or Ferrum's drawn marks
+    crate::mark::set_vendor_logos(s.vendor_logos);
     wb.agent.settings = s;
     wb.agent.term.skipped_custom = skipped;
     // every reload of the settings (the file's change event among them): the terminal agents

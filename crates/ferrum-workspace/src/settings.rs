@@ -205,6 +205,8 @@ pub fn default_settings() -> Value {
     if let Value::Object(m) = &mut defaults {
         // user layer only; the same default as `ferrum::vault::propose::PROPOSE_DEFAULT`
         m.insert("ferrum.vault.agentsProposeKeys".to_string(), Value::Bool(true));
+        // user layer only (read by `agent::settings`): the vendor logos of the agent marks
+        m.insert("ferrum.agent.vendorLogos".to_string(), Value::Bool(true));
         for key in ["agents", "collaboration", "vault", "remote", "languageServers"] {
             m.insert(format!("ferrum.features.{key}"), Value::Bool(true));
         }

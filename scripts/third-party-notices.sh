@@ -372,6 +372,20 @@ if not grammars:
     w("Source: https://musl.libc.org/\n")
     w(BAR + "\n")
     w("\n--- COPYRIGHT ---\n\n" + norm(open(musl, encoding="utf-8").read()))
+# The vendor logos of the agent marks (assets/marks/): the full
+# notices only (the editor embeds them).
+if not grammars:
+    w("\n" + BAR + "\n")
+    w("The vendor logos of the agent marks (assets/marks/ of the source repository)\n")
+    w("Licence: none granted; trademarks of their owners, shown only to identify the products\n")
+    w(BAR + "\n")
+    w("\nclaude.svg: the Claude Code logo, a trademark of its owner (Anthropic). Shown unaltered, only scaled.\n"
+      "codex-color.png: the Codex logo, a trademark of its owner (OpenAI). Shown with the white background\n"
+      "tile of the supplied file removed; the cloud itself\n"
+      "is unchanged and only scaled.\n"
+      "Both files are the vendors' own logo files. They are shown only to identify the two\n"
+      "built-in agents, Claude Code and Codex; no endorsement of Ferrum by either company is implied. The\n"
+      "setting ferrum.agent.vendorLogos (false) replaces them with Ferrum's own drawn marks.\n")
 # The Rust standard library.
 w("\n" + BAR + "\n")
 w("The Rust standard library (std, core and alloc, with the crates it is built from)\n")

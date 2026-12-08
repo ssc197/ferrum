@@ -340,6 +340,7 @@ pub static SCHEMA: &[SettingDef] = &[
     )
     .titled("Terminal agents")
     .user_only(),
+    d("ferrum.agent.vendorLogos", Agents, "Show Claude Code and Codex with their own logos. When off, Ferrum's drawn marks are used.", Bool).user_only(),
     d("ferrum.agent.claude.allowPersistentRules", Agents, "Keep an \"Always allow\" rule Claude Code would save beyond the session.", Bool).user_only(),
     d("ferrum.agent.handoff.confirm", Agents, "Ask before an automatic handoff.", Bool).user_only(),
     // ---- Collaboration (user settings only)

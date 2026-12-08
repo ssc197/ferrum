@@ -864,6 +864,9 @@ impl Runner {
                             "kind": "rect", "layer": layer, "rect": rj(rect), "fill": hex(style.fill), "border": hex(style.border_color),
                             "borderWidth": style.border_width, "radius": style.radius, "clip": rj(clip),
                         }),
+                        ferrum_gfx::Painted::Image { layer, rect, width, height, opacity, clip } => {
+                            json!({"kind": "image", "layer": layer, "rect": rj(rect), "width": width, "height": height, "opacity": opacity, "clip": rj(clip)})
+                        }
                         ferrum_gfx::Painted::Shadow { layer, rect, blur, clip } => json!({"kind": "shadow", "layer": layer, "rect": rj(rect), "blur": blur, "clip": rj(clip)}),
                         ferrum_gfx::Painted::Line { layer, p0, p1, width, color, clip } => {
                             json!({"kind": "line", "layer": layer, "from": [p0.x, p0.y], "to": [p1.x, p1.y], "width": width, "color": hex(color), "clip": rj(clip)})
@@ -1545,7 +1548,7 @@ impl Workbench {
                     .unwrap_or(Value::Null)
             })
             .collect();
-        let toasts: Vec<Value> = self.toasts.dump(self.toast_area(), &self.m);
+        let toasts: Vec<Value> = self.toasts.dump(self.toast_area(), &self.m, &self.theme);
         let status_rects: serde_json::Map<String, Value> = self
             .status
             .items()

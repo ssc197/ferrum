@@ -25626,6 +25626,19 @@ permissive licensing, and of not having licensing issues being an
 obstacle to adoption, that text has been removed.
 
 ==============================================================================
+The vendor logos of the agent marks (assets/marks/ of the source repository)
+Licence: none granted; trademarks of their owners, shown only to identify the products
+==============================================================================
+
+claude.svg: the Claude Code logo, a trademark of its owner (Anthropic). Shown unaltered, only scaled.
+codex-color.png: the Codex logo, a trademark of its owner (OpenAI). Shown with the white background
+tile of the supplied file removed; the cloud itself
+is unchanged and only scaled.
+Both files are the vendors' own logo files. They are shown only to identify the two
+built-in agents, Claude Code and Codex; no endorsement of Ferrum by either company is implied. The
+setting ferrum.agent.vendorLogos (false) replaces them with Ferrum's own drawn marks.
+
+==============================================================================
 The Rust standard library (std, core and alloc, with the crates it is built from)
 Licence: MIT OR Apache-2.0
 Source: https://github.com/rust-lang/rust

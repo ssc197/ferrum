@@ -461,7 +461,7 @@ impl Ui {
                 "text": STRIP_TEXT,
                 "name": name,
                 "learnMore": crate::script::rect_json(learn_r),
-                "mark": crate::mark::json(&mark, Some(mark_r)),
+                "mark": crate::mark::json(&mark, Some(mark_r), &th),
             },
             "banner": banner_dump,
             "page": page_dump,

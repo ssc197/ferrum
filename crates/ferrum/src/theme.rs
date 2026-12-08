@@ -16,6 +16,9 @@ fn col(t: &Theme, key: &str, default: u32) -> Color {
 pub struct UiTheme {
     pub name: String,
     pub dark: bool,
+    /// A high-contrast theme (its `"type"` is `hc`, `hcDark`, `hcLight`...): the agent marks
+    /// use Ferrum's drawn marks there, never the vendor logos (`mark::paint`).
+    pub high_contrast: bool,
     pub fg: Color,
     pub desc_fg: Color,
     pub error_fg: Color,
@@ -325,6 +328,7 @@ impl UiTheme {
             scrim: c("widget.shadow", 0x00000066, 0x00000029).with_alpha(0.45),
             name: t.name.clone(),
             dark,
+            high_contrast: t.high_contrast,
             fg,
             desc_fg,
             error_fg,

@@ -68,6 +68,9 @@ impl Image {
 pub enum Painted {
     Text { layer: usize, text: String, origin: Point, size: f32, width: f32, color: Option<Color>, clip: Rect },
     Rect { layer: usize, rect: Rect, style: RectStyle, clip: Rect },
+    /// An image drawn with [`Scene::image`]: its own size in pixels, the rect it fills, its
+    /// opacity.
+    Image { layer: usize, rect: Rect, width: u32, height: u32, opacity: f32, clip: Rect },
     Shadow { layer: usize, rect: Rect, blur: f32, clip: Rect },
     Line { layer: usize, p0: Point, p1: Point, width: f32, color: Color, clip: Rect },
 }
@@ -194,8 +197,8 @@ impl Scene {
         self.len() == 0
     }
 
-    /// What the scene draws, for audits and tests (script `dump-painted`): every text line
-    /// and every filled or outlined rect, in paint order, with its layer index.
+    /// What the scene draws, for audits and tests (script `dump-painted`): every text line,
+    /// every filled or outlined rect and every image, in paint order, with its layer index.
     pub fn inspect(&self) -> Vec<Painted> {
         let mut out = Vec::new();
         for (li, l) in self.used_layers().iter().enumerate() {
@@ -218,7 +221,14 @@ impl Scene {
                             _ => {}
                         }
                     }
-                    Prim::Image(_) => {}
+                    Prim::Image(im) => out.push(Painted::Image {
+                        layer: li,
+                        rect: im.rect,
+                        width: im.image.width(),
+                        height: im.image.height(),
+                        opacity: im.opacity,
+                        clip: im.clip,
+                    }),
                 }
             }
         }

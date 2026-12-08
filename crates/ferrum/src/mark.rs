@@ -1,19 +1,25 @@
 //! The agent marks: the small shape beside every chat
 //! row, the chat header, the picker's cards and the toasts of terminal chats, drawn by
 //! Ferrum from scene primitives. The shape tells the kind and is a function of the kind
-//! drawings: Claude Code a brass rounded tile with the letter `C` cut out (plain text in a
-//! plain shape), Codex a green hexagon with a generic `>_` prompt cut out of it. Neither is
-//! a vendor's logo or an altered version of one; no vendor artwork, image or font is in the
-//! tree. A custom ACP agent is a circle outline with the first letter or
-//! digit of its name, a terminal agent the outline of a terminal window with a bar across
-//! its top and the prompt chevron, then `_` or its `icon` (never `C` or `X`). Colour is a
-//! second cue only.
+//! alone. The two built-in agents show the vendors'
+//! own logos (`Shape::Logo`), as the vendors supply them (`assets/marks/`, rasterised by
+//! `scripts/marks-logos.py`): Claude Code's unaltered, Codex's without the white tile of the
+//! supplied file (the cloud itself unchanged); both only scaled, never tinted or faded here.
+//! Ferrum's own drawings are their fallback ([`drawn_shape`]): Claude Code a brass rounded
+//! tile with the letter `C` cut out, Codex a green hexagon with a generic `>_` cut out. The
+//! fallback is painted when the user turns `ferrum.agent.vendorLogos` off, in a
+//! high-contrast theme, and when a logo's images fail to load. A custom ACP agent is a
+//! circle outline with the first letter or digit of its name, a terminal agent the outline
+//! of a terminal window with a bar across its top and the prompt chevron, then `_` or its
+//! `icon` (never `C` or `X`); neither can ever get a logo. Colour is a second cue only.
 
 use ferrum_agent::history::{CLAUDE, CODEX};
 use ferrum_agent::policy::reveal;
 use ferrum_agent::terminal_agent::{ID_PREFIX, is_terminal_id};
-use ferrum_gfx::{Color, Cx, FontId, Point, Rect, Scene};
+use ferrum_gfx::{Color, Cx, FontId, Image, Point, Rect, Scene};
 use serde_json::{Value, json};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use crate::icons::{self, Icon};
 use crate::theme::{UiTheme, contrast};
@@ -31,13 +37,18 @@ pub enum MarkKind {
     Terminal,
 }
 
-/// The drawn shape: a function of [`MarkKind`] only ([`shape_of`]).
+/// The shape: a function of [`MarkKind`] only ([`shape_of`], [`drawn_shape`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Shape {
-    /// Claude Code's: a filled rounded tile with the letter `C` cut out of it.
+    /// Claude Code's drawn mark (its logo's fallback): a filled rounded tile with the letter
+    /// `C` cut out of it.
     FilledSquare,
-    /// Codex's: a flat-topped hexagon pointing left and right, solid, `>_` cut out of it.
+    /// Codex's drawn mark (its logo's fallback): a flat-topped hexagon pointing left and
+    /// right, solid, `>_` cut out of it.
     Hexagon,
+    /// Claude Code's and Codex's: the vendor's own logo, an image drawn as it is, only
+    /// scaled. No other kind has it.
+    Logo,
     Circle,
     TerminalWindow,
 }
@@ -58,11 +69,127 @@ pub struct Mark {
 /// The shape of a kind. Nothing else (a name, an icon, a glyph) chooses the shape.
 pub fn shape_of(kind: MarkKind) -> Shape {
     match kind {
+        MarkKind::ClaudeCode | MarkKind::Codex => Shape::Logo,
+        MarkKind::Acp => Shape::Circle,
+        MarkKind::Terminal => Shape::TerminalWindow,
+    }
+}
+
+/// The shape Ferrum draws for a kind: a logo's fallback for the built-in agents (Claude
+/// Code's letter tile, Codex's hexagon), the kind's own shape for the others.
+pub fn drawn_shape(kind: MarkKind) -> Shape {
+    match kind {
         MarkKind::ClaudeCode => Shape::FilledSquare,
         MarkKind::Codex => Shape::Hexagon,
         MarkKind::Acp => Shape::Circle,
         MarkKind::Terminal => Shape::TerminalWindow,
     }
+}
+
+// ---- the vendor logos --------------------------------------------------------------------
+
+/// A logo's pre-rasterised images (`scripts/marks-logos.py` writes them under
+/// `assets/marks/rgba/`): width, height, straight-alpha RGBA8 rows.
+type Files = &'static [(u32, u32, &'static [u8])];
+
+macro_rules! rgba {
+    ($f:literal) => {
+        include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets/marks/rgba/", $f))
+    };
+}
+
+/// The physical widths the logos are rasterised at: 14 and 18 px at scale 1, 1.25, 1.5 and 3
+/// exactly; any other size is drawn from the next wider one (or the widest).
+pub const LOGO_WIDTHS: [u32; 8] = [14, 18, 21, 25, 28, 36, 42, 54];
+
+const CLAUDE_FILES: Files = &[
+    (14, 9, rgba!("claude-14x9.rgba")),
+    (18, 11, rgba!("claude-18x11.rgba")),
+    (21, 13, rgba!("claude-21x13.rgba")),
+    (25, 16, rgba!("claude-25x16.rgba")),
+    (28, 18, rgba!("claude-28x18.rgba")),
+    (36, 23, rgba!("claude-36x23.rgba")),
+    (42, 26, rgba!("claude-42x26.rgba")),
+    (54, 34, rgba!("claude-54x34.rgba")),
+];
+
+const CODEX_FILES: Files = &[
+    (14, 14, rgba!("codex-14.rgba")),
+    (18, 18, rgba!("codex-18.rgba")),
+    (21, 21, rgba!("codex-21.rgba")),
+    (25, 25, rgba!("codex-25.rgba")),
+    (28, 28, rgba!("codex-28.rgba")),
+    (36, 36, rgba!("codex-36.rgba")),
+    (42, 42, rgba!("codex-42.rgba")),
+    (54, 54, rgba!("codex-54.rgba")),
+];
+
+/// The Claude Code logo's height to width (its file's view box, 256 x 161): it is fitted to
+/// the mark's width and centred, never stretched.
+const CLAUDE_ASPECT: f32 = 161.0 / 256.0;
+
+/// One logo's images, narrowest first, built once.
+pub(crate) struct Logo {
+    images: Vec<Arc<Image>>,
+    /// Height over width.
+    aspect: f32,
+}
+
+impl Logo {
+    /// Every image, or none: an empty or wrong-sized blob leaves the logo unavailable, and
+    /// the drawn mark is painted instead.
+    fn build(files: Files, aspect: f32) -> Option<Logo> {
+        if files.is_empty() {
+            return None;
+        }
+        let mut images = Vec::with_capacity(files.len());
+        for &(w, h, bytes) in files {
+            images.push(Image::from_rgba_exact(w, h, bytes.to_vec())?);
+        }
+        images.sort_by_key(|i| i.width());
+        Some(Logo { images, aspect })
+    }
+
+    /// The image `side` physical px wide, else the next wider one, else the widest.
+    fn pick(&self, side: u32) -> &Arc<Image> {
+        let widest = &self.images[self.images.len() - 1];
+        self.images.iter().find(|i| i.width() >= side).unwrap_or(widest)
+    }
+}
+
+/// The built-in agent's logo (`None` for every other kind, and when its images failed to
+/// load). Built on first use; never again.
+fn logo_of(kind: MarkKind) -> Option<&'static Logo> {
+    static CLAUDE_LOGO: OnceLock<Option<Logo>> = OnceLock::new();
+    static CODEX_LOGO: OnceLock<Option<Logo>> = OnceLock::new();
+    match kind {
+        MarkKind::ClaudeCode => CLAUDE_LOGO.get_or_init(|| Logo::build(CLAUDE_FILES, CLAUDE_ASPECT)).as_ref(),
+        MarkKind::Codex => CODEX_LOGO.get_or_init(|| Logo::build(CODEX_FILES, 1.0)).as_ref(),
+        MarkKind::Acp | MarkKind::Terminal => None,
+    }
+}
+
+/// `ferrum.agent.vendorLogos` (user layer, default true), set by `agent::reload_settings`.
+static VENDOR_LOGOS: AtomicBool = AtomicBool::new(true);
+
+/// The user's `ferrum.agent.vendorLogos`.
+pub fn set_vendor_logos(on: bool) {
+    VENDOR_LOGOS.store(on, Ordering::Relaxed);
+}
+
+fn vendor_logos() -> bool {
+    VENDOR_LOGOS.load(Ordering::Relaxed)
+}
+
+/// The logo painted for `mark`, or `None` for its drawn shape: a logo only for a mark whose
+/// shape is [`Shape::Logo`] (Claude Code's and Codex's, from their ids), only with the
+/// setting `on`, never in a high-contrast theme (it promises contrast a logo's own colours
+/// cannot be made to keep), and only when `logos` has its images.
+fn choose<'a>(mark: &Mark, th: &UiTheme, on: bool, logos: impl Fn(MarkKind) -> Option<&'a Logo>) -> Option<&'a Logo> {
+    if mark.shape != Shape::Logo || !matches!(mark.kind, MarkKind::ClaudeCode | MarkKind::Codex) || !on || th.high_contrast {
+        return None;
+    }
+    logos(mark.kind)
 }
 
 /// The mark of the agent with id `agent`. `stored_name`: the name kept in the chat index;
@@ -116,21 +243,32 @@ pub fn label(mark: &Mark) -> String {
     }
 }
 
-/// The dump-state form: `{"kind", "shape", "glyph", "name", "rect"}`.
-pub fn json(mark: &Mark, rect: Option<Rect>) -> Value {
+/// The dump-state form: `{"kind", "shape", "fallback", "glyph", "name", "rect"}`: the
+/// shape shown in `th` (`"logo"`, or the drawn one), `fallback` true when a built-in agent's
+/// drawn mark stands in for its logo.
+pub fn json(mark: &Mark, rect: Option<Rect>, th: &UiTheme) -> Value {
+    json_shown(mark, rect, choose(mark, th, vendor_logos(), logo_of).is_some())
+}
+
+/// [`json`] with the logo shown (`logo`: only ever for a mark that has one) or not.
+fn json_shown(mark: &Mark, rect: Option<Rect>, logo: bool) -> Value {
+    let logo = logo && mark.shape == Shape::Logo && matches!(mark.kind, MarkKind::ClaudeCode | MarkKind::Codex);
+    let shown = if logo { Shape::Logo } else { drawn_shape(mark.kind) };
     let kind = match mark.kind {
         MarkKind::ClaudeCode => "claudeCode",
         MarkKind::Codex => "codex",
         MarkKind::Acp => "acp",
         MarkKind::Terminal => "terminal",
     };
-    let shape = match mark.shape {
+    let shape = match shown {
         Shape::FilledSquare => "filledSquare",
         Shape::Hexagon => "hexagon",
+        Shape::Logo => "logo",
         Shape::Circle => "circle",
         Shape::TerminalWindow => "terminalWindow",
     };
-    json!({"kind": kind, "shape": shape, "glyph": mark.glyph.to_string(), "name": mark.name, "rect": rect.map(crate::script::rect_json)})
+    let fallback = mark.shape == Shape::Logo && !logo;
+    json!({"kind": kind, "shape": shape, "fallback": fallback, "glyph": mark.glyph.to_string(), "name": mark.name, "rect": rect.map(crate::script::rect_json)})
 }
 
 /// The agent colour of a chat (the chat header's agent square).
@@ -177,10 +315,21 @@ fn legible(th: &UiTheme, fg: Color, bgs: &[Color]) -> Color {
 }
 
 /// Paint `mark` in `r` (a square of `m.px(SIZE)` or larger), on the side bar's background.
-/// The colour is the theme's green for Codex's hexagon, Brass for Claude Code's tile, and the
-/// custom agents' colour for every other kind, so no other agent takes a built-in agent's
-/// colour either.
+/// Claude Code and Codex: their logo, as it is (no tint, no fade, whatever the row's state),
+/// unless [`choose`] gives their drawn mark. A drawn mark's colour is the theme's green for
+/// Codex's hexagon, Brass for Claude Code's tile, and the custom agents' colour for every
+/// other kind, so no other agent takes a built-in agent's colour either.
 pub fn paint(scene: &mut Scene, cx: &mut Cx, th: &UiTheme, m: &Metrics, r: Rect, mark: &Mark, _agent: &str) {
+    paint_as(scene, cx, th, m, r, mark, choose(mark, th, vendor_logos(), logo_of));
+}
+
+/// [`paint`] with `logo` drawn, or with the drawn mark when `None`.
+fn paint_as(scene: &mut Scene, cx: &mut Cx, th: &UiTheme, m: &Metrics, r: Rect, mark: &Mark, logo: Option<&Logo>) {
+    if let Some(logo) = logo {
+        draw_logo(scene, r, logo);
+        return;
+    }
+    let shape = drawn_shape(mark.kind);
     let col = match mark.kind {
         MarkKind::ClaudeCode => claude_fill(th),
         MarkKind::Codex => codex_fill(th),
@@ -188,12 +337,12 @@ pub fn paint(scene: &mut Scene, cx: &mut Cx, th: &UiTheme, m: &Metrics, r: Rect,
     };
     // the letter on the tile is cut out of it in the side bar's colour; an outlined shape's
     // letter is in its colour
-    let ink = if mark.shape == Shape::FilledSquare { legible(th, th.sidebar_bg, &[col]) } else { col };
+    let ink = if shape == Shape::FilledSquare { legible(th, th.sidebar_bg, &[col]) } else { col };
     // the built-in shapes sit on whole pixels (`snap`); the letter is placed on that square
-    let r = if matches!(mark.shape, Shape::FilledSquare | Shape::Hexagon) { snap(scene, r) } else { r };
+    let r = if matches!(shape, Shape::FilledSquare | Shape::Hexagon) { snap(scene, r) } else { r };
     let lw = m.px(1.0).max(1.0);
-    frame(scene, r, mark, col, ink, lw);
-    if let Some((g, room, size)) = letter(r, mark, lw) {
+    frame(scene, r, shape, mark.glyph, col, ink, lw);
+    if let Some((g, room, size)) = letter(r, shape, mark.glyph, lw) {
         let text = mark.glyph.encode_utf8(&mut [0; 4]).to_string();
         let mut size = size;
         let mut l = cx.text().shape(&text, FontId::UI_SEMIBOLD, size, ink);
@@ -212,12 +361,29 @@ pub fn paint(scene: &mut Scene, cx: &mut Cx, th: &UiTheme, m: &Metrics, r: Rect,
     }
 }
 
+/// The logo in the square of `r` on whole physical pixels: the image of that width (or the
+/// next wider one, scaled down by the renderer's bilinear filter), as wide as the square,
+/// its own aspect kept and centred top to bottom. Drawn as it is: no tint, full opacity.
+fn draw_logo(scene: &mut Scene, r: Rect, logo: &Logo) {
+    let sc = scene.scale_factor();
+    let sq = snap(scene, r);
+    let side = (sq.w * sc).round();
+    if side < 1.0 {
+        return;
+    }
+    let img = logo.pick(side as u32);
+    let h = (side * logo.aspect).round().max(1.0);
+    let x = (sq.x * sc).round();
+    let y = (sq.y * sc).round() + ((side - h) * 0.5).floor();
+    scene.image(Rect::new(x / sc, y / sc, side / sc, h / sc), img);
+}
+
 /// Where the letter is centred in `r`, the room it must stay inside (within the frame's
 /// outline) and its font size; `None` for a terminal mark's `_` (a stroke, painted by
 /// [`frame`]) and for Codex's hexagon (no letter).
-fn letter(r: Rect, mark: &Mark, lw: f32) -> Option<(Rect, Rect, f32)> {
+fn letter(r: Rect, shape: Shape, glyph: char, lw: f32) -> Option<(Rect, Rect, f32)> {
     let s = r.w.min(r.h);
-    match mark.shape {
+    match shape {
         Shape::FilledSquare => Some((r, r.inset(lw), (s * 0.72).round())),
         Shape::Circle => {
             // the square inside the circle's stroke
@@ -225,12 +391,12 @@ fn letter(r: Rect, mark: &Mark, lw: f32) -> Option<(Rect, Rect, f32)> {
             let room = Rect::new(r.x + ((r.w - side) * 0.5).round(), r.y + ((r.h - side) * 0.5).round(), side, side);
             Some((r, room, (s * 0.62).round()))
         }
-        Shape::TerminalWindow if mark.glyph != '_' => {
+        Shape::TerminalWindow if glyph != '_' => {
             let body = window_body(r, lw);
             let (_, right) = halves(body);
             Some((right, right, (body.h * 0.9).round().max(1.0)))
         }
-        Shape::TerminalWindow | Shape::Hexagon => None,
+        Shape::TerminalWindow | Shape::Hexagon | Shape::Logo => None,
     }
 }
 
@@ -250,11 +416,12 @@ fn halves(body: Rect) -> (Rect, Rect) {
     (Rect::new(body.x, body.y, w, body.h), Rect::new(body.x + w, body.y, body.w - w, body.h))
 }
 
-/// Everything of the mark but a letter: the shape, a terminal window's bar and chevron, and
-/// its `_`. `col`: the shape's colour; `ink`: the glyph's; `lw`: the stroke width.
-fn frame(scene: &mut Scene, r: Rect, mark: &Mark, col: Color, ink: Color, lw: f32) {
+/// Everything of a drawn mark but a letter: the shape, a terminal window's bar and chevron,
+/// and its `_` (`glyph`). `col`: the shape's colour; `ink`: the glyph's; `lw`: the stroke
+/// width. A logo is not drawn here ([`draw_logo`]).
+fn frame(scene: &mut Scene, r: Rect, shape: Shape, glyph: char, col: Color, ink: Color, lw: f32) {
     let s = r.w.min(r.h);
-    match mark.shape {
+    match shape {
         Shape::FilledSquare => {
             let r = snap(scene, r);
             scene.fill_rounded(r, (r.w * 0.28).round(), col)
@@ -268,13 +435,14 @@ fn frame(scene: &mut Scene, r: Rect, mark: &Mark, col: Color, ink: Color, lw: f3
             let (left, right) = halves(window_body(r, lw));
             let side = left.w.min(left.h);
             icons::draw(scene, Icon::Prompt, Rect::new(left.x + (left.w - side) * 0.5, left.y + (left.h - side) * 0.5, side, side), ink);
-            if mark.glyph == '_' {
+            if glyph == '_' {
                 let y = (right.y + right.h * 0.78).round();
                 let x0 = right.x + (right.w * 0.12).round();
                 let x1 = right.right() - (right.w * 0.24).round();
                 scene.line(Point::new(x0, y), Point::new(x1.max(x0 + lw), y), lw, ink);
             }
         }
+        Shape::Logo => {}
     }
 }
 
@@ -432,31 +600,42 @@ mod tests {
         v
     }
 
-    // at 10b794b1; the built-in marks are Claude Code's letter tile and Codex's hexagon
-    // so the test pins those two shapes to the two ids
+    // the built-in marks are now the vendors' logos with
+    // Claude Code's letter tile and Codex's hexagon as their fallback, so the test pins the
+    // logo shape AND both fallback shapes to the two ids
     #[test]
-    fn builtin_agents_are_the_only_tile_and_hexagon() {
+    fn builtin_agents_are_the_only_logos_tiles_and_hexagons() {
         let c = mark_for(CLAUDE, Some("Something else"), None);
-        // The filled square with `C`, as at
-        // 10b794b1
-        assert_eq!((c.kind, c.shape, c.glyph, c.name.as_str()), (MarkKind::ClaudeCode, Shape::FilledSquare, 'C', "Claude Code"));
+        // The logo, its fallback the filled square with `C`
+        assert_eq!((c.kind, c.shape, c.glyph, c.name.as_str()), (MarkKind::ClaudeCode, Shape::Logo, 'C', "Claude Code"));
+        assert_eq!(drawn_shape(c.kind), Shape::FilledSquare);
         let x = mark_for(CODEX, Some("Something else"), Some(("Other", Some('G'))));
-        // Codex is a hexagon with `>_` cut out, no longer
-        // the earlier, rejected Codex shape; kind, glyph and name stay
-        assert_eq!((x.kind, x.shape, x.glyph, x.name.as_str()), (MarkKind::Codex, Shape::Hexagon, 'X', "Codex"));
-        assert_ne!(x.shape, c.shape);
-        // nothing else is a filled square or a hexagon, whatever its id, name or icon: it is a
-        // circle or a terminal window
-        let others = ["claude", "Claude-Code", "claude-code ", "codex-acp", "openai-codex", "gemini", "", "term:claude-code", "term:codex", "term:x", "term:C", "hexagon", "filledSquare"];
+        // The logo, its fallback the hexagon with `>_` cut out; kind,
+        // glyph and name stay
+        assert_eq!((x.kind, x.shape, x.glyph, x.name.as_str()), (MarkKind::Codex, Shape::Logo, 'X', "Codex"));
+        assert_eq!(drawn_shape(x.kind), Shape::Hexagon);
+        // Both are logos now, told apart by kind and by their
+        // fallbacks (and their images, `only_the_builtin_ids_paint_an_image`)
+        assert_ne!(x.kind, c.kind);
+        assert_ne!(drawn_shape(x.kind), drawn_shape(c.kind));
+        // nothing else is a logo, a filled square or a hexagon, whatever its id, name or icon:
+        // it is a circle or a terminal window, shown or drawn
+        let others = ["claude", "Claude-Code", "claude-code ", "codex-acp", "openai-codex", "gemini", "", "term:claude-code", "term:codex", "term:x", "term:C", "hexagon", "filledSquare", "logo", "Logo"];
         for id in others {
-            for name in [None, Some("Claude Code"), Some("Codex"), Some("Hexagon"), Some("C")] {
+            for name in [None, Some("Claude Code"), Some("Codex"), Some("Hexagon"), Some("C"), Some("logo")] {
                 for icon in icons() {
                     let k = mark_for(id, name, name.map(|n| (n, icon)));
                     assert_ne!(k.shape, Shape::FilledSquare, "{id:?} {name:?} {icon:?}");
                     assert_ne!(k.shape, Shape::Hexagon, "{id:?} {name:?} {icon:?}");
+                    assert_ne!(k.shape, Shape::Logo, "{id:?} {name:?} {icon:?}");
                     assert!(matches!(k.shape, Shape::Circle | Shape::TerminalWindow), "{id:?} {name:?} {icon:?}");
+                    assert!(matches!(drawn_shape(k.kind), Shape::Circle | Shape::TerminalWindow), "{id:?} {name:?} {icon:?}");
                     assert!(!matches!(k.kind, MarkKind::ClaudeCode | MarkKind::Codex), "{id:?} {name:?} {icon:?}");
-                    assert!(!matches!(json(&k, None)["shape"].as_str(), Some("hexagon" | "filledSquare")), "{id:?} {name:?} {icon:?}");
+                    for logo in [false, true] {
+                        let j = json_shown(&k, None, logo);
+                        assert!(!matches!(j["shape"].as_str(), Some("hexagon" | "filledSquare" | "logo")), "{id:?} {name:?} {icon:?}");
+                        assert_eq!(j["fallback"], false, "{id:?} {name:?} {icon:?}");
+                    }
                 }
             }
         }
@@ -531,11 +710,13 @@ mod tests {
     #[test]
     fn a_terminal_mark_never_equals_a_builtin_mark() {
         let builtins = [mark_for(CLAUDE, None, None), mark_for(CODEX, None, None)];
-        let bj: Vec<Value> = builtins.iter().map(|b| json(b, None)).collect();
+        // Each built-in mark as its logo and as its drawn fallback
+        let bj: Vec<Value> = builtins.iter().flat_map(|b| [json_shown(b, None, true), json_shown(b, None, false)]).collect();
         for icon in icons() {
             for name in ["Gemini CLI", "Claude Code", "Codex", "C", "X"] {
                 let k = mark_for("term:gemini", Some(name), Some((name, icon)));
-                let j = json(&k, None);
+                // Shown with logos on (a terminal mark has none)
+                let j = json_shown(&k, None, true);
                 for b in &bj {
                     // each part differs on its own, not only the whole
                     assert_ne!(j["kind"], b["kind"], "{icon:?} {name}");
@@ -547,8 +728,14 @@ mod tests {
                 // filled square and the hexagon
                 assert_ne!(k.shape, Shape::Hexagon, "{icon:?} {name}");
                 assert_ne!(k.shape, Shape::FilledSquare, "{icon:?} {name}");
-                assert_ne!(json(&k, None)["shape"], "hexagon", "{icon:?} {name}");
-                assert_ne!(json(&k, None)["shape"], "filledSquare", "{icon:?} {name}");
+                // Nor the logo, shown or not
+                assert_ne!(k.shape, Shape::Logo, "{icon:?} {name}");
+                assert_eq!(drawn_shape(k.kind), Shape::TerminalWindow, "{icon:?} {name}");
+                for logo in [false, true] {
+                    assert_ne!(json_shown(&k, None, logo)["shape"], "hexagon", "{icon:?} {name}");
+                    assert_ne!(json_shown(&k, None, logo)["shape"], "filledSquare", "{icon:?} {name}");
+                    assert_ne!(json_shown(&k, None, logo)["shape"], "logo", "{icon:?} {name}");
+                }
                 // `C` is the letter on Claude Code's tile; `X` stays reserved for Codex
                 assert!(!matches!(k.glyph, 'C' | 'c' | 'X' | 'x'), "{icon:?} {name}: {}", k.glyph);
                 assert_ne!(k, builtins[0]);
@@ -588,7 +775,8 @@ mod tests {
         assert_eq!(mark_for("", None, None).name, "Agent");
         for k in [mark_for("term:", None, None), mark_for("", Some(""), Some(("", None))), mark_for(CLAUDE, Some(""), None), mark_for(CODEX, None, None)] {
             assert!(!k.name.is_empty() && !label(&k).is_empty());
-            assert_eq!(json(&k, None)["name"], Value::from(k.name.clone()));
+            // `json` takes the theme; the name is the same either way
+            assert_eq!(json_shown(&k, None, true)["name"], Value::from(k.name.clone()));
         }
     }
 
@@ -609,15 +797,21 @@ mod tests {
     #[test]
     fn the_json_names_every_part() {
         let k = mark_for("term:g", None, Some(("Gemini CLI", Some('G'))));
-        assert_eq!(json(&k, None), serde_json::json!({"kind": "terminal", "shape": "terminalWindow", "glyph": "G", "name": "Gemini CLI", "rect": null}));
-        let j = json(&mark_for(CLAUDE, None, None), Some(Rect::new(1.0, 2.0, 14.0, 14.0)));
-        // "filledSquare" again, as at 10b794b1
-        assert_eq!(j, serde_json::json!({"kind": "claudeCode", "shape": "filledSquare", "glyph": "C", "name": "Claude Code", "rect": [1.0, 2.0, 14.0, 14.0]}));
-        assert_eq!(json(&mark_for(CODEX, None, None), None)["kind"], "codex");
-        // Codex's shape is "hexagon"
-        assert_eq!(json(&mark_for(CODEX, None, None), None)["shape"], "hexagon");
-        assert_eq!(json(&mark_for(CODEX, None, None), None)["glyph"], "X");
-        assert_eq!(json(&mark_for("z", None, Some(("Zeta", None))), None)["shape"], "circle");
+        // Every mark says `fallback`
+        assert_eq!(json_shown(&k, None, false), serde_json::json!({"kind": "terminal", "shape": "terminalWindow", "fallback": false, "glyph": "G", "name": "Gemini CLI", "rect": null}));
+        let j = json_shown(&mark_for(CLAUDE, None, None), Some(Rect::new(1.0, 2.0, 14.0, 14.0)), true);
+        // "logo", not the fallback
+        assert_eq!(j, serde_json::json!({"kind": "claudeCode", "shape": "logo", "fallback": false, "glyph": "C", "name": "Claude Code", "rect": [1.0, 2.0, 14.0, 14.0]}));
+        // The fallback is the tile, and says so
+        let j = json_shown(&mark_for(CLAUDE, None, None), None, false);
+        assert_eq!((&j["shape"], &j["fallback"]), (&Value::from("filledSquare"), &Value::from(true)));
+        assert_eq!(json_shown(&mark_for(CODEX, None, None), None, true)["kind"], "codex");
+        // Codex's shape is "logo", its fallback "hexagon"
+        assert_eq!(json_shown(&mark_for(CODEX, None, None), None, true)["shape"], "logo");
+        assert_eq!(json_shown(&mark_for(CODEX, None, None), None, false)["shape"], "hexagon");
+        assert_eq!(json_shown(&mark_for(CODEX, None, None), None, false)["fallback"], true);
+        assert_eq!(json_shown(&mark_for(CODEX, None, None), None, true)["glyph"], "X");
+        assert_eq!(json_shown(&mark_for("z", None, Some(("Zeta", None))), None, true)["shape"], "circle");
     }
 
     #[test]
@@ -641,13 +835,20 @@ mod tests {
         UiTheme::new(ferrum_syntax::Theme::from_json_str(&src).expect("theme"))
     }
 
-    /// Everything [`paint`] paints for `k` in `r`, at scale 1, zoom 1.
-    fn painted(th: &UiTheme, r: Rect, k: &Mark, agent: &str) -> Vec<Painted> {
+    /// Everything [`paint`] paints for `k` in `r` with its drawn mark (the
+    /// the built-in agents' drawn marks are their logos' fallback; these tests are about the
+    /// drawn marks), at scale 1, zoom 1.
+    fn painted(th: &UiTheme, r: Rect, k: &Mark, _agent: &str) -> Vec<Painted> {
+        painted_at(th, r, k, None, 1.0)
+    }
+
+    /// Everything [`paint_as`] paints for `k` in `r` with `logo`, at `scale`, zoom 1.
+    fn painted_at(th: &UiTheme, r: Rect, k: &Mark, logo: Option<&Logo>, scale: f32) -> Vec<Painted> {
         let mut h = ferrum_gfx::Headless::new(ferrum_gfx::TextConfig::default()).expect("headless");
         let cx = h.cx();
         let m = Metrics::new(0.0, 14.0, cx);
-        let mut scene = Scene::new(Size::new(200.0, 200.0), 1.0);
-        paint(&mut scene, cx, th, &m, r, k, agent);
+        let mut scene = Scene::new(Size::new(200.0, 200.0), scale);
+        paint_as(&mut scene, cx, th, &m, r, k, logo);
         scene.inspect()
     }
 
@@ -660,7 +861,7 @@ mod tests {
                 Painted::Rect { style, .. } => shapes.extend([style.fill, style.border_color].into_iter().filter(|c| c.a > 0.0)),
                 Painted::Line { color, .. } => shapes.push(*color),
                 Painted::Text { color, .. } => text.push(color.expect("a coloured letter")),
-                Painted::Shadow { .. } => {}
+                Painted::Shadow { .. } | Painted::Image { .. } => {}
             }
         }
         (shapes, text)
@@ -823,7 +1024,8 @@ mod tests {
     #[test]
     fn the_codex_mark_is_a_hexagon_with_the_prompt() {
         let k = mark_for(CODEX, None, None);
-        assert_eq!((k.kind, k.shape), (MarkKind::Codex, Shape::Hexagon));
+        // The hexagon is Codex's drawn mark, its logo's fallback
+        assert_eq!((k.kind, k.shape, drawn_shape(k.kind)), (MarkKind::Codex, Shape::Logo, Shape::Hexagon));
         let p = frame_of(&k);
         let r = rect();
         // solid fill in one colour: no outline, no stroke, no letter, never the whole square
@@ -1038,7 +1240,7 @@ mod tests {
                 for scale in [1.0f32, 1.25, 1.5, 1.75, 2.0, 3.0] {
                     let r = Rect::new(10.3, 20.6, side, side);
                     let mut scene = Scene::new(Size::new(200.0, 200.0), scale);
-                    frame(&mut scene, r, &k, Color::rgb(0x336699), Color::rgb(0xffffff), 1.0);
+                    frame(&mut scene, r, drawn_shape(k.kind), k.glyph, Color::rgb(0x336699), Color::rgb(0xffffff), 1.0);
                     let p = scene.inspect();
                     let whole = |v: f32| ((v * scale) - (v * scale).round()).abs() < 1e-3;
                     let mut px: Vec<(i32, i32, i32, i32)> = Vec::new();
@@ -1069,14 +1271,191 @@ mod tests {
         }
     }
 
+    fn dark() -> UiTheme {
+        UiTheme::new(ferrum_syntax::Theme::ferrum_dark())
+    }
+
+    fn high_contrast() -> UiTheme {
+        UiTheme::new(ferrum_syntax::Theme::from_json_str(HIGH_CONTRAST).expect("high contrast"))
+    }
+
+    /// The images in `p`: (rect, width, height, opacity).
+    fn images(p: &[Painted]) -> Vec<(Rect, u32, u32, f32)> {
+        p.iter().filter_map(|q| if let Painted::Image { rect, width, height, opacity, .. } = q { Some((*rect, *width, *height, *opacity)) } else { None }).collect()
+    }
+
+    #[test]
+    fn the_logos_load_at_every_width_and_stay_light() {
+        for kind in [MarkKind::ClaudeCode, MarkKind::Codex] {
+            let logo = logo_of(kind).expect("the logo loads");
+            assert_eq!(logo.images.iter().map(|i| i.width()).collect::<Vec<_>>(), LOGO_WIDTHS.to_vec(), "{kind:?}");
+            for i in &logo.images {
+                // Codex's cloud is square; Claude Code's figure keeps its 256 x 161
+                let h = if kind == MarkKind::Codex { i.width() } else { (i.width() as f32 * CLAUDE_ASPECT).round() as u32 };
+                assert_eq!(i.height(), h, "{kind:?} {}", i.width());
+            }
+            // built once: the same images on every call
+            assert!(std::ptr::eq(logo, logo_of(kind).expect("again")));
+        }
+        assert!(!std::ptr::eq(logo_of(MarkKind::ClaudeCode).expect("c"), logo_of(MarkKind::Codex).expect("x")));
+        assert!(logo_of(MarkKind::Acp).is_none() && logo_of(MarkKind::Terminal).is_none());
+        let total: usize = CLAUDE_FILES.iter().chain(CODEX_FILES).map(|f| f.2.len()).sum();
+        assert!(total < 60_000, "{total} bytes");
+    }
+
+    #[test]
+    fn a_broken_logo_falls_back_to_the_drawn_mark() {
+        const EMPTY: Files = &[(14, 14, &[])];
+        const SHORT: Files = &[(14, 14, &[0u8; 14 * 14 * 4 - 4])];
+        const ONE_BAD: Files = &[(14, 14, &[0u8; 14 * 14 * 4]), (18, 18, &[0u8; 18 * 18 * 4 + 4])];
+        const NONE: Files = &[];
+        for files in [EMPTY, SHORT, ONE_BAD, NONE] {
+            assert!(Logo::build(files, 1.0).is_none(), "{:?}", files.iter().map(|f| (f.0, f.1, f.2.len())).collect::<Vec<_>>());
+        }
+        let broken = Logo::build(SHORT, 1.0);
+        let th = dark();
+        for agent in [CLAUDE, CODEX] {
+            let k = mark_for(agent, None, None);
+            let logo = choose(&k, &th, true, |_| broken.as_ref());
+            assert!(logo.is_none(), "{agent}");
+            // the drawn mark, exactly as without logos
+            let p = painted_at(&th, rect(), &k, logo, 1.0);
+            assert!(images(&p).is_empty(), "{agent}: {p:?}");
+            assert_eq!(format!("{p:?}"), format!("{:?}", painted(&th, rect(), &k, agent)), "{agent}");
+            assert!(!p.is_empty(), "{agent}");
+            let j = json_shown(&k, None, logo.is_some());
+            let want = if agent == CLAUDE { "filledSquare" } else { "hexagon" };
+            assert_eq!((j["shape"].as_str(), &j["fallback"]), (Some(want), &Value::from(true)), "{agent}");
+        }
+    }
+
+    #[test]
+    fn only_the_builtin_ids_paint_an_image() {
+        let th = dark();
+        let ids = [CLAUDE, CODEX, "claude", "Claude-Code", "claude-code ", "codex-acp", "openai-codex", "term:claude-code", "term:codex", "term:C", "term:X", "logo", "", "zeta"];
+        for id in ids {
+            for name in [None, Some("Claude Code"), Some("Codex"), Some("logo"), Some("C")] {
+                for icon in [None, Some('C'), Some('c'), Some('X'), Some('G')] {
+                    let k = mark_for(id, name, name.map(|n| (n, icon)));
+                    let logo = choose(&k, &th, true, logo_of);
+                    let imgs = images(&painted_at(&th, rect(), &k, logo, 1.0));
+                    let builtin = id == CLAUDE || id == CODEX;
+                    assert_eq!(imgs.len(), usize::from(builtin), "{id:?} {name:?} {icon:?}");
+                    assert_eq!(json_shown(&k, None, logo.is_some())["shape"] == "logo", builtin, "{id:?} {name:?} {icon:?}");
+                }
+            }
+        }
+        // a mark of another kind made by hand with the logo's shape still gets none
+        for kind in [MarkKind::Acp, MarkKind::Terminal] {
+            let k = Mark { kind, shape: Shape::Logo, glyph: 'C', name: "Claude Code".into() };
+            assert!(choose(&k, &th, true, logo_of).is_none(), "{kind:?}");
+            assert!(choose(&k, &th, true, |_| logo_of(MarkKind::ClaudeCode)).is_none(), "{kind:?}");
+            assert!(images(&painted_at(&th, rect(), &k, None, 1.0)).is_empty(), "{kind:?}");
+            assert!(matches!(drawn_shape(kind), Shape::Circle | Shape::TerminalWindow));
+        }
+        // and each built-in id paints its own image, not the other's
+        let size = |agent: &str| {
+            let k = mark_for(agent, None, None);
+            images(&painted_at(&th, rect(), &k, choose(&k, &th, true, logo_of), 1.0))[0]
+        };
+        assert_eq!((size(CLAUDE).1, size(CLAUDE).2), (14, 9));
+        assert_eq!((size(CODEX).1, size(CODEX).2), (14, 14));
+    }
+
+    #[test]
+    fn a_logo_is_drawn_as_it_is_on_whole_pixels() {
+        let th = dark();
+        for agent in [CLAUDE, CODEX] {
+            let k = mark_for(agent, None, None);
+            let logo = choose(&k, &th, true, logo_of).expect("a logo");
+            for side in [12.0, SIZE, 15.4, 16.8, 18.0, 20.0, 25.2] {
+                for scale in [1.0f32, 1.25, 1.5, 1.75, 2.0, 3.0] {
+                    let r = Rect::new(10.3, 20.6, side, side);
+                    let p = painted_at(&th, r, &k, Some(logo), scale);
+                    // the image alone: no shape, no letter, nothing over or under it; full opacity
+                    assert_eq!(p.len(), 1, "{agent} {side} {scale}: {p:?}");
+                    let (rect, width, height, opacity) = images(&p)[0];
+                    assert_eq!(opacity, 1.0);
+                    let whole = |v: f32| ((v * scale) - (v * scale).round()).abs() < 1e-3;
+                    assert!(whole(rect.x) && whole(rect.y) && whole(rect.right()) && whole(rect.bottom()), "{agent} {side} {scale}: {rect:?}");
+                    let (w, h) = ((rect.w * scale).round() as u32, (rect.h * scale).round() as u32);
+                    // as wide as the snapped square; the image of that width, else the next wider
+                    let sq = (side * scale).round() as u32;
+                    assert_eq!(w, sq, "{agent} {side} {scale}");
+                    assert_eq!(width, LOGO_WIDTHS.iter().copied().find(|&x| x >= w).unwrap_or(54), "{agent} {side} {scale}");
+                    // its own aspect, centred top to bottom within a pixel
+                    let want_h = if agent == CODEX { w } else { (w as f32 * CLAUDE_ASPECT).round() as u32 };
+                    assert_eq!(h, want_h, "{agent} {side} {scale}");
+                    let top = rect.y * scale - (r.center().y * scale - sq as f32 * 0.5).round();
+                    assert!((top - ((sq - h) / 2) as f32).abs() < 1e-3, "{agent} {side} {scale}: {top}");
+                    // exact sizes are drawn 1:1
+                    if LOGO_WIDTHS.contains(&w) {
+                        assert_eq!((width, height), (w, h), "{agent} {side} {scale}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn high_contrast_uses_the_drawn_marks() {
+        let hc = high_contrast();
+        assert!(hc.high_contrast);
+        for n in ferrum_syntax::Theme::BUILTIN_NAMES {
+            assert!(!UiTheme::new(ferrum_syntax::Theme::builtin(n).expect("built in")).high_contrast, "{n}");
+        }
+        for ty in ["hc", "hc-black", "hcDark", "hc-light", "hcLight"] {
+            let t = ferrum_syntax::Theme::from_json_str(&format!(r#"{{"name": "T", "type": "{ty}", "colors": {{}}}}"#)).expect("theme");
+            assert!(UiTheme::new(t).high_contrast, "{ty}");
+        }
+        for agent in [CLAUDE, CODEX] {
+            let k = mark_for(agent, None, None);
+            assert!(choose(&k, &dark(), true, logo_of).is_some(), "{agent}");
+            let logo = choose(&k, &hc, true, logo_of);
+            assert!(logo.is_none(), "{agent}");
+            let p = painted_at(&hc, rect(), &k, logo, 1.0);
+            assert!(images(&p).is_empty() && !p.is_empty(), "{agent}: {p:?}");
+            let j = json_shown(&k, None, logo.is_some());
+            assert_eq!(j["fallback"], true, "{agent}");
+            assert_ne!(j["shape"], "logo", "{agent}");
+        }
+    }
+
+    #[test]
+    fn the_setting_turns_the_logos_off_and_on() {
+        // the only test that changes the process-wide setting (`paint` and `json` read it)
+        let th = dark();
+        let through_paint = |k: &Mark| {
+            let mut h = ferrum_gfx::Headless::new(ferrum_gfx::TextConfig::default()).expect("headless");
+            let cx = h.cx();
+            let m = Metrics::new(0.0, 14.0, cx);
+            let mut scene = Scene::new(Size::new(200.0, 200.0), 1.0);
+            paint(&mut scene, cx, &th, &m, rect(), k, "");
+            scene.inspect()
+        };
+        for (agent, drawn) in [(CLAUDE, "filledSquare"), (CODEX, "hexagon")] {
+            let k = mark_for(agent, None, None);
+            assert!(choose(&k, &th, false, logo_of).is_none(), "{agent}");
+            set_vendor_logos(false);
+            let (off, off_j) = (through_paint(&k), json(&k, None, &th));
+            set_vendor_logos(true);
+            let (on, on_j) = (through_paint(&k), json(&k, None, &th));
+            assert!(images(&off).is_empty() && !off.is_empty(), "{agent}: {off:?}");
+            assert_eq!(format!("{off:?}"), format!("{:?}", painted(&th, rect(), &k, agent)), "{agent}");
+            assert_eq!((off_j["shape"].as_str(), &off_j["fallback"]), (Some(drawn), &Value::from(true)), "{agent}");
+            assert_eq!(images(&on).len(), 1, "{agent}: {on:?}");
+            assert_eq!((on_j["shape"].as_str(), &on_j["fallback"]), (Some("logo"), &Value::from(false)), "{agent}");
+        }
+    }
+
     fn rect() -> Rect {
         Rect::new(10.0, 20.0, SIZE, SIZE)
     }
 
-    /// Everything [`paint`] draws for `k` except text, at `SIZE` and 1x.
+    /// Everything [`paint`] draws for `k`'s drawn mark except text, at `SIZE` and 1x.
     fn frame_of(k: &Mark) -> Vec<Painted> {
         let mut scene = Scene::new(Size::new(200.0, 200.0), 1.0);
-        frame(&mut scene, rect(), k, Color::rgb(0x336699), Color::rgb(0xffffff), 1.0);
+        frame(&mut scene, rect(), drawn_shape(k.kind), k.glyph, Color::rgb(0x336699), Color::rgb(0xffffff), 1.0);
         scene.inspect()
     }
 }

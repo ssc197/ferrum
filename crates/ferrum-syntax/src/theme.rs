@@ -135,6 +135,9 @@ pub const FERRUM_KEYS: &[&str] = &[
 pub struct Theme {
     pub name: String,
     pub kind: ThemeKind,
+    /// The theme says it is a high-contrast one (`"type"`: `hc`, `hc-black`, `hcDark`,
+    /// `hc-light` or `hcLight`).
+    pub high_contrast: bool,
     colors: HashMap<String, [u8; 4]>,
     rules: Vec<TokenRule>,
     default_style: TokenStyle,
@@ -406,9 +409,11 @@ impl Theme {
                 _ => ThemeKind::Dark,
             },
         };
+        let high_contrast = matches!(raw.kind.as_deref(), Some("hc" | "hc-black" | "hcDark" | "hc-light" | "hcLight"));
         let mut theme = Theme {
             name: raw.name.unwrap_or_else(|| "Untitled".into()),
             kind,
+            high_contrast,
             colors: raw.colors,
             rules: raw.rules,
             default_style: TokenStyle {

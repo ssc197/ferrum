@@ -619,7 +619,7 @@ impl Notifications {
 
     /// dump-state's `/toasts`: each toast with its wrapped lines,
     /// whether it is expanded, and its rects.
-    pub fn dump(&self, area: Rect, m: &Metrics) -> Vec<serde_json::Value> {
+    pub fn dump(&self, area: Rect, m: &Metrics, th: &UiTheme) -> Vec<serde_json::Value> {
         let boxes = self.layout(area, m);
         let j = |r: Rect| serde_json::json!([r.x, r.y, r.w, r.h]);
         self.list
@@ -629,7 +629,7 @@ impl Notifications {
                 serde_json::json!({
                     "id": t.id,
                     "key": t.key, "level": format!("{:?}", t.level), "message": t.message, "sticky": t.sticky,
-                    "mark": t.mark.as_ref().map(|mk| crate::mark::json(mk, b.map(|b| mark_rect(b.rect, b, m, m.px(crate::mark::SIZE))))),
+                    "mark": t.mark.as_ref().map(|mk| crate::mark::json(mk, b.map(|b| mark_rect(b.rect, b, m, m.px(crate::mark::SIZE))), th)),
                     "buttons": t.actions.iter().map(|a| a.label.clone()).collect::<Vec<_>>(),
                     "lines": t.wrap.as_ref().map(|w| w.lines.clone()),
                     "visibleLines": b.map(|b| b.visible),

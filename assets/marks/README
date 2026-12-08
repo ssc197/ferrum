@@ -1,0 +1,29 @@
+
+claude.svg        The Claude Code logo (one path, #D97757, view box 256 x 161), as supplied.
+codex-color.png   The Codex logo (640 x 640: a blue-violet cloud with a white ">_" on a white
+                  rounded tile), as supplied.
+
+Both files are used as supplied by their vendors. They are trademarks of their owners
+(Anthropic for Claude Code, OpenAI for Codex), shown in Ferrum only to identify the two
+built-in agents; no endorsement of Ferrum by either company is implied.
+
+How they are shown:
+* The Claude Code logo is unaltered: rasterised from its path data and only scaled, its
+  aspect kept.
+* The Codex logo is the supplied file with its opaque white background tile removed; the
+  cloud itself (its colours, its gradient, its white ">_") is unchanged and only scaled.
+* Neither is recoloured, tinted, faded, cropped into or redrawn. Ferrum's own drawn marks
+  (crates/ferrum/src/mark.rs) are used instead when the user setting ferrum.agent.vendorLogos
+  is false, in a high-contrast theme, and if the images fail to load.
+
+rgba/ holds what the app embeds, written by scripts/marks-logos.py: straight-alpha RGBA8, no
+header, at the widths the marks are painted at (codex-<n>.rgba, claude-<w>x<h>.rgba).
+
+Replacing a logo: put the new file here under the same name, run
+
+    python3 -I scripts/marks-logos.py
+
+and commit the source and rgba/. A Codex file without the white tile is detected and used as
+it is (or pass --codex-tile keep / remove). If the widths change, update LOGO_WIDTHS and the
+file tables in crates/ferrum/src/mark.rs. The files and their description are also listed in
+THIRD-PARTY-NOTICES.txt (scripts/third-party-notices.sh).
