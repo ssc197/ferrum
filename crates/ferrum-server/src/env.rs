@@ -115,6 +115,22 @@ pub fn start_login_env() {
     crate::loginenv::start(shell, home);
 }
 
+/// The program of a terminal in a chat that names none (`OpenTerminal.chat`, `shell` `None`):
+/// the user's login shell, as `env_info` reports it but only by an absolute path
+/// ([`login_shell_of`]).
+#[cfg(unix)]
+pub fn login_shell() -> String {
+    let (_, _, pw_shell) = passwd_entry();
+    login_shell_of(std::env::var("SHELL").ok().as_deref(), &pw_shell)
+}
+
+/// `$SHELL` (`shell`) when it is an absolute path, else the user's `/etc/passwd` shell
+/// (`passwd`) when it is one, else `/bin/sh`. A relative or empty value is never used.
+pub fn login_shell_of(shell: Option<&str>, passwd: &str) -> String {
+    let absolute = |s: &&str| Path::new(s).is_absolute();
+    shell.filter(absolute).or(Some(passwd).filter(absolute)).unwrap_or("/bin/sh").to_string()
+}
+
 fn read_trim(p: &str) -> String {
     std::fs::read_to_string(p).map(|s| s.trim().to_string()).unwrap_or_default()
 }
@@ -575,6 +591,20 @@ pub fn control(host: &Arc<Host>, link: &Link, m: Msg) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The program of a chat terminal without `shell`:
+    /// `$SHELL` when absolute, else the user's `/etc/passwd` shell when absolute, else `/bin/sh`.
+    /// A relative or empty `$SHELL` is not used.
+    #[test]
+    fn without_shell_in_the_environment_the_passwd_shell_or_sh_is_used() {
+        assert_eq!(login_shell_of(Some("/usr/bin/zsh"), "/bin/bash"), "/usr/bin/zsh");
+        assert_eq!(login_shell_of(None, "/bin/bash"), "/bin/bash");
+        assert_eq!(login_shell_of(Some(""), "/bin/bash"), "/bin/bash");
+        assert_eq!(login_shell_of(Some("zsh"), "/bin/bash"), "/bin/bash", "a relative $SHELL is not used");
+        assert_eq!(login_shell_of(Some("./zsh"), "/bin/bash"), "/bin/bash");
+        assert_eq!(login_shell_of(None, ""), "/bin/sh");
+        assert_eq!(login_shell_of(Some("bin/zsh"), "bash"), "/bin/sh", "nor a relative passwd shell");
+    }
 
     #[test]
     fn path_probe_answers_kinds_reads_and_lists_within_bounds() {
