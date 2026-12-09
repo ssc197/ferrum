@@ -421,7 +421,7 @@ fn switching_to_another_project_asks_and_then_stops_them() {
         );
         let (a, b) = (wa.join().unwrap(), wb.join().unwrap());
         let m = &read_json(&asked)["modal"];
-        assert_eq!(m["message"], "Fake CLI (terminal agent) is still working in ws.", "{m}");
+        assert_eq!(m["message"], "Fake CLI (terminal agent) and 1 other terminal agent are still working in ws.", "{m}");
         assert_eq!(m["buttons"], json!(["Stop and Switch", "Open in New Window", "Cancel"]), "{m}");
         assert_eq!(m["default"], "Cancel");
         match answer {
@@ -613,3 +613,365 @@ fn the_nav_rows_hover_goes_when_the_pointer_leaves() {
     assert!(st["agentMode"]["nav"]["hover"].is_null(), "left the window");
 }
 
+
+
+/// The folders of the scratch root when `marker` appears (a step of the editor's script writes
+/// it); `drop`: a file is written into each of them first (a user's or a program's file).
+fn folders_when(e: &Env, marker: PathBuf, drop: bool) -> std::thread::JoinHandle<Vec<PathBuf>> {
+    let root = e.scratch.clone();
+    std::thread::spawn(move || {
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(120);
+        while !marker.exists() {
+            assert!(std::time::Instant::now() < end, "no marker");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let mut v: Vec<PathBuf> = std::fs::read_dir(&root).map(|d| d.flatten().map(|x| x.path()).collect()).unwrap_or_default();
+        v.sort();
+        if drop {
+            for f in &v {
+                std::fs::write(f.join("notes.txt"), "mine\n").unwrap();
+            }
+        }
+        v
+    })
+}
+
+/// The editor's step that writes `marker`.
+fn mark(marker: &Path) -> String {
+    format!("write-file {} x\nsettle\n", marker.display())
+}
+
+/// A chat without a project, its terminal agent picked: the first-run dialog is up.
+fn no_project_dialog() -> String {
+    format!("settle\n{NO_PROJECT}cmd workbench.action.chat.open\n{}{PICK}wait-for 20000 /modal/message == \"{TITLE}\"\nsettle\n", resolved())
+}
+
+/// Agent Mode's New Chat (in a scratch chat: a chat without a project).
+const NEW_CHAT: &str = "cmd ferrum.agentMode.newChat\nsettle\n";
+
+/// The program is there when the list is resolved and gone when the start resolves it (its
+/// resolution waits 1500 ms): the start is refused after the scratch folder was made. New Chat
+/// then leaves no folder; the next start makes one again (at most one at a time).
+#[test]
+fn a_start_whose_program_is_not_found_leaves_no_scratch_folder() {
+    let e = scratch_env();
+    let prog = e.bin.join("fakeprog");
+    std::os::unix::fs::symlink(FAKE_TERM, &prog).unwrap();
+    let mut agent = fake_agent(&e.fake_script);
+    agent["command"] = json!(prog.to_string_lossy());
+    std::fs::write(&e.user, json!({"ferrum.agent.terminalAgents": [agent]}).to_string()).unwrap();
+    let (gone, m1, m2) = (e.dir.path().join("gone"), e.dir.path().join("m1"), e.dir.path().join("m2"));
+    let p2 = prog.clone();
+    let g2 = gone.clone();
+    let remover = std::thread::spawn(move || {
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(120);
+        while !g2.exists() {
+            assert!(std::time::Instant::now() < end, "no marker");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        std::fs::remove_file(&p2).unwrap();
+    });
+    let (at1, at2) = (folders_when(&e, m1.clone(), false), folders_when(&e, m2.clone(), false));
+    let refused = e.dir.path().join("refused.json");
+    let st = run_args(
+        &e,
+        &format!(
+            "settle\n{NO_PROJECT}cmd workbench.action.chat.open\n{}{PICK}{}wait-for 20000 /agent/terminal/chats/0/state == \"ended\"\nsettle\ndump-state {}\n{}{NEW_CHAT}{}{PICK}wait-for 20000 /agent/terminal/chats/0/state == \"ended\"\nsettle\n",
+            resolved(),
+            mark(&gone),
+            refused.display(),
+            mark(&m1),
+            mark(&m2),
+        ),
+        &["--agent"],
+        &[("FERRUM_TEST_TERMINAL_RESOLVE_MS", "1500")],
+    );
+    remover.join().unwrap();
+    let r = read_json(&refused);
+    assert_eq!(r["agentMode"]["scratch"]["created"], 1, "a folder was made for the start");
+    assert!(chats(&r)[0]["error"].as_str().is_some_and(|s| !s.is_empty()), "{:?}", chats(&r));
+    assert_eq!(r["agent"]["terminal"]["counts"]["spawns"], 0);
+    assert_eq!(at1.join().unwrap().len(), 1, "the refused chat's folder is there while it is shown");
+    assert!(at2.join().unwrap().is_empty(), "New Chat removed it");
+    assert_eq!(st["agent"]["terminal"]["counts"]["scratchRemoved"], 1);
+    assert!(scratch_folders(&e).is_empty(), "{:?}", scratch_folders(&e));
+}
+
+/// A program the window's list could not find: nothing is made, the chat says why.
+#[test]
+fn a_program_known_missing_makes_no_scratch_folder() {
+    let e = scratch_env();
+    let mut agent = fake_agent(&e.fake_script);
+    agent["command"] = json!(e.bin.join("nosuchprog").to_string_lossy());
+    std::fs::write(&e.user, json!({"ferrum.agent.terminalAgents": [agent]}).to_string()).unwrap();
+    let st = run_agent_mode(&e, &format!("settle\n{NO_PROJECT}cmd workbench.action.chat.open\n{}{PICK}wait-for 20000 /agent/terminal/chats/0/state == \"ended\"\nsettle\n", resolved()));
+    assert_eq!(st["agent"]["terminal"]["agents"][0]["state"], "notFound", "{}", st["agent"]["terminal"]["agents"]);
+    let why = chats(&st)[0]["error"].as_str().unwrap_or("").to_string();
+    assert!(!why.is_empty() && why != "Open a folder to start a terminal agent.", "{why}");
+    assert_eq!(st["agentMode"]["scratch"]["created"], 0);
+    assert!(scratch_folders(&e).is_empty());
+}
+
+/// Cancel in the first-run dialog, then New Chat: no folder; with a file dropped into it first,
+/// the folder stays.
+#[test]
+fn a_cancelled_first_run_dialog_leaves_no_scratch_folder_unless_a_file_was_added() {
+    for drop in [false, true] {
+        let e = scratch_env();
+        let (m1, m2) = (e.dir.path().join("m1"), e.dir.path().join("m2"));
+        let (at1, at2) = (folders_when(&e, m1.clone(), drop), folders_when(&e, m2.clone(), false));
+        let st = run_agent_mode(
+            &e,
+            &format!("{}advance 500\nclick-at /modal/rects/1\nsettle\nwait-for 20000 /agent/terminal/chats/0/state == \"ended\"\nsettle\n{}wait 300\nsettle\n{NEW_CHAT}{}", no_project_dialog(), mark(&m1), mark(&m2)),
+        );
+        let before = at1.join().unwrap();
+        assert_eq!(before.len(), 1, "{before:?}");
+        let after = at2.join().unwrap();
+        match drop {
+            false => {
+                assert!(after.is_empty(), "{after:?}");
+                assert_eq!(st["agent"]["terminal"]["counts"]["scratchRemoved"], 1);
+            }
+            true => {
+                assert_eq!(after, before, "a folder with a file in it is kept");
+                assert!(before[0].join("notes.txt").exists());
+                assert_eq!(st["agent"]["terminal"]["counts"]["scratchRemoved"], 0);
+            }
+        }
+    }
+}
+
+/// Cancel in the folder's question (the gate), then New Chat: no folder.
+#[test]
+fn a_cancelled_gate_leaves_no_scratch_folder() {
+    let e = scratch_env();
+    let m = e.dir.path().join("m");
+    let at = folders_when(&e, m.clone(), false);
+    let st = run_agent_mode(
+        &e,
+        &format!(
+            "{}{}wait-for 20000 /modal/message contains \"Ferrum does not know which files\"\nsettle\nadvance 500\nclick-at /modal/rects/1\nsettle\nwait-for 20000 /agent/terminal/chats/0/state == \"ended\"\nsettle\n{NEW_CHAT}{}",
+            no_project_dialog(),
+            read_and_start(),
+            mark(&m)
+        ),
+    );
+    assert_eq!(st["agentMode"]["scratch"]["created"], 1);
+    assert_eq!(st["agent"]["terminal"]["counts"]["spawns"], 0);
+    assert!(at.join().unwrap().is_empty());
+    assert_eq!(st["agent"]["terminal"]["counts"]["scratchRemoved"], 1);
+}
+
+/// Quit with a refused chat on screen: its folder goes; a chat that ran keeps its folder and its
+/// entry in the index.
+#[test]
+fn quit_removes_the_folder_of_a_start_that_never_ran_and_keeps_one_that_ran() {
+    let e = scratch_env();
+    let m = e.dir.path().join("m");
+    let at = folders_when(&e, m.clone(), false);
+    run_agent_mode(&e, &format!("{}advance 500\nclick-at /modal/rects/1\nsettle\nwait-for 20000 /agent/terminal/chats/0/state == \"ended\"\nsettle\n{}", no_project_dialog(), mark(&m)));
+    assert_eq!(at.join().unwrap().len(), 1);
+    assert!(scratch_folders(&e).is_empty(), "{:?}", scratch_folders(&e));
+
+    let e = scratch_env();
+    std::fs::write(&e.fake_script, "exit 0\n").unwrap();
+    let st = run_agent_mode(&e, &format!("settle\n{NO_PROJECT}{}wait-for 20000 /agent/terminal/chats/0/state == \"exited\"\nsettle\n", first_start(1)));
+    let f = scratch_folders(&e);
+    assert_eq!(f.len(), 1, "the folder a chat ran in is kept");
+    assert_eq!(st["agent"]["terminal"]["counts"]["scratchRemoved"], 0);
+    let ix = std::fs::read_to_string(e.state.join("chat-history.json")).unwrap();
+    assert!(ix.contains(&*f[0].to_string_lossy()), "its entry: {ix}");
+}
+
+/// An agent that is not configured; a scratch host setting that names a remote host: the
+/// refusal's own sentence and no folder.
+#[test]
+fn a_refused_start_says_its_own_reason_and_makes_no_folder() {
+    let e = scratch_env();
+    let st = run_agent_mode(&e, &format!("settle\n{NO_PROJECT}cmd workbench.action.chat.open\n{}cmd agent.test.welcome {{\"do\": \"pick\", \"agent\": \"term:nosuch\"}}\nsettle\n", resolved()));
+    assert_eq!(chats(&st)[0]["error"], "This terminal agent is no longer in your settings.");
+    assert_eq!(st["agentMode"]["scratch"]["created"], 0);
+    assert!(scratch_folders(&e).is_empty());
+
+    let e = env_with(Value::Null, json!({"ferrum.agentMode.scratchHost": "wsl+Ubuntu"}));
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&e.scratch, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let st = run_agent_mode(&e, &format!("settle\n{NO_PROJECT}cmd workbench.action.chat.open\n{}{PICK}settle\n", resolved()));
+    assert_eq!(chats(&st)[0]["error"], "Open a folder to start a terminal agent.");
+    assert_eq!(st["agentMode"]["scratch"]["created"], 0);
+    assert!(st["agentMode"]["project"]["root"].is_null());
+    assert!(scratch_folders(&e).is_empty());
+}
+
+/// A window connected to a remote host with no folder: no folder is made anywhere and the
+/// chat says why.
+#[test]
+fn a_remote_window_without_a_folder_makes_no_scratch_folder_for_a_terminal_agent() {
+    let e = scratch_env();
+    let server = PathBuf::from(env!("CARGO_BIN_EXE_ferrum")).with_file_name("ferrum-server");
+    assert!(server.is_file(), "build ferrum-server first: {}", server.display());
+    let dump = e.dir.path().join("dump.json");
+    let sp = e.dir.path().join("script.txt");
+    std::fs::write(
+        &sp,
+        format!(
+            "wait-for 30000 /remote/state == \"connected\"\nsettle\ncmd ferrum.agentMode.test.newChatNoProject\nsettle\ncmd workbench.action.chat.open\nsettle\n{PICK}settle\nwait 500\nsettle\ndump-state {}\n",
+            dump.display()
+        ),
+    )
+    .unwrap();
+    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_ferrum"));
+    cmd.arg("--no-render").arg("--script").arg(&sp).arg("--agent").arg("--remote").arg("test+direct:Ubuntu");
+    cmd.env_clear()
+        .env("PATH", test_path(&e))
+        .env("HOME", &e.home)
+        .env("LANG", "C.UTF-8")
+        .env("SHELL", "/bin/sh")
+        .env("XDG_CONFIG_HOME", e.dir.path().join("xdg-config"))
+        .env("XDG_DATA_HOME", e.dir.path().join("xdg"))
+        .env("FERRUM_CONFIG_DIR", &e.cfg)
+        .env("FERRUM_STATE_DIR", &e.state)
+        .env("FERRUM_SCRATCH_DIR", &e.scratch)
+        .env("FERRUM_LOG", "warn")
+        .env("FERRUM_TEST_SERVER", &server);
+    let out = term_env::common::output(&mut cmd);
+    let text = format!("{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert_eq!(out.status.code(), Some(0), "{text}");
+    let st = read_json(&dump);
+    assert_eq!(st["remote"]["state"], "connected");
+    assert!(st["workspace"].is_null(), "{}", st["workspace"]);
+    assert_eq!(chats(&st)[0]["error"], "Open a folder to start a terminal agent.", "{:?}", chats(&st));
+    assert_eq!(st["agentMode"]["scratch"]["created"], 0);
+    assert_eq!(st["agent"]["terminal"]["counts"]["spawns"], 0);
+    assert!(scratch_folders(&e).is_empty());
+}
+
+/// An index row of another project that names a running chat's id shows no state and no Stop.
+#[test]
+fn a_row_of_another_project_with_a_running_chats_id_shows_no_state_and_no_stop() {
+    let e = env();
+    std::fs::write(&e.fake_script, "bell\nblock\n").unwrap();
+    let other = e.dir.path().join("other");
+    std::fs::create_dir_all(&other).unwrap();
+    let (d0, forged, menu1) = (e.dir.path().join("d0.json"), e.dir.path().join("forged"), e.dir.path().join("menu.json"));
+    let (ix, other2, d02, f2) = (e.state.join("chat-history.json"), other.clone(), d0.clone(), forged.clone());
+    let forger = std::thread::spawn(move || {
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(120);
+        while !d02.exists() {
+            assert!(std::time::Instant::now() < end, "no dump");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let d: Value = serde_json::from_str(&std::fs::read_to_string(&d02).unwrap()).unwrap();
+        let id = d["agent"]["terminal"]["chats"][0]["id"].as_str().unwrap().to_string();
+        let mut v: Value = serde_json::from_str(&std::fs::read_to_string(&ix).unwrap()).unwrap();
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64;
+        v["entries"].as_array_mut().unwrap().push(json!({"folder": other2.to_string_lossy(), "agent": "term:fake", "agentName": "Fake CLI", "id": id, "title": "Forged", "created": now, "updated": now}));
+        std::fs::write(&ix, v.to_string()).unwrap();
+        std::fs::write(&f2, "x").unwrap();
+    });
+    let st = run_agent_mode(
+        &e,
+        &format!(
+            "{}wait-for 20000 /agent/terminal/chats/0/attention == \"waiting\"\nsettle\ndump-state {}\nwait 1500\nfocus\nsettle\nwait-for 20000 /agentMode/nav/totalRows == 2\nsettle\n",
+            first_start(1),
+            d0.display()
+        ),
+    );
+    forger.join().unwrap();
+    assert!(forged.exists());
+    let rows = nav_rows(&st);
+    let f = rows.iter().find(|r| r["title"] == "Forged").unwrap_or_else(|| panic!("{rows:?}"));
+    let real = rows.iter().find(|r| r["title"] != "Forged").unwrap();
+    assert_eq!(real["state"], "waiting", "{real}");
+    assert_eq!(f["state"], "idle", "{f}");
+    assert!(!f["label"].as_str().unwrap().contains("waiting"), "{f}");
+    let ptr = row_ptr_titled(&st, "Forged");
+    let st2 = run_agent_mode(&e, &format!("settle\nwait-for 20000 /agentMode/nav/totalRows == 2\nsettle\nrclick-at {ptr}/rect\nsettle\ndump-state {}\nkey escape\nsettle\n", menu1.display()));
+    let _ = st2;
+    assert!(!menu(&read_json(&menu1)).iter().any(|x| x == "Stop Terminal Agent"), "{:?}", menu(&read_json(&menu1)));
+}
+
+/// The pointer of the nav row titled `title`.
+fn row_ptr_titled(st: &Value, title: &str) -> String {
+    for (si, s) in st["agentMode"]["nav"]["sections"].as_array().unwrap().iter().enumerate() {
+        for (ri, r) in s["rows"].as_array().unwrap().iter().enumerate() {
+            if r["title"] == title {
+                return format!("/agentMode/nav/sections/{si}/rows/{ri}");
+            }
+        }
+    }
+    panic!("no row {title}");
+}
+
+/// The pending scratch state of a chat without a project survives Open in Editor: a terminal
+/// pick in the IDE layout makes the scratch folder there (as an ACP message does, `before_send`),
+/// and the first-run dialog and the gate still ask.
+#[test]
+fn a_terminal_pick_after_open_in_editor_makes_the_scratch_folder_in_the_ide() {
+    let e = scratch_env();
+    let asked = e.dir.path().join("asked.json");
+    let st = run_agent_mode(
+        &e,
+        &format!("settle\n{NO_PROJECT}cmd ferrum.mode.openInEditor\nsettle\ncmd workbench.action.chat.open\n{}{PICK}wait-for 20000 /modal/message == \"{TITLE}\"\nsettle\ndump-state {}\n{}{GATE_START}wait-for 60000 /agent/terminal/counts/spawns == 1\nsettle\n", resolved(), asked.display(), read_and_start()),
+    );
+    let a = read_json(&asked);
+    assert_eq!(a["mode"], "ide");
+    assert_eq!(a["agentMode"]["scratch"]["created"], 1);
+    assert_eq!(a["agentMode"]["project"]["scratch"], true);
+    assert_eq!(st["agent"]["terminal"]["counts"]["spawns"], 1);
+    assert_eq!(scratch_folders(&e).len(), 1);
+}
+
+/// An ACP turn and a terminal chat run: the question names both; Escape keeps both running;
+/// Stop and Switch stops both.
+#[test]
+fn the_switch_question_names_an_acp_turn_and_the_terminal_chats() {
+    for answer in ["escape", "stop"] {
+        let e = env();
+        let script = e.dir.path().join("acp.json");
+        std::fs::write(&script, json!({"profile": "generic", "turns": [[{"text": "working"}, {"wait_cancel": true}]]}).to_string()).unwrap();
+        let acp = json!([{"id": "acp", "name": "Fake ACP", "command": env!("CARGO_BIN_EXE_ferrum-fake-acp-agent"), "args": [script.to_string_lossy()], "preferredMode": "default", "usesClientFs": false, "usesClientTerminal": false}]);
+        std::fs::write(&e.user, json!({"ferrum.agent.terminalAgents": [fake_agent(&e.fake_script)], "ferrum.agent.defaultAgent": "acp", "ferrum.agent.customAgents": acp}).to_string()).unwrap();
+        let other = e.dir.path().join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        ferrum::trust::record_to(&e.cfg.join("workspace-trust.json"), &other, true).unwrap();
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64;
+        let entry = json!({"folder": other.to_string_lossy(), "agent": "term:fake", "agentName": "Fake CLI", "id": "t-00000000000000b1", "title": "Elsewhere", "created": now - 600_000, "updated": now - 600_000});
+        std::fs::write(e.state.join("chat-history.json"), json!({"version": 1, "entries": [entry], "hidden": [], "cleared": {}, "open": {}}).to_string()).unwrap();
+        let (pa, marker) = (e.dir.path().join("pa"), e.dir.path().join("marker"));
+        let wa = ended_before(pa.clone(), marker.clone());
+        std::fs::write(&e.fake_script, format!("pid-to {}\nblock\n", pa.display())).unwrap();
+        let asked = e.dir.path().join("asked.json");
+        let keys = if answer == "stop" { "click-at /modal/rects/0\n" } else { "key escape\n" };
+        let open_other = format!("cmd ferrum.agentMode.chatAction {{\"do\": \"open\", \"folder\": \"{}\", \"agent\": \"term:fake\", \"id\": \"t-00000000000000b1\"}}\n", other.display());
+        let st = run_agent_mode(
+            &e,
+            &format!(
+                "{}cmd ferrum.agentMode.newChat\nsettle\nwait-for 60000 /agent/availKind/acp == \"ready\"\ncmd workbench.action.chat.submit {{\"text\": \"go\"}}\nwait-for 20000 /agent/conns/0/turns/0/running == true\nsettle\n{open_other}wait-for 5000 /modal != null\nsettle\ndump-state {}\nadvance 1000\n{keys}settle\n{}settle\n",
+                first_start(1),
+                asked.display(),
+                mark_after_wait(&marker)
+            ),
+        );
+        let ended = wa.join().unwrap();
+        let m = &read_json(&asked)["modal"];
+        assert_eq!(m["message"], "Fake ACP and 1 terminal agent are still working in ws.", "{m}");
+        assert!(m["detail"].as_str().unwrap_or("").contains("stops them"), "{m}");
+        match answer {
+            "escape" => {
+                assert!(st["modal"].is_null());
+                assert_eq!(st["agentMode"]["project"]["root"], e.ws.to_string_lossy().as_ref());
+                assert!(!ended, "the terminal chat still runs");
+                assert_eq!(st["agent"]["conns"][0]["turns"][0]["running"], true, "the turn still runs");
+            }
+            _ => {
+                assert_eq!(st["agentMode"]["project"]["root"], other.to_string_lossy().as_ref());
+                assert!(ended, "the terminal chat ended");
+                assert!(st["agent"]["conns"].as_array().is_none_or(|c| c.iter().all(|c| c["turns"].as_array().is_none_or(|t| t.iter().all(|t| t["running"] != true)))), "{}", st["agent"]["conns"]);
+            }
+        }
+    }
+}

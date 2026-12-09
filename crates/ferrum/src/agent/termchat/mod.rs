@@ -173,6 +173,9 @@ pub struct TermChat {
     pub title: Option<String>,
     /// The index key of the folder the chat's entry is in (`None` before the start).
     pub folder_key: Option<String>,
+    /// The scratch folder [`new_chat`] made for this chat while no process of
+    /// the window has run in it: removed when it is left empty and unused ([`release_scratch`]).
+    made_scratch: Option<PathBuf>,
     /// The title last written to the index ([`persist_title`] writes only a change).
     pub persisted_title: Option<String>,
     pub started_ms: i64,
@@ -293,6 +296,8 @@ pub struct Counts {
     pub restarts_from_change: u64,
     /// Starts refused by [`MAX_RUNNING`].
     pub refused_limit: u64,
+    /// Scratch folders of chats that never ran a process, removed ([`release_scratch`]).
+    pub scratch_removed: u64,
     /// The starts' own resolutions of the program.
     pub start_resolves: u64,
     /// Resolution jobs started (the resolver's counter).
@@ -323,6 +328,9 @@ pub struct TermChats {
     pub cell: (f32, f32),
     /// Review by folder snapshot: the snapshots and what changed since each chat started.
     pub review: review::Review,
+    /// Scratch folders made for terminal chats that went away without a process
+    /// having run in them: removed when the window is no longer on them ([`release_scratch`]).
+    left_scratch: Vec<PathBuf>,
     /// A list that shows the terminal chats' rows (the History tab, Agent Mode's nav) is on
     /// screen: every chat's title wakes the window ([`lists_shown`]).
     lists: bool,
@@ -731,7 +739,7 @@ pub fn dump(wb: &Workbench) -> Value {
         // the chat whose folder snapshot is being taken
         "snapshotFor": review::job_chat(wb),
         "queued": t.queued,
-        "counts": {"changedOutside": t.counts.changed_outside, "resolveJobs": t.counts.resolve_jobs, "spawns": t.counts.spawns, "stops": t.counts.stops, "exits": t.counts.exits, "restartsFromChange": t.counts.restarts_from_change, "refusedLimit": t.counts.refused_limit, "startResolves": t.counts.start_resolves, "snapshots": t.review.snapshots},
+        "counts": {"changedOutside": t.counts.changed_outside, "resolveJobs": t.counts.resolve_jobs, "spawns": t.counts.spawns, "stops": t.counts.stops, "exits": t.counts.exits, "restartsFromChange": t.counts.restarts_from_change, "refusedLimit": t.counts.refused_limit, "scratchRemoved": t.counts.scratch_removed, "startResolves": t.counts.start_resolves, "snapshots": t.review.snapshots},
     })
 }
 
@@ -762,6 +770,7 @@ pub fn new_chat(wb: &mut Workbench, cx: &mut Cx, agent_id: &str) {
     // (opening it as the window's folder ends every chat of the old one); never for a start that
     // is refused anyway
     let scratch = scratch_first(wb, cx, agent_id);
+    let made_scratch = scratch.as_ref().ok().cloned().flatten();
     let name = agent(wb, agent_id).map(TerminalAgent::printed);
     let id = new_chat_id();
     wb.agent.term.chats.push(TermChat {
@@ -774,6 +783,7 @@ pub fn new_chat(wb: &mut Workbench, cx: &mut Cx, agent_id: &str) {
         surface: None,
         title: None,
         folder_key: None,
+        made_scratch,
         persisted_title: None,
         started_ms: 0,
         past: None,
@@ -794,7 +804,7 @@ pub fn new_chat(wb: &mut Workbench, cx: &mut Cx, agent_id: &str) {
     super::history_tab::close(wb);
     wb.agent.chat_dirty = true;
     match scratch {
-        Ok(()) => start(wb, cx, &id, false),
+        Ok(_) => start(wb, cx, &id, false),
         Err(why) => fail(wb, &id, &why),
     }
 }
@@ -802,18 +812,85 @@ pub fn new_chat(wb: &mut Workbench, cx: &mut Cx, agent_id: &str) {
 /// Agent Mode's chat without a project gets its scratch folder when a
 /// terminal chat starts (`scratch::before_terminal_start`: made on this machine, the window's
 /// folder from then on; untrusted with agents allowed, so the first-run dialog and the folder's
-/// question run there unchanged). Nothing is made when the start would be refused before its
-/// folder matters: the feature (or Agents) off, Restricted Mode, no scratch root, an agent that
-/// is not configured, the limit, the Windows environment; `start` then says why.
-fn scratch_first(wb: &mut Workbench, cx: &mut Cx, agent_id: &str) -> Result<(), String> {
+/// question run there unchanged). `Ok(Some(folder))`: made for this chat; `Ok(None)`: none was
+/// needed (a folder is open, or the chat has a project). Nothing is made when the start would be
+/// refused anyway (`Err` with the refusal's own sentence, as `start` says it):
+/// the feature (or Agents) off, Restricted Mode, no scratch root, an agent that is not configured,
+/// the limit, the Windows environment, a program the last resolution did not find or refused
+/// A remote scratch host or a remote window (no folder can be made here).
+fn scratch_first(wb: &mut Workbench, cx: &mut Cx, agent_id: &str) -> Result<Option<PathBuf>, String> {
     if wb.workspace.is_some() || !wb.agent.scratch.pending {
-        return Ok(());
+        return Ok(None);
     }
-    let refused = !on(wb) || super::unavailable_reason(wb).is_some() || agent(wb, agent_id).is_none() || running(wb) >= MAX_RUNNING || local_or_remote_refusal(None, || windows_env_refusal(cfg!(windows), std::env::vars_os().map(|(k, _)| k))).is_some();
-    if refused {
-        return Ok(());
+    if !on(wb) {
+        return Err(crate::features::terminal_agents_off_text(wb).to_string());
+    }
+    if let Some(why) = super::unavailable_reason(wb) {
+        return Err(why);
+    }
+    if agent(wb, agent_id).is_none() {
+        return Err(GONE_TEXT.into());
+    }
+    if running(wb) >= MAX_RUNNING {
+        wb.agent.term.counts.refused_limit += 1;
+        return Err(LIMIT_TEXT.into());
+    }
+    if let Some(why) = local_or_remote_refusal(None, || windows_env_refusal(cfg!(windows), std::env::vars_os().map(|(k, _)| k))) {
+        return Err(why);
+    }
+    match wb.agent.term.avail.get(agent_id) {
+        Some(TermAvail::NotFound { hint }) => return Err(hint.clone()),
+        Some(TermAvail::Refused { reason }) => return Err(reason.clone()),
+        Some(TermAvail::TooOld) => return Err(TOO_OLD_TEXT.into()),
+        None | Some(TermAvail::Checking) | Some(TermAvail::Ready { .. }) => {}
     }
     crate::agent_mode::scratch::before_terminal_start(wb, cx, NO_FOLDER_TEXT)
+}
+
+/// The scratch folders made for terminal chats that never ran a process
+/// and are gone (`chats`: their ids, taken out of the window now) wait in `left_scratch`; every
+/// one of them the window is no longer on is removed if it is still empty and holds no chat of
+/// the index (`ferrum_agent::scratch::remove_if_empty`: only a private, real (not linked) folder
+/// directly under the scratch root with a scratch folder's name, never recursively). Called when
+/// the window leaves its folder (`open_folder_now`, `light::close_project`) and on quit
+/// (`quit`: every one).
+pub fn release_scratch(wb: &mut Workbench, quit: bool) {
+    let t = &mut wb.agent.term;
+    for c in t.chats.iter_mut() {
+        if quit && let Some(f) = c.made_scratch.take() {
+            t.left_scratch.push(f);
+        }
+    }
+    if t.left_scratch.is_empty() {
+        return;
+    }
+    let open = super::root(wb);
+    let Ok(root) = crate::agent_mode::scratch::root() else { return };
+    let left = std::mem::take(&mut wb.agent.term.left_scratch);
+    for f in left {
+        if !quit && open.as_ref().is_some_and(|o| ferrum_platform::paths::eq(o, &f)) {
+            wb.agent.term.left_scratch.push(f);
+            continue;
+        }
+        // a chat of the index in it (an ACP chat, a terminal chat that ran): kept
+        let key = f.to_string_lossy().into_owned();
+        if !super::history::index(wb).agents_in(Some(&key)).is_empty() {
+            continue;
+        }
+        match ferrum_agent::scratch::remove_if_empty(&root, &f) {
+            Ok(true) => wb.agent.term.counts.scratch_removed += 1,
+            Ok(false) => {}
+            Err(_) => log::debug!("terminal agents: a scratch folder was not removed"),
+        }
+    }
+}
+
+/// The scratch folder of chat `chat`, made for it and never run in, waits for [`release_scratch`]
+/// (the chat goes away).
+fn leave_scratch(wb: &mut Workbench, chat: &str) {
+    if let Some(f) = chat_mut(wb, chat).and_then(|c| c.made_scratch.take()) {
+        wb.agent.term.left_scratch.push(f);
+    }
 }
 
 /// Why a terminal agent cannot start in this window now (step 1), if it cannot.
@@ -1225,6 +1302,13 @@ pub(crate) fn spawn(wb: &mut Workbench, cx: &mut Cx, chat: &str, pass: GatePass)
             // its titles wake the window only while a list showing its row is on screen
             surface.term.set_title_wakes(wb.agent.term.lists);
             let now = ferrum_agent::util::now_ms() as i64;
+            //  a process runs in the window's folder: no chat's scratch folder of it is removed
+            let open = super::root(wb);
+            for c in wb.agent.term.chats.iter_mut() {
+                if c.made_scratch.as_ref().is_some_and(|f| open.as_ref().is_some_and(|o| ferrum_platform::paths::eq(o, f))) {
+                    c.made_scratch = None;
+                }
+            }
             if let Some(c) = chat_mut(wb, chat) {
                 c.surface = Some(surface);
                 c.focus_told = None;
@@ -1481,6 +1565,7 @@ fn end_all(wb: &mut Workbench, why: &str, resume: bool) {
     let ids: Vec<String> = wb.agent.term.chats.iter().map(|c| c.id.clone()).collect();
     for id in &ids {
         stop(wb, id, why);
+        leave_scratch(wb, id);
     }
     let t = &mut wb.agent.term;
     t.chats.clear();
@@ -1716,6 +1801,19 @@ pub fn row_state(wb: &Workbench, agent: &str, id: &str) -> Option<&'static str> 
         },
         State::Confirming | State::Gating => None,
     }
+}
+
+/// [`row_state`] of a row of the index's folder `folder` (Agent Mode's nav
+/// lists every project's rows): a chat of this window whose entry is in another folder (an index
+/// row that names its id elsewhere) gives that row no state.
+pub fn row_state_in(wb: &Workbench, folder: &str, agent: &str, id: &str) -> Option<&'static str> {
+    wb.agent.term.chats.iter().find(|c| c.id == id && c.agent == agent && c.folder_key.as_deref() == Some(folder))?;
+    row_state(wb, agent, id)
+}
+
+/// [`is_running`] for a row of the index's folder `folder`.
+pub fn is_running_in(wb: &Workbench, folder: &str, agent: &str, id: &str) -> bool {
+    wb.agent.term.chats.iter().any(|c| c.id == id && c.agent == agent && c.folder_key.as_deref() == Some(folder)) && is_running(wb, id)
 }
 
 /// Does the start of `chat` wait for its program's resolution (the resolution thread) with no
@@ -2002,6 +2100,7 @@ fn past_chat(wb: &mut Workbench, agent_id: &str, id: &str) -> Option<TermChat> {
         surface: None,
         title: None,
         folder_key: Some(key),
+        made_scratch: None,
         persisted_title: None,
         started_ms: 0,
         past: Some(head.join(" \u{b7} ")),
@@ -2074,6 +2173,7 @@ pub fn forget(wb: &mut Workbench, chat: &str) {
     review::forget(wb, chat);
     stop(wb, chat, STOPPED_TEXT);
     signals::dismiss(wb, chat);
+    leave_scratch(wb, chat);
     let t = &mut wb.agent.term;
     t.chats.retain(|c| c.id != chat);
     if t.shown.as_deref() == Some(chat) {

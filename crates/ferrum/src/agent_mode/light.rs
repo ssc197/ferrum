@@ -150,5 +150,7 @@ pub fn close_project(wb: &mut Workbench, cx: &mut Cx) {
     }
     wb.apply_settings(cx);
     wb.set_window_title(cx, None);
+    // a scratch folder of a terminal chat that never ran: removed when empty
+    crate::agent::termchat::release_scratch(wb, false);
     log::info!("agent mode: the project was closed for a chat without a project");
 }

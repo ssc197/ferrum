@@ -815,6 +815,7 @@ mod tests {
             title: None,
             // the chat's index entry and its past page
             folder_key: None,
+            made_scratch: None, // a scratch folder made for the chat
             persisted_title: None,
             started_ms: 0,
             past: None,

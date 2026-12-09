@@ -327,14 +327,14 @@ pub fn before_send(wb: &mut Workbench, cx: &mut Cx, text: &str) -> Result<bool, 
 /// (`termchat::new_chat`, before the first step of its start and before the chat exists: opening
 /// the folder ends every chat of the window's old one): its scratch folder is made now, as the
 /// first message of a chat makes it ([`before_send`]: two `mkdir` on the UI thread, then the
-/// light open), and becomes the window's folder. `Ok(())` with nothing made when the window's chat
-/// is not a chat without a project still waiting for its folder. A terminal agent is resolved and
+/// light open), and becomes the window's folder. `Ok(None)` with nothing made when the window's chat
+/// is not a chat without a project still waiting for its folder; `Ok(Some(folder))`: made. A terminal agent is resolved and
 /// started on this machine, so the folder is made here; a setting that names a remote host for
 /// chats without a project, or a window connected to a remote host, makes nothing and refuses
 /// (`Err(refused)`, the caller's sentence). `Err` of a folder that could not be made: why.
-pub fn before_terminal_start(wb: &mut Workbench, cx: &mut Cx, refused: &str) -> Result<(), String> {
+pub fn before_terminal_start(wb: &mut Workbench, cx: &mut Cx, refused: &str) -> Result<Option<std::path::PathBuf>, String> {
     if !wb.agent.scratch.pending || wb.workspace.is_some() {
-        return Ok(());
+        return Ok(None);
     }
     if wb.agent.scratch.remote.is_some() {
         return Err("The scratch folder of this chat is still being made.".into());
@@ -348,7 +348,8 @@ pub fn before_terminal_start(wb: &mut Workbench, cx: &mut Cx, refused: &str) -> 
         Some(_) => "setting".into(),
         None => "terminal agent".into(),
     };
-    create_and_open_local(wb, cx)
+    create_and_open_local(wb, cx)?;
+    Ok(wb.workspace.as_ref().and_then(|w| w.local_root()))
 }
 
 /// The local scratch folder, opened as the window's folder.

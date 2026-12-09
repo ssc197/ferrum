@@ -377,7 +377,7 @@ pub(crate) fn row_label(wb: &Workbench, r: &Row, now_ms: i64) -> String {
         l.push_str(&format!(", {time}"));
     }
     if crate::agent::termchat::is_terminal(&r.agent)
-        && let Some(state) = crate::agent::termchat::row_state(wb, &r.agent, &r.id)
+        && let Some(state) = crate::agent::termchat::row_state_in(wb, &r.folder, &r.agent, &r.id)
     {
         l.push_str(match state {
             "waiting" => ", waiting for you",
@@ -597,7 +597,7 @@ fn row_state(wb: &Workbench, cur: &Option<(String, String, String)>, r: &Row) ->
     }
     // a terminal chat's state slot is its program's signals, on screen or not
     if crate::agent::termchat::is_terminal(&r.agent) {
-        return crate::agent::termchat::row_state(wb, &r.agent, &r.id).unwrap_or("idle");
+        return crate::agent::termchat::row_state_in(wb, &r.folder, &r.agent, &r.id).unwrap_or("idle");
     }
     if is_current(cur, r) { live_state(wb) } else { "idle" }
 }
@@ -617,14 +617,22 @@ fn acp_busy(wb: &Workbench) -> bool {
         || wb.agent.conns.values().any(|c| c.queued.is_some())
 }
 
-/// The agent the project-switch question names: the window's ACP agent while it works, else the
-/// first running terminal chat's agent ("<name> (terminal agent)").
-fn busy_agent_name(wb: &Workbench) -> String {
+/// The agents the project-switch question names ("Stop and Switch" stops
+/// every one): the window's ACP agent while it works, else the first running terminal chat's
+/// agent ("<name> (terminal agent)"), then how many more terminal chats run: "<first> is", or
+/// "<first> and N [other] terminal agent(s) are". `true`: more than one (the detail says "them").
+fn busy_agents_text(wb: &Workbench) -> (String, bool) {
     use crate::agent::termchat::State;
-    let term = wb.agent.term.chats.iter().find(|c| matches!(c.state, State::Starting | State::Running)).map(|c| c.name.clone());
-    match term {
-        Some(name) if !acp_busy(wb) => name,
-        _ => crate::agent::history::agent_name(wb, &wb.agent.selected.clone()),
+    let terms: Vec<String> = wb.agent.term.chats.iter().filter(|c| matches!(c.state, State::Starting | State::Running)).map(|c| c.name.clone()).collect();
+    let acp = acp_busy(wb) || terms.is_empty();
+    let (first, more, other) = match acp {
+        true => (crate::agent::history::agent_name(wb, &wb.agent.selected.clone()), terms.len(), ""),
+        false => (terms[0].clone(), terms.len() - 1, "other "),
+    };
+    match more {
+        0 => (format!("{first} is"), false),
+        1 => (format!("{first} and 1 {other}terminal agent are"), true),
+        n => (format!("{first} and {n} {other}terminal agents are"), true),
     }
 }
 
@@ -877,7 +885,7 @@ fn paint_list(wb: &mut Workbench, scene: &mut Scene, cx: &mut Cx, th: &UiTheme, 
                 // the state slot: exactly one of the warning dot, the running dot, the pin, or a word
                 // ("handed off", "ended"); the title's text ends 8 px before it, whatever the word's width
                 let handed = crate::agent::handoff::handed_off(wb, &row.agent, &row.id).is_some();
-                let term_state = crate::agent::termchat::is_terminal(&row.agent).then(|| crate::agent::termchat::row_state(wb, &row.agent, &row.id)).flatten();
+                let term_state = crate::agent::termchat::is_terminal(&row.agent).then(|| crate::agent::termchat::row_state_in(wb, &row.folder, &row.agent, &row.id)).flatten();
                 let word = if handed {
                     Some("handed off")
                 } else if term_state == Some("ended") {
@@ -1114,7 +1122,7 @@ fn row_menu(wb: &mut Workbench, pos: Point, r: &Row) {
         MenuEntry::with_args("Delete...", CHAT_ACTION, a("delete")),
     ];
     // a terminal chat whose program runs in this window: stop exactly it
-    if crate::agent::termchat::is_terminal(&r.agent) && crate::agent::termchat::is_running(wb, &r.id) {
+    if crate::agent::termchat::is_terminal(&r.agent) && crate::agent::termchat::is_running_in(wb, &r.folder, &r.agent, &r.id) {
         entries.push(MenuEntry::with_args("Stop Terminal Agent", "workbench.action.chat.terminal.stop", json!({"chat": r.id})));
     }
     wb.open_context_menu(pos, entries);
@@ -1471,14 +1479,15 @@ fn guarded_switch(wb: &mut Workbench, cx: &mut Cx, target: Target, then: Then) {
         switch_now(wb, cx, target, then);
         return;
     }
-    let agent = busy_agent_name(wb);
+    let (agents, several) = busy_agents_text(wb);
+    let it = if several { "them" } else { "it" };
     let project = if wb.trust.scratch { "a chat without a project".to_string() } else { super::layout::project_name(wb) };
     let detail = match &target {
-        Target::Folder(p) => format!("Switching to {} stops it. Open the chat in a new window to keep both.", p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()),
-        Target::Remote(_, _, key) => format!("Switching to {} stops it. Open the chat in a new window to keep both.", folder_name(key)),
-        Target::NoProject => "Starting a chat without a project stops it. Open a new window to keep both.".to_string(),
+        Target::Folder(p) => format!("Switching to {} stops {it}. Open the chat in a new window to keep both.", p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()),
+        Target::Remote(_, _, key) => format!("Switching to {} stops {it}. Open the chat in a new window to keep both.", folder_name(key)),
+        Target::NoProject => format!("Starting a chat without a project stops {it}. Open a new window to keep both."),
     };
-    let m = crate::modal::Modal::new(&format!("{agent} is still working in {project}."), &detail, &["Stop and Switch", "Open in New Window", "Cancel"], 2, move |wb, cx, c| match c {
+    let m = crate::modal::Modal::new(&format!("{agents} still working in {project}."), &detail, &["Stop and Switch", "Open in New Window", "Cancel"], 2, move |wb, cx, c| match c {
         0 => switch_now(wb, cx, target.clone(), then.clone()),
         1 => {
             let args = match &target {

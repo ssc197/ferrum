@@ -279,6 +279,8 @@ impl Workbench {
             make_workspace(&root, &self.waker, self.watcher.as_ref(), &self.settings, trusted)
         };
         self.workspace = Some(ws);
+        // the scratch folders of terminal chats that never ran, left: removed when empty
+        crate::agent::termchat::release_scratch(self, false);
         self.store.state.add_recent_folder(&root);
         self.apply_settings(cx);
         if agent {
@@ -2825,6 +2827,8 @@ Raising the Linux limits (as root; lasts until reboot, put the same lines in\n\
         let mut terms = crate::terminal::take_terminals(self);
         // the terminal agents' programs stop with the shells (hangup, kill, joined in the bound)
         terms.extend(crate::agent::termchat::take_terminals(self));
+        // and the scratch folders made for chats that never ran, when empty
+        crate::agent::termchat::release_scratch(self, true);
         let mgr = crate::lsp::take_manager(self);
         let agents = crate::agent::begin_shutdown(self);
         // the chat index's last writes (a terminal chat's title on quit) reach the disk within the bound

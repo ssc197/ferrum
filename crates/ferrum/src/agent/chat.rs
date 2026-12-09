@@ -2003,7 +2003,14 @@ impl SidebarView for ChatView {
                 if let Some(Act::ChangeFile(_, p)) = self.act_at(*pos).map(|i| self.acts[i].1.clone()) {
                     use crate::menu::MenuEntry;
                     let f = p.to_string_lossy().into_owned();
-                    wb.open_context_menu(*pos, vec![MenuEntry::with_args("Open in Editor", crate::agent_mode::OPEN_IN_EDITOR, json!({"file": f})), MenuEntry::with_args("Copy Path", "agent.copyText", json!({"text": f}))]);
+                    // the menu carries the path as text: a name that is not
+                    // Unicode has no Open in Editor (its lossy spelling could name another file)
+                    let mut entries = Vec::new();
+                    if let Some(exact) = p.to_str() {
+                        entries.push(MenuEntry::with_args("Open in Editor", crate::agent_mode::OPEN_IN_EDITOR, json!({"file": exact})));
+                    }
+                    entries.push(MenuEntry::with_args("Copy Path", "agent.copyText", json!({"text": f})));
+                    wb.open_context_menu(*pos, entries);
                     cx.request_redraw();
                     return true;
                 }
@@ -2903,7 +2910,8 @@ impl ChatView {
                 if in_turn {
                     crate::agent_mode::pane::open_review(wb, cx, None, Some(p), !clicked);
                 } else {
-                    wb.run_command(cx, crate::agent_mode::OPEN_IN_EDITOR, &json!({"file": p.to_string_lossy()}));
+                    // the path as it is, never a lossy spelling of it
+                    crate::agent_mode::open_path_in_editor(wb, cx, &p, Default::default());
                 }
             }
             Act::Open(p, line) => {
