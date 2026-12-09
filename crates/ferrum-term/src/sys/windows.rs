@@ -130,12 +130,12 @@ pub(crate) fn ptywatch_main(_pid_arg: Option<std::ffi::OsString>) -> ! {
 
 /// [`crate::TerminalConfig::env_remove`] is not built on Windows: the spawn fails, so
 /// nothing starts with the names it should not have.
-pub(crate) fn env_exec<'a>(_shell: String, _args: Vec<String>, _remove: &[String], _keep: impl Iterator<Item = &'a String>) -> anyhow::Result<(String, Vec<String>)> {
+pub(crate) fn env_exec<'a>(_shell: String, _args: Vec<String>, _remove: &[String], _keep: impl Iterator<Item = &'a String>, _argv0: Option<String>) -> anyhow::Result<(String, Vec<String>)> {
     anyhow::bail!("env_remove is not supported on Windows")
 }
 
 /// Started by hand on Windows: exit with status 2 and no output.
-pub(crate) fn env_exec_main(_args: std::env::ArgsOs) -> ! {
+pub(crate) fn env_exec_main(_args: std::env::ArgsOs, _argv0: bool) -> ! {
     std::process::exit(2)
 }
 

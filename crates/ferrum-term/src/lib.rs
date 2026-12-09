@@ -70,6 +70,12 @@ pub struct TerminalConfig {
     /// `main`, or [`Terminal::spawn`] fails. Windows: [`Terminal::spawn`] fails (not built
     /// there yet: nothing starts without the removal). Default empty: nothing changes.
     pub env_remove: Vec<String>,
+    /// Unix: the `argv[0]` the program is executed with, when it differs from `shell` (a
+    /// program started by its resolved path keeps the name it was chosen by: a multi-call
+    /// binary such as busybox dispatches on it). Only with [`Self::env_remove`] (the program is
+    /// executed by [`ENV_EXEC_ARGV0`]); without it [`Terminal::spawn`] fails. Windows:
+    /// [`Terminal::spawn`] fails when set. Default `None`: `argv[0]` is `shell`.
+    pub argv0: Option<String>,
     /// Report OSC 9 / 777 / 99 notifications ([`TermEvent::Notify`]) and OSC 9;4 progress
     /// ([`TermEvent::Progress`]), and coalesce titles (one pending, the newest, at most
     /// 4096 bytes; a [`Visibility::Hidden`] terminal wakes the UI for a title only while
@@ -177,6 +183,10 @@ pub const MAX_ZEROWIDTH: usize = 16;
 /// [`ptywatch_main_if_requested`]).
 pub const ENV_EXEC_ARG: &str = "--ferrum-env-exec";
 
+/// [`ENV_EXEC_ARG`] with the program's `argv[0]` ([`TerminalConfig::argv0`]) after the kept
+/// names: `<exe>` [`ENV_EXEC_ARGV0`] `<n> <name>... <k> <kept>... <argv0> <program> <args>...`.
+pub const ENV_EXEC_ARGV0: &str = "--ferrum-env-exec-argv0";
+
 /// Call first thing in `main` (before any thread, configuration or argument parsing) of
 /// every binary that starts terminals with [`TerminalConfig::die_with_parent`]: when this
 /// process was started as such a watcher (`<exe>` [`PTYWATCH_ARG`] `<pid>`, with the two
@@ -193,7 +203,8 @@ pub fn ptywatch_main_if_requested() {
     let mut args = std::env::args_os();
     match args.nth(1) {
         Some(a) if a == PTYWATCH_ARG => sys::ptywatch_main(args.next()),
-        Some(a) if a == ENV_EXEC_ARG => sys::env_exec_main(args),
+        Some(a) if a == ENV_EXEC_ARG => sys::env_exec_main(args, false),
+        Some(a) if a == ENV_EXEC_ARGV0 => sys::env_exec_main(args, true),
         _ => {}
     }
     PTYWATCH_ENTERED.store(true, Ordering::SeqCst);
@@ -215,6 +226,7 @@ impl Default for TerminalConfig {
             cwd: None,
             env: Vec::new(),
             env_remove: Vec::new(),
+            argv0: None,
             notify: false,
             die_with_parent: false,
             cols: 80,
@@ -362,9 +374,12 @@ impl Terminal {
         env.insert("COLORTERM".into(), "truecolor".into());
         env.insert("TERM_PROGRAM".into(), "ferrum".into());
         env.extend(cfg.env);
+        if cfg.argv0.is_some() && cfg.env_remove.is_empty() {
+            anyhow::bail!("argv0: needs env_remove");
+        }
         let (shell, args) = match cfg.env_remove.is_empty() {
             true => (shell, args),
-            false => sys::env_exec(shell, args, &cfg.env_remove, env.keys())?,
+            false => sys::env_exec(shell, args, &cfg.env_remove, env.keys(), cfg.argv0)?,
         };
 
         let opts = sys::pty_options(shell, args, cfg.cwd, env)?;

@@ -32,6 +32,11 @@ use crate::sha256::Sha256;
 pub const KEY: &str = "ferrum.agent.terminalAgents";
 /// The chat's agent id is this prefix and the definition's `id`.
 pub const ID_PREFIX: &str = "term:";
+/// The fixed Terminal entry's agent id (Terminal in chat: the user's shell, no definition).
+/// `_` is never valid in a definition's `id` ([`valid_id`]), so no definition can take it.
+pub const SHELL_ID: &str = "term:_shell";
+/// The Terminal entry's printed name (its index `agentName`, its mark's name, its chats' name).
+pub const SHELL_NAME: &str = "Terminal";
 /// At most this many entries are read; the rest are rejected.
 pub const MAX_AGENTS: usize = 32;
 /// `id`: 1 to this many of `a-z`, `0-9`, `-`.

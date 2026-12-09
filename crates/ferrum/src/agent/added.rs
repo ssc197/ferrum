@@ -46,6 +46,10 @@ pub fn migrate(chosen: Option<&str>, used: &[String], builtin: &[String]) -> Vec
 pub fn is_added(wb: &Workbench, id: &str) -> bool {
     // a terminal agent is configuration the user wrote (none is configured while the feature is off)
     if super::termchat::is_terminal(id) {
+        // the fixed Terminal entry is always added (while the feature is in effect)
+        if super::termchat::is_shell(id) {
+            return super::termchat::shell_on(wb);
+        }
         return super::termchat::agent(wb, id).is_some();
     }
     if !builtin_ids().iter().any(|b| b == id) {

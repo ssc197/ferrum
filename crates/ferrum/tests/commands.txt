@@ -492,6 +492,7 @@ workbench.action.chat.learnMore agents
 workbench.action.chat.manageCustomAgents agents
 workbench.action.chat.manageTerminalAgents terminalAgents
 workbench.action.chat.newChat agents
+workbench.action.chat.newTerminal terminalAgents
 workbench.action.chat.open agents
 workbench.action.chat.renameChat agents
 workbench.action.chat.saveHandoff agents

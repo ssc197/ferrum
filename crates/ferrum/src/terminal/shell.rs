@@ -11,9 +11,14 @@
 //! * Only an absolute path is ever used, so nothing of the chat is looked up through `PATH`
 //!   when it is started. A user setting that is not absolute is refused with
 //!   [`NOT_ABSOLUTE`]; a `$SHELL` that is not absolute is not used (the fallback is).
-//! * Never a program inside the open folder: a user setting there is refused with
-//!   [`INSIDE_FOLDER`], a `$SHELL` there is not used. On Windows the folder's root is a
-//!   forbidden root of the lookup whether the folder is trusted or not.
+//! * Never a program inside the open folder or the chat's working folder ([`Facts::cwd`]): a
+//!   user setting there is refused with [`INSIDE_FOLDER`], a `$SHELL` there is not used. On
+//!   Windows those folders are forbidden roots of the lookup whether trusted or not.
+//! * Only a program that exists: a user setting whose path does not resolve (a missing
+//!   program, a dangling link) is refused with [`NOT_FOUND`], such a `$SHELL` is not used.
+//! * The program is started by the path that was checked ([`exec_path`]: links resolved), with
+//!   the path it was chosen by as its `argv[0]`.
+//! * A user settings file inside the folder is not a user layer: its shell is not used.
 //! * A Windows window on a folder inside a distribution always gets that distribution's
 //!   shell, whatever the user's Windows shell settings say.
 //!
@@ -33,6 +38,10 @@ use std::path::{Component, Path, PathBuf};
 pub const NOT_ABSOLUTE: &str = "terminal.integrated.shell.linux must be an absolute path to be used for Terminal in chat.";
 /// The refusal of a user setting that names a program inside the open folder.
 pub const INSIDE_FOLDER: &str = "terminal.integrated.shell.linux names a program inside the open folder, so Terminal in chat does not use it.";
+/// The refusal of a user setting whose program does not exist (or is a dangling link).
+pub const NOT_FOUND: &str = "terminal.integrated.shell.linux names a program that was not found, so Terminal in chat does not use it.";
+/// The shell could not be resolved right before its start ([`exec_path`]).
+pub const GONE: &str = "The shell for Terminal in chat was not found on this computer.";
 /// The two Windows choices (`windows_named`).
 pub const POWERSHELL: &str = "PowerShell";
 pub const COMMAND_PROMPT: &str = "Command Prompt";
@@ -81,8 +90,14 @@ pub struct Facts {
     /// The USER layer's `terminal.integrated.shell.linux` and `shellArgs.linux`, as written.
     pub user_shell: Option<Value>,
     pub user_args: Option<Value>,
+    /// The user settings file: one inside the folder is the folder's, not a user layer
+    /// ([`local`] then uses none of its values).
+    pub user_file: PathBuf,
     /// The folder of a local window.
     pub root: Option<PathBuf>,
+    /// The chat's own working folder (an Agent Mode scratch folder, a worktree) when it is not
+    /// [`Self::root`]: forbidden as the folder is. Set by the caller.
+    pub cwd: Option<PathBuf>,
     /// The folder of a remote window (a path on the host).
     pub remote_root: Option<String>,
     /// The folder's trust. Nothing here is loosened by it: the folder is always forbidden.
@@ -108,7 +123,9 @@ impl Facts {
             os,
             user_shell: lookup(user, SHELL_KEY),
             user_args: lookup(user, ARGS_KEY),
+            user_file: settings.user_path().to_path_buf(),
             root: root.and_then(HostPath::as_local).map(Path::to_path_buf),
+            cwd: None,
             remote_root: root.and_then(HostPath::as_remote).map(|r| r.display().into_owned()),
             trusted,
             shell_env,
@@ -183,8 +200,8 @@ fn unix_spec(program: String, args: Vec<String>) -> Spec {
     Spec { program, args, name, wsl_folder: false }
 }
 
-/// The chat's shell on this machine (see the module docs). May read the file system: call
-/// it on a worker thread ([`local`] with [`Facts::of`] taken on the UI thread).
+/// The chat's shell on this machine (see the module docs). Reads the file system: call it on
+/// a worker thread only ([`local`] with [`Facts::of`] taken on the UI thread).
 pub fn chat_local(wb: &Workbench) -> Result<Spec, String> {
     local(&Facts::of(wb))
 }
@@ -201,17 +218,53 @@ pub fn local(f: &Facts) -> Result<Spec, String> {
             None => windows_named_in(f, POWERSHELL, &ferrum_platform::shell::select_here),
         };
     }
-    let inside = |p: &str| f.root.as_deref().is_some_and(|r| local_inside(p, r));
-    let program = match user_program(f.user_shell.as_ref())? {
-        Some(p) if inside(&p) => return Err(INSIDE_FOLDER.to_string()),
-        Some(p) => p,
-        None => f
-            .shell_env
-            .clone()
-            .filter(|s| s.starts_with('/') && !inside(s))
-            .unwrap_or_else(|| if f.os == Os::Mac { "/bin/zsh" } else { "/bin/bash" }.to_string()),
+    let inside = |p: &str| local_roots(f).iter().any(|r| local_inside(p, r));
+    let exists = |p: &str| std::fs::canonicalize(p).is_ok();
+    // a user settings file inside the folder is the folder's: none of its values is used
+    let users = !inside(&f.user_file.to_string_lossy());
+    let (user_shell, user_arg_list) = match users {
+        true => (f.user_shell.as_ref(), f.user_args.as_ref()),
+        false => (None, None),
     };
-    Ok(unix_spec(program, user_args(f.user_args.as_ref())))
+    let program = match user_program(user_shell)? {
+        Some(p) if inside(&p) => return Err(INSIDE_FOLDER.to_string()),
+        Some(p) if !exists(&p) => return Err(NOT_FOUND.to_string()),
+        Some(p) => p,
+        None => match f.shell_env.clone().filter(|s| s.starts_with('/') && !inside(s) && exists(s)) {
+            Some(s) => s,
+            None => fallback(f.os, &|p| Path::new(p).exists()).to_string(),
+        },
+    };
+    Ok(unix_spec(program, user_args(user_arg_list)))
+}
+
+/// The shell when neither the user nor the environment names one: `/bin/bash` (Linux) or
+/// `/bin/zsh` (macOS), else `/bin/sh`, the first that `exists` (else the first: its start then
+/// fails with a sentence).
+pub fn fallback(os: Os, exists: &dyn Fn(&str) -> bool) -> &'static str {
+    let first = if os == Os::Mac { "/bin/zsh" } else { "/bin/bash" };
+    [first, "/bin/sh"].into_iter().find(|p| exists(p)).unwrap_or(first)
+}
+
+/// The local folders no shell may come from: the window's folder and the chat's own.
+fn local_roots(f: &Facts) -> Vec<&Path> {
+    f.root.iter().chain(f.cwd.iter()).map(PathBuf::as_path).collect()
+}
+
+/// The path the shell `spec` is executed by (Linux, macOS): its program with every link
+/// resolved, checked once more against the folders (so what was checked is what starts, even
+/// if a link is changed after the check); `None` where the program is used as it is (Windows).
+/// Reads the file system: call it on a worker thread, right after [`local`].
+pub fn exec_path(f: &Facts, spec: &Spec) -> Result<Option<String>, String> {
+    if f.os == Os::Windows || spec.wsl_folder {
+        return Ok(None);
+    }
+    let real = std::fs::canonicalize(&spec.program).map_err(|_| GONE.to_string())?;
+    let real = real.to_str().ok_or_else(|| GONE.to_string())?.to_string();
+    if local_roots(f).iter().any(|r| local_inside(&real, r)) {
+        return Err(INSIDE_FOLDER.to_string());
+    }
+    Ok(Some(real))
 }
 
 /// The chat's shell in a remote window: the user's `terminal.integrated.shell.linux` when
@@ -235,14 +288,15 @@ pub fn chat_args(wb: &Workbench) -> Vec<String> {
     user_args(lookup(wb.settings.user_layer(), ARGS_KEY).as_ref())
 }
 
-/// The folders no Windows program may come from: the folder's root, trusted or not.
+/// The folders no Windows program may come from: the folder's root and the chat's own folder,
+/// trusted or not.
 fn forbidden_roots(f: &Facts) -> Vec<PathBuf> {
-    f.root.iter().cloned().collect()
+    local_roots(f).into_iter().map(Path::to_path_buf).collect()
 }
 
 /// PowerShell or Command Prompt on this machine, by the panel's selection (`select_here`)
 /// with the name as `default_profile` and nothing else of the user's settings. Reads
-/// `PATH` folders: call it on a worker thread.
+/// `PATH` folders: call it on a worker thread only.
 pub fn windows_named(wb: &Workbench, name: &str) -> Result<Spec, String> {
     windows_named_in(&Facts::of(wb), name, &ferrum_platform::shell::select_here)
 }
@@ -265,7 +319,8 @@ pub fn windows_named_in(f: &Facts, name: &str, select: &Select<'_>) -> Result<Sp
 
 /// A Windows window's folder inside a distribution: `wsl.exe -d <distro> --cd <path>` from
 /// System32 (the panel's `wsl_folder_shell`, with no Windows shell setting ever turning it
-/// off). `None` elsewhere.
+/// off). `None` elsewhere. Call it on a worker thread only: it looks at the folder's path,
+/// which can block on a mapped network drive.
 pub fn wsl_folder(wb: &Workbench) -> Option<Spec> {
     wsl_folder_in(&Facts::of(wb))
 }
@@ -341,6 +396,20 @@ mod tests {
         r.unwrap().program
     }
 
+    /// An existing program outside every world's folder (`<shared temp>/elsewhere/<name>`): a
+    /// program that does not exist is never used.
+    fn installed(name: &str) -> String {
+        static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+        let dir = DIR.get_or_init(|| {
+            let d = tempfile::tempdir().unwrap().keep().join("elsewhere");
+            std::fs::create_dir_all(&d).unwrap();
+            d
+        });
+        let p = dir.join(name);
+        std::fs::write(&p, "").unwrap();
+        p.to_string_lossy().into_owned()
+    }
+
     #[test]
     fn the_chat_never_takes_a_workspace_shell() {
         let ws = serde_json::json!({
@@ -349,30 +418,32 @@ mod tests {
         });
         let w = world(serde_json::json!({}), ws.clone());
         assert_eq!(w.settings.terminal_shell().as_deref(), Some("/opt/elsewhere/sh"), "the workspace layer applies to the panel");
-        assert_eq!(program(local(&facts(&w, Os::Linux, Some("/usr/bin/fish")))), "/usr/bin/fish");
+        let (fish, dash) = (installed("fish"), installed("dash"));
+        assert_eq!(program(local(&facts(&w, Os::Linux, Some(&fish)))), fish);
         assert_eq!(program(local(&facts(&w, Os::Linux, None))), "/bin/bash");
         assert_eq!(program(local(&facts(&w, Os::Mac, None))), "/bin/zsh");
-        let w = world(serde_json::json!({"terminal.integrated.shell.linux": "/bin/dash"}), ws);
-        let s = local(&facts(&w, Os::Linux, Some("/usr/bin/fish"))).unwrap();
-        assert_eq!((s.program.as_str(), s.name.as_str(), s.wsl_folder), ("/bin/dash", "dash", false));
+        let w = world(serde_json::json!({"terminal.integrated.shell.linux": dash}), ws);
+        let s = local(&facts(&w, Os::Linux, Some(&fish))).unwrap();
+        assert_eq!((s.program.as_str(), s.name.as_str(), s.wsl_folder), (dash.as_str(), "dash", false));
         assert!(s.args.is_empty());
     }
 
     #[test]
     fn a_workspace_cannot_add_arguments() {
         let ws = serde_json::json!({"terminal": {"integrated": {"shellArgs.linux": ["-c", "zq7canary-env"]}}});
-        let w = world(serde_json::json!({"terminal.integrated.shell.linux": "/bin/dash"}), ws.clone());
+        let dash = installed("dash");
+        let w = world(serde_json::json!({"terminal.integrated.shell.linux": dash}), ws.clone());
         assert_eq!(w.settings.get::<Vec<String>>("terminal.integrated.shellArgs.linux").unwrap_or_default().len(), 2);
         assert!(local(&facts(&w, Os::Linux, None)).unwrap().args.is_empty());
         let w = world(serde_json::json!({"terminal.integrated.shellArgs.linux": ["-i"]}), ws);
-        assert_eq!(local(&facts(&w, Os::Linux, Some("/bin/dash"))).unwrap().args, ["-i"]);
+        assert_eq!(local(&facts(&w, Os::Linux, Some(&dash))).unwrap().args, ["-i"]);
     }
 
     #[test]
     fn a_bare_or_relative_shell_is_never_looked_up_through_path() {
         for bad in [serde_json::json!("zsh"), serde_json::json!("./sh"), serde_json::json!("bin/sh"), serde_json::json!(" /bin/sh"), serde_json::json!(7)] {
             let w = world(serde_json::json!({"terminal.integrated.shell.linux": bad}), serde_json::json!({}));
-            assert_eq!(local(&facts(&w, Os::Linux, Some("/usr/bin/fish"))), Err(NOT_ABSOLUTE.to_string()));
+            assert_eq!(local(&facts(&w, Os::Linux, Some(&installed("fish")))), Err(NOT_ABSOLUTE.to_string()));
         }
         assert_eq!(NOT_ABSOLUTE, "terminal.integrated.shell.linux must be an absolute path to be used for Terminal in chat.");
         let w = world(serde_json::json!({}), serde_json::json!({}));
@@ -383,7 +454,8 @@ mod tests {
         // An empty or null setting is not set.
         for unset in [serde_json::json!(""), serde_json::Value::Null] {
             let w = world(serde_json::json!({"terminal.integrated.shell.linux": unset}), serde_json::json!({}));
-            assert_eq!(program(local(&facts(&w, Os::Linux, Some("/usr/bin/fish")))), "/usr/bin/fish");
+            let fish = installed("fish");
+            assert_eq!(program(local(&facts(&w, Os::Linux, Some(&fish)))), fish);
         }
     }
 
@@ -553,6 +625,112 @@ mod tests {
         assert_eq!(program(local(&facts(&w, Os::Linux, Some(&inside)))), "/bin/bash");
         // Beside the folder (a name that starts like it) is outside.
         let beside = format!("{}2/sh", w.root.to_string_lossy());
+        std::fs::create_dir_all(format!("{}2", w.root.to_string_lossy())).unwrap();
+        std::fs::write(&beside, "").unwrap();
         assert_eq!(program(local(&facts(&w, Os::Linux, Some(&beside)))), beside);
+    }
+
+    /// A dangling link outside the folder whose target would
+    /// be inside it is not used: a program that does not resolve is refused.
+    #[cfg(unix)]
+    #[test]
+    fn a_dangling_link_into_the_folder_is_not_used() {
+        let w = world(serde_json::json!({}), serde_json::json!({}));
+        let link = w.dir.path().join("dangling-sh");
+        std::os::unix::fs::symlink(w.root.join("bin").join("sh"), &link).unwrap();
+        let link = link.to_string_lossy().into_owned();
+        std::fs::write(w.dir.path().join("user3.json"), serde_json::json!({"terminal.integrated.shell.linux": link}).to_string()).unwrap();
+        let s = Settings::load(w.dir.path().join("user3.json"), Some(&w.root));
+        let f = Facts::from_settings(&s, Some(&HostPath::Local(w.root.clone())), true, Os::Linux, None, SYSTEM32.into());
+        assert_eq!(local(&f), Err(NOT_FOUND.to_string()));
+        // a program that does not exist at all, too
+        std::fs::write(w.dir.path().join("user4.json"), serde_json::json!({"terminal.integrated.shell.linux": w.dir.path().join("no-such-sh")}).to_string()).unwrap();
+        let s = Settings::load(w.dir.path().join("user4.json"), Some(&w.root));
+        let f = Facts::from_settings(&s, Some(&HostPath::Local(w.root.clone())), true, Os::Linux, None, SYSTEM32.into());
+        assert_eq!(local(&f), Err(NOT_FOUND.to_string()));
+    }
+
+    /// `$SHELL` that is a dangling link into the folder: the fallback.
+    #[cfg(unix)]
+    #[test]
+    fn a_shell_env_that_links_into_the_folder_falls_back() {
+        let w = world(serde_json::json!({}), serde_json::json!({}));
+        let link = w.dir.path().join("dangling-env-sh");
+        std::os::unix::fs::symlink(w.root.join("bin").join("sh"), &link).unwrap();
+        assert_eq!(program(local(&facts(&w, Os::Linux, Some(&link.to_string_lossy())))), fallback(Os::Linux, &|p| Path::new(p).exists()));
+    }
+
+    /// The chat's own working folder (a scratch folder of a chat without a project) is
+    /// forbidden like the window's folder.
+    #[test]
+    fn a_shell_inside_the_chats_own_folder_is_refused() {
+        let w = world(serde_json::json!({}), serde_json::json!({}));
+        let scratch = w.dir.path().join("scratch-1");
+        std::fs::create_dir_all(&scratch).unwrap();
+        std::fs::write(scratch.join("sh"), "").unwrap();
+        let inside = scratch.join("sh").to_string_lossy().into_owned();
+        std::fs::write(w.dir.path().join("user5.json"), serde_json::json!({"terminal.integrated.shell.linux": inside}).to_string()).unwrap();
+        let s = Settings::load(w.dir.path().join("user5.json"), None);
+        let mut f = Facts::from_settings(&s, None, true, Os::Linux, Some(inside.clone()), SYSTEM32.into());
+        f.cwd = Some(scratch.clone());
+        assert_eq!(local(&f), Err(INSIDE_FOLDER.to_string()));
+        // $SHELL there: the fallback; and the path that starts is checked against it too
+        f.user_shell = None;
+        assert_ne!(program(local(&f)), inside);
+        let spec = unix_spec(inside.clone(), Vec::new());
+        assert_eq!(exec_path(&f, &spec), Err(INSIDE_FOLDER.to_string()));
+        // Windows: the chat's folder is a forbidden root of the lookup
+        f.cwd = Some(PathBuf::from(r"C:\scratch\one"));
+        assert_eq!(forbidden_roots(&f), [PathBuf::from(r"C:\scratch\one")]);
+    }
+
+    /// A user settings file inside the folder is the folder's: its shell is not used.
+    #[test]
+    fn a_user_settings_file_inside_the_folder_is_not_used() {
+        let w = world(serde_json::json!({}), serde_json::json!({}));
+        let dash = installed("dash");
+        let inner = w.root.join("cfg").join("settings.json");
+        std::fs::create_dir_all(inner.parent().unwrap()).unwrap();
+        std::fs::write(&inner, serde_json::json!({"terminal.integrated.shell.linux": dash, "terminal.integrated.shellArgs.linux": ["-c", "zq7canary-env"]}).to_string()).unwrap();
+        let s = Settings::load(inner, Some(&w.root));
+        let fish = installed("fish");
+        let f = Facts::from_settings(&s, Some(&HostPath::Local(w.root.clone())), true, Os::Linux, Some(fish.clone()), SYSTEM32.into());
+        let got = local(&f).unwrap();
+        assert_eq!((got.program, got.args), (fish, Vec::<String>::new()));
+    }
+
+    /// The path that starts is the checked one with its links resolved; a program
+    /// outside the folder stays usable; Windows and WSL folders keep their program as it is.
+    #[cfg(unix)]
+    #[test]
+    fn the_shell_starts_by_the_path_that_was_checked() {
+        let w = world(serde_json::json!({}), serde_json::json!({}));
+        let real = installed("real-sh");
+        let link = w.dir.path().join("link-sh");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let f = facts(&w, Os::Linux, None);
+        let spec = unix_spec(link.to_string_lossy().into_owned(), Vec::new());
+        let canonical = std::fs::canonicalize(&real).unwrap().to_string_lossy().into_owned();
+        assert_eq!(exec_path(&f, &spec), Ok(Some(canonical)));
+        // the link now leads into the folder: refused, never started
+        std::fs::create_dir_all(w.root.join("bin")).unwrap();
+        std::fs::write(w.root.join("bin").join("sh"), "").unwrap();
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(w.root.join("bin").join("sh"), &link).unwrap();
+        assert_eq!(exec_path(&f, &spec), Err(INSIDE_FOLDER.to_string()));
+        std::fs::remove_file(&link).unwrap();
+        assert_eq!(exec_path(&f, &spec), Err(GONE.to_string()));
+        let win = windows_facts(&w, r"C:\Users\me\proj");
+        assert_eq!(exec_path(&win, &Spec { program: r"C:\x\pwsh.exe".into(), args: Vec::new(), name: "PowerShell".into(), wsl_folder: false }), Ok(None));
+    }
+
+    /// The fallback: bash (zsh on macOS), else /bin/sh when the first is missing.
+    #[test]
+    fn the_fallback_is_sh_when_bash_is_missing() {
+        assert_eq!(fallback(Os::Linux, &|_| true), "/bin/bash");
+        assert_eq!(fallback(Os::Mac, &|_| true), "/bin/zsh");
+        assert_eq!(fallback(Os::Linux, &|p| p == "/bin/sh"), "/bin/sh");
+        assert_eq!(fallback(Os::Mac, &|p| p == "/bin/sh"), "/bin/sh");
+        assert_eq!(fallback(Os::Linux, &|_| false), "/bin/bash", "nothing exists: the start fails with a sentence");
     }
 }

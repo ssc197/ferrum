@@ -108,6 +108,44 @@ pub fn env_with(agents: Value, extra_settings: Value) -> Env {
     Env { dir, ws, user, cfg, state, scratch, home, bin, fake_script }
 }
 
+/// The fixed Terminal entry's agent id (`terminal_agent::SHELL_ID`).
+pub const SHELL_ID: &str = "term:_shell";
+
+/// A world for the Terminal entry (Terminal in chat):
+/// its USER settings name the fake as the shell by its absolute path
+/// (`terminal.integrated.shell.linux`) with [`Env::fake_script`] as its argument
+/// (`shellArgs.linux`), and no terminal agent is defined. The user's own settings are the only
+/// way a test chooses the program: there is no hook for it in the product.
+pub fn shell_env() -> Env {
+    shell_env_with(json!({}))
+}
+
+/// [`shell_env`] with more user settings merged over (a `null` value removes that key, e.g.
+/// `"terminal.integrated.shell.linux": null` for `$SHELL`).
+pub fn shell_env_with(extra_settings: Value) -> Env {
+    let e = env_with(json!([]), json!({}));
+    let mut settings = json!({
+        "terminal.integrated.shell.linux": FAKE_TERM,
+        "terminal.integrated.shellArgs.linux": [e.fake_script.to_string_lossy()],
+    });
+    if let (Some(s), Some(x)) = (settings.as_object_mut(), extra_settings.as_object()) {
+        for (k, v) in x {
+            match v.is_null() {
+                true => s.remove(k),
+                false => s.insert(k.clone(), v.clone()),
+            };
+        }
+    }
+    std::fs::write(&e.user, settings.to_string()).unwrap();
+    e
+}
+
+/// The script lines that choose the Terminal entry and wait until chat 0 runs (no dialog, no
+/// folder question: nothing to answer).
+pub fn open_terminal() -> String {
+    format!("cmd agent.test.welcome {{\"do\": \"pick\", \"agent\": \"{SHELL_ID}\"}}\n{START_FAKE}")
+}
+
 /// [`env`] with the feature Terminal agents switched off by its own key (Agents on).
 pub fn env_feature_off() -> Env {
     env_with(Value::Null, json!({ "ferrum.features.terminalAgents": false }))

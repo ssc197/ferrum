@@ -16,7 +16,7 @@
 
 use ferrum_agent::history::{CLAUDE, CODEX};
 use ferrum_agent::policy::reveal;
-use ferrum_agent::terminal_agent::{ID_PREFIX, is_terminal_id};
+use ferrum_agent::terminal_agent::{ID_PREFIX, SHELL_ID, SHELL_NAME, is_terminal_id};
 use ferrum_gfx::{Color, Cx, FontId, Image, Point, Rect, Scene};
 use serde_json::{Value, json};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -224,7 +224,9 @@ pub fn mark_for(agent: &str, stored_name: Option<&str>, configured: Option<(&str
                 Some(c) if c.is_ascii_alphanumeric() && !matches!(c, 'C' | 'c' | 'X' | 'x') => c,
                 _ => '_',
             };
-            (glyph, named(&agent[ID_PREFIX.len()..], "Terminal agent"))
+            // the fixed Terminal entry is always "Terminal", whatever a stored name says
+            let name = if agent == SHELL_ID { SHELL_NAME.to_string() } else { named(&agent[ID_PREFIX.len()..], "Terminal agent") };
+            (glyph, name)
         }
         MarkKind::Acp => {
             let name = named(agent, "Agent");

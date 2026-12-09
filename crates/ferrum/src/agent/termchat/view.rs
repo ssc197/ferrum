@@ -116,10 +116,12 @@ pub fn page(wb: &Workbench, c: &TermChat) -> Option<Page> {
         return None;
     }
     let configured = agent_of(wb, &c.agent);
+    // the fixed Terminal entry is always there (it has no definition and no Continue)
+    let entry = super::is_shell(&c.agent);
     let (note, buttons) = if !super::on(wb) {
         // the feature off (Agents on): one line where the buttons would be
         (Some(crate::features::terminal_agents_off_text(wb).to_string()), false)
-    } else if configured.is_none() {
+    } else if configured.is_none() && !entry {
         (Some(GONE_TEXT.to_string()), false)
     } else if let Some(line) = super::start_line(wb, &c.id) {
         // Start Again or Continue waits for the folder's snapshot: its line
@@ -811,6 +813,7 @@ mod tests {
             state,
             resumed: false,
             approved: None,
+            shell: None, // the Terminal entry's shell
             asking: None, // the new field
             surface: None,
             title: None,
@@ -830,6 +833,7 @@ mod tests {
             error: error.map(str::to_string),
             child_path: None,
             remote: None, // the field of a remote start
+            shell_job: None,
             job: None,
         }
     }
