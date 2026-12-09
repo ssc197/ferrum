@@ -53,9 +53,12 @@ pub(crate) fn pty_options(
 pub(crate) struct ChildControl {
     pid: u32,
     /// `die_with_parent`: the watcher that kills the group when this process dies, and the
-    /// pty thread reaped the child (or killed it). (Read only on Linux; elsewhere it is `None`.)
+    /// child's own pidfd ([`ChildControl::group_left`]). Taken and dropped by the reaper thread
+    /// right after it reaped the child ([`ChildControl::stand_down_watch`];
+    /// the stand-down's wait never runs on the thread that drops the terminal), otherwise
+    /// dropped with the last owner. (Read only on Linux; elsewhere it is `None`.)
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-    watch: Option<ParentWatch>,
+    watch: std::sync::Mutex<Option<ParentWatch>>,
 }
 
 impl ChildControl {
@@ -79,7 +82,7 @@ impl ChildControl {
         } else {
             None
         };
-        Ok(ChildControl { pid, watch })
+        Ok(ChildControl { pid, watch: std::sync::Mutex::new(watch) })
     }
     pub(crate) fn pid(&self) -> u32 {
         self.pid
@@ -99,7 +102,7 @@ impl ChildControl {
     /// kernel before 6.9), so nothing may be signalled once the child is reaped.
     pub(crate) fn group_left(&self) -> Option<bool> {
         #[cfg(target_os = "linux")]
-        return self.watch.as_ref().and_then(|w| w.group_signal(0));
+        return self.watch().as_ref().and_then(|w| w.group_signal(0));
         #[cfg(not(target_os = "linux"))]
         None
     }
@@ -109,9 +112,20 @@ impl ChildControl {
     /// pidfd holds, never by its number, so a recycled pid or group id is never signalled.
     pub(crate) fn kill_group_left(&self) {
         #[cfg(target_os = "linux")]
-        if let Some(w) = &self.watch {
+        if let Some(w) = self.watch().as_ref() {
             w.group_signal(libc::SIGKILL);
         }
+    }
+    /// The watcher, stood down and reaped on THIS thread (a reaper thread, after the child was
+    /// reaped or killed); a second call, and the last owner's drop after it,
+    /// do nothing.
+    pub(crate) fn stand_down_watch(&self) {
+        let w = self.watch().take();
+        drop(w);
+    }
+    /// The watcher's slot (a poisoned lock still holds it: nothing in it can be half-changed).
+    fn watch(&self) -> std::sync::MutexGuard<'_, Option<ParentWatch>> {
+        self.watch.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
     fn signal(&self, sig: libc::c_int) {
         // SAFETY: plain signal syscall on a pid we own and have not yet reaped.

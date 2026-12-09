@@ -302,6 +302,39 @@ fn osc8_scheme_allowlist_and_link_info() {
     assert_eq!(t.link_at(r, at("mail")).as_deref(), Some("mailto:a@b.c"));
 }
 
+/// An OSC 8 over the emulator's cap (`osc::Caps::link`, 4096 bytes: a 3000-byte
+/// id and a 2000-byte URL) gives no link at its text, never the URL cut at the cap (another
+/// address than the program wrote); a link with a long but accepted URL (2048 bytes) still works.
+#[test]
+fn an_osc8_over_its_cap_is_no_link_and_a_long_legal_one_works() {
+    let _g = serial();
+    let dir = std::env::temp_dir().join(format!("ferrum-term-osc8-cap-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("out");
+    let long_url = format!("https://cut.example/{}", "a".repeat(2000 - "https://cut.example/".len()));
+    let good_url = format!("https://ok.example/{}", "b".repeat(2048 - "https://ok.example/".len()));
+    assert_eq!((long_url.len(), good_url.len()), (2000, 2048));
+    let mut out = Vec::new();
+    out.extend_from_slice(format!("\x1b]8;id={};{long_url}\x1b\\LONG\x1b]8;;\x1b\\ ", "i".repeat(3000)).as_bytes());
+    out.extend_from_slice(format!("\x1b]8;;{good_url}\x07GOOD\x1b]8;;\x07 ").as_bytes());
+    // an open link, then the over-cap one: its text carries neither
+    out.extend_from_slice(format!("\x1b]8;;https://first.example/\x1b\\FIRST\x1b]8;id={};{long_url}\x1b\\NEXT\x1b]8;;\x1b\\ ", "j".repeat(3000)).as_bytes());
+    // ended by SUB (the emulator dispatches it there, then executes SUB)
+    out.extend_from_slice(format!("\x1b]8;id={};{long_url}\x1aSUBX\x1b]8;;\x1b\\ END\n", "k".repeat(3000)).as_bytes());
+    std::fs::write(&file, &out).unwrap();
+    let (t, buf, r) = link_term(&format!("cat '{}'; sleep 30", file.display()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let line = buf.row_text(r);
+    let at = |s: &str| line.find(s).unwrap_or_else(|| panic!("{s} in {line:?}")) + 1;
+    for word in ["LONG", "NEXT", "SUBX"] {
+        let li = t.link_info_at(r, at(word));
+        assert!(li.as_ref().is_none_or(|l| l.uri == long_url), "{word}: a cut URL: {:?}", li.map(|l| l.uri.len()));
+        assert_eq!(t.link_at(r, at(word)), None, "{word}: no link");
+    }
+    assert_eq!(t.link_at(r, at("GOOD")).as_deref(), Some(good_url.as_str()), "a 2048-byte URL is a link");
+    assert_eq!(t.link_at(r, at("FIRST")).as_deref(), Some("https://first.example/"));
+}
+
 #[test]
 fn plain_link_info() {
     let _g = serial();

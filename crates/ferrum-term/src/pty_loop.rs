@@ -348,15 +348,26 @@ where
             });
             // the payload of one endless OSC past the cap is not the emulator's
             // (`osc::Caps`): its parser would keep it all
-            match state.osc.skips() {
-                [] => state.parser.advance(&mut **term, &buf[..unprocessed]),
-                skips => {
+            match (state.osc.skips(), state.osc.link_cuts()) {
+                ([], []) => state.parser.advance(&mut **term, &buf[..unprocessed]),
+                (skips, cuts) => {
+                    // a link cut at its cap ends right where the emulator
+                    // dispatched it: no text carries the cut address
+                    let mut cuts = cuts.iter().copied().peekable();
                     let mut from = 0;
+                    let mut upto = |parser: &mut ansi::Processor, term: &mut Term<_>, from: &mut usize, to: usize| {
+                        while let Some(c) = cuts.next_if(|&c| c <= to) {
+                            parser.advance(term, &buf[*from..c]);
+                            *from = c;
+                            ansi::Handler::set_hyperlink(term, None);
+                        }
+                        parser.advance(term, &buf[*from..to]);
+                    };
                     for &(a, b) in skips {
-                        state.parser.advance(&mut **term, &buf[from..a]);
+                        upto(&mut state.parser, &mut **term, &mut from, a);
                         from = b;
                     }
-                    state.parser.advance(&mut **term, &buf[from..unprocessed]);
+                    upto(&mut state.parser, &mut **term, &mut from, unprocessed);
                 }
             }
 

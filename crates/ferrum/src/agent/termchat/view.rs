@@ -811,6 +811,7 @@ mod tests {
             state,
             resumed: false,
             approved: None,
+            asking: None, // the new field
             surface: None,
             title: None,
             // the chat's index entry and its past page

@@ -111,6 +111,8 @@ impl ChildControl {
     }
     /// See [`ChildControl::group_left`]: a no-op here.
     pub(crate) fn kill_group_left(&self) {}
+    /// No watcher process here (the Job Object): a no-op (see the Unix one).
+    pub(crate) fn stand_down_watch(&self) {}
     /// Terminate the shell and everything it started (the job). Without a job (creation
     /// failed) the console close still ends attached processes.
     pub(crate) fn kill(&self) {

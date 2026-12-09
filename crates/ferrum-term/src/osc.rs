@@ -32,7 +32,9 @@
 //! so the emulator's state is the one it would have had; the scanner itself still reads every
 //! byte as before, so what it reports does not depend on the cap. The emulator then dispatches
 //! the OSC cut at the cap. (An endless OSC grew the editor's memory with the stream; a
-//! long title was kept 4096 times by the title stack, `CSI 22 t`.)
+//! long title was kept 4096 times by the title stack, `CSI 22 t`.) An OSC 8 cut so is no link
+//! [`OscScanner::link_cuts`] says where the emulator dispatched it, and the
+//! pty loop ends the link right there, so the cut address is never a link.
 
 use std::path::PathBuf;
 
@@ -51,7 +53,7 @@ const MAX_PARAMS: usize = 16;
 ///   (`shared::MAX_TITLE_BYTES`); the emulator keeps up to 4096 titles on its stack
 ///   (`CSI 22 t`): at most 16 MiB;
 /// * 8 (links): 4 KiB, room for a link of the 2048 bytes `Terminal::link_info_at` accepts and
-///   its id;
+///   its id; a longer one is no link ([`OscScanner::link_cuts`]);
 /// * any other, and an OSC before its first `;`: 64 KiB (colours, cursor shapes: dispatched, not
 ///   kept; 7, 9, 777 and 99 are the scanner's, which holds 4096 bytes).
 #[derive(Clone, Copy, Debug)]
@@ -106,6 +108,13 @@ pub(crate) struct OscScanner {
     kitty: Kitty,
     /// Payload bytes of the current OSC the emulator would keep.
     emulator_len: usize,
+    /// The current OSC is an OSC 8 (a link; known at its first `;`), and
+    /// bytes of it were kept from the emulator ([`OscScanner::skips`]).
+    link: bool,
+    cut: bool,
+    /// Where in the last [`OscScanner::feed`]'s bytes the emulator dispatched
+    /// an OSC 8 cut at its cap: right after the byte that ended it (see [`OscScanner::link_cuts`]).
+    link_cuts: Vec<usize>,
     /// The caps by OSC number, and the current OSC's.
     caps: Caps,
     cap: usize,
@@ -144,6 +153,7 @@ impl OscScanner {
     pub(crate) fn feed_params(&mut self, mut bytes: &[u8], mut out: impl FnMut(&[&[u8]])) {
         let len = bytes.len();
         self.skips.clear();
+        self.link_cuts.clear();
         while !bytes.is_empty() {
             if self.state == State::Idle {
                 match bytes.iter().position(|&b| b == 0x1b) {
@@ -173,6 +183,16 @@ impl OscScanner {
                             Some(last) if last.1 == at => last.1 = at + 1,
                             _ => self.skips.push((at, at + 1)),
                         }
+                        // a byte the emulator would have kept in a parameter (not an ignored C0
+                        // byte, not past its 16th parameter): what it dispatches is cut
+                        if !matches!(b, 0x00..=0x06 | 0x08..=0x17 | 0x19 | 0x1c..=0x1f) && self.ends.len() < MAX_PARAMS {
+                            self.cut = true;
+                        }
+                    }
+                    // the emulator dispatches the OSC on each of these bytes:
+                    // a link cut at its cap is not the link the program wrote
+                    if matches!(b, 0x07 | 0x18 | 0x1a | 0x1b) && self.link && self.cut {
+                        self.link_cuts.push(len - bytes.len());
                     }
                     match b {
                         0x07 => self.dispatch(&mut out),
@@ -184,6 +204,7 @@ impl OscScanner {
                             // the OSC's number is known: its cap (while nothing was cut yet)
                             if self.ends.is_empty() && !self.overflow && self.emulator_len < self.cap {
                                 self.cap = self.caps.of(&self.raw);
+                                self.link = self.raw == b"8";
                             }
                             self.end_param()
                         }
@@ -217,6 +238,14 @@ impl OscScanner {
         &self.skips
     }
 
+    /// The offsets in the last fed bytes right after which the emulator has dispatched an OSC 8
+    /// cut at its cap: the pty loop gives the emulator the bytes up to there,
+    /// then ends the link (as `OSC 8 ; ;` would), so the cut address is never a link. In order;
+    /// never inside a range of [`OscScanner::skips`] (the byte before is a terminator).
+    pub(crate) fn link_cuts(&self) -> &[usize] {
+        &self.link_cuts
+    }
+
     /// Bytes held (tests: the scanner's memory stays bounded).
     #[cfg(test)]
     pub(crate) fn held(&self) -> usize {
@@ -229,6 +258,8 @@ impl OscScanner {
         self.overflow = false;
         self.emulator_len = 0;
         self.cap = self.caps.other;
+        self.link = false;
+        self.cut = false;
         self.state = State::Payload;
     }
 
@@ -1005,6 +1036,101 @@ mod notify_tests {
             b"\n", b"\x1c", b"\x7f", b"\x80", b"\xbf", b"\xc3", b"\xff", b"abcdefghijkl",
         ];
         let mut rng = Rng(0x0cab_f00d_5eed_1234);
+        for _ in 0..20_000 {
+            let mut stream = Vec::new();
+            for _ in 0..rng.below(60) + 1 {
+                stream.extend_from_slice(TOKENS[rng.below(TOKENS.len())]);
+            }
+            let mut chunks: Vec<&[u8]> = Vec::new();
+            let mut rest = &stream[..];
+            while !rest.is_empty() {
+                let n = (rng.below(12) + 1).min(rest.len());
+                chunks.push(&rest[..n]);
+                rest = &rest[n..];
+            }
+            check(&stream, &chunks);
+        }
+        assert!(compared > 20_000, "{compared}");
+    }
+
+    /// With every cap at 8 bytes: a link cut is reported right after exactly
+    /// the emulator's dispatch of each OSC 8 whose parameters the cut changed, and nowhere else
+    /// (the pty loop ends the link there); the same streams as the test above, in chunks.
+    #[test]
+    fn a_link_cut_follows_the_dispatch_of_each_cut_osc8_only() {
+        const CAP: usize = 8;
+        let caps = Caps { title: CAP, link: CAP, clipboard: CAP, other: CAP };
+        let mut compared = 0usize;
+        let mut check = |stream: &[u8], chunks: &[&[u8]]| {
+            let mut s = OscScanner::with_caps(caps);
+            let (mut parser, mut marked) = (vte::Parser::new(), All::default());
+            for chunk in chunks {
+                s.feed_params(chunk, |_| {});
+                let mut cuts = s.link_cuts().iter().copied().peekable();
+                let mut from = 0;
+                let mut upto = |parser: &mut vte::Parser, marked: &mut All, from: &mut usize, to: usize| {
+                    while let Some(c) = cuts.next_if(|&c| c <= to) {
+                        parser.advance(marked, &chunk[*from..c]);
+                        *from = c;
+                        marked.0.push("CUT".into());
+                    }
+                    parser.advance(marked, &chunk[*from..to]);
+                };
+                for &(a, b) in s.skips() {
+                    upto(&mut parser, &mut marked, &mut from, a);
+                    from = b;
+                }
+                upto(&mut parser, &mut marked, &mut from, chunk.len());
+            }
+            let (full, cut) = (all(stream), marked);
+            // the emulator did the same (the marks aside), and each cut OSC 8's dispatch is
+            // followed by exactly one mark with nothing between them but CAN or SUB executed (the
+            // dispatching byte itself, or after an ESC; `alacritty_terminal` prints nothing for
+            // either: its `substitute` is not implemented); no mark anywhere else
+            let events: Vec<&String> = cut.0.iter().filter(|e| *e != "CUT").collect();
+            assert_eq!(events, full.0.iter().collect::<Vec<_>>(), "{:?}", String::from_utf8_lossy(stream));
+            let (mut k, mut pending) = (0, false);
+            for e in &cut.0 {
+                if e == "CUT" {
+                    assert!(pending, "a mark without a cut link before it: {:?}: {:?}", String::from_utf8_lossy(stream), cut.0);
+                    pending = false;
+                    continue;
+                }
+                assert!(!pending || e == "execute 24" || e == "execute 26", "{e} between a cut link and its mark: {:?}: {:?}", String::from_utf8_lossy(stream), cut.0);
+                if e.starts_with("osc ") {
+                    let (pa, pb) = (&full.1[k], &cut.1[k]);
+                    pending = pa.first().is_some_and(|n| n == b"8") && pa != pb;
+                    k += 1;
+                }
+            }
+            assert!(!pending, "a cut link without its mark: {:?}: {:?}", String::from_utf8_lossy(stream), cut.0);
+            compared += 1;
+        };
+        let mut corpus = corpus();
+        for end in [&b"\x1b\\"[..], b"\x07", b"\x18", b"\x1a", b"\x1b7", b"\x1b]8;;x\x07", b"\x1b"] {
+            for n in [CAP - 3, CAP - 2, CAP - 1, CAP, CAP + 1, 40] {
+                for head in [&b"8;"[..], b"8;id=abcdefgh;", b"8;;", b"9;", b"2;"] {
+                    let mut s = [&b"pre\x1b]"[..], head].concat();
+                    s.extend(std::iter::repeat_n(b'w', n));
+                    s.extend_from_slice(end);
+                    s.extend_from_slice(b"text\x1b]8;;\x07");
+                    corpus.push(s);
+                }
+            }
+        }
+        for s in &corpus {
+            check(s, &[s]);
+            let bytes: Vec<&[u8]> = s.chunks(1).collect();
+            check(s, &bytes);
+            for i in 0..=s.len().min(64) {
+                check(s, &[&s[..i], &s[i..]]);
+            }
+        }
+        const TOKENS: &[&[u8]] = &[
+            b"\x1b", b"]", b";", b"\x07", b"\\", b"\x18", b"\x1a", b"8", b"9", b"=", b"a", b"z", b" ", b"\x01", b"\x9c", b"\xe2", b"\x1b]8;", b"\x1b]8;;",
+            b"\x1b]8;id=", b"\x1b]2;", b"\x1b\\", b"\x00", b"\n", b"\x7f", b"\xff", b"abcdefghijkl", b";;;;;;;;;;;;;;;;",
+        ];
+        let mut rng = Rng(0x11b_c075_5eed_0003);
         for _ in 0..20_000 {
             let mut stream = Vec::new();
             for _ in 0..rng.below(60) + 1 {

@@ -466,7 +466,11 @@ fn a_replaced_binary_still_starts_its_watcher() {
     let dir = std::env::temp_dir().join(format!("ferrum-term-replaced-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let exe = dir.join("old-binary");
-    std::fs::copy(std::env::current_exe().unwrap(), &exe).unwrap();
+    // The copy is made by `/bin/cp`, a process of its own, so no write
+    // descriptor of `exe` is ever in this process: a fork of another test running at the same
+    // time cannot inherit one until its exec, which made the start below fail with ETXTBSY
+    let copied = Command::new("/bin/cp").arg(std::env::current_exe().unwrap()).arg(&exe).status().unwrap();
+    assert!(copied.success(), "cp: {copied}");
     let mut h = Helper::start(&exe, true, "trap '' HUP; echo READY; sleep 1000", true);
     h.line("WAITING");
     std::fs::remove_file(&exe).unwrap();
@@ -624,4 +628,42 @@ fn a_quit_ends_a_group_member_that_ignores_hangup_after_the_child_exited() {
     a_member_that_ignores_hangup_is_ended_by(|t| {
         t.shutdown_blocking(Duration::from_secs(5));
     });
+}
+
+/// After a Stop (`Terminal::end`) the reaper thread stands the watcher down
+/// and reaps it, never the thread that later drops the ended terminal (in Ferrum the UI thread).
+/// The watcher is stopped (SIGSTOP, as a hostile program could), so its stand-down takes the
+/// one-second wait and the kill: the reaper has done all of that before the terminal is dropped,
+/// and the drop returns at once.
+#[test]
+fn after_a_stop_the_watcher_stands_down_on_the_reaper_thread() {
+    let mut t = Terminal::spawn(
+        TerminalConfig { shell: Some("/bin/sh".into()), args: vec!["-c".into(), "sleep 1000".into()], die_with_parent: true, ..Default::default() },
+        Arc::new(|| {}),
+    )
+    .unwrap();
+    let leader = t.pid() as i32;
+    let leader_fd = KillOnDrop(pidfd(leader, std::process::id() as i32));
+    let w = watcher(leader);
+    assert!(send(&w.fd, libc::SIGSTOP, 0), "the watcher stopped");
+    t.end();
+    assert!(exited_within(&leader_fd.0, DEADLINE), "the child ended on the hangup");
+    // the reaper: the child reaped, then the stand-down (a stopped watcher: a second, then SIGKILL)
+    assert!(exited_within(&w.fd, Duration::from_secs(10)), "the watcher was not stood down before the terminal was dropped");
+    let at = Instant::now();
+    drop(t);
+    let took = at.elapsed();
+    assert!(took < Duration::from_millis(300), "dropping the ended terminal waited {took:?}");
+    // reaped, never left a zombie of this process
+    let end = Instant::now() + DEADLINE;
+    while Path::new(&format!("/proc/{}", w.pid)).exists() && ppid_or_none(w.pid) == Some(std::process::id() as i32) {
+        assert!(Instant::now() < end, "the watcher {} was never reaped", w.pid);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// The parent of `pid`, if it still exists.
+fn ppid_or_none(pid: i32) -> Option<i32> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    stat[stat.rfind(')')? + 2..].split_whitespace().nth(1)?.parse().ok()
 }

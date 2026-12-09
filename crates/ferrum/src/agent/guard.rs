@@ -454,10 +454,14 @@ pub fn project_gate(wb: &mut Workbench, id: &str) -> Result<Option<[u8; 32]>, St
         let (scan, runner) = (scanner(wb), super::probe_runner(wb));
         // a local folder only: Codex in a remote window gets no address anyway
         let look = (!super::hostfs::folder_is_remote(wb)).then(home_dir);
-        // tests: a terminal agent's scan that takes this long and then did not finish in time
+        // tests: a terminal agent's scan that takes this long and then did not finish in time (a
+        // debug build's scripted run only: a release binary holds no such name)
+        #[cfg(debug_assertions)]
         let times_out = (wb.start.test_mode && super::termchat::is_terminal(id))
             .then(|| std::env::var("FERRUM_TEST_TERMINAL_GATE_TIMES_OUT_MS").ok().and_then(|v| v.parse::<u64>().ok()))
             .flatten();
+        #[cfg(not(debug_assertions))]
+        let times_out: Option<u64> = None;
         let g = &mut wb.agent.project;
         if std::thread::Builder::new()
             .name("ferrum-agent-projcfg".into())

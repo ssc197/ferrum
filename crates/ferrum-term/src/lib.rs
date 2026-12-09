@@ -1143,6 +1143,10 @@ impl Terminal {
         let (shared, sender, child) = (self.shared.clone(), self.sender.clone(), self.child.clone());
         let spawned = std::thread::Builder::new().name("ferrum-term-reaper".into()).spawn(move || {
             finish_shutdown(&shared, &sender, &child, thread, None);
+            // the child is reaped: the `die_with_parent` watcher stands down
+            // here, so its wait (up to a second for a stopped watcher) never runs on the thread
+            // that drops the terminal later
+            child.stand_down_watch();
         });
         if let Err(e) = spawned {
             // No thread to escalate from: kill outright so nothing lingers.
