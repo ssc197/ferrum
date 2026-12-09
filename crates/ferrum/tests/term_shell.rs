@@ -1307,7 +1307,7 @@ fn shell_with_a_job() -> (Env, PathBuf, String) {
     let sh = std::fs::canonicalize("/bin/sh").expect("/bin/sh");
     let e = shell_env_with(json!({"terminal.integrated.shell.linux": sh.to_string_lossy(), "terminal.integrated.shellArgs.linux": ["-i"]}));
     let pidf = e.dir.path().join("job.pid");
-    let steps = format!("{OPEN_CHAT}{}chat-term-send sleep 300 & echo $! > {}\\n\nsettle\n", open_terminal(), pidf.display());
+    let steps = format!("{OPEN_CHAT}{}chat-term-send sleep 300 & echo $! > {}; echo job-$((1+1))-ok\\n\nwait-for 20000 /chat/terminal/screen contains \"job-2-ok\"\nsettle\n", open_terminal(), pidf.display());
     (e, pidf, steps)
 }
 

@@ -436,6 +436,7 @@ mod tests {
         World { dir, root, settings }
     }
 
+    #[cfg(unix)]
     fn facts(w: &World, os: Os, shell_env: Option<&str>) -> Facts {
         Facts::from_settings(&w.settings, Some(&HostPath::Local(w.root.clone())), true, os, shell_env.map(str::to_string), SYSTEM32.into())
     }
@@ -925,9 +926,11 @@ mod tests {
     #[test]
     fn a_non_string_shell_arg_drops_only_itself() {
         let w = world(serde_json::json!({"terminal.integrated.shellArgs.linux": ["-c", 1, null, "echo"]}), serde_json::json!({}));
-        let spec = local(&facts(&w, Os::Linux, None)).unwrap();
+        // (Facts built here: the Unix-only helper is not needed)
+        let own = |w: &World| Facts::from_settings(&w.settings, Some(&HostPath::Local(w.root.clone())), true, Os::Linux, None, SYSTEM32.into());
+        let spec = local(&own(&w)).unwrap();
         assert_eq!(spec.args, ["-c", "echo"]);
         let w = world(serde_json::json!({"terminal.integrated.shellArgs.linux": "not-a-list"}), serde_json::json!({}));
-        assert!(local(&facts(&w, Os::Linux, None)).unwrap().args.is_empty());
+        assert!(local(&own(&w)).unwrap().args.is_empty());
     }
 }

@@ -113,7 +113,7 @@ pub const SHELL_RESOLVING_TEXT: &str = "Starting the shell\u{2026}";
 pub const TURNED_OFF_TEXT: &str = "Terminal in chat was turned off.";
 /// This system cannot make sure the program stops when Ferrum stops (`die_with_parent`: Linux
 /// before 5.3, no `/proc`, a sandbox that refuses `pidfd_open`): the same sentence as the
-/// server's `NO_WATCHER`, never the raw error.
+/// server's `CHAT_NO_WATCHER`, never the raw error.
 pub const NO_WATCHER_TEXT: &str = "This system cannot make sure the shell stops when Ferrum stops (Linux 5.3 or later is needed), so it was not started. Use the terminal panel.";
 /// Windows: Ferrum's own environment holds a `FERRUM_` name, which a terminal agent must not
 /// get, and the Windows start cannot leave an inherited name out yet: nothing starts
@@ -2386,13 +2386,13 @@ pub fn learn_more_shell_text() -> String {
     t.push_str("Which shell\n-----------\n\n");
     t.push_str("- A WSL window: the default shell of the distribution.\n");
     t.push_str("- Linux: your login shell, bash when there is none.\n");
-    t.push_str("- macOS: zsh.\n");
+    t.push_str("- macOS: your login shell, zsh when there is none.\n");
     t.push_str("- A Windows folder: Ferrum asks PowerShell or Command Prompt each time you start Terminal.\n\n");
     t.push_str("Choosing the shell yourself\n---------------------------\n\n");
     t.push_str("Only your user settings count; a folder cannot choose the shell. On Linux, macOS and in a WSL, SSH or container window, terminal.integrated.shell.linux names the shell (an absolute path) and terminal.integrated.shellArgs.linux gives it arguments. On Windows the two choices are fixed.\n\n");
     t.push_str("What Ferrum does\n----------------\n\n");
     t.push_str("- Review lists the files that changed in the folder since the chat started.\n");
-    t.push_str("- Closing the chat stops the shell and its background jobs.\n");
+    t.push_str("- Closing the chat stops the shell and the background jobs of its session. A program that detaches itself into its own session can outlive it (on macOS only what the shell itself stops).\n");
     t.push_str("- Nothing of Vault, and no setting of Ferrum itself, is given to the shell.\n\n");
     t.push_str("What Ferrum does not do\n-----------------------\n\n");
     t.push_str("Ferrum does not see or control what runs in the shell: there are no permission cards, modes, attachments or edit attribution. What the shell changes in the folder is found by Review from a snapshot of the folder.\n");
@@ -2669,7 +2669,15 @@ const WHERE_MAX: usize = 64;
 pub fn shell_title_at(at: &str) -> String {
     let at = ferrum_agent::policy::reveal(at);
     let at = match at.char_indices().nth(WHERE_MAX) {
-        Some((i, _)) => format!("{}\u{2026}", &at[..i]),
+        Some((i, _)) => {
+            // never half of a revealed escape (`\u{20`): cut before the last unfinished one
+            let kept = &at[..i];
+            let kept = match kept.rfind("\\u{") {
+                Some(p) if !kept[p..].contains('}') => &kept[..p],
+                _ => kept,
+            };
+            format!("{kept}\u{2026}")
+        }
         None => at,
     };
     match at.trim().is_empty() {
@@ -3013,13 +3021,21 @@ mod tests {
         // nothing known: the bare name
         assert_eq!(shell_title_at(""), "Terminal");
         assert_eq!(shell_title_at("  "), "Terminal");
+        // an escape that straddles the cut is cut whole, never half of it
+        for pad in WHERE_MAX - 8..=WHERE_MAX {
+            let name = format!("{}\u{200b}\u{200b}", "a".repeat(pad));
+            let t = shell_title_at(&name);
+            let head = t.strip_suffix(" \u{2014} Terminal").unwrap_or_else(|| panic!("{t}"));
+            let head = head.strip_suffix('\u{2026}').unwrap_or_else(|| panic!("{t}"));
+            assert_eq!(head.matches("\\u{").count(), head.matches('}').count(), "half an escape: {t}");
+        }
     }
     /// The Learn more page of the Terminal entry names the real settings and says nothing
     /// of the removed definitions.
     #[test]
     fn the_learn_more_page_describes_the_terminal_entry() {
         let t = learn_more_shell_text();
-        for must in ["terminal.integrated.shell.linux", "terminal.integrated.shellArgs.linux", "PowerShell or Command Prompt", "Review lists", "background jobs", "Vault", "bash when there is none", "zsh", "distribution"] {
+        for must in ["terminal.integrated.shell.linux", "terminal.integrated.shellArgs.linux", "PowerShell or Command Prompt", "Review lists", "background jobs", "Vault", "bash when there is none", "zsh when there is none", "can outlive", "distribution"] {
             assert!(t.contains(must), "{must}: {t}");
         }
         let lower = t.to_lowercase();
