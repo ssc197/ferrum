@@ -373,7 +373,10 @@ impl RemoteHost {
     /// The distribution named by the server's environment reply, when the bootstrap
     /// did not name one: kept, and pinned at once (not only at the next connect).
     fn learn_distribution(&mut self, d: &str) {
-        if self.distro.is_empty() && !d.is_empty() {
+        // a name the SERVER supplies is data: only a name `wsl.exe` accepts (at most 64 characters
+        // of letters, digits, `.`, `_`, `-`) is kept; anything else is ignored and the window keeps
+        // what it knew. The name reaches titles, history rows and `wsl.exe -d`.
+        if self.distro.is_empty() && valid_distro_name(d) {
             self.distro = d.to_string();
             self.pin_distribution();
         }
@@ -929,6 +932,25 @@ mod tests {
         let mut x = RemoteHost::new(Authority::Wsl(None), None);
         x.learn_distribution("");
         assert_eq!(x.authority, Authority::Wsl(None));
+    }
+
+    /// (Terminal in chat) A distribution name the SERVER supplies is kept only when it is
+    /// a name `wsl.exe` accepts and at most 64 characters; anything else is ignored and the
+    /// window keeps what it knew.
+    #[test]
+    fn a_distribution_name_the_server_supplies_must_be_a_valid_short_name() {
+        let long = "a".repeat(65);
+        for bad in [long.as_str(), "Ub untu", "Ubuntu\n", "Ubu\u{202e}ntu", "-d", "..", "Ubuntu\u{200b}", "\u{c9}tienne", "a/b", "a:b"] {
+            let mut r = RemoteHost::new(Authority::Wsl(None), None);
+            r.learn_distribution(bad);
+            assert_eq!((r.distro.as_str(), r.authority.clone()), ("", Authority::Wsl(None)), "{bad:?} was taken");
+        }
+        for good in ["Ubuntu", "Ubuntu-22.04", "docker_desktop", &"a".repeat(64)] {
+            let mut r = RemoteHost::new(Authority::Wsl(None), None);
+            r.learn_distribution(good);
+            assert_eq!(r.distro, good);
+            assert_eq!(r.authority, Authority::Wsl(Some(good.to_string())));
+        }
     }
 
     #[test]

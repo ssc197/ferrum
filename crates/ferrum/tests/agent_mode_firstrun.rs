@@ -299,7 +299,7 @@ fn the_terminal_agents_box_is_disabled_while_agents_is_unticked_and_keeps_its_ti
     ok(&e, &s, &[]);
     let ta = |f: &str| state(&e, f)["firstRun"]["features"][1].clone();
     assert_eq!(ta("ticked.json")["id"], "terminalAgents");
-    assert_eq!(ta("ticked.json")["title"], "Terminal agents");
+    assert_eq!(ta("ticked.json")["title"], "Terminal in chat");
     assert_eq!((ta("ticked.json")["checked"].clone(), ta("ticked.json")["enabled"].clone()), (json!(true), json!(true)), "ticked by the default choice");
     let t = ta("agents-off.json");
     assert_eq!((t["checked"].clone(), t["enabled"].clone()), (json!(true), json!(false)), "Agents unticked: disabled, keeps its tick: {t}");

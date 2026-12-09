@@ -1002,8 +1002,8 @@ fn turning_terminal_agents_off_asks_once_and_ends_every_terminal_chat() {
     );
     let st = both_end_by(&e, &end, acp);
     let asked: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&asked).unwrap()).unwrap();
-    assert_eq!(asked["modal"]["message"], "Stop the running terminal agents?");
-    assert_eq!(asked["modal"]["detail"], "Terminal agents is being turned off.");
+    assert_eq!(asked["modal"]["message"], "Stop the running terminals?");
+    assert_eq!(asked["modal"]["detail"], "Terminal in chat is being turned off.");
     assert_eq!(asked["modal"]["buttons"], serde_json::json!(["Stop and turn off", "Cancel"]));
     let cancelled: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&cancelled).unwrap()).unwrap();
     assert_eq!(cancelled["agent"]["terminal"]["chats"].as_array().unwrap().iter().filter(|c| c["state"] == "running").count(), 2, "Cancel: both still run");

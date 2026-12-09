@@ -91,7 +91,7 @@ fn view_lists_the_six_features() { // six since Terminal agents became a feature
     assert_eq!(rows[0]["title"], "Agents");
     assert_eq!(rows[0]["size"], "about 4.2 MB");
     // Terminal agents right under Agents
-    assert_eq!((rows[1]["id"].clone(), rows[1]["title"].clone()), (serde_json::json!("terminalAgents"), serde_json::json!("Terminal agents")));
+    assert_eq!((rows[1]["id"].clone(), rows[1]["title"].clone()), (serde_json::json!("terminalAgents"), serde_json::json!("Terminal in chat")));
     assert_eq!(st["sidebarActive"], "workbench.view.extensions");
 }
 
@@ -123,7 +123,7 @@ fn the_terminal_agents_row_needs_agents() {
     assert_eq!(code, Some(0), "{err}");
     let r = &rows(&st)[1];
     assert_eq!((r["state"].clone(), r["note"].clone(), r["buttonEnabled"].clone()), (serde_json::json!("Disabled"), Value::Null, serde_json::json!(true)), "{r}");
-    assert_eq!(r["accessibleName"], "Enable Terminal agents", "{r}");
+    assert_eq!(r["accessibleName"], "Enable Terminal in chat", "{r}");
     assert_eq!(serde_json::from_str::<Value>(&file).unwrap()["ferrum.features.terminalAgents"], false, "{file}");
     assert_eq!(st["features"]["agents"]["on"], true);
 }

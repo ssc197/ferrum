@@ -301,7 +301,7 @@ pub static SCHEMA: &[SettingDef] = &[
     .user_only(),
     d("ferrum.agent.enabled", Agents, "Allow AI agents in Ferrum.", Bool).user_only(),
     d("ferrum.features.agents", Agents, "Agents. Also in the Extensions view, Built-in section.", Bool).user_only(),
-    d("ferrum.features.terminalAgents", Agents, "Terminal agents (needs Agents). Also in the Extensions view, Built-in section.", Bool).user_only(),
+    d("ferrum.features.terminalAgents", Agents, "Terminal in chat (needs Agents). Also in the Extensions view, Built-in section.", Bool).user_only(),
     d("ferrum.features.vault", Agents, "Vault. Also in the Extensions view, Built-in section.", Bool).user_only(),
     // (the user's switch for an agent's key proposals; user layer only, so a
     // workspace file an agent can write never turns it on or off)

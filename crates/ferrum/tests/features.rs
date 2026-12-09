@@ -167,7 +167,7 @@ fn enabling_terminal_agents_while_agents_is_off_changes_nothing_and_says_why() {
     assert_eq!(code, Some(0), "{err}");
     assert_eq!(file, settings, "the settings file is unchanged byte for byte");
     assert!(st["notifications"].to_string().contains(ferrum::features::TERMINAL_AGENTS_NEED_AGENTS) || has_toast(&st, ferrum::features::TERMINAL_AGENTS_NEED_AGENTS), "{} {}", st["notifications"], st["toasts"]);
-    assert_eq!(ferrum::features::TERMINAL_AGENTS_NEED_AGENTS, "Terminal agents needs Agents. Turn on Agents first.");
+    assert_eq!(ferrum::features::TERMINAL_AGENTS_NEED_AGENTS, "Terminal in chat needs Agents. Turn on Agents first.");
     assert_eq!((st["features"]["terminalAgents"]["on"].clone(), st["features"]["terminalAgents"]["own"].clone()), (Value::Bool(false), Value::Bool(false)));
     // the pick does not offer it then
     let ((code, err), st, _) = run_cfg(settings, &[], "settle
@@ -2045,4 +2045,16 @@ fn no_socket_at_startup() {
         assert!(!names.contains(t), "{t} runs at startup: {names}");
     }
     assert_eq!(server.hits(path), 0, "the release was asked for something at startup");
+}
+
+// ---- the switch's id and setting key stay, the words change
+
+#[test]
+fn the_feature_is_named_terminal_in_chat() {
+    use ferrum::features::Feature;
+    let t = Feature::TerminalAgents;
+    assert_eq!((t.id(), t.setting(), t.context_key()), ("terminalAgents", "ferrum.features.terminalAgents", "ferrum.feature.terminalAgents"));
+    assert_eq!(t.title(), "Terminal in chat");
+    assert_eq!(t.off_text(), "Terminal in chat is turned off. Turn it on in the Extensions view, Built-in section.");
+    assert_eq!(ferrum::features::TERMINAL_AGENTS_NEED_AGENTS, "Terminal in chat needs Agents. Turn on Agents first.");
 }

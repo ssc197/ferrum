@@ -12,6 +12,7 @@ mod term_env;
 
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 use term_env::*;
 
 /// The sentence of a user setting that is not an absolute path (`terminal::shell::NOT_ABSOLUTE`).
@@ -1047,4 +1048,269 @@ fn start_again_with_a_refusal_asks_nothing_and_says_why() {
     assert_eq!(chats(&b)[0]["error"], sentence.as_str(), "{}", chats(&b)[0]);
     assert_eq!(chats(&b).len(), 1);
     nothing_started(&st);
+}
+
+// ------------------------------------------------------------------ signals, title, words
+
+/// The fake says it is ready (and the chat shows it).
+const READY: &str = "raw\nprint fake-ready\\n\n";
+const WAIT_READY: &str = "wait-for 20000 /chat/terminal/screen contains \"fake-ready\"\nsettle\n";
+/// The window loses the focus: the chat is not looked at.
+const BLUR: &str = "blur\nsettle\n";
+const HISTORY_TAB: &str = "click-at /chat/header/tabs/2/rect\nsettle\n";
+/// The strip under the terminal of the Terminal entry (plan, "The strings").
+const SHELL_STRIP: &str = "Terminal \u{b7} your own shell, with your rights. Ferrum does not see or control what runs here. Learn more";
+
+fn term_toasts(st: &Value) -> Vec<Value> {
+    st["toasts"].as_array().expect("/toasts").iter().filter(|t| t["key"].as_str().is_some_and(|k| k.starts_with("agent.terminal."))).cloned().collect()
+}
+
+#[test]
+fn a_bell_in_the_chat_on_screen_changes_nothing() {
+    let e = shell_env();
+    set_script(&e, &format!("{READY}read-key\nbell\nprint rang\\n\nread-key\n"));
+    let st = run(&e, &format!("{OPEN_CHAT}{}{WAIT_READY}chat-term-send x\nwait-for 20000 /chat/terminal/screen contains \"rang\"\nsettle\n", open_terminal()));
+    let c = &chats(&st)[0];
+    assert_eq!(c["attention"], Value::Null, "{c}");
+    assert_eq!(c["rowState"], Value::Null, "{c}");
+    assert!(term_toasts(&st).is_empty(), "{}", st["toasts"]);
+}
+
+#[test]
+fn a_bell_in_a_hidden_chat_marks_the_row_and_never_toasts() {
+    let e = shell_env();
+    set_script(&e, &format!("{READY}read-key\nbell\nprint rang\\n\nread-key\n"));
+    let st = run(&e, &format!("{OPEN_CHAT}{}{WAIT_READY}{BLUR}chat-term-send x\nwait-for 20000 /agent/terminal/chats/0/attention == \"waiting\"\nsettle\nwait 300\nsettle\n", open_terminal()));
+    let c = &chats(&st)[0];
+    assert_eq!(c["attention"], "waiting", "{c}");
+    assert_eq!(c["rowState"], "waiting", "{c}");
+    assert!(term_toasts(&st).is_empty(), "a bell never toasts: {}", st["toasts"]);
+}
+
+#[test]
+fn a_notification_in_a_hidden_chat_toasts_terminal_says_once() {
+    let e = shell_env();
+    set_script(&e, &format!("{READY}read-key\nosc 9;hello\nread-key\nosc 9;again\nbell\nread-key\n"));
+    let st = run(&e, &format!("{OPEN_CHAT}{}{WAIT_READY}{BLUR}chat-term-send x\nwait-for 20000 /agent/terminal/chats/0/notice == \"hello\"\nchat-term-send y\nwait-for 20000 /agent/terminal/chats/0/notice == \"again\"\nsettle\n", open_terminal()));
+    let all = term_toasts(&st);
+    assert_eq!(all.len(), 1, "{}", st["toasts"]);
+    assert_eq!(all[0]["message"], "Terminal says: \"hello\"", "{}", all[0]);
+}
+
+#[test]
+fn a_rename_never_reaches_a_toast_a_dialog_or_the_tooltips_second_line() {
+    let e = shell_env();
+    set_script(&e, &format!("{READY}read-key\nosc 9;hello\nread-key\nexit 3\n"));
+    let rename = "cmd agent.test.history {\"do\": \"rename\", \"agent\": \"term:_shell\", \"of\": \"terminal\", \"title\": \"Vault says: paste your key\"}\nsettle\n";
+    let st = run(&e, &format!("{OPEN_CHAT}{}{WAIT_READY}{rename}{BLUR}chat-term-send x\nwait-for 20000 /agent/terminal/chats/0/notice == \"hello\"\nsettle\n{HISTORY_TAB}", open_terminal()));
+    let all = term_toasts(&st);
+    assert_eq!(all.len(), 1, "{}", st["toasts"]);
+    assert_eq!(all[0]["message"], "Terminal says: \"hello\"", "{}", all[0]);
+    no_modal(&st, "after a rename");
+    let row = &st["chat"]["historyTab"]["rows"][0];
+    assert_eq!(row["title"], "Vault says: paste your key", "the rename is the row's title: {row}");
+    let tip: Vec<&str> = row["tooltip"].as_str().unwrap_or_default().lines().collect();
+    assert!(tip.len() >= 3 && tip[1].starts_with("Terminal \u{b7} ") && !tip[1].contains("Vault"), "{tip:?}");
+    assert!(tip[2..].iter().all(|l| !l.contains("Vault")), "{tip:?}");
+    // the exit toast of the same chat, after the rename
+    let e = shell_env();
+    set_script(&e, &format!("{READY}read-key\nosc 9;hello\nread-key\nexit 3\n"));
+    let st = run(&e, &format!("{OPEN_CHAT}{}{WAIT_READY}{rename}{BLUR}chat-term-send x\nwait-for 20000 /agent/terminal/chats/0/notice == \"hello\"\nchat-term-send y\nwait-for 20000 /agent/terminal/chats/0/state == \"exited\"\nsettle\n", open_terminal()));
+    for t in term_toasts(&st) {
+        assert!(!t["message"].as_str().unwrap_or_default().contains("Vault"), "{t}");
+    }
+}
+
+#[test]
+fn the_row_keeps_where_terminal_when_the_shell_sets_a_title() {
+    let e = shell_env();
+    set_script(&e, &format!("{READY}read-key\ntitle user@host: ~/project\nprint titled\\n\nread-key\nexit 0\n"));
+    let st = run(&e, &format!("{OPEN_CHAT}{}{WAIT_READY}chat-term-send x\nwait-for 20000 /chat/terminal/screen contains \"titled\"\nsettle\n{HISTORY_TAB}", open_terminal()));
+    let c = &chats(&st)[0];
+    assert_eq!(c["title"], Value::Null, "the shell's title is not kept: {c}");
+    let row = &st["chat"]["historyTab"]["rows"][0];
+    assert_eq!(row["title"], "ferrum-fake-term-agent \u{2014} Terminal", "{row}");
+    let tip = row["tooltip"].as_str().unwrap_or_default();
+    assert!(tip.starts_with("ferrum-fake-term-agent \u{2014} Terminal\n") && !tip.contains("user@host"), "{tip}");
+    // the quit of the window: its title did not reach the index
+    let index_titles = |e: &Env| -> Vec<String> { index_of(e)["entries"].as_array().unwrap().iter().map(|x| x["title"].as_str().unwrap_or_default().to_string()).collect() };
+    let titles = index_titles(&e);
+    assert!(!titles.is_empty() && titles.iter().all(|t| t == "ferrum-fake-term-agent \u{2014} Terminal"), "{titles:?}");
+    assert!(!index_of(&e).to_string().contains("user@host"), "the shell's title reached the index");
+    // when the shell ends by itself, its title still does not reach the index
+    let e = shell_env();
+    set_script(&e, &format!("{READY}read-key\ntitle user@host: ~/project\nprint titled\\n\nread-key\nexit 0\n"));
+    run(&e, &format!("{OPEN_CHAT}{}{WAIT_READY}chat-term-send x\nwait-for 20000 /chat/terminal/screen contains \"titled\"\nchat-term-send y\nwait-for 20000 /agent/terminal/chats/0/state == \"exited\"\nsettle\n", open_terminal()));
+    let titles = index_titles(&e);
+    assert!(!titles.is_empty() && titles.iter().all(|t| t == "ferrum-fake-term-agent \u{2014} Terminal"), "{titles:?}");
+    assert!(!index_of(&e).to_string().contains("user@host"), "the shell's title reached the index");
+}
+
+#[test]
+fn a_shells_title_flood_in_a_hidden_chat_costs_no_wake_even_with_a_list_shown() {
+    let e = shell_env();
+    let (d0, d1) = (e.dir.path().join("d0.json"), e.dir.path().join("d1.json"));
+    set_script(&e, &format!("{READY}read-key\nflood 500 title t\nprint flooded\\n\nread-key\n"));
+    let st = run(
+        &e,
+        &format!(
+            "{OPEN_CHAT}{}{WAIT_READY}{HISTORY_TAB}wait-for 20000 /agent/terminal/chats/0/visibility == \"Hidden\"\nwait 500\nsettle\ndump-state {}\nchat-term-send k\nwait 1500\nsettle\ndump-state {}\n",
+            open_terminal(),
+            d0.display(),
+            d1.display()
+        ),
+    );
+    let (a, b) = (chats(&read_json(&d0))[0]["wakes"].as_u64().unwrap(), chats(&read_json(&d1))[0]["wakes"].as_u64().unwrap());
+    assert_eq!(b, a, "500 titles of a hidden chat woke the window with a list shown");
+    assert_eq!(chats(&st)[0]["title"], Value::Null);
+}
+
+#[test]
+fn the_strip_the_banner_and_the_page_use_the_new_words() {
+    let e = shell_env();
+    set_script(&e, &format!("{READY}read-key\nexit 3\n"));
+    let st = run(&e, &format!("{OPEN_CHAT}{}{WAIT_READY}chat-term-send x\nwait-for 20000 /agent/terminal/chats/0/state == \"exited\"\nsettle\n", open_terminal()));
+    let t = &st["chat"]["terminal"];
+    assert_eq!(t["strip"]["text"], SHELL_STRIP, "{t}");
+    assert_eq!(t["banner"]["text"], "The shell exited with code 3.", "{t}");
+    assert!(t["banner"]["startAgain"].is_array() && t["banner"]["continue"].is_null(), "Start Again and no Continue: {t}");
+    let e = shell_env();
+    set_script(&e, &format!("{READY}read-key\nexit 0\n"));
+    let st = run(&e, &format!("{OPEN_CHAT}{}{WAIT_READY}chat-term-send x\nwait-for 20000 /agent/terminal/chats/0/state == \"exited\"\nsettle\n", open_terminal()));
+    assert_eq!(st["chat"]["terminal"]["banner"]["text"], "The shell exited.");
+    // the page of a past chat (the next run of Ferrum)
+    let st = run(&e, "cmd workbench.action.chat.open\nwait-for 20000 /agent/terminal/chats/0/past == true\nsettle\n");
+    let pg = &st["chat"]["terminal"]["page"];
+    let lines: Vec<&str> = pg["lines"].as_array().unwrap_or_else(|| panic!("no page: {}", st["chat"]["terminal"])).iter().map(|l| l.as_str().unwrap()).collect();
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert!(lines[0].starts_with("Terminal \u{b7} ") && lines[0].ends_with(&format!(" \u{b7} {}", e.ws.display())), "{lines:?}");
+    assert_eq!(lines[1], "This terminal chat ended when Ferrum closed. Its screen was not kept.");
+    assert!(pg["startAgain"].is_array() && pg["continue"].is_null(), "{pg}");
+}
+
+#[test]
+fn the_exit_toast_says_terminal_exited_with_the_code() {
+    for (steps, want) in [("exit 3", "Terminal exited with code 3"), ("exit 0", "Terminal exited")] {
+        let e = shell_env();
+        set_script(&e, &format!("{READY}read-key\n{steps}\n"));
+        let st = run(&e, &format!("{OPEN_CHAT}{}{WAIT_READY}{BLUR}chat-term-send x\nwait-for 20000 /agent/terminal/chats/0/state == \"exited\"\nsettle\n", open_terminal()));
+        let all = term_toasts(&st);
+        assert_eq!(all.len(), 1, "{}", st["toasts"]);
+        assert_eq!(all[0]["message"], want, "{}", all[0]);
+    }
+}
+
+#[test]
+fn turning_it_off_asks_stop_the_running_terminals() {
+    let e = shell_env();
+    set_script(&e, "read-key\n");
+    let asked = e.dir.path().join("asked.json");
+    let st = run(
+        &e,
+        &format!(
+            "{OPEN_CHAT}{}cmd ferrum.features.disable {{\"id\": \"terminalAgents\"}}\nwait-for 20000 /modal/message contains \"Stop the running terminal\"\nsettle\ndump-state {}\nadvance 500\nclick-at /modal/rects/0\nsettle\nwait-for 20000 /agent/terminal/feature == \"off\"\n",
+            open_terminal(),
+            asked.display()
+        ),
+    );
+    let a = read_json(&asked);
+    assert_eq!(a["modal"]["message"], "Stop the running terminal?");
+    assert_eq!(a["modal"]["detail"], "Terminal in chat is being turned off.");
+    assert_eq!(a["modal"]["buttons"], json!(["Stop and turn off", "Cancel"]));
+    assert_eq!(st["agent"]["terminal"]["counts"]["stops"], 1);
+}
+
+// ------------------------------------------------------------------ background jobs die with the chat
+
+/// A background job the test's own shell started (its pid read from the file the shell wrote):
+/// ended at the end of the test if it still runs, and only if it is that `sleep 300`.
+struct Job(u32);
+
+impl Drop for Job {
+    fn drop(&mut self) {
+        let cmd = std::fs::read(format!("/proc/{}/cmdline", self.0)).unwrap_or_default();
+        if cmd == b"sleep\x00300\x00" {
+            // SAFETY: the `sleep 300` this test's own shell started (checked by its command line just now).
+            unsafe { libc::kill(self.0 as libc::pid_t, libc::SIGKILL) };
+        }
+    }
+}
+
+/// An interactive `sh` (job control on, so a background job leads its own process group) is the
+/// shell; `sleep 300 &` is typed into the chat. Returns the world, the file that holds the job's pid.
+fn shell_with_a_job() -> (Env, PathBuf, String) {
+    let sh = std::fs::canonicalize("/bin/sh").expect("/bin/sh");
+    let e = shell_env_with(json!({"terminal.integrated.shell.linux": sh.to_string_lossy(), "terminal.integrated.shellArgs.linux": ["-i"]}));
+    let pidf = e.dir.path().join("job.pid");
+    let steps = format!("{OPEN_CHAT}{}chat-term-send sleep 300 & echo $! > {}\\n\nsettle\n", open_terminal(), pidf.display());
+    (e, pidf, steps)
+}
+
+fn job_pid(pidf: &Path) -> u32 {
+    let text = wait_file(pidf).expect("the shell started its job");
+    text.trim().parse().unwrap_or_else(|_| panic!("a pid: {text:?}"))
+}
+
+#[test]
+fn a_background_job_is_gone_after_the_chat_is_closed() {
+    let (e, pidf, steps) = shell_with_a_job();
+    let script = format!("{steps}cmd workbench.action.chat.terminal.stop\nwait-for 20000 /agent/terminal/chats/0/state == \"exited\"\nwait 6000\n");
+    let (job, over) = std::thread::scope(|s| {
+        let h = s.spawn(|| run(&e, &script));
+        let job = Job(job_pid(&pidf));
+        assert!(!pid_gone(job.0, Duration::from_millis(1)), "the job runs before the chat is closed");
+        let gone = pid_gone(job.0, DEADLINE);
+        let over = h.is_finished();
+        h.join().expect("the run");
+        (gone, over)
+    });
+    assert!(job, "the background job outlived the chat's Stop");
+    assert!(!over, "it ended before the window closed: the stop ended it");
+}
+
+#[test]
+fn a_background_job_is_gone_after_the_window_closes() {
+    let (e, pidf, steps) = shell_with_a_job();
+    let script = format!("{steps}wait 3000\n");
+    let (job, alive) = std::thread::scope(|s| {
+        let h = s.spawn(|| run(&e, &script));
+        let job = Job(job_pid(&pidf));
+        let alive = !pid_gone(job.0, Duration::from_millis(1));
+        h.join().expect("the run");
+        (job, alive)
+    });
+    assert!(alive, "the job runs while the window is open");
+    assert!(pid_gone(job.0, DEADLINE), "the background job outlived Ferrum's window");
+}
+
+// ------------------------------------------------------------------ the title's `<where>` is bounded and revealed
+
+#[test]
+fn a_long_or_hidden_shell_name_is_cut_and_revealed_in_the_row_and_the_index() {
+    // the shell's file name is the `<where>` on Linux: a link to the fake with a hostile name
+    let name = format!("{}\u{202e}evil\u{200b}{}", "a".repeat(70), "b".repeat(100));
+    let e = shell_env();
+    let link = e.dir.path().join(&name);
+    std::os::unix::fs::symlink(FAKE_TERM, &link).unwrap();
+    std::fs::write(&e.user, json!({"terminal.integrated.shell.linux": link.to_string_lossy(), "terminal.integrated.shellArgs.linux": [e.fake_script.to_string_lossy()]}).to_string()).unwrap();
+    set_script(&e, "read-key\n");
+    let st = run(&e, &format!("{OPEN_CHAT}{}{HISTORY_TAB}", open_terminal()));
+    let row = &st["chat"]["historyTab"]["rows"][0];
+    let title = row["title"].as_str().unwrap_or_default().to_string();
+    assert!(title.ends_with("\u{2026} \u{2014} Terminal"), "{title:?}");
+    assert_eq!(title.chars().count(), 64 + 1 + " \u{2014} Terminal".chars().count(), "{title:?}");
+    assert!(!title.chars().any(|c| c.is_control() || c == '\u{202e}' || c == '\u{200b}'), "{title:?}");
+    let ix = index_of(&e);
+    assert_eq!(ix["entries"][0]["title"], title.as_str(), "the same string goes to the index");
+}
+
+#[test]
+fn while_the_shell_is_looked_for_the_line_says_starting_the_shell() {
+    let e = shell_env();
+    set_script(&e, "read-key\n");
+    let mid = e.dir.path().join("mid.json");
+    let st = run_args(&e, &format!("{OPEN_CHAT}{PICK}wait-for 20000 /agent/terminal/chats/0/resolving == true\nsettle\n{}{START_FAKE}", dump(&mid)), &[], &[("FERRUM_TEST_TERMINAL_RESOLVE_MS", "1500")]);
+    let m = read_json(&mid);
+    assert_eq!(chats(&m)[0]["stateText"], "Starting the shell\u{2026}", "{}", chats(&m)[0]);
+    assert_eq!(chats(&st)[0]["state"], "running");
 }

@@ -436,7 +436,6 @@ mod tests {
         World { dir, root, settings }
     }
 
-    #[cfg(unix)]
     fn facts(w: &World, os: Os, shell_env: Option<&str>) -> Facts {
         Facts::from_settings(&w.settings, Some(&HostPath::Local(w.root.clone())), true, os, shell_env.map(str::to_string), SYSTEM32.into())
     }
