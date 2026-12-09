@@ -32,6 +32,10 @@ pub struct RemoteTerminalConfig {
     /// [`RemoteTermEvent::Progress`]; capability `terminal-agents`). Only a terminal that asked
     /// reports them.
     pub notify: bool,
+    /// A terminal in a chat
+    /// the host user's shell with the server's clean environment (no `FERRUM_` name,
+    /// no client variable). Never sent to a server without the capability.
+    pub chat: bool,
     /// Start a terminal agent under the server's agent rules (capability `terminal-agents`).
     pub agent: Option<RemoteTermAgent>,
     pub cols: u16,
@@ -57,6 +61,11 @@ pub struct RemoteTermAgent {
 /// capability `terminal-agents` (nothing is sent to it).
 pub const NO_CAPABILITY: &str = "Reconnect to update the Ferrum server to use terminal agents here.";
 
+/// Why a terminal in a chat ([`RemoteTerminalConfig::chat`]) does not start on a server without
+/// the capability `terminal-chat` (nothing is sent to it: such a server would not read the field
+/// and would start a plain terminal).
+pub const NO_CHAT_CAPABILITY: &str = "Reconnect to update the Ferrum server to use Terminal here.";
+
 impl Default for RemoteTerminalConfig {
     /// As `TerminalConfig::default()`: the server's default shell, 80x24, 10 000 lines of
     /// scrollback, OSC 52 denied.
@@ -67,6 +76,7 @@ impl Default for RemoteTerminalConfig {
             cwd: None,
             env: Vec::new(),
             notify: false,
+            chat: false,
             agent: None,
             cols: 80,
             rows: 24,
@@ -273,7 +283,7 @@ impl RemoteTerminal {
             gate,
             notify: cfg.notify,
             expect_launch,
-            chat: false,
+            chat: cfg.chat,
         };
         RemoteTerminal::open(conn, open, waker)
     }
@@ -282,10 +292,14 @@ impl RemoteTerminal {
     /// builds it from a config; the server's own checks are tested with messages a confused
     /// client could send). The capability rule of [`RemoteTerminal::spawn`] holds: a message
     /// with any terminal-agent field or `notify` is not sent to a server without
-    /// `terminal-agents`.
+    /// `terminal-agents`. A message with `chat` is not sent to a server without
+    /// `terminal-chat` (on its own; with `notify` both are needed): [`NO_CHAT_CAPABILITY`].
+    /// Asked on every open: a channel is never replayed on another connection.
     pub fn open(conn: &Connection, open: msg::OpenTerminal, waker: Waker) -> RemoteTerminal {
         let wants = open.notify || open.agent_host != 0 || open.expect.is_some() || open.gate.is_some() || !open.expect_launch.0.is_empty();
-        let refused = (wants && !conn.server_has(ferrum_remote_proto::version::CAP_TERMINAL_AGENTS)).then(|| NO_CAPABILITY.to_string());
+        let no_agents = wants && !conn.server_has(ferrum_remote_proto::version::CAP_TERMINAL_AGENTS);
+        let no_chat = open.chat && !conn.server_has(ferrum_remote_proto::version::CAP_TERMINAL_CHAT);
+        let refused = (no_agents || no_chat).then(|| if open.chat { NO_CHAT_CAPABILITY } else { NO_CAPABILITY }.to_string());
         let (cols, rows, notify) = (open.cols.max(2), open.rows.max(1), open.notify);
         let osc52 = if open.osc52 == Osc52Policy::Allow as u8 { Osc52Policy::Allow } else { Osc52Policy::Deny };
         let chan = if refused.is_some() { Chan::detached(conn, waker) } else { Chan::open(conn, Msg::OpenTerminal(open), waker, None) };
@@ -755,7 +769,7 @@ mod tests {
     use super::*;
     use ferrum_remote_proto::frame::CONTROL;
     use ferrum_remote_proto::msg::TermEventW;
-    use ferrum_remote_proto::version::{CAP_TERMINAL_AGENTS, MIN_COMPATIBLE, PROTOCOL_VERSION};
+    use ferrum_remote_proto::version::{CAP_TERMINAL_AGENTS, CAP_TERMINAL_CHAT, MIN_COMPATIBLE, PROTOCOL_VERSION};
     use ferrum_remote_proto::{Handler, Link, LinkOptions};
     use ferrum_term::Progress;
     use std::net::{TcpListener, TcpStream};
@@ -967,6 +981,76 @@ mod tests {
         assert_eq!(o.gate.as_ref().map(|g| g.tag.as_str()), Some("term:gemini terminal 00"));
         // the whole launch prefix the user was shown
         assert_eq!(o.expect_launch, msg::LaunchW(vec![Bytes(b"/usr/bin/node".to_vec()), Bytes(b"/usr/lib/gemini/index.js".to_vec())]));
+        drop(t);
+    }
+
+    /// (Terminal in chat) The `OpenTerminal` of a terminal in a chat, as the client
+    /// builds it (`notify` as given).
+    fn chat_open(notify: bool) -> msg::OpenTerminal {
+        msg::OpenTerminal {
+            shell: None,
+            args: Vec::new(),
+            cwd: Some(RemotePath::parse("/home/u/p").unwrap()),
+            env: Vec::new(),
+            cols: 80,
+            rows: 24,
+            scrollback: 1000,
+            osc52: Osc52Policy::Deny as u8,
+            visibility: 0,
+            agent_host: 0,
+            expect: None,
+            gate: None,
+            notify,
+            expect_launch: msg::LaunchW::default(),
+            chat: true,
+        }
+    }
+
+    /// A terminal in a chat is never sent to a server without
+    /// `terminal-chat`, whatever else it lists: such a server (protocol 19) would not read the
+    /// trailing field and would start a plain terminal, with `FERRUM_REMOTE` and its own
+    /// `FERRUM_` names. The check is `open`'s own (the message as given), not only `spawn`'s.
+    #[test]
+    fn a_chat_terminal_is_never_sent_to_a_server_without_terminal_chat() {
+        let p = connect(&["terminal", CAP_TERMINAL_AGENTS]);
+        for notify in [true, false] {
+            let mut t = RemoteTerminal::open(&p.conn, chat_open(notify), Arc::new(|| {}));
+            t.set_visibility(Visibility::Hidden);
+            t.write(b"x");
+            assert_eq!(t.poll(), vec![RemoteTermEvent::Failed("Reconnect to update the Ferrum server to use Terminal here.".into())], "notify {notify}");
+            assert!(t.is_exited());
+            assert!(t.poll().is_empty(), "reported once");
+        }
+        // and as `spawn` builds it from a config
+        let cfg = RemoteTerminalConfig { notify: true, chat: true, ..RemoteTerminalConfig::default() };
+        let mut t = RemoteTerminal::spawn(&p.conn, cfg, Arc::new(|| {}));
+        assert_eq!(t.poll(), vec![RemoteTermEvent::Failed(NO_CHAT_CAPABILITY.into())]);
+        assert_eq!(got(&p, 0), Vec::<Msg>::new());
+    }
+
+    /// `chat` is its own check, not folded into `terminal-agents`'s:
+    /// with `notify` both capabilities are needed; without `notify`, `terminal-chat` alone.
+    #[test]
+    fn a_chat_terminal_with_notify_needs_both_capabilities() {
+        let p = connect(&["terminal", CAP_TERMINAL_CHAT]);
+        let mut t = RemoteTerminal::open(&p.conn, chat_open(true), Arc::new(|| {}));
+        assert_eq!(t.poll(), vec![RemoteTermEvent::Failed("Reconnect to update the Ferrum server to use Terminal here.".into())]);
+        assert_eq!(got(&p, 0), Vec::<Msg>::new());
+        let t2 = RemoteTerminal::open(&p.conn, chat_open(false), Arc::new(|| {}));
+        let m = got(&p, 1);
+        let Msg::OpenTerminal(o) = &m[0] else { panic!("{m:?}") };
+        assert!(o.chat && !o.notify);
+        drop((t, t2));
+    }
+
+    /// A server with both capabilities receives the chat terminal as built.
+    #[test]
+    fn a_server_with_terminal_chat_receives_the_chat_terminal() {
+        let p = connect(&["terminal", CAP_TERMINAL_AGENTS, CAP_TERMINAL_CHAT]);
+        let t = RemoteTerminal::open(&p.conn, chat_open(true), Arc::new(|| {}));
+        let m = got(&p, 1);
+        let Msg::OpenTerminal(o) = &m[0] else { panic!("{m:?}") };
+        assert_eq!(o, &chat_open(true));
         drop(t);
     }
 

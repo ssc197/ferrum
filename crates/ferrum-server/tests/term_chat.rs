@@ -40,6 +40,8 @@ const CANARY: (&str, &str) = ("FERRUM_ZQ7CANARY", "zq7canary-env");
 
 struct T {
     e: Option<Env>,
+    /// How the server was started (a raw client starts one more the same way).
+    spec: SpawnSpec,
     _x: tempfile::TempDir,
     base: PathBuf,
     ws: PathBuf,
@@ -225,7 +227,7 @@ fn setup_full(extra: &[(&str, &str)], profile: Option<&str>, shell: Option<&dyn 
     env.extend(extra.iter().map(|(k, v)| (k.to_string(), v.to_string())));
     let mut spec = SpawnSpec::direct("/usr/bin/env");
     spec.args = std::iter::once("-i".into()).chain(env.iter().map(|(k, v)| format!("{k}={v}").into())).chain([server_bin().into(), "--stdio".into()]).collect();
-    T { e: Some(Env::new(spec, None)), _x: x, base, ws, bin }
+    T { e: Some(Env::new(spec.clone(), None)), spec, _x: x, base, ws, bin }
 }
 
 fn setup() -> T {
@@ -631,12 +633,90 @@ fn a_server_without_terminal_chat_starts_a_plain_terminal() {
     let out = t.base.join("out");
     let sh = t.bin.join("plainshell");
     script(&sh, &format!("env > {o}.tmp; echo end >> {o}.tmp; mv {o}.tmp {o}; exec sleep 1000", o = out.display()));
-    let s = start(&t, chat_open(&t, Some(&sh), &[])).unwrap();
+    // the client refuses to send `chat` to this server (nothing is sent:
+    // `RemoteTerminal::open`); what the server would do with it is shown through a raw link
+    assert_eq!(start(&t, chat_open(&t, Some(&sh), &[])).map(|s| s.pid), Err("Reconnect to update the Ferrum server to use Terminal here.".to_string()));
+    let raw = Raw::start(&t);
+    let pid = raw.open(chat_open(&t, Some(&sh), &[]));
     let (names, _) = ferrum_names(&read_when(&out));
     assert!(names.iter().any(|n| n == "FERRUM_REMOTE") && names.iter().any(|n| n == CANARY.0), "a plain terminal's environment: {names:?}");
-    assert_eq!(watchers_of(s.pid), Vec::<i32>::new(), "no watcher: a plain terminal");
-    drop(s);
+    assert_eq!(watchers_of(pid), Vec::<i32>::new(), "no watcher: a plain terminal");
+    drop(raw);
     t.finish();
+}
+
+/// A raw client on its own server, started as the test's (`T::spec`): the protocol's
+/// own link, no `ferrum_remote::Connection`, so an `OpenTerminal` is sent exactly as given (the
+/// confused client the server's own rules are tested against; `RemoteTerminal::open` refuses
+/// `chat` to a server without `terminal-chat`).
+struct Raw {
+    link: ferrum_remote_proto::Link,
+    rx: std::sync::mpsc::Receiver<(u32, Msg)>,
+    child: std::process::Child,
+}
+
+struct Fwd(std::sync::Mutex<std::sync::mpsc::Sender<(u32, Msg)>>);
+
+impl ferrum_remote_proto::Handler for Fwd {
+    fn message(&self, link: &ferrum_remote_proto::Link, chan: u32, m: Msg, size: u32) {
+        link.consumed(chan, size);
+        let _ = self.0.lock().unwrap().send((chan, m));
+    }
+    fn closed(&self, _reason: &str) {}
+}
+
+impl Raw {
+    /// The server, its `Welcome` waited for.
+    fn start(t: &T) -> Raw {
+        let mut child = std::process::Command::new(&t.spec.program)
+            .args(&t.spec.args)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("the server");
+        let (stdin, stdout) = (child.stdin.take().unwrap(), child.stdout.take().unwrap());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let opts = ferrum_remote_proto::LinkOptions { preamble_scan: 64 * 1024, ..Default::default() };
+        let link = ferrum_remote_proto::Link::start(stdout, stdin, std::sync::Arc::new(Fwd(std::sync::Mutex::new(tx))), opts).expect("the link");
+        use ferrum_remote_proto::version::{MIN_COMPATIBLE, PROTOCOL_VERSION};
+        link.send(ferrum_remote_proto::frame::CONTROL, &Msg::Hello(Hello { proto: PROTOCOL_VERSION, min_compat: MIN_COMPATIBLE, build_id: "raw".into(), version: "0".into(), caps: Vec::new() }));
+        let raw = Raw { link, rx, child };
+        let w = raw.next(|m| matches!(m, Msg::Welcome(_)));
+        let Msg::Welcome(w) = w else { unreachable!() };
+        assert!(!w.caps.iter().any(|c| c == "terminal-chat"), "{:?}", w.caps);
+        raw
+    }
+
+    /// The next message `want` matches, within [`DEADLINE`].
+    fn next(&self, want: impl Fn(&Msg) -> bool) -> Msg {
+        let end = Instant::now() + DEADLINE;
+        loop {
+            let left = end.saturating_duration_since(Instant::now());
+            match self.rx.recv_timeout(left) {
+                Ok((_, m)) if want(&m) => return m,
+                Ok(_) => {}
+                Err(e) => panic!("no such message from the server: {e}"),
+            }
+        }
+    }
+
+    /// `o` on a new channel; the pid the server started (`Opened`).
+    fn open(&self, o: OpenTerminal) -> u32 {
+        self.link.send(1, &Msg::OpenTerminal(o));
+        match self.next(|m| matches!(m, Msg::Opened(_) | Msg::Error(_))) {
+            Msg::Opened(o) => o.pid,
+            m => panic!("not opened: {m:?}"),
+        }
+    }
+}
+
+impl Drop for Raw {
+    fn drop(&mut self) {
+        self.link.close("done");
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
 }
 
 /// A chat shell has job control: `cmd &` runs in its own process group, in

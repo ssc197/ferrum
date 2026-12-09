@@ -70,9 +70,11 @@ pub const CHANGED_OUTSIDE: &str = "agent.terminal.changedOutside";
 pub const CHANGED_OUTSIDE_TEXT: &str = "Terminal agents in your settings changed outside Ferrum.";
 /// What a remote window whose server lacks the capability `terminal-agents` says
 pub const TOO_OLD_TEXT: &str = ferrum_remote::term::NO_CAPABILITY;
-///  The Terminal entry in a remote window, until the remote start of
-/// the shell exists.
-pub const REMOTE_SHELL_TEXT: &str = "Reconnect to update the Ferrum server to use Terminal here.";
+/// (Terminal in chat) The Terminal entry in a remote window whose server lacks the
+/// capability `terminal-chat` (the sentence of `ferrum_remote::term`, which refuses to send it).
+pub const REMOTE_SHELL_TEXT: &str = ferrum_remote::term::NO_CHAT_CAPABILITY;
+/// The Terminal entry in a remote window that is not connected.
+pub const REMOTE_SHELL_OFFLINE_TEXT: &str = "Terminal needs the connection to the remote host.";
 /// The shell could not be started (the error's own text is not shown: it could name a path).
 pub const SHELL_START_FAILED_TEXT: &str = "Ferrum could not start the shell.";
 /// The thread that looks for the shell could not run or gave no answer.
@@ -1438,12 +1440,28 @@ fn now_running(wb: &mut Workbench, chat: &str, term: HostTerminal) {
 
 /// (Terminal in chat) Why the Terminal entry cannot
 /// start here now, if it cannot: [`refusal`] (the feature, Agents, Restricted Mode, the folder,
-/// the Windows environment), and a remote window until the remote start of the shell exists.
+/// the Windows environment); in a remote window [`remote_shell_refusal`] instead of the terminal
+/// agents' host checks.
 fn shell_refusal(wb: &Workbench) -> Option<String> {
     if super::hostfs::folder_is_remote(wb) && on(wb) && super::unavailable_reason(wb).is_none() {
-        return Some(REMOTE_SHELL_TEXT.into());
+        return remote_shell_refusal(wb);
     }
     refusal(wb)
+}
+
+/// Why a remote window cannot start the host's shell now: no folder, no connection, or
+/// a server without `terminal-chat` (and `terminal-agents`, which the chat's `notify` needs):
+/// nothing is sent to it. Asked on every start (Start Again, after a reconnect too).
+fn remote_shell_refusal(wb: &Workbench) -> Option<String> {
+    if super::hostfs::root_display(wb).is_none() {
+        return Some(NO_FOLDER_TEXT.into());
+    }
+    match wb.host.conn() {
+        Some(c) if !c.is_connected() => Some(REMOTE_SHELL_OFFLINE_TEXT.into()),
+        Some(c) if !c.server_has(ferrum_remote::version::CAP_TERMINAL_CHAT) || !c.server_has(ferrum_remote::version::CAP_TERMINAL_AGENTS) => Some(REMOTE_SHELL_TEXT.into()),
+        Some(_) => None,
+        None => Some(REMOTE_SHELL_OFFLINE_TEXT.into()),
+    }
 }
 
 /// The start of the Terminal entry's chat `chat`, at once: no definition, no first-run dialog,
@@ -1462,6 +1480,10 @@ fn start_shell(wb: &mut Workbench, chat: &str) {
     if running(wb) >= MAX_RUNNING {
         wb.agent.term.counts.refused_limit += 1;
         return fail(wb, chat, LIMIT_TEXT);
+    }
+    // a remote window: the host's shell, at once (nothing to look for on this machine)
+    if super::hostfs::folder_is_remote(wb) {
+        return start_remote_shell(wb, chat);
     }
     // what the shell is chosen from (no file IO here): the USER layer only; the chat's own
     // folder (a scratch folder, a worktree) is forbidden as the window's is
@@ -1529,6 +1551,52 @@ fn spawn_shell(wb: &mut Workbench, chat: &str, r: Result<ShellFound, String>) {
         Err(e) => fail(wb, chat, shell_spawn_error(&e)),
     }
     wb.agent.chat_dirty = true;
+}
+
+/// (Terminal in chat) The start of the Terminal entry's chat `chat` in a remote window,
+/// after [`start_shell`]'s checks: the host's shell through the server, at once
+/// ([`remote_shell_config`]; the user-layer setting, else the host user's login shell, which the
+/// server chooses). No file IO: the path is the host's. The capability is asked again by
+/// `RemoteTerminal::open` (nothing is sent to a server without `terminal-chat`).
+fn start_remote_shell(wb: &mut Workbench, chat: &str) {
+    let spec = match shell::chat_remote(wb) {
+        Ok(s) => s,
+        Err(why) => return fail(wb, chat, &why),
+    };
+    let args = spec.as_ref().map(|s| s.args.clone()).unwrap_or_else(|| shell::chat_args(wb));
+    let Some(cwd) = wb.workspace.as_ref().and_then(|w| w.root.as_remote().cloned()) else { return fail(wb, chat, NO_FOLDER_TEXT) };
+    let Some(conn) = wb.host.conn().cloned() else { return fail(wb, chat, REMOTE_SHELL_OFFLINE_TEXT) };
+    // the start itself needs no agent host channel, but Review's snapshot of a remote folder does
+    // (`guard::snapshot_for`): opened before the snapshot of the start begins
+    let _ = super::ensure_remote(wb);
+    let scrollback = crate::terminal::read_settings(wb).scrollback;
+    let cfg = remote_shell_config(spec.as_ref(), args, cwd, scrollback);
+    let term = HostTerminal::spawn_remote(&conn, cfg, wb.waker.clone());
+    if let Some(c) = chat_mut(wb, chat) {
+        c.shell = spec;
+        c.resumed = false;
+    }
+    now_running(wb, chat, term);
+    wb.agent.chat_dirty = true;
+}
+
+/// The terminal of the Terminal entry on a host: a terminal in a chat (`chat`), the
+/// user's program when set (else none: the server's login shell) with the user's arguments, in
+/// the window's folder on the host, no variable of the client (the server refuses one),
+/// notifications on, OSC 52 refused, no terminal agent field.
+pub(crate) fn remote_shell_config(spec: Option<&shell::Spec>, args: Vec<String>, cwd: ferrum_remote::RemotePath, scrollback: usize) -> ferrum_remote::RemoteTerminalConfig {
+    ferrum_remote::RemoteTerminalConfig {
+        shell: spec.map(|s| s.program.clone()),
+        args,
+        cwd: Some(cwd),
+        env: Vec::new(),
+        notify: true,
+        chat: true,
+        agent: None,
+        scrollback_lines: scrollback,
+        osc52: ferrum_term::Osc52Policy::Deny,
+        ..Default::default()
+    }
 }
 
 /// The terminal of the Terminal entry: the shell by the path that was checked (`exec`: links
@@ -2615,6 +2683,25 @@ mod tests {
         assert_eq!((same.shell.as_deref(), same.argv0), (Some("/bin/sh"), None));
         let windows = shell_config(&spec, None, PathBuf::from("/w"), 500);
         assert_eq!((windows.shell.as_deref(), windows.argv0), (Some("/bin/sh"), None));
+    }
+
+    /// The Terminal entry's terminal on a host: exactly a terminal in a
+    /// chat: the user's program or none, the user's arguments, the folder on the host, no
+    /// variable, notifications, OSC 52 refused, no terminal agent field.
+    #[test]
+    fn the_remote_shell_is_a_chat_terminal_and_nothing_else() {
+        let cwd = ferrum_remote::RemotePath::parse("/home/u/p").unwrap();
+        let spec = shell::Spec { program: "/bin/zsh".into(), args: vec!["-i".into()], name: "zsh".into(), wsl_folder: false };
+        for (s, want) in [(Some(&spec), Some("/bin/zsh")), (None, None)] {
+            let c = remote_shell_config(s, vec!["-i".into()], cwd.clone(), 500);
+            assert_eq!(c.shell.as_deref(), want);
+            assert_eq!(c.args, ["-i"]);
+            assert_eq!(c.cwd.as_ref(), Some(&cwd));
+            assert!(c.env.is_empty() && c.agent.is_none());
+            assert!(c.notify && c.chat);
+            assert_eq!(c.osc52, ferrum_term::Osc52Policy::Deny);
+            assert_eq!(c.scrollback_lines, 500);
+        }
     }
 
     /// A shell's failed start is a fixed sentence: no path of the error's.
