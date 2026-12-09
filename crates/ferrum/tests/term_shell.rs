@@ -640,3 +640,52 @@ fn the_limit_is_refused_before_the_question() {
     assert_eq!(chats(&st)[8]["error"], LIMIT_TEXT, "{}", chats(&st)[8]);
     assert!(st["quickInput"].is_null() && st["dropdown"].is_null(), "no question for the ninth");
 }
+
+#[test]
+fn escape_at_the_question_of_a_chat_without_a_project_leaves_nothing_on_disk() {
+    use std::os::unix::fs::PermissionsExt;
+    let e = shell_env();
+    std::fs::set_permissions(&e.scratch, std::fs::Permissions::from_mode(0o700)).unwrap();
+    set_script(&e, "read-key\n");
+    let (a, b) = (e.dir.path().join("a.json"), e.dir.path().join("b.json"));
+    let st = run_args(
+        &e,
+        &format!("settle\ncmd ferrum.agentMode.newChatNoProject\nsettle\ncmd workbench.action.chat.open\nsettle\n{PICK}wait-for 20000 /quickInput != null\nsettle\n{}key escape\nsettle\nwait 300\nsettle\n{}", dump(&a), dump(&b)),
+        &["--agent"],
+        ASK,
+    );
+    let a = read_json(&a);
+    assert!(!a["quickInput"].is_null(), "the question was asked first");
+    assert!(chats(&a).is_empty(), "no chat before the answer");
+    assert_eq!(a["agentMode"]["scratch"]["created"], 0, "no scratch folder before the answer: {}", a["agentMode"]);
+    let b = read_json(&b);
+    assert!(b["quickInput"].is_null());
+    assert!(chats(&b).is_empty(), "no chat: {}", b["agent"]["terminal"]["chats"]);
+    assert_eq!(b["agentMode"]["scratch"]["created"], 0, "{}", b["agentMode"]);
+    let left: Vec<_> = std::fs::read_dir(&e.scratch).unwrap().flatten().map(|d| d.path()).collect();
+    assert!(left.is_empty(), "nothing in the scratch root: {left:?}");
+    nothing_started(&st);
+}
+
+#[test]
+fn start_again_with_a_refusal_asks_nothing_and_says_why() {
+    // Restricted Mode refuses every start: the chat ends with the sentence; Start Again opens no menu
+    let e = shell_env();
+    ferrum::trust::record_to(&e.cfg.join("workspace-trust.json"), &e.ws, false).unwrap();
+    set_script(&e, "read-key\n");
+    let (a, b) = (e.dir.path().join("a.json"), e.dir.path().join("b.json"));
+    let st = run_args(
+        &e,
+        &format!("{OPEN_CHAT}{PICK}wait-for 20000 /agent/terminal/chats/0/error != null\nsettle\n{}advance 500\nclick-at /chat/terminal/banner/startAgain\nsettle\nwait 300\nsettle\n{}", dump(&a), dump(&b)),
+        &[],
+        ASK,
+    );
+    let a = read_json(&a);
+    let sentence = chats(&a)[0]["error"].as_str().expect("the refusal's sentence").to_string();
+    assert!(!sentence.is_empty());
+    let b = read_json(&b);
+    assert!(b["dropdown"].is_null() && b["quickInput"].is_null(), "a menu was opened: {} {}", b["dropdown"], b["quickInput"]);
+    assert_eq!(chats(&b)[0]["error"], sentence.as_str(), "{}", chats(&b)[0]);
+    assert_eq!(chats(&b).len(), 1);
+    nothing_started(&st);
+}

@@ -808,6 +808,8 @@ pub fn running(wb: &Workbench) -> usize {
 /// A new terminal chat with `agent_id` (`term:<id>`), started at once (the dialog, the gate).
 /// The Terminal entry in a Windows local folder asks first, PowerShell or Command Prompt
 /// ([`ask_shell`]): at the Quick Pick here, as no control is known; [`new_chat_at`] knows one.
+/// No control known: the question opens at the Quick Pick; callers that have a control use
+/// new_chat_at.
 pub fn new_chat(wb: &mut Workbench, cx: &mut Cx, agent_id: &str) {
     new_chat_at(wb, cx, agent_id, None, false);
 }
@@ -818,7 +820,7 @@ pub fn new_chat(wb: &mut Workbench, cx: &mut Cx, agent_id: &str) {
 pub fn new_chat_at(wb: &mut Workbench, cx: &mut Cx, agent_id: &str, anchor: Option<ferrum_gfx::Rect>, keyboard: bool) {
     if is_shell(agent_id) && asks_here(wb) && question_refusal(wb).is_none() {
         let then: ShellThen = Box::new(|wb, cx, name| make_chat(wb, cx, SHELL_ID, Some(name)));
-        return ask_shell(wb, cx, anchor, keyboard, then);
+        return ask_shell(wb, anchor, keyboard, then);
     }
     make_chat(wb, cx, agent_id, None);
 }
@@ -1492,6 +1494,12 @@ fn ask_forced(_wb: &Workbench) -> Option<String> {
     None
 }
 
+/// May a start with no pick go on (the thread's last guard, the opposite of `shell::needs_choice`
+/// where the distribution's folder is known)? Never on Windows, local, outside a distribution.
+fn may_start_unasked(windows: bool, remote: bool, wsl_folder: bool) -> bool {
+    !shell::needs_choice(windows, remote, wsl_folder)
+}
+
 /// Does the Terminal entry ask now (`shell::needs_choice`)? On the UI thread, so by the words of
 /// the folder's path only: a `\\wsl$\<distro>\...` folder never asks (the distribution's shell
 /// starts). A drive letter mapped into a distribution is not known here and asks; the pick then
@@ -1521,8 +1529,7 @@ fn question_refusal(wb: &Workbench) -> Option<String> {
 /// (nothing is written to settings or state). A menu at `anchor` (the control that was clicked);
 /// with none, the Quick Pick (no control on screen). `keyboard` highlights the first row, a click
 /// none. A pick runs `then` with the fixed name; Escape runs nothing.
-fn ask_shell(wb: &mut Workbench, cx: &mut Cx, anchor: Option<ferrum_gfx::Rect>, keyboard: bool, then: ShellThen) {
-    let _ = &cx;
+fn ask_shell(wb: &mut Workbench, anchor: Option<ferrum_gfx::Rect>, keyboard: bool, then: ShellThen) {
     let items: Vec<crate::quick_input::QuickItem> = [shell::POWERSHELL, shell::COMMAND_PROMPT]
         .into_iter()
         .map(|n| crate::quick_input::QuickItem { label: n.into(), id: n.into(), ..Default::default() })
@@ -1601,6 +1608,8 @@ fn start_shell(wb: &mut Workbench, chat: &str) {
         let looked = match (choice, missing) {
             (Some(name), true) => Err(format!("{name} was not found on this computer.")),
             (Some(name), false) => shell::chosen(&facts, name),
+            // fail closed: no pick on Windows outside a distribution's folder is never a silent start
+            (None, _) if !may_start_unasked(facts.os == shell::Os::Windows, false, shell::wsl_folder_in(&facts).is_some()) => Err(CHOOSE_SHELL_TEXT.to_string()),
             (None, _) => shell::local(&facts),
         };
         let found = looked.and_then(|s| shell::exec_path(&facts, &s).map(|exec| (s, exec)));
@@ -2347,7 +2356,7 @@ pub(crate) fn start_again_at(wb: &mut Workbench, cx: &mut Cx, args: &Value, anch
                 }
                 start(wb, cx, &chat, resume);
             });
-            return ask_shell(wb, cx, anchor, keyboard, then);
+            return ask_shell(wb, anchor, keyboard, then);
         }
     }
     start(wb, cx, &chat, resume);
@@ -2682,6 +2691,15 @@ fn lost_text(why: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Fail closed: a start with no pick never reaches a Windows shell unasked.
+    #[test]
+    fn a_windows_start_without_a_pick_is_not_made_silently() {
+        assert!(!may_start_unasked(true, false, false), "Windows, local, no distribution folder: asks");
+        assert!(may_start_unasked(true, false, true), "a distribution's folder starts its shell");
+        assert!(may_start_unasked(true, true, false), "a remote window never asks");
+        assert!(may_start_unasked(false, false, false), "elsewhere there is nothing to ask");
+    }
 
     /// The answer of a thread that ran for an older list is not used while a newer
     /// one waits for its own.
