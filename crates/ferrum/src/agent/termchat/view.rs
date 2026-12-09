@@ -363,9 +363,11 @@ impl Ui {
         if let Some(c) = wb.agent.term.chats.iter_mut().find(|c| c.id == id) {
             c.surface = surface;
         }
-        // the focused terminal has the 2 px `focusBorder` ring, also while its screen is empty (a
-        // past chat's page has no terminal to focus)
-        if term_focus && page.is_none() {
+        // the focused terminal of a definition's chat has the 2 px `focusBorder` ring, also while
+        // its screen is empty (a past chat's page has no terminal to focus); the Terminal entry has
+        // none: its cursor (a block while focused, hollow when not) shows where the keys go, as in
+        // the terminal panel
+        if term_focus && page.is_none() && !super::is_shell(&agent_id) {
             scene.border(lay.terminal, m.px(2.0), 0.0, th.focus_border);
             self.ring = true;
         }

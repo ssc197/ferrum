@@ -2000,3 +2000,42 @@ fn open_start_only() -> String {
         read_and_start()
     )
 }
+
+/// The painted rects (`dump-painted`) that outline exactly `r` (the terminal's rectangle).
+fn frames_around(painted: &Path, r: &Value) -> usize {
+    let p: Value = serde_json::from_str(&std::fs::read_to_string(painted).unwrap()).unwrap();
+    p.as_array()
+        .expect("painted items")
+        .iter()
+        .filter(|i| i["kind"] == "rect" && i["borderWidth"].as_f64().is_some_and(|w| w > 0.0) && i["rect"] == *r)
+        .count()
+}
+
+/// The Terminal entry shows no frame around its terminal: the cursor shows where the keys go, as
+/// in the terminal panel (a solid block while focused). An old definition's chat keeps its 2 px
+/// ring (`an_empty_started_terminal_shows_the_focus_ring`).
+#[test]
+fn the_terminal_entry_has_no_frame_around_the_terminal() {
+    let e = shell_env();
+    set_script(&e, "read-key\n");
+    let painted = e.dir.path().join("painted.json");
+    let st = run(&e, &format!("cmd workbench.action.chat.open\nsettle\n{}settle\ndump-painted {}\n", open_terminal(), painted.display()));
+    assert_eq!(term(&st)["focused"], true, "the terminal has the keyboard: {}", term(&st));
+    assert_eq!(term(&st)["ring"], false, "no ring for the entry: {}", term(&st));
+    assert_eq!(frames_around(&painted, &term(&st)["rect"]), 0, "no frame is painted around the terminal");
+    // the cursor is a solid block on the grid's first cell (a hollow one would carry a border)
+    let p: Value = serde_json::from_str(&std::fs::read_to_string(&painted).unwrap()).unwrap();
+    let g = &term(&st)["grid"];
+    let cursor: Vec<&Value> = p.as_array().unwrap().iter().filter(|i| i["kind"] == "rect" && i["rect"][0] == g[0] && i["rect"][1] == g[1] && i["rect"][2].as_f64().unwrap() < 30.0).collect();
+    assert!(cursor.iter().any(|i| i["borderWidth"].as_f64() == Some(0.0)), "a solid block cursor: {cursor:?}");
+}
+
+/// The definition's chat (debug only) still draws its frame: the same probe finds it.
+#[test]
+fn an_old_definitions_terminal_is_framed() {
+    let e = env();
+    let painted = e.dir.path().join("painted.json");
+    let st = run(&e, &format!("{}settle\ndump-painted {}\n", open(), painted.display()));
+    assert_eq!(term(&st)["ring"], true);
+    assert_eq!(frames_around(&painted, &term(&st)["rect"]), 1, "{}", term(&st)["rect"]);
+}
