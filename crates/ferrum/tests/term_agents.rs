@@ -1689,7 +1689,8 @@ fn a_past_chat_of_a_removed_agent_keeps_its_name_and_cannot_start() {
     // Show Chats... names the agent with its stored name
     let pick = st["agent"]["history"]["pick"].as_array().expect("the pick");
     let row = pick.iter().find(|r| r["id"] == format!("term:fake\n{id}")).unwrap_or_else(|| panic!("{pick:?}"));
-    assert!(row["description"].as_str().is_some_and(|d| d.starts_with("Fake CLI (terminal agent)")), "{row}");
+    // the Quick Pick names a terminal agent "<name> (terminal)" (the mark's label), was "(terminal agent)"
+    assert!(row["description"].as_str().is_some_and(|d| d.starts_with("Fake CLI (terminal)")), "{row}");
 }
 
 #[test]

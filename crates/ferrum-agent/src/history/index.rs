@@ -40,9 +40,11 @@ pub struct Entry {
 /// A stored agent name is at most this many characters.
 pub const AGENT_NAME_MAX: usize = 40;
 
-/// The name cut to [`AGENT_NAME_MAX`] characters (at a character boundary); empty is none.
+/// The name trimmed and cut to [`AGENT_NAME_MAX`] characters (at a character boundary); empty
+/// or white space only is none (a stored name of blanks never becomes an empty label).
 fn cut_name(n: &str) -> Option<String> {
-    Some(n.chars().take(AGENT_NAME_MAX).collect::<String>()).filter(|n| !n.is_empty())
+    let cut: String = n.trim().chars().take(AGENT_NAME_MAX).collect();
+    Some(cut.trim_end().to_string()).filter(|n| !n.is_empty())
 }
 
 /// The whole index.
@@ -512,6 +514,21 @@ mod tests {
         let mut ix = Index::default();
         ix.touch_named("/w", "a", Some(&long), ID, "t", 1);
         assert_eq!(ix.entries[0].agent_name.as_deref().unwrap().chars().count(), 40);
+    }
+
+    #[test]
+    fn a_blank_stored_name_is_no_name() {
+        for blank in ["", "   ", "\t\n"] {
+            assert_eq!(cut_name(blank), None, "{blank:?}");
+            let ix = Index::from_json(&json!({"entries": [{"id": ID, "agentName": blank}]}));
+            assert_eq!(ix.entries[0].agent_name, None, "{blank:?}");
+            let mut ix = Index::default();
+            ix.touch_named("/w", "a", Some(blank), ID, "t", 1);
+            assert_eq!(ix.entries[0].agent_name, None, "{blank:?}");
+        }
+        assert_eq!(cut_name("  Zeta  "), Some("Zeta".to_string()));
+        let ix = Index::from_json(&json!({"entries": [{"id": ID, "agentName": "  Zeta  "}]}));
+        assert_eq!(ix.entries[0].agent_name.as_deref(), Some("Zeta"));
     }
 
     #[test]

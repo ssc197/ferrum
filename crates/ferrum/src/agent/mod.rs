@@ -497,8 +497,18 @@ impl AgentService {
         self.conns.values().any(|c| c.rt.as_ref().is_some_and(|rt| rt.running_turn().is_some_and(|t| is_chat_turn(rt, t.id))))
     }
 
+    /// The agent's name as Ferrum prints it. A built-in's is its own; any other (a configured
+    /// custom agent's, or the bare id of one with no entry, e.g. a removed agent's from the chat
+    /// index: untrusted) is revealed and, when it reads as a built-in's (`mark::reads_as_builtin`),
+    /// followed by " (custom)". A built-in's own id is never called custom.
     pub fn display_name(&self, id: &str) -> String {
-        self.entry(id).map(|e| e.display_name.clone()).unwrap_or_else(|| id.to_string())
+        let name = match self.entry(id) {
+            Some(e) if e.builtin => return e.display_name.clone(),
+            Some(e) => ferrum_agent::policy::reveal(&e.display_name),
+            None if id == ferrum_agent::history::CLAUDE || id == ferrum_agent::history::CODEX => return id.to_string(),
+            None => ferrum_agent::policy::reveal(id),
+        };
+        if crate::mark::reads_as_builtin(&name) { format!("{name} (custom)") } else { name }
     }
 }
 
@@ -2653,6 +2663,7 @@ fn register_commands(wb: &mut Workbench) {
     c.register(Command::new("workbench.action.chat.close", "Hide Chat", |wb, cx, _| hide_chat(wb, cx)).category("Chat"));
     c.register(Command::new("workbench.action.chat.newChat", "New Chat", |wb, cx, _| new_chat(wb, cx)).category("Chat"));
     c.register(Command::new("workbench.action.chat.history", "Show Chats...", |wb, cx, _| chat::show_history(wb, cx)).category("Chat"));
+    c.register(Command::new("workbench.action.chat.filterHistoryByAgent", "Filter History by Agent...", |wb, cx, _| history::filter_by_agent(wb, cx)).category("Chat"));
     c.register(Command::new("workbench.action.chat.attachFile", "Attach File...", |wb, cx, _| chat::attach_file(wb, cx)).category("Chat"));
     c.register(Command::new("workbench.action.chat.attachSelection", "Attach Selection", |wb, cx, _| chat::attach_selection(wb, cx)).category("Chat"));
     c.register(Command::new("workbench.action.chat.selectAgent", "Select Agent...", |wb, cx, _| chat::pick_agent(wb, cx)).category("Chat"));
@@ -3108,4 +3119,34 @@ pub fn context_keys(wb: &Workbench, k: &mut crate::keymap::ContextKeys) {
     k.set("inlineChatHasProposal", wb.agent.inline.has_proposal);
     k.set("inlineChatHasProvider", wb.agent.installed && wb.agent.settings.enabled);
     k.set("chatIsRunning", wb.agent.any_running());
+}
+
+#[cfg(test)]
+mod display_name_tests {
+    use super::AgentService;
+    use ferrum_agent::registry;
+
+    /// An agent id with no entry (a removed agent's, from the chat index: untrusted)
+    /// is printed revealed, and never as a built-in's name; the built-ins and configured agents are
+    /// printed as their entries say.
+    #[test]
+    fn a_missing_agent_never_reads_as_a_builtin() {
+        let mut a = AgentService::default();
+        a.entries = registry::with_user_agents(registry::builtin(), &serde_json::json!({"agent.customAgents": [{"id": "zeta", "name": "Zeta", "command": "zeta"}]}));
+        assert_eq!(a.display_name("claude-code"), "Claude Code");
+        assert_eq!(a.display_name("codex"), "Codex");
+        assert_eq!(a.display_name("zeta"), "Zeta");
+        assert_eq!(a.display_name("gone"), "gone");
+        for id in ["Claude Code", "claude code", "codex ", "CODEX", "\u{0421}laude Code", "C0dex"] {
+            let n = a.display_name(id);
+            assert!(n.ends_with(" (custom)"), "{id:?}: {n}");
+            assert!(n != "Claude Code" && n != "Codex", "{id:?}");
+        }
+        // revealed: a hidden character is shown as its escape
+        assert_eq!(a.display_name("ze\u{202e}ta"), "ze\\u{202e}ta");
+        // with no entries at all a built-in's own id is not called custom
+        let empty = AgentService::default();
+        assert_eq!(empty.display_name("codex"), "codex");
+        assert_eq!(empty.display_name("claude-code"), "claude-code");
+    }
 }

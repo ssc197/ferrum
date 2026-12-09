@@ -256,6 +256,44 @@ fn remap_index(i: usize, from: usize, kept: &[bool]) -> Option<usize> {
 /// Rows the `@` popup shows at once (the list scrolls beyond).
 const AT_ROWS: usize = 8;
 
+/// The marks the chat view paints, by agent id, valid for one key: `nav::marks_signature` (what
+/// the settings name the agents) and the history's version (what the index stores).
+#[derive(Default)]
+struct MarkCache {
+    sig: (u64, u64),
+    by_agent: HashMap<String, Arc<crate::mark::Mark>>,
+}
+
+impl MarkCache {
+    /// The mark of `agent` for `sig`: kept while `cacheable`; nothing is kept while the history
+    /// index is not loaded (a removed agent's stored name is not known yet: its id would be
+    /// cached as its name).
+    fn get(&mut self, sig: (u64, u64), cacheable: bool, agent: &str, build: impl FnOnce() -> Arc<crate::mark::Mark>) -> Arc<crate::mark::Mark> {
+        if self.sig != sig {
+            *self = MarkCache { sig, by_agent: HashMap::new() };
+        }
+        if let Some(m) = self.by_agent.get(agent) {
+            return m.clone();
+        }
+        let m = build();
+        if cacheable {
+            self.by_agent.insert(agent.to_string(), m.clone());
+        }
+        m
+    }
+}
+
+/// The chat panel's background: the editor's colour in Agent Mode, the side bar's in the IDE
+/// (what a mark in the header, the transcript or a card sits on).
+fn panel_bg(wb: &Workbench) -> Color {
+    if centre::is_agent(wb) { wb.theme.editor_bg } else { wb.theme.sidebar_bg }
+}
+
+/// The agent whose mark heads the chat on screen: a terminal chat's own, else the chat's.
+fn header_agent(wb: &Workbench) -> String {
+    super::termchat::shown(wb).map_or_else(|| chat_agent(wb), |c| c.agent.clone())
+}
+
 pub struct ChatView {
     /// The context meter as painted: (used, window, %).
     meter: Option<(u64, u64, u64)>,
@@ -295,6 +333,9 @@ pub struct ChatView {
     /// last paint was a terminal chat's (the composer's acts do not exist then).
     term_ui: super::termchat::view::Ui,
     term_body: bool,
+    /// The marks of the agents the view paints (the chat header, the transcript, the cards),
+    /// built when what names the agents changes, not at every paint.
+    marks: MarkCache,
     pressed: Option<(usize, Duration)>,
     expanded_tools: HashSet<String>,
     expanded_thoughts: HashSet<usize>,
@@ -433,6 +474,20 @@ struct Painted {
 }
 
 impl ChatView {
+    /// The mark of `agent` (its configured name and icon, else the name its chats stored): built
+    /// once per change of what names the agents or of the history index, then shared. Every call
+    /// hashes the agents' names and ids (`nav::marks_signature`: a small hash per paint, no
+    /// allocation); nothing is rebuilt unless the key changed.
+    fn agent_mark(&mut self, wb: &Workbench, agent: &str) -> Arc<crate::mark::Mark> {
+        let sig = (crate::agent_mode::nav::marks_signature(wb), wb.agent.history.version);
+        let loaded = super::history::index_loaded(wb);
+        self.marks.get(sig, loaded, agent, || {
+            // a chat of this agent in the index names it when the settings no longer do
+            let stored = super::history::stored_agent_name(wb, agent);
+            Arc::new(crate::agent_mode::nav::mark_in(&crate::agent_mode::nav::configured_agents(wb), agent, stored.as_deref()))
+        })
+    }
+
     pub fn new() -> ChatView {
         let mut input = TextArea::new();
         input.max_lines = 10;
@@ -453,6 +508,7 @@ impl ChatView {
             focused: false,
             term_ui: super::termchat::view::Ui::new(),
             term_body: false,
+            marks: MarkCache::default(),
             pressed: None,
             expanded_tools: HashSet::new(),
             expanded_thoughts: HashSet::new(),
@@ -2264,6 +2320,10 @@ impl SidebarView for ChatView {
     }
 
     fn tooltip_at(&mut self, wb: &Workbench, pos: Point) -> Option<crate::tooltip::Target> {
+        // a row of the History tab
+        if let Some(t) = super::history_tab::tooltip_at(wb, pos) {
+            return Some(t);
+        }
         // a terminal chat's strip
         if self.term_body
             && super::termchat::shown(wb).is_some()
@@ -2974,8 +3034,9 @@ impl ChatView {
     /// An agent card (the first-run list and the "Start a chat with..." choice
     /// 3.11): radius 12, `ferrum.surface.card`, 1 px panel border; the focused or selected
     /// card a 1 px focus outline; the agent's square, its name and state, a status pill.
+    /// Returns the square the agent's mark was painted in.
     #[allow(clippy::too_many_arguments)]
-    fn agent_card(&mut self, wb: &Workbench, scene: &mut Scene, cx: &mut Cx, rr: Rect, row: &super::welcome::Row, act: Act, selected: bool) {
+    fn agent_card(&mut self, wb: &Workbench, scene: &mut Scene, cx: &mut Cx, rr: Rect, row: &super::welcome::Row, act: Act, selected: bool) -> Rect {
         use super::welcome::RowState;
         let th = &wb.theme;
         let m = wb.m;
@@ -2990,8 +3051,13 @@ impl ChatView {
             RowState::SignInNeeded | RowState::NotUsable(_) => (th.state_warning, th.tag_warning_bg),
             RowState::NotInstalled | RowState::Checking => (th.desc_fg, th.surface_chip),
         };
+        // the agent's mark, in the 18 px slot the card always had (the mark is 14 px, centred in it)
         let av = m.px(18.0);
-        scene.fill_rounded(Rect::new(rr.x + m.px(14.0), rr.y + (rh - av) * 0.5, av, av), m.px(6.0), if matches!(row.state, RowState::Ready) { th.participants[3] } else { th.button_secondary_bg });
+        let ms = m.px(crate::mark::SIZE);
+        let mark_r = Rect::new(rr.x + m.px(14.0) + ((av - ms) * 0.5).round(), (rr.y + (rh - ms) * 0.5).round(), ms, ms);
+        let mark = self.agent_mark(wb, &row.id);
+        crate::mark::paint_on(scene, cx, th, &m, mark_r, &mark, &row.id, &crate::mark::card_backgrounds(th, panel_bg(wb)));
+
         let pl = cx.text().shape(&row.shown, crate::workbench::UI_MEDIUM, m.px(11.0), col);
         let ph = m.px(20.0);
         let pr = Rect::new(rr.right() - pl.width() - m.px(30.0), rr.y + (rh - ph) * 0.5, pl.width() + m.px(16.0), ph);
@@ -3006,6 +3072,7 @@ impl ChatView {
             let dl = fit(cx, &row.state.detail(), m.px(12.0), th.desc_fg, tw);
             scene.draw_text_line(&dl, Point::new(tx, rr.y + m.px(31.0)), m.px(18.0));
         }
+        mark_r
     }
 
     /// The inline agent choice: "Start a chat with..." (a new chat; the composer stays and
@@ -3027,8 +3094,9 @@ impl ChatView {
         for row in super::welcome::rows(wb).into_iter().filter(|r| avail.contains(&r.id)) {
             let rr = Rect::new(at.x, y, w, m.px(44.0));
             let sel = pre.as_deref() == Some(row.id.as_str());
-            self.agent_card(wb, scene, cx, rr, &row, Act::ChooseAgent(row.id.clone()), sel);
-            cards.push(json!({"id": row.id, "rect": [rr.x, rr.y, rr.w, rr.h], "selected": sel}));
+            let mark_r = self.agent_card(wb, scene, cx, rr, &row, Act::ChooseAgent(row.id.clone()), sel);
+            let mark = self.agent_mark(wb, &row.id);
+            cards.push(json!({"id": row.id, "rect": [rr.x, rr.y, rr.w, rr.h], "selected": sel, "mark": crate::mark::json(&mark, Some(mark_r), th)}));
             y += rr.h + m.px(8.0);
         }
         if !super::added::not_added(wb).is_empty() {
@@ -3098,7 +3166,7 @@ impl ChatView {
                 y += m.px(2.0);
                 for row in super::welcome::rows(wb) {
                     let rr = Rect::new(x, y, w, m.px(60.0));
-                    self.agent_card(wb, scene, cx, rr, &row, Act::Agent(row.id.clone()), false);
+                    let _ = self.agent_card(wb, scene, cx, rr, &row, Act::Agent(row.id.clone()), false);
                     y += rr.h + m.px(8.0);
                 }
                 y += m.px(6.0);
@@ -3569,7 +3637,10 @@ impl ChatView {
             // the empty chat: the agent's square and an invitation above the introduction
             {
                 let av = m.px(18.0);
-                scene.fill_rounded(Rect::new(tr.x + pad, y + m.px(2.0), av, av), m.px(6.0), th.participants[3]);
+                let (ms, agent) = (m.px(crate::mark::SIZE), chat_agent(wb));
+                let mark = self.agent_mark(wb, &agent);
+                let mr = Rect::new(tr.x + pad + ((av - ms) * 0.5).round(), y + m.px(2.0) + ((av - ms) * 0.5).round(), ms, ms);
+                crate::mark::paint_on(scene, cx, &th, &m, mr, &mark, &agent, &crate::mark::plain_backgrounds(panel_bg(wb)));
                 let l = fit(cx, &format!("Ask {name} anything"), m.px(16.0), th.text_strong, cw - av - m.px(10.0));
                 let l = if l.width() < cw - av - m.px(10.0) { cx.text().shape(&format!("Ask {name} anything"), crate::workbench::UI_SEMIBOLD, m.px(16.0), th.text_strong) } else { l };
                 scene.draw_text_line(&l, Point::new(tr.x + pad + av + m.px(10.0), y), m.px(22.0));
@@ -3962,7 +4033,11 @@ impl ChatView {
                             if header_for.contains(&ri) {
                                 // an 18 px square in the agent's colour (Brass), its name
                                 let av = m.px(18.0);
-                                scene.fill_rounded(Rect::new(x, yy, av, av), m.px(6.0), th.participants[3]);
+                                let ms = m.px(crate::mark::SIZE);
+                                let mr = Rect::new(x + ((av - ms) * 0.5).round(), yy + ((av - ms) * 0.5).round(), ms, ms);
+                                let agent = chat_agent(wb);
+                                let mark = self.agent_mark(wb, &agent);
+                                crate::mark::paint_on(scene, cx, &th, &m, mr, &mark, &agent, &crate::mark::plain_backgrounds(panel_bg(wb)));
                                 let hl = shape(cx, &name, m.px(12.0), th.desc_fg);
                                 scene.draw_text_line(&hl, Point::new(x + av + m.px(8.0), yy), av);
                                 let cr = Rect::new(tr.right() - pad - m.px(22.0), yy - m.px(2.0), m.px(22.0), m.px(22.0));
@@ -5472,6 +5547,9 @@ pub fn show_history_tab(wb: &mut Workbench, cx: &mut Cx) {
 /// 64 characters of a settings key).
 const ADD_AGENT_ITEM: &str = "\u{0}add-agent";
 
+/// statement (`form::STATEMENT_SHORT`) and replaces this literal with it.
+const TERMINAL_PICK_STATEMENT: &str = "Terminal agent \u{b7} no permission cards, modes, attachments, edit attribution or Vault";
+
 pub fn pick_agent(wb: &mut Workbench, _cx: &mut Cx) {
     super::ensure_detect(wb, false);
     // the added agents only; the others through "+ Add another agent..." (`added.rs`)
@@ -5486,6 +5564,13 @@ pub fn pick_agent(wb: &mut Workbench, _cx: &mut Cx) {
             QuickItem { label: e.display_name.clone(), description: st.into(), detail: e.quirks.notes.first().cloned().unwrap_or_default(), id: e.id.clone(), ..Default::default() }
         })
         .collect();
+    //  the terminal agents of the user settings, always added (none while the feature is
+    // off): "<name> (terminal)" and the one-line statement; a pick starts a terminal chat of its own
+    let configured = crate::agent_mode::nav::configured_agents(wb);
+    for r in super::termchat::rows(wb) {
+        let label = crate::mark::label(&crate::agent_mode::nav::mark_in(&configured, &r.id, None));
+        items.push(QuickItem { label, description: r.state.label().into(), detail: TERMINAL_PICK_STATEMENT.into(), id: r.id, ..Default::default() });
+    }
     if !super::added::not_added(wb).is_empty() {
         items.push(QuickItem { label: "+ Add another agent...".into(), description: String::new(), detail: "Installed agents you have not added to Ferrum yet".into(), id: ADD_AGENT_ITEM.into(), ..Default::default() });
     }
@@ -5494,6 +5579,12 @@ pub fn pick_agent(wb: &mut Workbench, _cx: &mut Cx) {
     crate::quick_input::open_pick(wb, "Start a chat with", items, |wb, cx, it| {
         if it.id == ADD_AGENT_ITEM {
             super::added::show_add(wb);
+            return;
+        }
+        if super::termchat::is_terminal(&it.id) {
+            // a terminal chat of its own (the first-run dialog, the gate); the selected ACP agent is unchanged
+            super::termchat::new_chat(wb, cx, &it.id);
+            wb.agent.chat_dirty = true;
             return;
         }
         wb.agent.last_choice = Some(it.id.clone());
@@ -6027,5 +6118,22 @@ mod at_query_tests {
         assert_eq!(remap_index(4, 2, &kept), Some(3), "one dropped before it");
         assert_eq!(remap_index(6, 2, &kept), Some(4), "two dropped before it");
         assert_eq!(remap_index(7, 2, &kept), Some(5), "after the range (a later act): shifted by what was dropped");
+    }
+
+    /// The mark cache: a mark is kept for one signature only, and not at all
+    /// while the history index is not loaded (a removed agent's stored name is not known yet, so
+    /// its id would be cached as its name).
+    #[test]
+    fn the_mark_cache_keeps_nothing_while_the_index_is_unloaded() {
+        let build = |name: &str| std::sync::Arc::new(crate::mark::mark_for("evil", Some(name), None));
+        let mut c = super::MarkCache::default();
+        // index not loaded: built again every time, and no later call sees it
+        assert_eq!(c.get((1, 0), false, "evil", || build("evil")).name, "evil");
+        assert_eq!(c.get((1, 0), true, "evil", || build("Old Tool")).name, "Old Tool");
+        // loaded: kept, built once
+        assert_eq!(c.get((1, 0), true, "evil", || build("never built")).name, "Old Tool");
+        // the signature or the index's version changed: built again
+        assert_eq!(c.get((2, 0), true, "evil", || build("Renamed")).name, "Renamed");
+        assert_eq!(c.get((2, 1), true, "evil", || build("Reloaded")).name, "Reloaded");
     }
 }

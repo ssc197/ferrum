@@ -236,12 +236,27 @@ pub fn mark_for(agent: &str, stored_name: Option<&str>, configured: Option<(&str
     Mark { kind, shape: shape_of(kind), glyph, name }
 }
 
-/// The name as Ferrum prints it: a terminal agent's always says "(terminal)".
+/// The name as Ferrum prints it: a terminal agent's always says "(terminal)", and a custom ACP
+/// agent named like a built-in one ([`reads_as_builtin`]) says "(custom)", so no label of an
+/// untrusted definition reads exactly as Claude Code's or Codex's.
 pub fn label(mark: &Mark) -> String {
     match mark.kind {
         MarkKind::Terminal => format!("{} (terminal)", mark.name),
+        MarkKind::Acp if reads_as_builtin(&mark.name) => format!("{} (custom)", mark.name),
         _ => mark.name.clone(),
     }
+}
+
+/// Does a (revealed) name read as "Claude Code" or "Codex"? The registry's one look-alike rule
+/// (`terminal_agent::confusable`, the rule that refuses such a name for a terminal or custom
+/// agent): case, white space and punctuation ignored, look-alike letters of other scripts, digits
+/// read as letters and letter pairs that read as one ("Claucle", "C0dex", "Сodex" with a Cyrillic
+/// "С") read as the built-in. Characters `reveal` marks are already visible escapes in `name`, so
+/// they differ anyway. Not covered: names that merely contain a built-in's name ("Claude Code 2").
+/// (one rule, the registry's, not a second, weaker one here.)
+pub(crate) fn reads_as_builtin(name: &str) -> bool {
+    use ferrum_agent::terminal_agent::confusable;
+    confusable(name, "Claude Code") || confusable(name, "Codex")
 }
 
 /// The dump-state form: `{"kind", "shape", "fallback", "glyph", "name", "rect"}`: the
@@ -269,7 +284,9 @@ fn json_shown(mark: &Mark, rect: Option<Rect>, logo: bool) -> Value {
         Shape::TerminalWindow => "terminalWindow",
     };
     let fallback = mark.shape == Shape::Logo && !logo;
-    json!({"kind": kind, "shape": shape, "fallback": fallback, "glyph": mark.glyph.to_string(), "name": mark.name, "rect": rect.map(crate::script::rect_json)})
+    // the name as a custom agent that reads as a built-in prints it (a terminal agent's stays as it is)
+    let name = if mark.kind == MarkKind::Acp { label(mark) } else { mark.name.clone() };
+    json!({"kind": kind, "shape": shape, "fallback": fallback, "glyph": mark.glyph.to_string(), "name": name, "rect": rect.map(crate::script::rect_json)})
 }
 
 /// The agent colour of a chat (the chat header's agent square).
@@ -281,23 +298,71 @@ pub(crate) fn agent_colour(th: &UiTheme, agent: &str) -> Color {
     }
 }
 
+/// What a mark is painted on: the surface and the variants it can take (a selected, an inactive
+/// selected and a hovered row; a card's hovered state), every colour opaque. A drawn mark's colour
+/// has to hold on each of them ([`legible`]); `[0]` is the surface itself.
+pub type Backgrounds = [Color; 4];
+
+/// The backgrounds of a surface: `base` over `under` (what lies beneath it), then each variant
+/// over `base`, all opaque.
+pub(crate) fn backgrounds(under: Color, base: Color, variants: [Color; 3]) -> Backgrounds {
+    let base = crate::theme::over(base, under);
+    let [a, b, c] = variants;
+    [base, crate::theme::over(a, base), crate::theme::over(b, base), crate::theme::over(c, base)]
+}
+
+/// What a mark sits on in the side bar and Agent Mode's list: the side bar, then a selected, an
+/// inactive selected and a hovered row over it.
+pub(crate) fn row_backgrounds(th: &UiTheme) -> Backgrounds {
+    list_backgrounds(th, th.sidebar_bg)
+}
+
+/// The rows of a list on `panel` (the History tab: the chat panel's own background).
+pub fn list_backgrounds(th: &UiTheme, panel: Color) -> Backgrounds {
+    backgrounds(panel, panel, [th.list_active_bg, th.list_inactive_bg, th.list_hover_bg])
+}
+
+/// An anchored dropdown's rows (`dropdown.rs`): the popup's own surface over the editor, then the
+/// selected row (the same colour in each of the three variants: the dropdown has one selected state).
+pub fn menu_backgrounds(th: &UiTheme) -> Backgrounds {
+    backgrounds(th.editor_bg, th.menu_bg, [th.menu_sel_bg; 3])
+}
+
+/// A header or a transcript line: `panel` itself, with no state of its own.
+pub fn plain_backgrounds(panel: Color) -> Backgrounds {
+    backgrounds(panel, panel, [panel; 3])
+}
+
+/// An agent card on `panel`: the card's surface, its hovered state (the selected card has the
+/// same surface, only its outline differs).
+pub fn card_backgrounds(th: &UiTheme, panel: Color) -> Backgrounds {
+    let card = crate::theme::over(th.surface_card, panel);
+    backgrounds(panel, th.surface_card, [th.tab_hover_bg, card, card])
+}
+
+/// The Codex hexagon's fill on the side bar's rows (see [`codex_fill_on`]).
+#[cfg(test)]
+pub(crate) fn codex_fill(th: &UiTheme) -> Color {
+    codex_fill_on(th, &row_backgrounds(th))
+}
+
 /// The Codex hexagon's fill: green in every theme, the mark's own colour: the theme's own
 /// green (`terminal.ansiGreen`), not `agent_colour` (participant 3 is blue in some themes),
-/// or the strong text colour where that does not hold on every row state.
-pub(crate) fn codex_fill(th: &UiTheme) -> Color {
-    legible(th, th.term_green, &row_backgrounds(th))
+/// or the strong text colour where that does not hold on every background of the surface.
+pub(crate) fn codex_fill_on(th: &UiTheme, bgs: &Backgrounds) -> Color {
+    legible(th, th.term_green, bgs)
+}
+
+/// The Claude Code tile's fill on the side bar's rows (see [`claude_fill_on`]).
+#[cfg(test)]
+pub(crate) fn claude_fill(th: &UiTheme) -> Color {
+    claude_fill_on(th, &row_backgrounds(th))
 }
 
 /// The Claude Code tile's fill: the theme's Brass (`agent_colour`), or the strong text colour
-/// where that does not hold on every row state.
-pub(crate) fn claude_fill(th: &UiTheme) -> Color {
-    legible(th, agent_colour(th, CLAUDE), &row_backgrounds(th))
-}
-
-/// What a mark sits on: the side bar, then a selected, an inactive selected and a hovered row
-/// over it (opaque).
-pub(crate) fn row_backgrounds(th: &UiTheme) -> [Color; 4] {
-    [th.sidebar_bg, th.list_active_bg, th.list_inactive_bg, th.list_hover_bg].map(|c| crate::theme::over(c, th.sidebar_bg))
+/// where that does not hold on every background of the surface.
+pub(crate) fn claude_fill_on(th: &UiTheme, bgs: &Backgrounds) -> Color {
+    legible(th, agent_colour(th, CLAUDE), bgs)
 }
 
 /// `fg` made opaque over `bgs[0]` (a translucent or transparent theme colour cannot hide the
@@ -315,30 +380,41 @@ fn legible(th: &UiTheme, fg: Color, bgs: &[Color]) -> Color {
     if worst(strong) > worst(fg) { strong } else { fg }
 }
 
-/// Paint `mark` in `r` (a square of `m.px(SIZE)` or larger), on the side bar's background.
-/// Claude Code and Codex: their logo, as it is (no tint, no fade, whatever the row's state),
-/// unless [`choose`] gives their drawn mark. A drawn mark's colour is the theme's green for
-/// Codex's hexagon, Brass for Claude Code's tile, and the custom agents' colour for every
-/// other kind, so no other agent takes a built-in agent's colour either.
-pub fn paint(scene: &mut Scene, cx: &mut Cx, th: &UiTheme, m: &Metrics, r: Rect, mark: &Mark, _agent: &str) {
-    paint_as(scene, cx, th, m, r, mark, choose(mark, th, vendor_logos(), logo_of));
+/// Paint `mark` in `r` (a square of `m.px(SIZE)` or larger), on the side bar's rows (the
+/// side bar's background and its row states): [`paint_on`] with [`row_backgrounds`].
+pub fn paint(scene: &mut Scene, cx: &mut Cx, th: &UiTheme, m: &Metrics, r: Rect, mark: &Mark, agent: &str) {
+    paint_on(scene, cx, th, m, r, mark, agent, &row_backgrounds(th));
 }
 
-/// [`paint`] with `logo` drawn, or with the drawn mark when `None`.
-fn paint_as(scene: &mut Scene, cx: &mut Cx, th: &UiTheme, m: &Metrics, r: Rect, mark: &Mark, logo: Option<&Logo>) {
+/// Paint `mark` in `r` (a square of `m.px(SIZE)` or larger) on a surface whose backgrounds are
+/// `bgs` (the surface itself, then the states it takes: [`row_backgrounds`], [`list_backgrounds`],
+/// [`plain_backgrounds`], [`card_backgrounds`]). Claude Code and Codex: their logo, as it is
+/// (no tint, no fade, whatever the row's state), unless [`choose`] gives their drawn mark. A
+/// drawn mark's colour is the theme's green for Codex's hexagon, Brass for Claude Code's tile,
+/// and the custom agents' colour for every other kind, so no other agent takes a built-in
+/// agent's colour either; it is kept at 3:1 on every one of `bgs` ([`legible`]), the letter cut
+/// out of the tile is the surface's own colour.
+#[allow(clippy::too_many_arguments)]
+pub fn paint_on(scene: &mut Scene, cx: &mut Cx, th: &UiTheme, m: &Metrics, r: Rect, mark: &Mark, _agent: &str, bgs: &Backgrounds) {
+    paint_as(scene, cx, th, m, r, mark, choose(mark, th, vendor_logos(), logo_of), bgs);
+}
+
+/// [`paint_on`] with `logo` drawn, or with the drawn mark when `None`.
+#[allow(clippy::too_many_arguments)]
+fn paint_as(scene: &mut Scene, cx: &mut Cx, th: &UiTheme, m: &Metrics, r: Rect, mark: &Mark, logo: Option<&Logo>, bgs: &Backgrounds) {
     if let Some(logo) = logo {
         draw_logo(scene, r, logo);
         return;
     }
     let shape = drawn_shape(mark.kind);
     let col = match mark.kind {
-        MarkKind::ClaudeCode => claude_fill(th),
-        MarkKind::Codex => codex_fill(th),
-        MarkKind::Acp | MarkKind::Terminal => legible(th, th.participants[7], &row_backgrounds(th)),
+        MarkKind::ClaudeCode => claude_fill_on(th, bgs),
+        MarkKind::Codex => codex_fill_on(th, bgs),
+        MarkKind::Acp | MarkKind::Terminal => legible(th, th.participants[7], bgs),
     };
-    // the letter on the tile is cut out of it in the side bar's colour; an outlined shape's
+    // the letter on the tile is cut out of it in the surface's colour; an outlined shape's
     // letter is in its colour
-    let ink = if shape == Shape::FilledSquare { legible(th, th.sidebar_bg, &[col]) } else { col };
+    let ink = if shape == Shape::FilledSquare { legible(th, bgs[0], &[col]) } else { col };
     // the built-in shapes sit on whole pixels (`snap`); the letter is placed on that square
     let r = if matches!(shape, Shape::FilledSquare | Shape::Hexagon) { snap(scene, r) } else { r };
     let lw = m.px(1.0).max(1.0);
@@ -795,6 +871,52 @@ mod tests {
         assert_eq!(label(&mark_for("zeta", None, Some(("Zeta", None)))), "Zeta");
     }
 
+    /// a custom agent whose name reads as a built-in's says "(custom)" in every
+    /// label; the built-ins' own labels stay.
+    #[test]
+    fn a_custom_agent_named_like_a_built_in_says_custom() {
+        for name in ["Claude Code", "claude code", "  CLAUDE CODE  ", "Claude\u{a0}Code", "Claude   Code", "Claude\u{3000}Code", "Codex", "CODEX", " codex "] {
+            for k in [mark_for("evil", None, Some((name, None))), mark_for("evil", Some(name), None)] {
+                assert_eq!(k.kind, MarkKind::Acp);
+                let l = label(&k);
+                assert!(l.ends_with(" (custom)"), "{name:?}: {l}");
+                assert!(l != "Claude Code" && l != "Codex", "{name:?}: {l}");
+                // the dump's name says it too
+                assert_eq!(json_shown(&k, None, false)["name"], l.as_str(), "{name:?}");
+            }
+        }
+        // other names are printed as they are
+        for name in ["Zeta", "Claude Code 2", "Codexa", "Claude", "My Codex"] {
+            let k = mark_for("evil", None, Some((name, None)));
+            assert_eq!(label(&k), name);
+            assert_eq!(json_shown(&k, None, false)["name"], name);
+        }
+        // a hidden character is made visible by `reveal`, so the name never reads as equal
+        let k = mark_for("evil", None, Some(("Claude\u{200b} Code\t", None)));
+        assert!(label(&k).contains("\\u{200b}"), "{}", label(&k));
+        // the built-ins' own labels and a terminal agent's are as before
+        assert_eq!(label(&mark_for(CLAUDE, None, None)), "Claude Code");
+        assert_eq!(label(&mark_for(CODEX, None, None)), "Codex");
+        assert_eq!(label(&mark_for("term:g", None, Some(("Claude Code", None)))), "Claude Code (terminal)");
+        assert_eq!(json_shown(&mark_for(CLAUDE, None, None), None, false)["name"], "Claude Code");
+    }
+
+    /// The rule is the registry's look-alike comparison (`terminal_agent::confusable`):
+    /// letters of other scripts, digits read as letters and run-together words read as the built-in too.
+    #[test]
+    fn a_look_alike_of_a_built_in_says_custom() {
+        for name in ["\u{0421}laude Code", "ClaudeCode", "Claucle Cocle", "C0dex", "Coclex", "(odex", "\u{0421}odex"] {
+            for k in [mark_for("evil", None, Some((name, None))), mark_for("evil", Some(name), None), mark_for(name, None, None)] {
+                assert!(reads_as_builtin(&k.name), "{name:?}");
+                assert!(label(&k).ends_with(" (custom)"), "{name:?}: {}", label(&k));
+            }
+        }
+        // only a whole look-alike: names that hold a built-in's or look like another name stay
+        for name in ["Claude Code 2", "Codexa", "Claude", "My Codex", "Codec"] {
+            assert!(!reads_as_builtin(name), "{name:?}");
+        }
+    }
+
     #[test]
     fn the_json_names_every_part() {
         let k = mark_for("term:g", None, Some(("Gemini CLI", Some('G'))));
@@ -849,7 +971,7 @@ mod tests {
         let cx = h.cx();
         let m = Metrics::new(0.0, 14.0, cx);
         let mut scene = Scene::new(Size::new(200.0, 200.0), scale);
-        paint_as(&mut scene, cx, th, &m, r, k, logo);
+        paint_as(&mut scene, cx, th, &m, r, k, logo, &row_backgrounds(th));
         scene.inspect()
     }
 
@@ -1446,6 +1568,93 @@ mod tests {
             assert_eq!((off_j["shape"].as_str(), &off_j["fallback"]), (Some(drawn), &Value::from(true)), "{agent}");
             assert_eq!(images(&on).len(), 1, "{agent}: {on:?}");
             assert_eq!((on_j["shape"].as_str(), &on_j["fallback"]), (Some("logo"), &Value::from(false)), "{agent}");
+        }
+    }
+
+    /// Everything [`paint_on`] draws for `k`'s drawn mark in `r` on a surface with `bgs`.
+    fn painted_on(th: &UiTheme, r: Rect, k: &Mark, bgs: &Backgrounds) -> Vec<Painted> {
+        let mut h = ferrum_gfx::Headless::new(ferrum_gfx::TextConfig::default()).expect("headless");
+        let cx = h.cx();
+        let m = Metrics::new(0.0, 14.0, cx);
+        let mut scene = Scene::new(Size::new(200.0, 200.0), 1.0);
+        paint_as(&mut scene, cx, th, &m, r, k, None, bgs);
+        scene.inspect()
+    }
+
+    /// The surfaces a mark is painted on: the side bar's rows, the History tab's rows on
+    /// the chat panel (the side bar's colour in the IDE, the editor's in Agent Mode), the Agent
+    /// Mode header and the transcript lines, and the agent cards.
+    fn surfaces(th: &UiTheme) -> Vec<(&'static str, Backgrounds)> {
+        vec![
+            ("side bar rows", row_backgrounds(th)),
+            ("history rows in the IDE", list_backgrounds(th, th.sidebar_bg)),
+            ("history rows in Agent Mode", list_backgrounds(th, th.editor_bg)),
+            ("header in Agent Mode", plain_backgrounds(th.editor_bg)),
+            ("transcript in the IDE", plain_backgrounds(th.sidebar_bg)),
+            ("cards in Agent Mode", card_backgrounds(th, th.editor_bg)),
+            ("cards in the IDE", card_backgrounds(th, th.sidebar_bg)),
+        ]
+    }
+
+    // `paint` assumed the side bar's rows; the header, the
+    // cards and the transcript sit on other surfaces
+    #[test]
+    fn a_drawn_marks_colour_is_legible_on_the_surface_it_is_painted_on() {
+        let marks = [mark_for(CLAUDE, None, None), mark_for(CODEX, None, None), mark_for("zeta", None, Some(("Zeta", None))), mark_for("term:g", None, Some(("Gemini CLI", Some('G')))), mark_for("term:g", None, Some(("Gemini CLI", None)))];
+        for th in &all_themes() {
+            for (name, bgs) in surfaces(th) {
+                for k in &marks {
+                    let (shapes, text) = colours(&painted_on(th, rect(), k, &bgs));
+                    assert!(!shapes.is_empty(), "{} {name} {k:?}", th.name);
+                    // every shape and stroke holds 3:1 on the surface and on each of its states
+                    for c in &shapes {
+                        for bg in &bgs {
+                            assert!(contrast(*c, *bg) >= 3.0, "{} on {name}: {k:?} {c:?} on {bg:?}: {}", th.name, contrast(*c, *bg));
+                        }
+                    }
+                    // a letter outside the tile is in the shape's colour; the tile's is the surface's
+                    // own colour (or the strong one), 3:1 on the tile
+                    if k.kind == MarkKind::ClaudeCode {
+                        assert!(contrast(text[0], shapes[0]) >= 3.0, "{} on {name}: letter {:?} on {:?}", th.name, text[0], shapes[0]);
+                    } else {
+                        assert!(text.iter().all(|c| shapes.contains(c)), "{} on {name}: {text:?} {shapes:?}", th.name);
+                    }
+                    // opaque, always
+                    assert!(shapes.iter().chain(&text).all(|c| c.a == 1.0), "{} on {name}", th.name);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_surface_given_decides_the_colour() {
+        // the green holds on the side bar but is the card's own colour: on the card the mark is
+        // strong, on the side bar it keeps its green
+        let strong = Color::rgb(0xF0F0F0);
+        let th = theme_with("#202020", r##""terminal.ansiGreen": "#7ED491", "ferrum.surface.card": "#7ED491", "ferrum.collab.participant4": "#7ED491", "ferrum.collab.participant8": "#7ED491""##);
+        let green = Color::rgb(0x7ED491);
+        let cards = card_backgrounds(&th, th.editor_bg);
+        assert!(contrast(green, th.sidebar_bg) >= 3.0 && contrast(green, cards[0]) < 3.0, "{}", contrast(green, cards[0]));
+        for k in [mark_for(CLAUDE, None, None), mark_for(CODEX, None, None), mark_for("zeta", None, Some(("Zeta", None))), mark_for("term:g", None, Some(("Gemini CLI", None)))] {
+            let (side, _) = colours(&painted_on(&th, rect(), &k, &row_backgrounds(&th)));
+            assert!(side.iter().all(|c| *c == green), "{k:?}: {side:?}");
+            let (card, _) = colours(&painted_on(&th, rect(), &k, &cards));
+            assert!(!card.is_empty() && card.iter().all(|c| *c == strong), "{k:?}: {card:?}");
+            // `paint` is the side bar as before
+            let (same, _) = colours(&painted(&th, rect(), &k, ""));
+            assert_eq!(same, side, "{k:?}");
+        }
+    }
+
+    #[test]
+    fn the_backgrounds_are_opaque_and_the_first_is_the_surface() {
+        for th in &all_themes() {
+            for (name, bgs) in surfaces(th) {
+                assert!(bgs.iter().all(|c| c.a == 1.0), "{} {name}: {bgs:?}", th.name);
+            }
+            assert_eq!(row_backgrounds(th)[0], crate::theme::over(th.sidebar_bg, th.sidebar_bg));
+            assert_eq!(plain_backgrounds(th.editor_bg), [crate::theme::over(th.editor_bg, th.editor_bg); 4]);
+            assert_eq!(card_backgrounds(th, th.editor_bg)[0], crate::theme::over(th.surface_card, th.editor_bg));
         }
     }
 
