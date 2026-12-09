@@ -200,20 +200,30 @@ fn a_workspace_cannot_choose_the_shell() {
 #[test]
 fn the_shell_has_no_ferrum_name_in_its_environment() {
     // the shell writes the NAMES of its environment (never a value) and says so on its screen
+    // (and whether any value holds the canary: "yes" or "no", never a value)
     let e = shell_env();
-    let names = e.dir.path().join("names");
-    std::fs::write(&e.user, sh(&format!("env | sed 's/=.*//' > {}; echo names-done; read x", names.display())).to_string()).unwrap();
+    let (names, canary) = (e.dir.path().join("names"), e.dir.path().join("canary"));
+    let record = format!("env | sed 's/=.*//' > {}; if env | grep -q {CANARY}; then echo yes; else echo no; fi > {}; echo names-done; read x", names.display(), canary.display());
+    std::fs::write(&e.user, sh(&record).to_string()).unwrap();
+    // the Vault address in three spellings: Ferrum's start removes the
+    // exact one itself; the other two stay in its environment and only the shell's scrub
+    // (every `FERRUM_` name, any letter case) keeps them from the shell
+    let vault = "http://127.0.0.1:1/zq7canary";
     let st = run_args(
         &e,
         &format!("{OPEN_CHAT}{}wait-for 20000 /chat/terminal/screen contains \"names-done\"\nsettle\n", open_terminal()),
         &[],
-        &[("FERRUM_VAULT_URL", "http://127.0.0.1:9/zq7canary-vault"), ("Ferrum_Mixed_Case", "zq7canary-env"), ("FERRUM_TEST_SOMETHING", "zq7canary-env")],
+        &[("FERRUM_VAULT_URL", vault), ("ferrum_vault_url", vault), ("Ferrum_Vault_Url", vault), ("Ferrum_Mixed_Case", "zq7canary-env"), ("FERRUM_TEST_SOMETHING", "zq7canary-env")],
     );
     let text = std::fs::read_to_string(&names).expect("the names");
     let got: Vec<&str> = text.lines().collect();
     assert!(got.contains(&"PATH") && got.contains(&"HOME"), "the recorder works: {got:?}");
     let ferrum: Vec<&&str> = got.iter().filter(|n| n.to_ascii_uppercase().starts_with("FERRUM_")).collect();
     assert!(ferrum.is_empty(), "FERRUM_ names reached the shell: {ferrum:?}");
+    for n in ["FERRUM_VAULT_URL", "ferrum_vault_url", "Ferrum_Vault_Url"] {
+        assert!(!got.contains(&n), "{n} reached the shell");
+    }
+    assert_eq!(std::fs::read_to_string(&canary).expect("the canary answer").trim(), "no", "a value with the canary reached the shell");
     assert!(!text.contains(CANARY));
     no_canary(&st);
 }
@@ -261,28 +271,59 @@ fn the_ninth_running_terminal_is_refused() {
     no_modal(&st, "after the limit");
 }
 
+/// A chat whose shell is being looked for is not counted as running,
+/// so two picks with seven shells running both pass the first check: the check right before the
+/// spawn refuses the ninth.
+#[test]
+fn the_limit_holds_while_two_shells_are_resolved() {
+    let e = shell_env();
+    let mut steps = String::new();
+    for i in 1..=7 {
+        steps.push_str(&format!("{PICK}wait-for 60000 /agent/terminal/counts/spawns == {i}\n"));
+    }
+    steps.push_str(&format!("{PICK}{PICK}wait-for 20000 /agent/terminal/chats/8/resolving == true\nwait-for 20000 /agent/terminal/chats/7/resolving == false\nwait-for 20000 /agent/terminal/chats/8/resolving == false\nsettle\nwait 500\nsettle\n"));
+    let st = run_args(&e, &steps, &[], &[("FERRUM_TEST_TERMINAL_RESOLVE_MS", "1500")]);
+    assert_eq!(chats(&st).iter().filter(|c| c["state"] == "running").count(), 8, "{}", st["agent"]["terminal"]["chats"]);
+    assert_eq!(spawns(&st), 8);
+    let refused: Vec<&Value> = chats(&st).iter().filter(|c| c["error"] == LIMIT_TEXT).collect();
+    assert_eq!(refused.len(), 1, "{}", st["agent"]["terminal"]["chats"]);
+    assert_eq!(st["agent"]["terminal"]["counts"]["refusedLimit"], 1);
+    no_modal(&st, "after the limit");
+}
+
 #[test]
 fn with_the_feature_off_no_route_starts_a_shell() {
     for off in [json!({"ferrum.features.terminalAgents": false}), json!({"ferrum.features.agents": false})] {
         let e = shell_env_with(off.clone());
         let mark = e.dir.path().join("ran");
         set_script(&e, &format!("mark {}\nread-key\n", mark.display()));
-        // every route: the pick, New Terminal, Start Again. A route whose command does not exist
-        // while the switch is off fails the script with "unknown command"; one that exists
-        // starts nothing
+        // every route: the pick, New Terminal, Start Again. pinned per
+        // switch and route: with Terminal in chat off, the pick (a test command of Agents) runs
+        // and starts nothing, and the feature's own two commands do not exist; with Agents off,
+        // none of the three exists
+        let agents_off = off.get("ferrum.features.agents").is_some();
         let dump_file = e.dir.path().join("off.json");
-        for route in [PICK.to_string(), "cmd workbench.action.chat.newTerminal\n".into(), "cmd workbench.action.chat.terminal.startAgain\n".into()] {
+        for (route, exists) in [(PICK.to_string(), !agents_off), ("cmd workbench.action.chat.newTerminal\n".into(), false), ("cmd workbench.action.chat.terminal.startAgain\n".into(), false)] {
             let _ = std::fs::remove_file(&dump_file);
             let script = e.dir.path().join("route.txt");
-            std::fs::write(&script, format!("{route}settle\nwait 500\nsettle\n{}", dump(&dump_file))).unwrap();
+            let mid = e.dir.path().join("off-mid.json");
+            std::fs::write(&script, format!("{route}{}settle\nwait 500\nsettle\n{}", dump(&mid), dump(&dump_file))).unwrap();
             let (code, out) = run_raw(&e, &script, &[], &[]);
-            match code {
-                0 => {
-                    let st = read_json(&dump_file);
-                    nothing_started(&st);
-                    no_modal(&st, "with the feature off");
+            match exists {
+                true => {
+                    assert_eq!(code, 0, "{route}: {out}");
+                    for st in [read_json(&mid), read_json(&dump_file)] {
+                        nothing_started(&st);
+                        no_modal(&st, "with the feature off");
+                        // the shell was never looked for
+                        assert_eq!(st["agent"]["terminal"]["counts"]["startResolves"], 0, "{route}: {}", st["agent"]["terminal"]);
+                        assert!(chats(&st).iter().all(|c| c["resolving"] != true), "{route}: {}", st["agent"]["terminal"]["chats"]);
+                    }
                 }
-                _ => assert!(out.contains("unknown command"), "{route}: {code}: {out}"),
+                false => {
+                    assert_ne!(code, 0, "{route} exists with {off}: {out}");
+                    assert!(out.contains("unknown command"), "{route}: {code}: {out}");
+                }
             }
         }
         assert!(!mark.exists(), "a shell ran with {off}");
@@ -295,10 +336,16 @@ fn restricted_mode_starts_no_shell() {
     ferrum::trust::record_to(&e.cfg.join("workspace-trust.json"), &e.ws, false).unwrap();
     let mark = e.dir.path().join("ran");
     set_script(&e, &format!("mark {}\nread-key\n", mark.display()));
-    let st = run(&e, &format!("{PICK}settle\ncmd workbench.action.chat.newTerminal\nsettle\nwait 500\nsettle\n"));
+    let (a, b) = (e.dir.path().join("a.json"), e.dir.path().join("b.json"));
+    let st = run(&e, &format!("{PICK}{}settle\ncmd workbench.action.chat.newTerminal\n{}settle\nwait 500\nsettle\n", dump(&a), dump(&b)));
     assert_eq!(st["trust"]["trusted"], false, "{}", st["trust"]);
     nothing_started(&st);
     assert!(!mark.exists(), "a shell ran in Restricted Mode");
+    // the shell was never looked for (no worker read the file system)
+    for d in [read_json(&a), read_json(&b), st.clone()] {
+        assert_eq!(d["agent"]["terminal"]["counts"]["startResolves"], 0, "{}", d["agent"]["terminal"]);
+        assert!(chats(&d).iter().all(|c| c["resolving"] != true), "{}", d["agent"]["terminal"]["chats"]);
+    }
 }
 
 #[test]

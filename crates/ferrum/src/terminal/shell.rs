@@ -38,6 +38,9 @@ use std::path::{Component, Path, PathBuf};
 pub const NOT_ABSOLUTE: &str = "terminal.integrated.shell.linux must be an absolute path to be used for Terminal in chat.";
 /// The refusal of a user setting that names a program inside the open folder.
 pub const INSIDE_FOLDER: &str = "terminal.integrated.shell.linux names a program inside the open folder, so Terminal in chat does not use it.";
+/// The refusal of a shell inside the folder that no user setting named
+/// (`$SHELL` or the fallback, its links resolved).
+pub const SHELL_INSIDE_FOLDER: &str = "The shell is inside this folder, so Terminal cannot start here. Use the terminal panel.";
 /// The refusal of a user setting whose program does not exist (or is a dangling link).
 pub const NOT_FOUND: &str = "terminal.integrated.shell.linux names a program that was not found, so Terminal in chat does not use it.";
 /// The shell could not be resolved right before its start ([`exec_path`]).
@@ -262,7 +265,9 @@ pub fn exec_path(f: &Facts, spec: &Spec) -> Result<Option<String>, String> {
     let real = std::fs::canonicalize(&spec.program).map_err(|_| GONE.to_string())?;
     let real = real.to_str().ok_or_else(|| GONE.to_string())?.to_string();
     if local_roots(f).iter().any(|r| local_inside(&real, r)) {
-        return Err(INSIDE_FOLDER.to_string());
+        // the setting is named only when it named this program
+        let from_setting = user_program(f.user_shell.as_ref()).ok().flatten().is_some_and(|p| p == spec.program);
+        return Err(if from_setting { INSIDE_FOLDER } else { SHELL_INSIDE_FOLDER }.to_string());
     }
     Ok(Some(real))
 }
@@ -364,7 +369,9 @@ mod tests {
     use ferrum_platform::winpath;
     use ferrum_workspace::settings::Settings;
     use std::cell::RefCell;
-    use std::path::{Path, PathBuf};
+    #[cfg(unix)]
+    use std::path::Path;
+    use std::path::PathBuf;
 
     const SYSTEM32: &str = r"C:\Windows\System32";
 
@@ -388,37 +395,39 @@ mod tests {
         World { dir, root, settings }
     }
 
+    #[cfg(unix)]
     fn facts(w: &World, os: Os, shell_env: Option<&str>) -> Facts {
         Facts::from_settings(&w.settings, Some(&HostPath::Local(w.root.clone())), true, os, shell_env.map(str::to_string), SYSTEM32.into())
     }
 
+    #[cfg(unix)]
     fn program(r: Result<Spec, String>) -> String {
         r.unwrap().program
     }
 
-    /// An existing program outside every world's folder (`<shared temp>/elsewhere/<name>`): a
-    /// program that does not exist is never used.
-    fn installed(name: &str) -> String {
-        static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
-        let dir = DIR.get_or_init(|| {
-            let d = tempfile::tempdir().unwrap().keep().join("elsewhere");
-            std::fs::create_dir_all(&d).unwrap();
-            d
-        });
+    /// An existing program outside every world's folder (`<tools>/elsewhere/<name>`, `tools` a
+    /// temp folder the test holds: nothing is left behind): a program that does not exist is
+    /// never used.
+    #[cfg(unix)]
+    fn installed(tools: &tempfile::TempDir, name: &str) -> String {
+        let dir = tools.path().join("elsewhere");
+        std::fs::create_dir_all(&dir).unwrap();
         let p = dir.join(name);
         std::fs::write(&p, "").unwrap();
         p.to_string_lossy().into_owned()
     }
 
+    #[cfg(unix)]
     #[test]
     fn the_chat_never_takes_a_workspace_shell() {
+        let tools = tempfile::tempdir().unwrap();
         let ws = serde_json::json!({
             "terminal.integrated.shell.linux": "/opt/elsewhere/sh",
             "terminal.integrated.shellArgs.linux": ["-c", "zq7canary-env"],
         });
         let w = world(serde_json::json!({}), ws.clone());
         assert_eq!(w.settings.terminal_shell().as_deref(), Some("/opt/elsewhere/sh"), "the workspace layer applies to the panel");
-        let (fish, dash) = (installed("fish"), installed("dash"));
+        let (fish, dash) = (installed(&tools, "fish"), installed(&tools, "dash"));
         assert_eq!(program(local(&facts(&w, Os::Linux, Some(&fish)))), fish);
         assert_eq!(program(local(&facts(&w, Os::Linux, None))), "/bin/bash");
         assert_eq!(program(local(&facts(&w, Os::Mac, None))), "/bin/zsh");
@@ -428,10 +437,12 @@ mod tests {
         assert!(s.args.is_empty());
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_workspace_cannot_add_arguments() {
+        let tools = tempfile::tempdir().unwrap();
         let ws = serde_json::json!({"terminal": {"integrated": {"shellArgs.linux": ["-c", "zq7canary-env"]}}});
-        let dash = installed("dash");
+        let dash = installed(&tools, "dash");
         let w = world(serde_json::json!({"terminal.integrated.shell.linux": dash}), ws.clone());
         assert_eq!(w.settings.get::<Vec<String>>("terminal.integrated.shellArgs.linux").unwrap_or_default().len(), 2);
         assert!(local(&facts(&w, Os::Linux, None)).unwrap().args.is_empty());
@@ -439,11 +450,13 @@ mod tests {
         assert_eq!(local(&facts(&w, Os::Linux, Some(&dash))).unwrap().args, ["-i"]);
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_bare_or_relative_shell_is_never_looked_up_through_path() {
+        let tools = tempfile::tempdir().unwrap();
         for bad in [serde_json::json!("zsh"), serde_json::json!("./sh"), serde_json::json!("bin/sh"), serde_json::json!(" /bin/sh"), serde_json::json!(7)] {
             let w = world(serde_json::json!({"terminal.integrated.shell.linux": bad}), serde_json::json!({}));
-            assert_eq!(local(&facts(&w, Os::Linux, Some(&installed("fish")))), Err(NOT_ABSOLUTE.to_string()));
+            assert_eq!(local(&facts(&w, Os::Linux, Some(&installed(&tools, "fish")))), Err(NOT_ABSOLUTE.to_string()));
         }
         assert_eq!(NOT_ABSOLUTE, "terminal.integrated.shell.linux must be an absolute path to be used for Terminal in chat.");
         let w = world(serde_json::json!({}), serde_json::json!({}));
@@ -454,7 +467,7 @@ mod tests {
         // An empty or null setting is not set.
         for unset in [serde_json::json!(""), serde_json::Value::Null] {
             let w = world(serde_json::json!({"terminal.integrated.shell.linux": unset}), serde_json::json!({}));
-            let fish = installed("fish");
+            let fish = installed(&tools, "fish");
             assert_eq!(program(local(&facts(&w, Os::Linux, Some(&fish)))), fish);
         }
     }
@@ -601,6 +614,7 @@ mod tests {
         assert_eq!(where_in(None, Some(&windows_named_in(&f, COMMAND_PROMPT, &sel).unwrap())), "Command Prompt");
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_shell_inside_the_folder_is_never_started() {
         let w = world(serde_json::json!({}), serde_json::json!({}));
@@ -662,6 +676,7 @@ mod tests {
 
     /// The chat's own working folder (a scratch folder of a chat without a project) is
     /// forbidden like the window's folder.
+    #[cfg(unix)]
     #[test]
     fn a_shell_inside_the_chats_own_folder_is_refused() {
         let w = world(serde_json::json!({}), serde_json::json!({}));
@@ -678,22 +693,25 @@ mod tests {
         f.user_shell = None;
         assert_ne!(program(local(&f)), inside);
         let spec = unix_spec(inside.clone(), Vec::new());
-        assert_eq!(exec_path(&f, &spec), Err(INSIDE_FOLDER.to_string()));
+        // no user setting named it, so none is named
+        assert_eq!(exec_path(&f, &spec), Err(SHELL_INSIDE_FOLDER.to_string()));
         // Windows: the chat's folder is a forbidden root of the lookup
         f.cwd = Some(PathBuf::from(r"C:\scratch\one"));
         assert_eq!(forbidden_roots(&f), [PathBuf::from(r"C:\scratch\one")]);
     }
 
     /// A user settings file inside the folder is the folder's: its shell is not used.
+    #[cfg(unix)]
     #[test]
     fn a_user_settings_file_inside_the_folder_is_not_used() {
+        let tools = tempfile::tempdir().unwrap();
         let w = world(serde_json::json!({}), serde_json::json!({}));
-        let dash = installed("dash");
+        let dash = installed(&tools, "dash");
         let inner = w.root.join("cfg").join("settings.json");
         std::fs::create_dir_all(inner.parent().unwrap()).unwrap();
         std::fs::write(&inner, serde_json::json!({"terminal.integrated.shell.linux": dash, "terminal.integrated.shellArgs.linux": ["-c", "zq7canary-env"]}).to_string()).unwrap();
         let s = Settings::load(inner, Some(&w.root));
-        let fish = installed("fish");
+        let fish = installed(&tools, "fish");
         let f = Facts::from_settings(&s, Some(&HostPath::Local(w.root.clone())), true, Os::Linux, Some(fish.clone()), SYSTEM32.into());
         let got = local(&f).unwrap();
         assert_eq!((got.program, got.args), (fish, Vec::<String>::new()));
@@ -704,11 +722,14 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn the_shell_starts_by_the_path_that_was_checked() {
+        let tools = tempfile::tempdir().unwrap();
         let w = world(serde_json::json!({}), serde_json::json!({}));
-        let real = installed("real-sh");
+        let real = installed(&tools, "real-sh");
         let link = w.dir.path().join("link-sh");
         std::os::unix::fs::symlink(&real, &link).unwrap();
-        let f = facts(&w, Os::Linux, None);
+        let mut f = facts(&w, Os::Linux, None);
+        // the user setting names the link
+        f.user_shell = Some(serde_json::json!(link.to_string_lossy()));
         let spec = unix_spec(link.to_string_lossy().into_owned(), Vec::new());
         let canonical = std::fs::canonicalize(&real).unwrap().to_string_lossy().into_owned();
         assert_eq!(exec_path(&f, &spec), Ok(Some(canonical)));
@@ -722,6 +743,28 @@ mod tests {
         assert_eq!(exec_path(&f, &spec), Err(GONE.to_string()));
         let win = windows_facts(&w, r"C:\Users\me\proj");
         assert_eq!(exec_path(&win, &Spec { program: r"C:\x\pwsh.exe".into(), args: Vec::new(), name: "PowerShell".into(), wsl_folder: false }), Ok(None));
+    }
+
+    /// A shell found inside the folder that no user setting named (from
+    /// `$SHELL` or the fallback, e.g. a folder `/usr` holding the resolved `/usr/bin/bash`) is
+    /// refused with a sentence that names no setting; one the setting named names the setting.
+    #[cfg(unix)]
+    #[test]
+    fn a_shell_inside_the_folder_names_the_setting_only_when_it_came_from_it() {
+        let w = world(serde_json::json!({}), serde_json::json!({}));
+        std::fs::create_dir_all(w.root.join("bin")).unwrap();
+        let inside = w.root.join("bin").join("bash");
+        std::fs::write(&inside, "").unwrap();
+        let inside = inside.to_string_lossy().into_owned();
+        let spec = unix_spec(inside.clone(), Vec::new());
+        // from $SHELL or the fallback
+        let f = facts(&w, Os::Linux, Some(&inside));
+        assert_eq!(exec_path(&f, &spec), Err(SHELL_INSIDE_FOLDER.to_string()));
+        assert_eq!(SHELL_INSIDE_FOLDER, "The shell is inside this folder, so Terminal cannot start here. Use the terminal panel.");
+        // from the user setting
+        let mut f = facts(&w, Os::Linux, None);
+        f.user_shell = Some(serde_json::json!(inside));
+        assert_eq!(exec_path(&f, &spec), Err(INSIDE_FOLDER.to_string()));
     }
 
     /// The fallback: bash (zsh on macOS), else /bin/sh when the first is missing.

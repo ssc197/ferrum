@@ -300,6 +300,9 @@ mod tests {
             }
         }
         assert!(!externally_allowed("workbench.action.chat.terminal.stop"));
+        // the Terminal entry's New Terminal
+        assert!(!externally_allowed("workbench.action.chat.newTerminal"));
+        assert!(!EXTERNAL_ALLOWLIST.iter().any(|a| "workbench.action.chat.newTerminal".starts_with(a)));
         // the History filter's id is named too
         assert!(!externally_allowed("workbench.action.chat.filterHistoryByAgent"));
         // the add form, the list in settings.json, and the skipped custom agents' Show

@@ -1449,43 +1449,40 @@ pub(crate) fn spawn(wb: &mut Workbench, cx: &mut Cx, chat: &str, pass: GatePass)
 /// The process of chat `chat` began (`term`): the chat's surface, `Running`, its entry in the
 /// index (once per start), Review's start. Shared by [`spawn`] and [`spawn_shell`].
 fn now_running(wb: &mut Workbench, chat: &str, term: HostTerminal) {
-    {
-        {
-            let mut surface = crate::terminal::surface::Surface::new(term);
-            surface.strict_paste = true;
-            // the first size (the first paint of the shown chat) is applied at once, not debounced
-            surface.last_resize = std::time::Instant::now().checked_sub(std::time::Duration::from_millis(500)).unwrap_or_else(std::time::Instant::now);
-            // not shown yet: output wakes nothing (the chat view's paint or the next wake shows it); the exit still does
-            surface.set_visibility(ferrum_term::Visibility::Hidden);
-            // its titles wake the window only while a list showing its row is on screen
-            surface.term.set_title_wakes(wb.agent.term.lists);
-            let now = ferrum_agent::util::now_ms() as i64;
-            //  a process runs in the window's folder: no chat's scratch folder of it is removed
-            let open = super::root(wb);
-            for c in wb.agent.term.chats.iter_mut() {
-                if c.made_scratch.as_ref().is_some_and(|f| open.as_ref().is_some_and(|o| ferrum_platform::paths::eq(o, f))) {
-                    c.made_scratch = None;
-                }
-            }
-            if let Some(c) = chat_mut(wb, chat) {
-                c.surface = Some(surface);
-                c.focus_told = None;
-                c.state = State::Running;
-                c.started_ms = now;
-                c.stopped = None;
-                c.error = None;
-                c.attention = None;
-                c.notice = None;
-                c.toasted = false;
-                //  a past chat runs again: its page goes
-                c.past = None;
-            }
-            wb.agent.term.counts.spawns += 1;
-            //  the chat's entry in the index (once per start)
-            index_touch(wb, chat);
-            review::started(wb, chat);
+    let mut surface = crate::terminal::surface::Surface::new(term);
+    // a chat's paste is stricter than the panel's: ESC, C1 and invisible characters never reach the program
+    surface.strict_paste = true;
+    // the first size (the first paint of the shown chat) is applied at once, not debounced
+    surface.last_resize = std::time::Instant::now().checked_sub(std::time::Duration::from_millis(500)).unwrap_or_else(std::time::Instant::now);
+    // not shown yet: output wakes nothing (the chat view's paint or the next wake shows it); the exit still does
+    surface.set_visibility(ferrum_term::Visibility::Hidden);
+    // its titles wake the window only while a list showing its row is on screen
+    surface.term.set_title_wakes(wb.agent.term.lists);
+    let now = ferrum_agent::util::now_ms() as i64;
+    // a process runs in the window's folder: no chat's scratch folder of it is removed
+    let open = super::root(wb);
+    for c in wb.agent.term.chats.iter_mut() {
+        if c.made_scratch.as_ref().is_some_and(|f| open.as_ref().is_some_and(|o| ferrum_platform::paths::eq(o, f))) {
+            c.made_scratch = None;
         }
     }
+    if let Some(c) = chat_mut(wb, chat) {
+        c.surface = Some(surface);
+        c.focus_told = None;
+        c.state = State::Running;
+        c.started_ms = now;
+        c.stopped = None;
+        c.error = None;
+        c.attention = None;
+        c.notice = None;
+        c.toasted = false;
+        // a past chat runs again: its page goes
+        c.past = None;
+    }
+    wb.agent.term.counts.spawns += 1;
+    // the chat's entry in the index (once per start)
+    index_touch(wb, chat);
+    review::started(wb, chat);
 }
 
 /// (Terminal in chat) Why the Terminal entry cannot
