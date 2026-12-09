@@ -47,8 +47,9 @@ pub(crate) struct Shared {
     pub(crate) palette: Mutex<Palette>,
     pub(crate) window: Mutex<WindowSize>,
     pub(crate) exited: AtomicBool,
-    /// Run by the pty thread right after it reaped the child (`sys::ChildControl::note_reaped`).
-    pub(crate) on_reap: OnceLock<Box<dyn Fn() + Send + Sync>>,
+    /// The child's control, for the pty thread to tell the `die_with_parent` watcher before
+    /// every reap of the child (`sys::ChildControl::note_if_exited`, `note_reaped`).
+    pub(crate) child: OnceLock<std::sync::Arc<crate::sys::ChildControl>>,
     /// [`crate::TerminalConfig::notify`]: notifications and progress are reported, titles
     /// coalesced.
     notify: AtomicBool,
@@ -71,7 +72,7 @@ impl Shared {
             palette: Mutex::new(Palette::default()),
             window: Mutex::new(window),
             exited: AtomicBool::new(false),
-            on_reap: OnceLock::new(),
+            child: OnceLock::new(),
             notify: AtomicBool::new(false),
             title_wakes: AtomicBool::new(false),
             visibility: AtomicU8::new(Visibility::Visible as u8),

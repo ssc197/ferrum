@@ -181,6 +181,21 @@ fn watchers_of(pid: u32) -> Vec<i32> {
     v
 }
 
+/// The watchers of terminal child `pid` once one is visible (up to [`DEADLINE`]; an empty list
+/// after that). (`posix_spawn` returns once the watcher's exec has begun, which
+/// can be before its new command line is readable in `/proc` on a loaded machine; a watcher
+/// that is really missing still gives an empty list, so the count asserted is unchanged.)
+fn watchers_when_started(pid: u32) -> Vec<i32> {
+    let end = Instant::now() + DEADLINE;
+    loop {
+        let w = watchers_of(pid);
+        if !w.is_empty() || Instant::now() >= end {
+            return w;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 /// A server started with `env -i` and only: `HOME` (the test's), `PATH` (the test's `bin`, then
 /// the system folders), the XDG folders in the temp dir, `SHELL` (`shell`, or `/bin/sh`), the
 /// canary `FERRUM_` name and `extra`. With `profile`, the login environment capture is ON and
@@ -508,7 +523,7 @@ fn a_dropped_channel_kills_the_shell_even_if_it_ignores_hangup() {
     // the server dies
     let s = start(&t, chat_open(&t, Some(&sh), &[])).unwrap();
     let pids = group(&t, &s);
-    let watchers = watchers_of(s.pid);
+    let watchers = watchers_when_started(s.pid);
     t.e().conn.kill();
     assert_eq!(wait_gone(&pids, Duration::from_secs(5)), Ok(()), "alive 5 s after the server died");
     assert_eq!(watchers.len(), 1, "one watcher");
@@ -643,7 +658,7 @@ fn a_dropped_channel_stops_the_shells_background_jobs() {
 fn a_killed_server_stops_the_shells_background_jobs() {
     let t = setup();
     let (s, jobs) = job_shell(&t, "jobshell", &["sleep 1000", "sh -c 'trap \"\" HUP; exec sleep 1000'"]);
-    let watchers = watchers_of(s.pid);
+    let watchers = watchers_when_started(s.pid);
     assert_eq!(watchers.len(), 1, "one watcher");
     t.e().conn.kill();
     assert_eq!(wait_gone(&jobs.jobs, Duration::from_secs(5)), Ok(()), "the background job is alive 5 s after the server died");
@@ -669,7 +684,7 @@ fn after_the_shell_was_reaped_the_watcher_does_not_scan_its_session() {
     let jobs = Jobs { shell: pids[0], jobs: vec![pids[1]] };
     assert_eq!(sid_of(jobs.jobs[0]), Some(jobs.shell), "the job is in the shell's session");
     to_exit(&t, &mut s);
-    let watchers = watchers_of(s.pid);
+    let watchers = watchers_when_started(s.pid);
     assert_eq!(watchers.len(), 1, "the watcher stays while the channel is open");
     t.e().conn.kill();
     assert_eq!(wait_gone(&watchers, Duration::from_secs(5)), Ok(()), "the watcher exits");
@@ -686,11 +701,58 @@ fn after_the_shell_was_reaped_the_watcher_does_not_scan_its_session() {
 fn a_dropped_channel_hangs_up_the_jobs_then_kills_those_that_ignore_it() {
     let t = setup();
     let marker = t.base.join("hup");
-    let polite = format!("sh -c 'trap \"echo hup > {m}.tmp; mv {m}.tmp {m}; exit 0\" HUP; sleep 1000 & wait'", m = marker.display());
+    let ready = t.base.join("trapped"); // the close waits for the trap
+    let polite = format!("sh -c 'trap \"echo hup > {m}.tmp; mv {m}.tmp {m}; exit 0\" HUP; echo > {r}; sleep 1000 & wait'", m = marker.display(), r = ready.display());
     let (s, jobs) = job_shell(&t, "jobshell", &[&polite, "sh -c 'trap \"\" HUP; exec sleep 1000'"]);
+    read_when(&ready);
     drop(s);
     assert_eq!(wait_gone(&jobs.jobs, Duration::from_secs(5)), Ok(()), "a job is alive 5 s after the close");
     assert_eq!(read_when(&marker), "hup\n", "the job that handles the hangup got it");
+    drop(jobs);
+    t.finish();
+}
+
+/// Every reap of the shell tells the watcher, also the one in the pty
+/// thread's closing code (here reached through a failed pty write, forced by the debug build's
+/// test switch, while the terminal stays open): a server that dies afterwards has its watcher
+/// kill only the shell's group, never by session, so the job the test started stays alive.
+#[test]
+fn after_a_failed_pty_write_the_watcher_does_not_scan_the_shells_session() {
+    let t = setup_full(&[("FERRUM_TERM_TEST_FAIL_WRITE", "zq7-fail-write")], None, None);
+    let (mut s, jobs) = job_shell(&t, "jobshell", &["sleep 1000"]);
+    s.term.write(b"zq7-fail-write");
+    to_exit(&t, &mut s);
+    assert_eq!(wait_gone(&[jobs.shell], Duration::from_secs(5)), Ok(()), "the shell ended with the pty thread");
+    let watchers = watchers_when_started(s.pid);
+    assert_eq!(watchers.len(), 1, "the watcher stays while the channel is open");
+    t.e().conn.kill();
+    assert_eq!(wait_gone(&watchers, Duration::from_secs(5)), Ok(()), "the watcher exits");
+    assert!(!gone(jobs.jobs[0]), "the session of a reaped shell was scanned");
+    drop(s);
+    drop(jobs);
+    t.finish();
+}
+
+/// A close after the shell exited on its own does not search its session
+/// either (the documented limit): the job it left behind stays alive.
+#[test]
+fn after_the_shell_exited_a_close_does_not_scan_its_session() {
+    let t = setup();
+    let out = t.base.join("gone.pids");
+    let sh = t.bin.join("exitshell");
+    script(&sh, &format!("set -m\nsleep 1000 &\necho \"$$ $!\" > {o}.tmp; mv {o}.tmp {o}", o = out.display()));
+    let mut s = start(&t, chat_open(&t, Some(&sh), &[])).unwrap();
+    let pids: Vec<i32> = read_when(&out).split_whitespace().map(|p| p.parse().unwrap()).collect();
+    let jobs = Jobs { shell: pids[0], jobs: vec![pids[1]] };
+    assert_eq!(sid_of(jobs.jobs[0]), Some(jobs.shell), "the job is in the shell's session");
+    to_exit(&t, &mut s);
+    let watchers = watchers_when_started(s.pid);
+    assert_eq!(watchers.len(), 1, "the watcher stays while the channel is open");
+    drop(s);
+    // the close is over once the watcher stood down (after the close's session step)
+    assert_eq!(wait_gone(&watchers, Duration::from_secs(5)), Ok(()), "the watcher stands down");
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(!gone(jobs.jobs[0]), "the close searched the session of a shell that had exited");
     drop(jobs);
     t.finish();
 }

@@ -96,9 +96,20 @@ pub struct TerminalConfig {
     /// pidfd and checked again before the signal) before the group's; a normal close sends
     /// them the hangup with the child's and, once the same 500 ms grace is over, SIGKILL to
     /// what is left. Only while the session id surely names the child's session: the watcher
-    /// not after the pty thread reaped the child while this process ran (a byte on the pipe
-    /// says so), a close only when the child was running as it began. So a job left behind
-    /// by a shell that exited on its own is not stopped by either.
+    /// not once the pty thread reaps the child (it writes a byte on the pipe before each of
+    /// its reaps: when it sees the child has exited, while the child is still a zombie, and
+    /// before its closing code's reap, also on an error path), a close only
+    /// when the child was running as it began. So a job left behind by a shell that exited
+    /// on its own is not stopped by either. Remaining window: a child that exits between the
+    /// pty thread's `waitid(WNOWAIT)` check and the reap right after it (two syscalls) is
+    /// told just after the reap; a server killed in those microseconds leaves the watcher a
+    /// session id freed for at most as long as it takes to notice (far too short for the pid
+    /// numbers to go round). The scan uses `/proc` only when it is of this process's pid
+    /// namespace (`/proc/self` reads as its own pid). Members that are set-uid or not
+    /// dumpable (their `/proc` entry is not this user's) are skipped; a process that called
+    /// `setsid` left the session and is not touched; a `disown`ed job still in the session is
+    /// stopped. Reaps outside the pty thread are not told (`ferrum-server`'s graceful
+    /// shutdown reaps any child it can as a last step, about a second before it exits).
     ///
     /// What it guarantees: a program that ignores hangup still dies with Ferrum. It is NOT a
     /// barrier against a program that wants to survive: running as the user, it can leave
@@ -386,8 +397,7 @@ impl Terminal {
         let child = Arc::new(sys::ChildControl::new(&pty, cfg.die_with_parent)?);
 
         let shared = Arc::new(Shared::new(waker, ws));
-        let reaped = child.clone();
-        let _ = shared.on_reap.set(Box::new(move || reaped.note_reaped()));
+        let _ = shared.child.set(child.clone());
         let osc52 = cfg.osc52;
         let tcfg = TermConfig { scrolling_history: cfg.scrollback_lines, ..TermConfig::default() };
         let term = Arc::new(FairMutex::new(Term::new(

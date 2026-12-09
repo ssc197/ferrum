@@ -59,6 +59,9 @@ pub(crate) struct ChildControl {
     /// dropped with the last owner. (Read only on Linux; elsewhere it is `None`.)
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     watch: std::sync::Mutex<Option<ParentWatch>>,
+    /// [`ChildControl::note_reaped`] wrote its byte (once is enough).
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    reap_noted: std::sync::atomic::AtomicBool,
 }
 
 impl ChildControl {
@@ -82,7 +85,7 @@ impl ChildControl {
         } else {
             None
         };
-        Ok(ChildControl { pid, watch: std::sync::Mutex::new(watch) })
+        Ok(ChildControl { pid, watch: std::sync::Mutex::new(watch), reap_noted: std::sync::atomic::AtomicBool::new(false) })
     }
     pub(crate) fn pid(&self) -> u32 {
         self.pid
@@ -131,13 +134,30 @@ impl ChildControl {
         let _ = sig;
         0
     }
-    /// The pty thread reaped the child while this process runs: the watcher no longer trusts
+    /// The pty thread is about to reap the child, or just did: the watcher no longer trusts
     /// the child's session id to name the child's session (a session left empty frees its
     /// number), so if this process dies later it kills only the group, through the pidfd.
+    /// The byte is written once.
     pub(crate) fn note_reaped(&self) {
         #[cfg(target_os = "linux")]
-        if let Some(w) = self.watch().as_ref() {
+        if !self.reap_noted.swap(true, std::sync::atomic::Ordering::SeqCst)
+            && let Some(w) = self.watch().as_ref()
+        {
             w.note_reaped();
+        }
+    }
+    /// Has the child exited (a zombie, not reaped yet: `waitid` with
+    /// `WNOWAIT` leaves it as it is)? Then [`ChildControl::note_reaped`] now, while its pid is
+    /// still held, before the pty thread reaps it.
+    pub(crate) fn note_if_exited(&self) {
+        #[cfg(target_os = "linux")]
+        // SAFETY: plain syscall on our own child, a local siginfo.
+        unsafe {
+            let mut si: libc::siginfo_t = std::mem::zeroed();
+            let r = libc::waitid(libc::P_PID, self.pid as libc::id_t, &mut si, libc::WEXITED | libc::WNOHANG | libc::WNOWAIT);
+            if r == 0 && si.si_pid() == self.pid as libc::pid_t {
+                self.note_reaped();
+            }
         }
     }
     /// The watcher, stood down and reaped on THIS thread (a reaper thread, after the child was
@@ -311,8 +331,8 @@ impl ParentWatch {
     /// The pty thread reaped the child: one byte `r` on the pipe (see [`ParentWatch`]).
     fn note_reaped(&self) {
         use std::os::fd::AsRawFd;
-        // SAFETY: a one-byte write to a pipe we own (it holds at most this byte and the
-        // stand-down byte: it cannot block).
+        // SAFETY: a one-byte write to a pipe we own (written once, `ChildControl::note_reaped`;
+        // the pipe holds at most this byte and the stand-down byte: it cannot block).
         unsafe {
             libc::write(self.stand_down.as_raw_fd(), b"r".as_ptr().cast(), 1);
         }
@@ -489,6 +509,15 @@ pub(crate) fn session_member(stat: &[u8], owner: u32, sid: i32, uid: u32, me: i3
     (sid > 1 && session == sid && owner == uid && pid > 1 && pid != me).then_some(pid)
 }
 
+/// `/proc/self` read `link`: is it `me` (digits exactly, `me` > 0)? Pure (no allocation).
+#[cfg(target_os = "linux")]
+pub(crate) fn proc_self_is(link: &[u8], me: i32) -> bool {
+    if me <= 0 || link.is_empty() || link.len() > 10 || !link.iter().all(u8::is_ascii_digit) {
+        return false;
+    }
+    link.iter().try_fold(0i32, |n, &c| n.checked_mul(10)?.checked_add((c - b'0') as i32)) == Some(me)
+}
+
 /// `sig` to every process in session `sid` ([`session_member`]: this user's, never pid 1 or
 /// this process), found by one bounded pass over `/proc`; returns how many were signalled.
 /// Each candidate is pinned by a pidfd and its `stat` read AGAIN after that: the signal goes
@@ -515,7 +544,8 @@ fn signal_session(sid: libc::pid_t, sig: libc::c_int) -> usize {
             }
             let mut st: libc::stat = std::mem::zeroed();
             let ok = libc::fstat(fd, &mut st) == 0;
-            // the fields up to the session fit (the command name is at most 64 bytes)
+            // the fields up to the session fit: a user process's command name is at most 15
+            // bytes (a kernel worker's up to 63, escaped at most twice that)
             let mut buf = [0u8; 512];
             let n = libc::read(fd, buf.as_mut_ptr().cast(), buf.len());
             libc::close(fd);
@@ -531,6 +561,14 @@ fn signal_session(sid: libc::pid_t, sig: libc::c_int) -> usize {
         let (uid, me) = (libc::getuid(), libc::getpid());
         let proc_fd = libc::open(c"/proc".as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC);
         if proc_fd < 0 {
+            return 0;
+        }
+        // Only a `/proc` of this process's own pid namespace: its
+        // numbers are the ones the child's session id and the pidfds use (fail closed)
+        let mut link = [0u8; 32];
+        let n = libc::readlinkat(proc_fd, c"self".as_ptr(), link.as_mut_ptr().cast(), link.len());
+        if n <= 0 || !proc_self_is(&link[..n as usize], me) {
+            libc::close(proc_fd);
             return 0;
         }
         let mut buf = [0u64; 1024]; // 8 KiB, aligned for `linux_dirent64`
@@ -690,5 +728,23 @@ mod session_tests {
         }
         // a truncated read past the session field still parses
         assert_eq!(pick("5013 (sleep) S 4200 5013 4200", UID, 4200), Some(5013));
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod proc_ns_tests {
+    use super::proc_self_is;
+
+    /// `/proc` is of this process's pid namespace only when its `self`
+    /// link reads as this process's own pid: digits exactly, nothing else.
+    #[test]
+    fn proc_is_trusted_only_when_its_self_link_is_this_pid() {
+        assert!(proc_self_is(b"4242", 4242));
+        assert!(!proc_self_is(b"4243", 4242), "another namespace's numbering");
+        assert!(!proc_self_is(b"1", 4242));
+        for bad in [&b""[..], b"4242/", b" 4242", b"42x42", b"-4242", b"99999999999"] {
+            assert!(!proc_self_is(bad, 4242), "{bad:?}");
+        }
+        assert!(!proc_self_is(b"0", 0), "never pid 0");
     }
 }

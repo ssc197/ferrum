@@ -119,6 +119,8 @@ impl ChildControl {
     }
     /// No watcher process here: a no-op (see the Unix one).
     pub(crate) fn note_reaped(&self) {}
+    /// No watcher process here: a no-op (see the Unix one).
+    pub(crate) fn note_if_exited(&self) {}
     /// Terminate the shell and everything it started (the job). Without a job (creation
     /// failed) the console close still ends attached processes.
     pub(crate) fn kill(&self) {
