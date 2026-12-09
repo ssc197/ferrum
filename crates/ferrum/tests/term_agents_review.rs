@@ -470,7 +470,7 @@ fn keep_and_revert_of_a_turn_do_nothing_while_a_terminal_chat_is_shown() {
     let steps = format!(
         "cmd workbench.action.chat.open\nwait-for 60000 /agent/availKind/acp == \"ready\"\ncmd workbench.action.chat.submit {{\"text\": \"go\"}}\nsettle\n\
          wait-for 20000 /modal/buttons/0 == \"Start Agent\"\nsettle\nadvance 500\nclick-at /modal/rects/0\nsettle\nwait-for 20000 /agent/conns/0/turns/0/running == false\nsettle\n\
-         cmd workbench.action.chat.newChat\nsettle\n{}cmd agent.keepTurn\nsettle\ncmd agent.revertTurn\nsettle\n",
+         cmd workbench.action.chat.newChat {{\"agent\": \"acp\"}}\nsettle\n{}cmd agent.keepTurn\nsettle\ncmd agent.revertTurn\nsettle\n",
         start()
     );
     let st = run(&e, &steps);
@@ -665,7 +665,7 @@ fn revert_file_revert_hunk_and_replay_do_nothing_while_a_terminal_chat_is_shown(
          cmd workbench.action.chat.open\nwait-for 60000 /agent/availKind/acp == \"ready\"\ncmd workbench.action.chat.submit {{\"text\": \"go\"}}\nsettle\n\
          wait-for 20000 /modal/buttons/0 == \"Start Agent\"\nsettle\nadvance 500\nclick-at /modal/rects/0\nsettle\nwait-for 20000 /agent/conns/0/turns/0/running == false\nsettle\n\
          wait-for 120000 /agent/conns/0/turns/0/scanned == true\nwait-for 120000 /agent/attribution/records >= 1\nwait-for 20000 /active/text contains \"new\"\nsettle\n\
-         cmd workbench.action.chat.newChat\nsettle\n{}{}\
+         cmd workbench.action.chat.newChat {{\"agent\": \"acp\"}}\nsettle\n{}{}\
          cmd agent.revertFile {{\"path\": \"{path}\"}}\nsettle\ncmd agent.revertHunk {{\"path\": \"{path}\", \"hunk\": 0}}\nsettle\ncmd agent.replayTurn {{\"step\": 0}}\nsettle\ncmd agent.replayTurn {{\"delta\": 1}}\nsettle\n",
         start(),
         dump(&before)

@@ -250,7 +250,7 @@ fn gate_a_second_chat_does_not_start_claude_after_the_settings_gained_a_hook() {
         let e = env_gated(json!({}));
         let hook = if changed { hook_line(&e) } else { String::new() };
         let s = format!(
-            "{OPEN_CLAUDE}{}{ACCEPT}{}{hook}cmd workbench.action.chat.newChat\n{}wait 1500\n{}",
+            "{OPEN_CLAUDE}{}{ACCEPT}{}{hook}cmd workbench.action.chat.newChat {{\"agent\": \"claude-code\"}}\n{}wait 1500\n{}",
             submit("one"),
             turn_done(0),
             submit("two"),
@@ -276,7 +276,7 @@ fn gate_a_second_chat_does_not_start_claude_after_the_settings_gained_a_hook() {
 fn gate_a_second_chat_starts_after_the_user_accepts_the_new_configuration() {
     let e = env_gated(json!({}));
     let s = format!(
-        "{OPEN_CLAUDE}{}{ACCEPT}{}{}cmd workbench.action.chat.newChat\n{}{ACCEPT}{}{}",
+        "{OPEN_CLAUDE}{}{ACCEPT}{}{}cmd workbench.action.chat.newChat {{\"agent\": \"claude-code\"}}\n{}{ACCEPT}{}{}",
         submit("one"),
         turn_done(0),
         hook_line(&e),
@@ -382,7 +382,7 @@ fn gate_an_lru_reopen_does_not_resume_claude_after_the_settings_gained_a_hook() 
         let e = env_gated(json!({}));
         let hook = if changed { hook_line(&e) } else { String::new() };
         let s = format!(
-            "{OPEN_CLAUDE}{}{ACCEPT}{}cmd workbench.action.chat.newChat\n{}{}cmd workbench.action.chat.newChat\n{}{}cmd workbench.action.chat.newChat\n{}{}{hook}cmd workbench.action.chat.history\ntype one\nkey enter\n{}wait 2000\n{}",
+            "{OPEN_CLAUDE}{}{ACCEPT}{}cmd workbench.action.chat.newChat {{\"agent\": \"claude-code\"}}\n{}{}cmd workbench.action.chat.newChat {{\"agent\": \"claude-code\"}}\n{}{}cmd workbench.action.chat.newChat {{\"agent\": \"claude-code\"}}\n{}{}{hook}cmd workbench.action.chat.history\ntype one\nkey enter\n{}wait 2000\n{}",
             submit("one"),
             turn_done(0),
             submit("two"),
@@ -451,7 +451,7 @@ fn gate_the_claude_adapter_opens_no_session_after_the_settings_gained_a_hook() {
         std::fs::write(e.ws.join(".claude/settings.json"), BENIGN).unwrap();
         let hook = if changed { hook_line(&e) } else { String::new() };
         let s = format!(
-            "{OPEN_CLAUDE}{}{ACCEPT}{}{hook}cmd workbench.action.chat.newChat\n{}wait 1500\n{}",
+            "{OPEN_CLAUDE}{}{ACCEPT}{}{hook}cmd workbench.action.chat.newChat {{\"agent\": \"claude-code\"}}\n{}wait 1500\n{}",
             submit("one"),
             turn_done(0),
             submit("two"),

@@ -4,6 +4,10 @@
 //! the filter field at its top; the Quick Pick at the top of the window stays the route of
 //! the command palette and the key bindings.
 //!
+//! A dropdown can also be a menu (`open_menu`): no filter field, a separator or a heading drawn
+//! above a row (`Break`; never selectable, never picked by a click), and no row highlighted until
+//! a key or the pointer says so.
+//!
 //! Placement: left edges aligned, directly above the anchor; below it when there is no room
 //! above; shifted left (or narrowed) to stay inside the window. Keys: type to filter, Up /
 //! Down, Enter, Escape. A click outside closes it without a change.
@@ -21,6 +25,16 @@ pub type Pick = Box<dyn FnOnce(&mut Workbench, &mut Cx, &QuickItem)>;
 /// Most rows shown at once (the list scrolls beyond).
 const MAX_ROWS: usize = 8;
 const RADIUS: f32 = 10.0;
+
+/// What a menu draws above one of its rows (`open_menu`). A break is part of the row below it:
+/// the arrow keys and the pointer go from row to row, so a break is never selected or picked.
+/// `Heading` is a separator line (except above the first row) and the heading text.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Break {
+    None,
+    Separator,
+    Heading(String),
+}
 
 /// The chat control a dropdown belongs to: its chat (agent and session) and the label of its
 /// action in the chat's `acts` (the anchor is read again from there at every paint).
@@ -47,10 +61,15 @@ pub struct Dropdown {
     items: Vec<QuickItem>,
     /// A leading mark per item (`open_marked`; empty: none): the mark and the agent id it is painted for.
     marks: Vec<Option<(Mark, String)>>,
+    /// A menu (`open_menu`): the break above each item (parallel to `items`). `None`: a list with
+    /// the filter field.
+    breaks: Option<Vec<Break>>,
     /// Indices into `items` that match the filter.
     shown: Vec<usize>,
     /// Position in `shown`.
     selected: usize,
+    /// No row is highlighted (a menu opened with `highlight: None`, until a key or the pointer).
+    unselected: bool,
     scroll: usize,
     pub anchor: Rect,
     /// The chat panel a chat control's dropdown stays inside (sideways); `None`: the window.
@@ -91,6 +110,52 @@ impl Dropdown {
         self.reveal_pending = true;
     }
 
+    /// The break above item `i` (a list has none).
+    fn break_of(&self, i: usize) -> &Break {
+        self.breaks.as_ref().and_then(|b| b.get(i)).unwrap_or(&Break::None)
+    }
+
+    /// The row (position in `shown`, item index) under `p`: only the rows' own rects, never the
+    /// separator or heading above one.
+    fn pointer_row(&self, p: Point) -> Option<(usize, usize)> {
+        self.rows.iter().find(|(r, ..)| r.contains(p)).filter(|(_, pos, i)| self.row_item(*pos, *i).is_some()).map(|(_, pos, i)| (*pos, *i))
+    }
+
+    /// The pointer moved to `p`: the row under it is highlighted.
+    fn point_at(&mut self, p: Point) -> bool {
+        match self.pointer_row(p) {
+            Some((pos, _)) => {
+                self.selected = pos;
+                self.unselected = false;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// A navigation key. Returns whether it was one. With no row highlighted Down takes the first
+    /// and Up the last.
+    fn nav(&mut self, key: &Key) -> bool {
+        let last = self.shown.len().saturating_sub(1);
+        let page = self.visible.saturating_sub(1).max(1);
+        let was_none = std::mem::take(&mut self.unselected);
+        match key {
+            Key::Down if was_none => self.selected = 0,
+            Key::Up if was_none => self.selected = last,
+            Key::Down => self.selected = (self.selected + 1).min(last),
+            Key::Up => self.selected = self.selected.saturating_sub(1),
+            Key::PageDown => self.selected = (self.selected + page).min(last),
+            Key::PageUp => self.selected = self.selected.saturating_sub(page),
+            Key::Home if self.input.text().is_empty() => self.selected = 0,
+            Key::End if self.input.text().is_empty() => self.selected = last,
+            _ => {
+                self.unselected = was_none;
+                return false;
+            }
+        }
+        true
+    }
+
     fn reveal(&mut self, visible: usize) {
         if self.selected < self.scroll {
             self.scroll = self.selected;
@@ -107,12 +172,16 @@ impl Dropdown {
     pub fn paint(&mut self, scene: &mut Scene, cx: &mut Cx, area: Rect, th: &UiTheme, m: &Metrics) {
         self.rows.clear();
         self.row_marks.clear();
+        let menu = self.breaks.is_some();
         // room for a leading mark in front of every label (rows without one leave it empty, so the labels align)
         let lead = if self.marks.iter().any(Option::is_some) { m.px(crate::mark::SIZE) + m.px(8.0) } else { 0.0 };
         let mark_bgs = crate::mark::menu_backgrounds(th);
         let pad = m.px(6.0);
         let row_h = m.menu_row_h;
-        let in_h = m.px(30.0);
+        // a menu has no filter field
+        let in_h = if menu { 0.0 } else { m.px(30.0) };
+        let after_input = if menu { 0.0 } else { m.px(4.0) };
+        let sep_h = m.px(9.0);
         let margin = m.px(8.0);
         let gap = m.px(4.0);
         let check_w = m.px(16.0) + m.px(6.0);
@@ -124,7 +193,7 @@ impl Dropdown {
             desc_w = desc_w.max(cx.text().shape(&it.description, FontId::UI, m.px(12.0), th.text_subtle).width());
         }
         let want = (pad * 2.0 + row_pad * 2.0 + check_w + lead + label_w + if desc_w > 0.0 { m.px(24.0) + desc_w } else { 0.0 }).ceil();
-        let u = Units { pad, row_h, in_h, gap, margin, min_w: m.px(220.0), floor_w: m.px(80.0), after_input: m.px(4.0) };
+        let u = Units { pad, row_h, in_h, gap, margin, min_w: m.px(220.0), floor_w: m.px(80.0), after_input };
         // sideways a chat control's dropdown stays inside the chat panel (when the panel has
         // room for the narrowest list), else inside the window; up and down inside the window
         // (the panel's own edge is the limit: the window's margin already lies outside it)
@@ -149,18 +218,27 @@ impl Dropdown {
         // each shown row: its height and its wrapped description lines (empty: one-line rows)
         let mut wraps: Vec<Vec<String>> = Vec::with_capacity(self.shown.len());
         let mut heights: Vec<f32> = Vec::with_capacity(self.shown.len());
-        for &i in &self.shown {
+        // the break drawn above each shown row (none above the first), already in `heights`
+        let mut break_hs: Vec<f32> = Vec::with_capacity(self.shown.len());
+        for (pos, &i) in self.shown.iter().enumerate() {
             let it = &self.items[i];
+            let bh = match self.break_of(i) {
+                Break::None => 0.0,
+                _ if pos == 0 => if matches!(self.break_of(i), Break::Heading(_)) { m.px(24.0) } else { 0.0 },
+                Break::Separator => sep_h,
+                Break::Heading(_) => sep_h + m.px(24.0),
+            };
+            break_hs.push(bh);
             if self.stacked {
                 let lines = if it.description.is_empty() {
                     Vec::new()
                 } else {
                     crate::view_kit::wrap_detail(&it.description, text_w, |t| cx.text().shape(t, FontId::UI, small, th.text_subtle).width())
                 };
-                heights.push((vpad * 2.0 + label_h + lines.len() as f32 * line_h).max(row_h));
+                heights.push((vpad * 2.0 + label_h + lines.len() as f32 * line_h).max(row_h) + bh);
                 wraps.push(lines);
             } else {
-                heights.push(row_h);
+                heights.push(row_h + bh);
                 wraps.push(Vec::new());
             }
         }
@@ -179,17 +257,35 @@ impl Dropdown {
         style.radius = m.px(6.0);
         self.input.style = style;
         self.input.set_focused(true);
-        self.input.paint(scene, cx, ir);
-        let mut yy = ir.bottom() + m.px(4.0);
+        if !menu {
+            self.input.paint(scene, cx, ir);
+        }
+        let mut yy = ir.bottom() + after_input;
         if self.shown.is_empty() {
             let l = cx.text().shape("No options match", FontId::UI, m.ui, th.text_subtle);
             scene.draw_text_line(&l, Point::new(r.x + pad + row_pad, yy), row_h);
         }
         for (pos, &i) in self.shown.iter().enumerate().skip(self.scroll).take(visible) {
             let it = &self.items[i];
-            let h = heights[pos];
+            // a menu's separator or heading above the row: drawn, never part of the row
+            let bh = break_hs[pos];
+            if bh > 0.0 {
+                let mut y = yy;
+                let sep = !matches!(self.break_of(i), Break::None) && pos > 0;
+                if sep {
+                    scene.fill_rect(Rect::new(r.x + pad + row_pad, y + m.px(4.0), r.w - (pad + row_pad) * 2.0, m.px(1.0)), th.menu_separator);
+                    y += sep_h;
+                }
+                if let Break::Heading(text) = self.break_of(i) {
+                    let hh = m.px(24.0);
+                    let l = crate::view_kit::ellipsize(cx, text, FontId::UI, m.ui_small, (r.w - pad * 2.0 - row_pad * 2.0).max(0.0), th.text_subtle);
+                    scene.draw_text_color(&l, Point::new(r.x + pad + row_pad, y + l.baseline_in(hh)), th.text_subtle);
+                }
+                yy += bh;
+            }
+            let h = heights[pos] - bh;
             let rr = Rect::new(r.x + pad, yy, r.w - pad * 2.0, h);
-            let sel = pos == self.selected;
+            let sel = !self.unselected && pos == self.selected;
             if sel {
                 scene.fill_rounded(rr, m.px(6.0), th.menu_sel_bg);
             }
@@ -239,7 +335,7 @@ impl Dropdown {
         self.bar = None;
         let count = self.shown.len();
         if count > visible && visible > 0 {
-            let top = ir.bottom() + m.px(4.0);
+            let top = ir.bottom() + after_input;
             let track = Rect::new(r.right() - m.px(6.0), top, m.px(5.0), list_h);
             let th_h = (track.h * visible as f32 / count as f32).max(m.px(20.0)).min(track.h);
             let max = (count - visible) as f32;
@@ -258,7 +354,9 @@ impl Dropdown {
             "rect": j(self.rect),
             "anchor": j(self.anchor),
             "input": {"rect": j(self.input_rect), "text": self.input.text(), "focused": self.input.is_focused(), "placeholder": "Select an option\u{2026}"},
-            "selected": self.selected,
+            // false: a menu (`open_menu`)
+            "filter": self.breaks.is_none(),
+            "selected": if self.unselected { Value::Null } else { json!(self.selected) },
             "visible": self.visible,
             "scroll": self.scroll,
             "rows": self.rows.iter().enumerate().filter_map(|(n, (r, pos, i))| {
@@ -267,6 +365,14 @@ impl Dropdown {
                 // a marked dropdown (the History filter): the mark painted in the row
                 if let Some(mk) = self.row_marks.get(n).filter(|v| !v.is_null()) {
                     row["mark"] = mk.clone();
+                }
+                // a menu: what is drawn above the row (null: nothing)
+                if self.breaks.is_some() {
+                    row["break"] = match self.break_of(*i) {
+                        Break::None => Value::Null,
+                        Break::Separator => json!({"kind": "separator"}),
+                        Break::Heading(t) => json!({"kind": "heading", "text": t}),
+                    };
                 }
                 Some(row)
             }).collect::<Vec<_>>(),
@@ -345,33 +451,58 @@ pub fn open(wb: &mut Workbench, anchor: Rect, owner: Option<Owner>, items: Vec<Q
 /// no mark). The marks are built by the caller when the dropdown opens, never per paint; every row's
 /// label is the caller's (`mark::label`).
 pub fn open_marked(wb: &mut Workbench, anchor: Rect, owner: Option<Owner>, items: Vec<QuickItem>, marks: Vec<Option<(Mark, String)>>, on_pick: Pick) {
-    let mut d = Dropdown {
-        owner,
-        visible: MAX_ROWS,
-        reveal_pending: true,
-        input: TextInput::new().with_placeholder("Select an option\u{2026}"),
-        form_button: None,
-        history_filter: false,
-        items,
-        marks,
-        shown: Vec::new(),
-        selected: 0,
-        scroll: 0,
-        anchor,
-        bounds: None,
-        rect: Rect::ZERO,
-        input_rect: Rect::ZERO,
-        stacked: false,
-        bar: None,
-        drag: None,
-        rows: Vec::new(),
-        row_marks: Vec::new(),
-        on_pick: Some(on_pick),
-    };
-    d.refilter();
-    d.selected = d.shown.iter().position(|i| Dropdown::checked(&d.items[*i])).unwrap_or(0);
-    d.input.set_focused(true);
-    wb.dropdown = Some(d);
+    wb.dropdown = Some(Dropdown::build(anchor, owner, items, marks, None, None, on_pick));
+}
+
+/// A menu: no filter field; `breaks` (parallel to `items`) says what is drawn above each row, never
+/// selectable and never picked; the arrow keys go from row to row. `highlight` is the row
+/// highlighted at the start; `None` highlights none until a key or the pointer does (Enter then
+/// picks nothing). `on_pick` runs with the chosen item.
+#[allow(clippy::too_many_arguments)]
+pub fn open_menu(wb: &mut Workbench, anchor: Rect, owner: Option<Owner>, items: Vec<QuickItem>, marks: Vec<Option<(Mark, String)>>, breaks: Vec<Break>, highlight: Option<usize>, on_pick: Pick) {
+    wb.dropdown = Some(Dropdown::build(anchor, owner, items, marks, Some(breaks), highlight, on_pick));
+}
+
+impl Dropdown {
+    /// A new dropdown: a list with a filter field (`breaks: None`) or a menu. In a list the item
+    /// with `detail == "current"` is selected first; in a menu `highlight` is.
+    fn build(anchor: Rect, owner: Option<Owner>, items: Vec<QuickItem>, marks: Vec<Option<(Mark, String)>>, breaks: Option<Vec<Break>>, highlight: Option<usize>, on_pick: Pick) -> Dropdown {
+        let menu = breaks.is_some();
+        let mut d = Dropdown {
+            owner,
+            visible: MAX_ROWS,
+            reveal_pending: true,
+            input: TextInput::new().with_placeholder("Select an option\u{2026}"),
+            form_button: None,
+            history_filter: false,
+            items,
+            marks,
+            breaks,
+            shown: Vec::new(),
+            selected: 0,
+            unselected: false,
+            scroll: 0,
+            anchor,
+            bounds: None,
+            rect: Rect::ZERO,
+            input_rect: Rect::ZERO,
+            stacked: false,
+            bar: None,
+            drag: None,
+            rows: Vec::new(),
+            row_marks: Vec::new(),
+            on_pick: Some(on_pick),
+        };
+        d.refilter();
+        if menu {
+            d.selected = highlight.map_or(0, |h| h.min(d.shown.len().saturating_sub(1)));
+            d.unselected = highlight.is_none();
+        } else {
+            d.selected = d.shown.iter().position(|i| Dropdown::checked(&d.items[*i])).unwrap_or(0);
+        }
+        d.input.set_focused(true);
+        d
+    }
 }
 
 /// Close without a change; the focus goes back to the composer (a dropdown of no chat
@@ -413,30 +544,31 @@ pub fn event(wb: &mut Workbench, ev: &Event, cx: &mut Cx) -> bool {
     let Some(d) = wb.dropdown.as_mut() else { return false };
     match ev {
         Event::KeyDown { key, .. } => {
-            let last = d.shown.len().saturating_sub(1);
-            let page = d.visible.saturating_sub(1).max(1);
-            match key {
-                Key::Escape => {
-                    cancel(wb, cx);
-                    return true;
-                }
-                Key::Down => d.selected = (d.selected + 1).min(last),
-                Key::Up => d.selected = d.selected.saturating_sub(1),
-                Key::PageDown => d.selected = (d.selected + page).min(last),
-                Key::PageUp => d.selected = d.selected.saturating_sub(page),
-                Key::Home if d.input.text().is_empty() => d.selected = 0,
-                Key::End if d.input.text().is_empty() => d.selected = last,
-                Key::Enter => {
-                    let at = d.selected;
-                    choose(wb, cx, at);
-                    return true;
-                }
-                Key::Tab => {}
-                _ => {
-                    let before = d.input.text().to_string();
-                    d.input.event(ev, cx);
-                    if d.input.text() != before {
-                        d.refilter();
+            if d.nav(key) {
+                // handled
+            } else {
+                match key {
+                    Key::Escape => {
+                        cancel(wb, cx);
+                        return true;
+                    }
+                    Key::Enter => {
+                        // a menu with no row highlighted picks nothing
+                        if !d.unselected {
+                            let at = d.selected;
+                            choose(wb, cx, at);
+                        }
+                        return true;
+                    }
+                    Key::Tab => {}
+                    // a menu has no filter field: typing does nothing
+                    _ if d.breaks.is_some() => {}
+                    _ => {
+                        let before = d.input.text().to_string();
+                        d.input.event(ev, cx);
+                        if d.input.text() != before {
+                            d.refilter();
+                        }
                     }
                 }
             }
@@ -444,6 +576,7 @@ pub fn event(wb: &mut Workbench, ev: &Event, cx: &mut Cx) -> bool {
             cx.request_redraw();
             true
         }
+        Event::TextInput(_) | Event::ImePreedit { .. } if d.breaks.is_some() => true,
         Event::TextInput(_) | Event::ImePreedit { .. } => {
             let before = d.input.text().to_string();
             d.input.event(ev, cx);
@@ -464,10 +597,7 @@ pub fn event(wb: &mut Workbench, ev: &Event, cx: &mut Cx) -> bool {
             true
         }
         Event::MouseMove { pos, .. } => {
-            if let Some((_, p, i)) = d.rows.iter().find(|(r, ..)| r.contains(*pos)).copied()
-                && d.row_item(p, i).is_some()
-            {
-                d.selected = p;
+            if d.point_at(*pos) {
                 cx.request_redraw();
             }
             true
@@ -488,11 +618,13 @@ pub fn event(wb: &mut Workbench, ev: &Event, cx: &mut Cx) -> bool {
             true
         }
         Event::MouseDown { button, pos, .. } => {
-            if let Some((_, p, i)) = d.rows.iter().find(|(r, ..)| r.contains(*pos)).copied() {
-                // a row the list no longer has under it (it changed since the paint): nothing
-                if d.row_item(p, i).is_some() {
-                    choose(wb, cx, p);
-                }
+            // a row the list no longer has under it (it changed since the paint) is not one; nor is the
+            // separator or heading above a row
+            if let Some((p, _)) = d.pointer_row(*pos) {
+                choose(wb, cx, p);
+                return true;
+            }
+            if d.rows.iter().any(|(r, ..)| r.contains(*pos)) {
                 return true;
             }
             if d.rect.contains(*pos) {
@@ -642,5 +774,69 @@ mod tests {
         assert_eq!(window_h(&[10.0, 40.0, 10.0, 10.0], 2), 50.0);
         assert_eq!(window_h(&[10.0, 40.0, 10.0, 10.0], 4), 70.0);
         assert_eq!(window_h(&[], 3), 0.0);
+    }
+
+    fn qi(label: &str) -> QuickItem {
+        QuickItem { label: label.into(), id: label.into(), ..Default::default() }
+    }
+
+    /// Terminal, a heading over Claude Code and Codex, a separator over the last row.
+    fn a_menu(highlight: Option<usize>) -> Dropdown {
+        let items = vec![qi("Terminal"), qi("Claude Code"), qi("Codex"), qi("Add more agents")];
+        let breaks = vec![Break::None, Break::Heading("AI agents".into()), Break::None, Break::Separator];
+        Dropdown::build(Rect::new(300.0, 600.0, 60.0, 22.0), None, items, Vec::new(), Some(breaks), highlight, Box::new(|_, _, _| {}))
+    }
+
+    #[test]
+    fn a_menu_has_no_filter_field() {
+        let d = a_menu(Some(0));
+        assert_eq!(d.dump()["filter"], false);
+        let list = Dropdown::build(Rect::ZERO, None, vec![qi("a")], Vec::new(), None, None, Box::new(|_, _, _| {}));
+        assert_eq!(list.dump()["filter"], true);
+    }
+
+    #[test]
+    fn arrows_skip_the_separators_and_the_heading() {
+        let mut d = a_menu(Some(0));
+        let mut seen = vec![d.selected];
+        for _ in 0..5 {
+            d.nav(&Key::Down);
+            seen.push(d.selected);
+        }
+        // one step per row: the heading and the separator are drawn above rows, never rows themselves
+        assert_eq!(seen, [0, 1, 2, 3, 3, 3]);
+        assert_eq!(d.dump()["rows"].as_array().map(Vec::len), Some(0), "nothing painted yet");
+        for _ in 0..5 {
+            d.nav(&Key::Up);
+        }
+        assert_eq!(d.selected, 0);
+        assert!(matches!(d.break_of(d.items.iter().position(|i| i.label == "Claude Code").unwrap()), Break::Heading(_)));
+    }
+
+    #[test]
+    fn no_row_is_highlighted_until_asked() {
+        let mut d = a_menu(None);
+        assert_eq!(d.dump()["selected"], Value::Null);
+        d.nav(&Key::Down);
+        assert_eq!(d.dump()["selected"], 0);
+        let mut d = a_menu(None);
+        d.nav(&Key::Up);
+        assert_eq!(d.dump()["selected"], 3, "Up from nothing is the last row");
+        // a pointer over a row highlights it
+        let mut d = a_menu(None);
+        d.rows = vec![(Rect::new(0.0, 30.0, 100.0, 26.0), 2, 2)];
+        d.point_at(Point::new(50.0, 40.0));
+        assert_eq!(d.dump()["selected"], 2);
+    }
+
+    #[test]
+    fn a_break_is_never_picked_by_a_click() {
+        let mut d = a_menu(None);
+        // a row at y 30..56 with its heading drawn above it at 0..30
+        d.rows = vec![(Rect::new(0.0, 30.0, 100.0, 26.0), 1, 1)];
+        assert_eq!(d.pointer_row(Point::new(50.0, 10.0)), None, "the heading");
+        assert_eq!(d.pointer_row(Point::new(50.0, 40.0)), Some((1, 1)));
+        d.point_at(Point::new(50.0, 10.0));
+        assert_eq!(d.dump()["selected"], Value::Null, "hovering a heading highlights nothing");
     }
 }

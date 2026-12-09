@@ -565,6 +565,19 @@ fn one_task() -> Value {
 
 const ONE_ROUTINE: &str = r#"[{"name": "Daily digest", "schedule": "Weekdays at 09:00", "next_run": "2026-11-27T09:00:00Z", "last_status": "success"}]"#;
 
+/// "Ask Claude Code to change...": a chat with Claude Code whatever else is added, the request
+/// in its input (pinned with the agent named: terminal-simple 3a).
+#[test]
+fn ask_change_opens_a_claude_code_chat() {
+    let e = setup(json!([]));
+    let script = format!("cmd workbench.action.chat.open\nwait-for 15000 /agent/availKind/claude-code == \"ready\"\n{}settle\n{}", cmd("claudeRoutines.askChange", json!({"name": "Daily digest"})), dump(&e, "a.json"));
+    let (code, out) = window(&e, &script, None);
+    assert_eq!(code, 0, "{out}");
+    let a = state(&e, "a.json");
+    assert_eq!(a["chat"]["agent"], "claude-code", "{}", a["chat"]);
+    assert!(a["agent"]["view"].to_string().contains("Daily digest"), "the request is in the input: {}", a["agent"]["view"]);
+}
+
 #[test]
 fn cloud_sections_are_hidden_by_default_and_a_workspace_cannot_turn_them_on() {
     let e = setup(json!([]));

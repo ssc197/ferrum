@@ -693,7 +693,7 @@ fn c_a_start_refused_by_the_gate_mid_session_returns_to_idle() {
     std::fs::write(e.ws.join(".claude/settings.json"), BENIGN).unwrap();
     let hook = format!("write-file {} {}\n", e.ws.join(".claude/settings.json").display(), HOOKED);
     let s = format!(
-        "{OPEN_CLAUDE}{}{ACCEPT}{}{hook}cmd workbench.action.chat.newChat\ntype second chat\nkey enter\nwait-for 15000 /modal != null\n{}advance 500\nkey enter\nwait-for 5000 /modal == null\nwait 200\n{}\
+        "{OPEN_CLAUDE}{}{ACCEPT}{}{hook}cmd workbench.action.chat.newChat {{\"agent\": \"claude-code\"}}\ntype second chat\nkey enter\nwait-for 15000 /modal != null\n{}advance 500\nkey enter\nwait-for 5000 /modal == null\nwait 200\n{}\
          key enter\n{ACCEPT}wait-for 20000 /agent/conns/0/transcript contains \"answer\"\nwait-for 20000 /agent/send/phase == \"idle\"\n{}",
         submit("first"),
         turn_done(0),

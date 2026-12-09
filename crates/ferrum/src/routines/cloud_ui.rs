@@ -461,7 +461,7 @@ pub fn ask_change(wb: &mut Workbench, cx: &mut Cx, name: Option<String>) {
         Some(n) => cloud::change_request(&n),
         None => "Change my scheduled Claude Code routines: ".to_string(),
     };
-    wb.run_command(cx, "workbench.action.chat.newChat", &json!({}));
+    wb.run_command(cx, "workbench.action.chat.newChat", &json!({"agent": "claude-code"}));
     crate::workbench::views::with_aux_of::<crate::agent::chat::ChatView, _>(wb, crate::agent::VIEW_ID, |v, _| v.set_input(&text));
     cx.request_redraw();
 }

@@ -17,7 +17,7 @@ use ferrum_vault::fake_http::{FakeServer, Script};
 use serde_json::{Value, json};
 
 const SUBMIT: &str = "cmd workbench.action.chat.submit {\"text\": \"go\"}\n";
-const NEW_CHAT: &str = "cmd workbench.action.chat.newChat\n";
+const NEW_CHAT: &str = "cmd workbench.action.chat.newChat {\"agent\": \"claude-code\"}\n"; // Names the agent it gets
 /// The input guard passed (the virtual clock).
 const PAST_GUARD: &str = "wait 100\nadvance 500\n";
 
