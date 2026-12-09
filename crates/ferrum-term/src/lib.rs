@@ -165,6 +165,13 @@ pub struct LinkInfo {
 /// [`ptywatch_main_if_requested`]).
 pub const PTYWATCH_ARG: &str = "--ferrum-ptywatch";
 
+/// The most zero-width characters a snapshot takes of one cell, and so what
+/// a remote frame carries: real text needs a few (a stack of accents in Vietnamese, Hebrew points
+/// and cantillation marks: up to about 5), an emoji sequence up to about 10 (a couple with skin
+/// tones: 9 after its first character); the emulator keeps any number (a program can write
+/// thousands into one cell), which every snapshot copied.
+pub const MAX_ZEROWIDTH: usize = 16;
+
 /// The argument that runs a binary as the [`TerminalConfig::env_remove`] step before the
 /// program (`<exe>` [`ENV_EXEC_ARG`] `<n> <name>... <k> <kept>... <program> <args>...`; see
 /// [`ptywatch_main_if_requested`]).
@@ -1020,7 +1027,7 @@ fn cell_differs(dst: &Cell, src: &alacritty_terminal::term::cell::Cell) -> bool 
     dst.ch != src.c
         || dst.fg != conv_color(src.fg)
         || dst.bg != conv_color(src.bg)
-        || dst.zerowidth.as_deref() != src.zerowidth()
+        || dst.zerowidth.as_deref() != zerowidth(src)
         || dst.flags != conv_flags(src.flags, src.hyperlink().is_some())
 }
 
@@ -1028,8 +1035,13 @@ fn convert_cell(dst: &mut Cell, src: &alacritty_terminal::term::cell::Cell) {
     dst.ch = src.c;
     dst.fg = conv_color(src.fg);
     dst.bg = conv_color(src.bg);
-    dst.zerowidth = src.zerowidth().map(|z| z.to_vec().into_boxed_slice());
+    dst.zerowidth = zerowidth(src).map(|z| z.to_vec().into_boxed_slice());
     dst.flags = conv_flags(src.flags, src.hyperlink().is_some());
+}
+
+/// A cell's zero-width characters, at most [`MAX_ZEROWIDTH`].
+fn zerowidth(src: &alacritty_terminal::term::cell::Cell) -> Option<&[char]> {
+    src.zerowidth().map(|z| &z[..z.len().min(MAX_ZEROWIDTH)])
 }
 
 /// Waits (polling) until the pty thread reports exit, up to `limit`.
