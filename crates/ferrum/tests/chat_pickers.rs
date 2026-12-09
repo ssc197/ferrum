@@ -679,6 +679,7 @@ fn new_chat_with_an_agent_argument_starts_that_agents_chat() {
 }
 
 #[test]
+#[cfg(unix)]
 fn new_chat_with_the_terminal_id_starts_a_terminal_chat() {
     let e = env_two();
     let s = format!("{OPEN}{TWO_READY}cmd workbench.action.chat.newChat {{\"agent\": \"term:_shell\"}}\nsettle\n{}", dump(&e, "n.json"));
@@ -1417,6 +1418,7 @@ fn restricted_mode_has_no_terminal_row() {
 }
 
 #[test]
+#[cfg(unix)]
 fn the_cards_have_no_terminal_card_and_a_picked_terminal_never_becomes_the_selected_agent() {
     // the shell is `/bin/sh -c "sleep 20"`, chosen by the test's own user settings
     let sh = std::fs::canonicalize("/bin/sh").unwrap();
@@ -1433,4 +1435,31 @@ fn the_cards_have_no_terminal_card_and_a_picked_terminal_never_becomes_the_selec
     assert_eq!(term["agent"]["terminal"]["chats"][0]["agent"], "term:_shell");
     assert!(!term["agent"]["selected"].as_str().unwrap().starts_with("term:"), "selected: {}", term["agent"]["selected"]);
     assert_eq!(term["agent"]["selected"], cards["agent"]["selected"]);
+}
+
+/// Terminal started with the chat closed opens the chat: the shell is not left running in a hidden chat.
+#[test]
+#[cfg(unix)]
+fn a_terminal_started_by_the_command_with_the_chat_closed_opens_the_chat() {
+    let e = env_two();
+    let s = format!("{OPEN}{TWO_READY}cmd workbench.action.chat.close\nsettle\n{}cmd workbench.action.chat.newChat {{\"agent\": \"term:_shell\"}}\nwait-for 60000 /agent/terminal/chats/0/state == \"running\"\nsettle\n{}", dump(&e, "q.json"), dump(&e, "n.json"));
+    plain_run(&e, &s);
+    let (q, n) = (state(&e, "q.json"), state(&e, "n.json"));
+    assert_eq!(q["agent"]["chatVisible"], false, "the test needs the chat closed: {}", q["agent"]);
+    assert_eq!(n["agent"]["chatVisible"], true, "{}", n["agent"]);
+    assert_eq!(n["agent"]["terminal"]["chats"][0]["state"], "running");
+}
+
+/// The same through the Quick Pick fallback (the chat closed: no control to anchor at).
+#[test]
+#[cfg(unix)]
+fn a_terminal_picked_in_the_quick_pick_with_the_chat_closed_opens_the_chat() {
+    let e = env_two();
+    let s = format!("{OPEN}{TWO_READY}cmd workbench.action.chat.close\nsettle\n{NEW_CHAT_KEY}{}key up\nkey enter\nwait-for 60000 /agent/terminal/chats/0/state == \"running\"\nsettle\n{}", dump(&e, "q.json"), dump(&e, "n.json"));
+    plain_run(&e, &s);
+    let (q, n) = (state(&e, "q.json"), state(&e, "n.json"));
+    assert_eq!(q["agent"]["chatVisible"], false, "the test needs the chat closed: {}", q["agent"]);
+    assert_eq!(quick_selected(&q).1[0], "Terminal");
+    assert_eq!(n["agent"]["chatVisible"], true, "{}", n["agent"]);
+    assert_eq!(n["agent"]["terminal"]["chats"][0]["state"], "running");
 }

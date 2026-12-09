@@ -2402,7 +2402,8 @@ pub fn learn_more_shell_text() -> String {
 /// "Learn more" in the strip under a terminal chat: what Ferrum does and does not do for a terminal
 /// agent, as a read-only page in the editor.
 pub fn learn_more(wb: &mut Workbench, cx: &mut Cx) {
-    if shown(wb).is_some_and(|c| is_shell(&c.agent)) {
+    // an old definition's chat in a build without them (a History row that cannot start) gets the entry's page
+    if shown(wb).is_some_and(|c| is_shell(&c.agent)) || !old_definitions_on(wb) {
         let text = learn_more_shell_text();
         let id = wb.docs.open_virtual("agent-about-terminal", "About Terminal in chat", "Read-only");
         let _ = wb.replace_text(id, &ferrum_text::Rope::from(text.as_str()), crate::docs::bus::EditOrigin::Virtual);

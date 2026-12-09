@@ -207,8 +207,6 @@ pub fn default_settings() -> Value {
         m.insert("ferrum.vault.agentsProposeKeys".to_string(), Value::Bool(true));
         // user layer only (read by `agent::settings`): the vendor logos of the agent marks
         m.insert("ferrum.agent.vendorLogos".to_string(), Value::Bool(true));
-        // user layer only (read by `agent::termchat` from the user layer alone): no terminal agents
-        m.insert("ferrum.agent.terminalAgents".to_string(), Value::Array(Vec::new()));
         for key in ["agents", "terminalAgents", "collaboration", "vault", "remote", "languageServers"] {
             m.insert(format!("ferrum.features.{key}"), Value::Bool(true));
         }
@@ -1130,6 +1128,12 @@ mod tests {
         assert!(ex.contains(&"**/target".to_string()) && !ex.contains(&"**/.git".to_string()));
         assert!(ex.contains(&"**/.svn".to_string()));
         assert_eq!(s.get::<String>("unknown.key"), None);
+
+        // the key of the older terminal agents, still in a user's file: no notice, no error
+        std::fs::write(d.path().join("old.json"), r#"{"ferrum.agent.terminalAgents": [{"id": "x", "name": "X", "command": "y"}], "editor.tabSize": 3}"#).unwrap();
+        let s = Settings::load(d.path().join("old.json"), None);
+        assert!(s.last_error.is_none(), "{:?}", s.last_error);
+        assert_eq!(s.tab_size(), 3);
 
         // Missing files -> pure defaults.
         let s = Settings::load(d.path().join("none.json"), None);

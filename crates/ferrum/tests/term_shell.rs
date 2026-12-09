@@ -1523,3 +1523,40 @@ fn the_row_menu_of_the_terminal_entry_says_stop_terminal() {
     assert!(!menu.iter().any(|x| x == "Stop Terminal Agent"), "{menu:?}");
     let _ = st;
 }
+
+// ---------------------------------------------------------------- old rows in a release-like run
+
+/// An index with one past chat of an old definition (`term:old`) in this world's folder, open there.
+fn write_old_row(e: &Env, id: &str) {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64;
+    let key = e.ws.to_string_lossy().into_owned();
+    let ix = json!({"version": 1, "entries": [{"folder": key, "agent": "term:old", "agentName": "Old CLI", "id": id, "title": "old", "created": now, "updated": now}], "open": {key: ["term:old", id]}});
+    std::fs::write(e.state.join("chat-history.json"), ix.to_string()).unwrap();
+}
+
+#[test]
+fn an_old_row_in_a_release_like_run_says_nothing_of_the_old_setting() {
+    let e = shell_env();
+    let id = "t-00000000000000d1";
+    write_old_row(&e, id);
+    let page = e.dir.path().join("page.json");
+    let st = run_args(&e, &format!("cmd workbench.action.chat.open\nwait-for 20000 /agent/terminal/chats/0/past == true\nsettle\n{}click-at /chat/terminal/strip/learnMore\nsettle\n", dump(&page)), &[], &[RELEASE_LIKE]);
+    let text = st["active"]["text"].as_str().unwrap_or_default();
+    assert!(text.starts_with("About Terminal in chat"), "{text}");
+    assert!(!text.contains("terminalAgents") && !text.contains("you named"), "the old page: {text}");
+    let strip = read_json(&page)["chat"]["terminal"]["strip"].to_string();
+    assert!(!strip.contains("Terminal agent"), "the old strip words: {strip}");
+}
+
+#[test]
+fn a_new_chat_of_an_old_id_in_a_release_like_run_makes_nothing() {
+    let e = shell_env();
+    let out = e.dir.path().join("out.json");
+    let st = run_args(&e, &format!("{OPEN_CHAT}cmd workbench.action.chat.newChat {{\"agent\": \"term:old\"}}\nsettle\nwait 300\nsettle\n{}", dump(&out)), &[], &[RELEASE_LIKE]);
+    let d = read_json(&out);
+    assert_eq!(chats(&d).len(), 0, "{}", d["agent"]["terminal"]);
+    assert_eq!(chats(&st).len(), 0);
+    assert_eq!(d["dropdown"], Value::Null, "{}", d["dropdown"]);
+    assert_eq!(d["toasts"].as_array().map(Vec::len), Some(0), "{}", d["toasts"]);
+    assert!(!d.to_string().contains(GONE_TEXT), "an old wording");
+}

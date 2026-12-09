@@ -332,14 +332,6 @@ pub static SCHEMA: &[SettingDef] = &[
     )
     .user_only()
     .labeled(&[("read-only", "Read-only"), ("ask", "Manual"), ("auto-edit", "Auto-edit"), ("auto-sandboxed", "Auto (sandboxed)")]),
-    d(
-        "ferrum.agent.terminalAgents",
-        Agents,
-        "Other command-line agents that run in a terminal as a chat: id, name, command, args, env. Read from your user settings only.",
-        Json,
-    )
-    .titled("Terminal agents")
-    .user_only(),
     d("ferrum.agent.vendorLogos", Agents, "Show Claude Code and Codex with their own logos. When off, Ferrum's drawn marks are used.", Bool).user_only(),
     d("ferrum.agent.claude.allowPersistentRules", Agents, "Keep an \"Always allow\" rule Claude Code would save beyond the session.", Bool).user_only(),
     d("ferrum.agent.handoff.confirm", Agents, "Ask before an automatic handoff.", Bool).user_only(),
@@ -437,6 +429,13 @@ mod tests {
         for def in SCHEMA {
             assert!(map.contains_key(def.key), "{} has a SettingDef but no default", def.key);
         }
+    }
+
+    /// The older user-defined terminal agents are not offered: no entry in the list the Settings editor shows.
+    #[test]
+    fn the_old_terminal_agents_setting_is_not_offered() {
+        assert!(find("ferrum.agent.terminalAgents").is_none());
+        assert!(SCHEMA.iter().all(|d| d.key != "ferrum.agent.terminalAgents"));
     }
 
     #[test]

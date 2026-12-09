@@ -484,7 +484,9 @@ impl Ui {
         let learn_r = Rect::new(sr.right() - learn.width(), sr.y, learn.width(), sr.h);
         // the entry's strip starts with its own name ("Terminal · ..."): no second name before it
         let entry = super::is_shell(&agent_id);
-        let strip_text = if entry { SHELL_STRIP_TEXT } else { STRIP_TEXT };
+        // a row of an old definition in a build without them cannot start: its strip keeps only the link
+        // (to the entry's page), never the words about a program the user named
+        let strip_text = if entry { SHELL_STRIP_TEXT } else if super::old_definitions_on(wb) { STRIP_TEXT } else { LEARN_MORE };
         if !entry {
             let name_l = cx.text().shape(&name, FontId::UI_SEMIBOLD, fs, th.fg);
             scene.draw_text_line(&name_l, Point::new(x, sr.y), sr.h);

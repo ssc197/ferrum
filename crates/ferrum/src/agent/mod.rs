@@ -1402,9 +1402,10 @@ pub(crate) fn start_chat_with(wb: &mut Workbench, cx: &mut Cx, id: &str, cards: 
         if termchat::is_shell(id) {
             let at = menu_control(wb);
             pick_terminal(wb, cx, at, true);
-        } else {
+        } else if termchat::old_definitions_on(wb) {
             termchat::new_chat(wb, cx, id);
         }
+        // else: an old definition's id in a build without them: nothing is made and nothing is said
         return;
     }
     if wb.agent.entry(id).is_none() {
@@ -1442,6 +1443,11 @@ pub(crate) fn menu_control(wb: &mut Workbench) -> Option<(menu::Control, ferrum_
 /// it is (the plus button, Agent Mode's New chat; `None`: no control on screen, the Windows question
 /// then opens at the Quick Pick) and `keyboard` whether it was opened by a key.
 pub(crate) fn pick_terminal(wb: &mut Workbench, cx: &mut Cx, at: Option<(menu::Control, ferrum_gfx::Rect)>, keyboard: bool) {
+    // the shell is the body of a chat that is on screen: the chat opens first; a control that was not
+    // there before (the + of the header) is looked for again, else the question opens at the Quick Pick
+    let was_open = chat_visible(wb);
+    open_chat(wb, cx);
+    let at = at.or_else(|| if was_open { None } else { menu_control(wb) });
     termchat::new_chat_at(wb, cx, ferrum_agent::terminal_agent::SHELL_ID, at, keyboard);
 }
 
