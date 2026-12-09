@@ -64,6 +64,14 @@ pub const REJECTED_MAX: usize = MAX_AGENTS + 1;
 pub const REFUSED_ENV: &str = "Ferrum refuses this variable: it loads code or chooses which program runs.";
 /// The words beside an environment name that is on none of Ferrum's lists.
 pub const UNKNOWN_ENV: &str = "Ferrum does not know this variable.";
+/// Why [`parse`] refuses a name that is empty, longer than [`NAME_MAX`] or holds another
+/// character (the add form words it by which of them).
+pub const NAME_FORMAT_REASON: &str = "The name must be 1 to 40 ASCII letters, digits, spaces or . _ - + ( ).";
+/// Why [`parse`] refuses a built-in agent's name, a look-alike of one, or a name that says it
+/// is official, built in or Ferrum's.
+pub const NAME_RESERVED_REASON: &str = "The name is a built-in agent's name or looks like one, or says it is official, built in or Ferrum's.";
+/// Why [`parse`] refuses another agent's name or a look-alike of one.
+pub const NAME_TAKEN_REASON: &str = "The name is another agent's name or looks like one.";
 /// Names no other agent may take or imitate (compared by [`skeleton`]).
 pub const RESERVED_NAMES: &[&str] = &["Claude Code", "Claude", "Codex", "Ferrum"];
 /// No other agent's name may START with this name (compared as [`confusable`] compares).
@@ -317,17 +325,17 @@ fn entry(v: &Value, earlier: &[TerminalAgent], other_names: &[String]) -> Result
     }
     let name = o.get("name").and_then(Value::as_str).unwrap_or("");
     if name.is_empty() || name.chars().count() > NAME_MAX || !name.chars().all(name_char) {
-        return Err(format!("The name must be 1 to {NAME_MAX} ASCII letters, digits, spaces or . _ - + ( )."));
+        return Err(NAME_FORMAT_REASON.into());
     }
     let sk = skeleton(name);
     if sk.is_empty() {
         return Err("The name must hold a letter or a digit.".into());
     }
     if !passes_for_reserved(name, &[], true) {
-        return Err("The name is a built-in agent's name or looks like one, or says it is official, built in or Ferrum's.".into());
+        return Err(NAME_RESERVED_REASON.into());
     }
     if other_names.iter().any(|o| confusable(name, o)) || earlier.iter().any(|a| confusable(name, &a.name)) {
-        return Err("The name is another agent's name or looks like one.".into());
+        return Err(NAME_TAKEN_REASON.into());
     }
     let command = match o.get("command") {
         Some(Value::String(c)) => c.as_str(),
@@ -504,6 +512,17 @@ fn keys(name: &str) -> Vec<String> {
 pub fn confusable(a: &str, b: &str) -> bool {
     let kb = keys(b);
     keys(a).iter().any(|k| kb.contains(k))
+}
+
+/// The look-alike keys of `b` ([`confusable`] compares these), for a caller that compares many
+/// names with the same `b` (computed once).
+pub fn look_alike_keys(b: &str) -> Vec<String> {
+    keys(b)
+}
+
+/// [`confusable`] with `b`'s keys computed before ([`look_alike_keys`]).
+pub fn confusable_with_keys(a: &str, kb: &[String]) -> bool {
+    !a.is_empty() && keys(a).iter().any(|k| kb.contains(k))
 }
 
 /// `name` as words: the characters of its [`skeleton`], cut where a word ends: at a space,
@@ -945,6 +964,34 @@ mod tests {
     use std::collections::HashSet;
     use std::ffi::OsString;
     use std::path::PathBuf;
+
+    /// The name reasons are the constants the add form words, and the format one
+    /// names the bound it checks.
+    #[test]
+    fn the_name_reasons_are_the_constants() {
+        assert!(NAME_FORMAT_REASON.contains(&format!(" 1 to {NAME_MAX} ")));
+        let reason = |name: &str, others: &[String]| one_reason(json!({"id": "a", "name": name, "command": "x"}), others);
+        assert_eq!(reason("", &[]).as_deref(), Some(NAME_FORMAT_REASON));
+        assert_eq!(reason(&"n".repeat(NAME_MAX + 1), &[]).as_deref(), Some(NAME_FORMAT_REASON));
+        assert_eq!(reason("Gem*ini", &[]).as_deref(), Some(NAME_FORMAT_REASON));
+        assert_eq!(reason("Coclex", &[]).as_deref(), Some(NAME_RESERVED_REASON));
+        assert_eq!(reason("Other One", &["Other One".into()]).as_deref(), Some(NAME_TAKEN_REASON));
+        assert_eq!(reason("Gemini CLI", &[]), None);
+    }
+
+    /// Keys computed once compare as `confusable` does.
+    #[test]
+    fn keys_computed_once_compare_alike() {
+        let kb = look_alike_keys("Codex");
+        for name in ["Codex", "Coclex", "C0dex", "\u{0421}odex", "Codec", "My Codex", "", "Co\u{200b}dex"] {
+            assert_eq!(confusable_with_keys(name, &kb), confusable(name, "Codex"), "{name:?}");
+        }
+    }
+
+    fn one_reason(v: Value, others: &[String]) -> Option<String> {
+        let (_, r) = parse(Some(&json!([v])), others);
+        r.into_iter().next().map(|r| r.reason)
+    }
 
     /// Every spelling of the Vault address, and every other `FERRUM_` name, is never
     /// inherited; other names are.

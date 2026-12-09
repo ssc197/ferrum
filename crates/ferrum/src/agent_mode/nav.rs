@@ -236,10 +236,11 @@ pub fn load_state(wb: &mut Workbench, v: &Value) {
     nav.pinned_projects = a.get("pinnedProjects").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(String::from).collect();
 }
 
-/// An agent id the History filter remembers: not empty, at most the index's own id
-/// bound (`history::ID_MAX`, 128 bytes), the same bound when it is chosen and when it is read back.
+/// An agent id the History filter remembers: not empty, at most the agent-id bound
+/// (`registry::CUSTOM_ID_MAX`, 64 bytes: no agent id is longer; changed: was the
+/// chat-id bound), the same bound when it is chosen and when it is read back.
 pub(crate) fn filter_id_ok(id: &str) -> bool {
-    !id.is_empty() && id.len() <= ferrum_agent::history::ID_MAX
+    !id.is_empty() && id.len() <= ferrum_agent::registry::CUSTOM_ID_MAX
 }
 
 /// The `agentMode` object of `ui-state.json`.

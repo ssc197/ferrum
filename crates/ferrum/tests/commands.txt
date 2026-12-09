@@ -28,6 +28,7 @@ agent.test.cardMode agents
 agent.test.chooseMode agents
 agent.test.endConnection agents
 agent.test.expandCard agents
+agent.test.fillSnapshots agents
 agent.test.history agents
 agent.test.queueAction agents
 agent.test.refuseStarts agents
@@ -471,6 +472,7 @@ vault.turnOnForFolder vault
 vault.unlock vault
 vault.useKeyStoreVault vault
 workbench.action.chat.addAgent agents
+workbench.action.chat.addTerminalAgent terminalAgents
 workbench.action.chat.attachFile agents
 workbench.action.chat.attachSelection agents
 workbench.action.chat.cancel agents
@@ -487,6 +489,8 @@ workbench.action.chat.handoff agents
 workbench.action.chat.handoffNotNow agents
 workbench.action.chat.history agents
 workbench.action.chat.learnMore agents
+workbench.action.chat.manageCustomAgents agents
+workbench.action.chat.manageTerminalAgents terminalAgents
 workbench.action.chat.newChat agents
 workbench.action.chat.open agents
 workbench.action.chat.renameChat agents

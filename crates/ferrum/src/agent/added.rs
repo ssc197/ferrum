@@ -102,11 +102,13 @@ pub fn not_added(wb: &Workbench) -> Vec<String> {
 pub fn show_add(wb: &mut Workbench) {
     super::ensure_detect(wb, false);
     let rows: Vec<welcome::Row> = welcome::rows(wb).into_iter().filter(|r| !is_added(wb, &r.id)).collect();
-    if rows.is_empty() {
+    //  the last item, "Add a terminal agent...", while the feature is in effect
+    let terminal = crate::features::terminal_agents_on(wb);
+    if rows.is_empty() && !terminal {
         wb.notify(Level::Info, "Every agent Ferrum knows is already added. Your own ACP agents are added in the setting ferrum.agent.customAgents.");
         return;
     }
-    let items: Vec<crate::quick_input::QuickItem> = rows
+    let mut items: Vec<crate::quick_input::QuickItem> = rows
         .iter()
         .map(|r| crate::quick_input::QuickItem {
             label: r.name.clone(),
@@ -122,7 +124,14 @@ pub fn show_add(wb: &mut Workbench) {
             ..Default::default()
         })
         .collect();
+    if terminal {
+        items.push(crate::quick_input::QuickItem { label: super::chat::ADD_TERMINAL_AGENT_LABEL.into(), id: super::chat::ADD_TERMINAL_AGENT_ITEM.into(), ..Default::default() });
+    }
     crate::quick_input::open_pick(wb, "Add an agent to Ferrum", items, |wb, cx, it| {
+        if it.id == super::chat::ADD_TERMINAL_AGENT_ITEM {
+            super::termchat::form::open(wb, cx);
+            return;
+        }
         let id = it.id.clone();
         add(wb, &id);
         match welcome::row_state(wb, &id) {

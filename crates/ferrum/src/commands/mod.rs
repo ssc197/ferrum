@@ -302,6 +302,11 @@ mod tests {
         assert!(!externally_allowed("workbench.action.chat.terminal.stop"));
         // the History filter's id is named too
         assert!(!externally_allowed("workbench.action.chat.filterHistoryByAgent"));
+        // the add form, the list in settings.json, and the skipped custom agents' Show
+        for id in ["workbench.action.chat.addTerminalAgent", "workbench.action.chat.manageTerminalAgents", "workbench.action.chat.manageCustomAgents"] {
+            assert!(!externally_allowed(id), "{id}");
+            assert!(!EXTERNAL_ALLOWLIST.iter().any(|a| id.starts_with(a) || a.starts_with(id)), "{id}");
+        }
     }
 
     /// No `vault.*` command can be run by an external party (a language server): every id

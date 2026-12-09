@@ -255,8 +255,11 @@ pub fn label(mark: &Mark) -> String {
 /// they differ anyway. Not covered: names that merely contain a built-in's name ("Claude Code 2").
 /// (one rule, the registry's, not a second, weaker one here.)
 pub(crate) fn reads_as_builtin(name: &str) -> bool {
-    use ferrum_agent::terminal_agent::confusable;
-    confusable(name, "Claude Code") || confusable(name, "Codex")
+    use ferrum_agent::terminal_agent::{confusable_with_keys, look_alike_keys};
+    // the built-ins' keys once per process (this runs per `display_name`)
+    static KEYS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    let keys = KEYS.get_or_init(|| look_alike_keys("Claude Code").into_iter().chain(look_alike_keys("Codex")).collect());
+    confusable_with_keys(name, keys)
 }
 
 /// The dump-state form: `{"kind", "shape", "fallback", "glyph", "name", "rect"}`: the

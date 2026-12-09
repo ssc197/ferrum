@@ -214,6 +214,12 @@ pub struct AgentService {
     pub terms: host::Terminals,
     /// The terminal agents of the user settings and their chats (`termchat`).
     pub term: termchat::TermChats,
+    /// The Add a terminal agent form, while it is open in the chat's body.
+    pub add_form: Option<termchat::form::Form>,
+    /// The custom agents skipped for their name were told in this window.
+    pub skipped_told: bool,
+    /// Their lines (the About page's section repeats them).
+    pub skipped_lines: Vec<String>,
     /// Documents the agent service keeps open without a tab (files an agent announced it
     /// will write: their history must exist before the write lands).
     pub kept: BTreeSet<crate::docs::DocId>,
@@ -414,6 +420,9 @@ impl Default for AgentService {
             attribution: Default::default(),
             terms: Default::default(),
             term: Default::default(),
+            add_form: None,
+            skipped_told: false,
+            skipped_lines: Vec::new(),
             kept: BTreeSet::new(),
             follow: Default::default(),
             review: Default::default(),
@@ -533,6 +542,35 @@ pub fn install(wb: &mut Workbench) {
     crate::agent_mode::scratch::register_commands(wb);
 }
 
+/// The custom agents skipped for their name, one line each (the notice and the About page).
+pub(crate) fn skipped_custom_lines(skipped: &[(String, String)]) -> Vec<String> {
+    skipped
+        .iter()
+        .filter_map(|(id, why)| {
+            // "a built-in agent's name" only for a built-in's name or a look-alike of one
+            let what = match why.as_str() {
+                registry::CUSTOM_RESERVED_REASON => "a built-in agent's name",
+                registry::CUSTOM_RESERVED_OTHER_REASON => "a reserved name",
+                _ => return None,
+            };
+            Some(format!("A custom agent in your settings was skipped: \u{201c}{}\u{201d} uses {what}.", ferrum_agent::terminal_agent::quoted_notice(id)))
+        })
+        .collect()
+}
+
+/// Tell the user once per window about the custom agents skipped for their name, with
+/// Show (the user settings at `ferrum.agent.customAgents`).
+fn tell_skipped_custom(wb: &mut Workbench, skipped: &[(String, String)]) {
+    let lines = skipped_custom_lines(skipped);
+    wb.agent.skipped_lines = lines.clone();
+    if wb.agent.skipped_told || lines.is_empty() {
+        return;
+    }
+    wb.agent.skipped_told = true;
+    let show = crate::notify::ToastAction::new("Show", "workbench.action.chat.manageCustomAgents", Value::Null);
+    wb.toasts.push_keyed("agent.customAgents.skipped", Level::Info, &lines.join("\n"), vec![show], false);
+}
+
 /// User settings changed (or first read): registry, selection.
 pub fn reload_settings(wb: &mut Workbench) {
     let s = AgentSettings::from_user(&wb.settings);
@@ -551,7 +589,10 @@ pub fn reload_settings(wb: &mut Workbench) {
     // the agent marks: Claude Code's and Codex's logos, or Ferrum's drawn marks
     crate::mark::set_vendor_logos(s.vendor_logos);
     wb.agent.settings = s;
-    wb.agent.term.skipped_custom = skipped;
+    // the registry gives the ids as the settings hold them; the list keeps
+    // them revealed, the notice quotes them
+    wb.agent.term.skipped_custom = skipped.iter().map(|(id, why)| (ferrum_agent::policy::reveal(id), why.clone())).collect();
+    tell_skipped_custom(wb, &skipped);
     // every reload of the settings (the file's change event among them): the terminal agents
     // from the user layer, after the other agents' names they must not take
     termchat::reload(wb, true);
@@ -1046,6 +1087,8 @@ pub fn stop_all(wb: &mut Workbench, why: &str) {
 pub fn terminal_agents_changed(wb: &mut Workbench, _cx: &mut Cx, on: bool) {
     if !on {
         termchat::stop_all_resuming(wb, termchat::TURNED_OFF_TEXT);
+        // an open add form closes; nothing of it is written
+        termchat::form::close(wb);
     }
     termchat::reload(wb, false);
     wb.agent.chat_dirty = true;
@@ -2668,6 +2711,12 @@ fn register_commands(wb: &mut Workbench) {
     c.register(Command::new("workbench.action.chat.attachSelection", "Attach Selection", |wb, cx, _| chat::attach_selection(wb, cx)).category("Chat"));
     c.register(Command::new("workbench.action.chat.selectAgent", "Select Agent...", |wb, cx, _| chat::pick_agent(wb, cx)).category("Chat"));
     c.register(Command::new("workbench.action.chat.addAgent", "Add Agent...", |wb, _cx, _| added::show_add(wb)).category("Chat"));
+    // the Show of the notice about skipped custom agents: the user settings at their list
+    c.register(
+        Command::new("workbench.action.chat.manageCustomAgents", "Manage Custom Agents...", |wb, cx, _| termchat::form::open_user_settings_at(wb, cx, "ferrum.agent.customAgents"))
+            .category("Chat")
+            .hidden(),
+    );
     c.register(Command::new("workbench.action.chat.chooseAgent", "Choose Agent...", |wb, cx, _| welcome::reopen(wb, cx)).category("Chat"));
     c.register(Command::new("workbench.action.chat.learnMore", "Learn More About Agents in Ferrum", |wb, cx, _| chat::learn_more(wb, cx)).category("Chat"));
     c.register(
@@ -3131,8 +3180,8 @@ mod display_name_tests {
     /// printed as their entries say.
     #[test]
     fn a_missing_agent_never_reads_as_a_builtin() {
-        let mut a = AgentService::default();
-        a.entries = registry::with_user_agents(registry::builtin(), &serde_json::json!({"agent.customAgents": [{"id": "zeta", "name": "Zeta", "command": "zeta"}]}));
+        // built in one initializer (clippy field_reassign_with_default)
+        let a = AgentService { entries: registry::with_user_agents(registry::builtin(), &serde_json::json!({"agent.customAgents": [{"id": "zeta", "name": "Zeta", "command": "zeta"}]})), ..Default::default() };
         assert_eq!(a.display_name("claude-code"), "Claude Code");
         assert_eq!(a.display_name("codex"), "Codex");
         assert_eq!(a.display_name("zeta"), "Zeta");

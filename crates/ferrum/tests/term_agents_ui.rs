@@ -1397,3 +1397,493 @@ fn agent_modes_nav_paints_a_terminal_chats_row_and_its_tooltip_says_the_state() 
     assert!(row_dots(&i3).is_empty(), "{i3:?}");
     assert!(tip(&st).ends_with("\nended"), "{}", tip(&st));
 }
+
+// ---------------------------------------------------------------- adding a terminal agent
+
+/// The plain statement (the form, the first-run dialog, the About page).
+const STATEMENT: &str = "A terminal agent runs in its own terminal inside the chat. Ferrum does not see or control what it does: no permission cards, no modes, no attachments, no edit attribution, and no Vault. Its own prompts in the terminal are all there is. It runs with your own rights in this folder and may read configuration files Ferrum does not know. Ferrum asks before the first start in a folder and lists the agent configuration files it knows, stops the program when the chat closes, and lists the files that changed in Review.";
+/// The one-line statement under a terminal agent's name in the pickers.
+const STATEMENT_SHORT: &str = "Terminal agent \u{b7} no permission cards, modes, attachments, edit attribution or Vault";
+const KEY_WARNING: &str = "Do not put a key in the arguments or the environment; they are stored and shown as plain text.";
+
+/// The chat with the add form open (the palette command).
+const FORM: &str = "cmd workbench.action.chat.open\nsettle\ncmd workbench.action.chat.addTerminalAgent\nsettle\n";
+const ADD: &str = "click-at /chat/addTerminalAgent/buttons/1/rect\nsettle\n";
+
+fn form(st: &Value) -> &Value {
+    &st["chat"]["addTerminalAgent"]
+}
+
+/// Type `text` into field `i` (0 Name, 1 Command, 2 Arguments, 3 Arguments to continue), replacing what it holds.
+fn fill(i: usize, text: &str) -> String {
+    format!("click-at /chat/addTerminalAgent/fields/{i}/rect\nsettle\nkey ctrl+a\ntext {text}\nsettle\n")
+}
+
+fn user_list(e: &Env) -> Vec<Value> {
+    let v: Value = serde_json::from_str(&std::fs::read_to_string(&e.user).unwrap()).unwrap();
+    v["ferrum.agent.terminalAgents"].as_array().cloned().unwrap_or_default()
+}
+
+fn field_error(st: &Value, i: usize) -> Option<String> {
+    form(st)["fields"][i]["error"].as_str().map(str::to_string)
+}
+
+#[test]
+fn the_add_item_opens_the_form_in_the_chat_not_a_quick_pick() {
+    let e = env();
+    // Select Agent...: the last item
+    let st = run(&e, &format!("cmd workbench.action.chat.open\nsettle\n{}cmd workbench.action.chat.selectAgent\nwait-for 5000 /quickInput != null\nsettle\n", resolved()));
+    let items: Vec<String> = st["quickInput"]["items"].as_array().unwrap().iter().map(|i| i.as_str().unwrap().to_string()).collect();
+    assert_eq!(items.last().map(String::as_str), Some("Add a terminal agent..."), "{items:?}");
+    let st = run(&e, &format!("cmd workbench.action.chat.open\nsettle\n{}cmd workbench.action.chat.selectAgent\nwait-for 5000 /quickInput != null\ntext Add a terminal agent\nkey enter\nsettle\n", resolved()));
+    assert_eq!(st["quickInput"], Value::Null, "no second Quick Pick");
+    let f = form(&st);
+    assert_eq!(f["open"], true, "{f}");
+    assert_eq!(f["title"], "Add a terminal agent");
+    // a page in the chat's body: inside the chat panel, under its header
+    let (r, panel) = (&f["rect"], &st["layout"]["aux"]);
+    let n = |v: &Value, k: usize| v[k].as_f64().unwrap();
+    assert!(n(r, 0) >= n(panel, 0) - 0.5 && n(r, 0) + n(r, 2) <= n(panel, 0) + n(panel, 2) + 0.5, "{r} in {panel}");
+    assert!(n(r, 1) > n(panel, 1), "under the header: {r} {panel}");
+    // the Name field has the keyboard
+    assert_eq!(f["focus"], "name", "{f}");
+    // Add Agent...: its last item too
+    let st = run(&e, "cmd workbench.action.chat.open\nsettle\ncmd workbench.action.chat.addAgent\nwait-for 5000 /quickInput != null\ntext Add a terminal agent\nkey enter\nsettle\n");
+    assert_eq!(form(&st)["open"], true, "{}", st["quickInput"]);
+    // Escape closes it, nothing written
+    let before = std::fs::read(&e.user).unwrap();
+    let st = run(&e, &format!("{FORM}{}key escape\nsettle\n", fill(0, "Gemini CLI")));
+    assert_eq!(form(&st), &Value::Null);
+    assert_eq!(std::fs::read(&e.user).unwrap(), before);
+}
+
+#[test]
+fn the_form_shows_the_statement_and_the_exact_argument_list() {
+    let e = env();
+    let st = run(&e, &format!("{FORM}{}{}{}", fill(0, "Gemini CLI"), fill(1, "gemini"), fill(2, "--model \"a b\"")));
+    let f = form(&st);
+    assert_eq!(f["preview"]["starts"], "gemini --model [a b]", "{f}");
+    assert_eq!(f["preview"]["continues"], Value::Null, "{f}");
+    assert_eq!(f["statement"], STATEMENT);
+    // while a field does not split, its line shows no list
+    let st = run(&e, &format!("{FORM}{}{}{}", fill(1, "gemini"), fill(2, "--model \"a b"), fill(3, "\"--resume")));
+    assert_eq!(form(&st)["preview"], json!({"starts": null, "continues": null}), "{}", form(&st));
+    let labels: Vec<&str> = f["fields"].as_array().unwrap().iter().map(|x| x["label"].as_str().unwrap()).collect();
+    assert_eq!(labels, ["Name", "Command", "Arguments", "Arguments to continue"], "no environment field");
+    let hints: Vec<&str> = f["fields"].as_array().unwrap().iter().map(|x| x["hint"].as_str().unwrap()).collect();
+    assert_eq!(hints, ["", "A program name or a full path.", "Separated by spaces; use \"quotes\" for one with spaces.", "Optional: how this agent resumes its last conversation."]);
+    // the arguments to continue: their own line
+    let st = run(&e, &format!("{FORM}{}{}{}", fill(0, "Gemini CLI"), fill(1, "gemini"), fill(3, "--resume")));
+    assert_eq!(form(&st)["preview"]["continues"], "gemini --resume");
+    // keyboard order follows the fields, then the buttons
+    let st = run(&e, &format!("{FORM}key tab\nsettle\n"));
+    assert_eq!(form(&st)["focus"], "command");
+    let st = run(&e, &format!("{FORM}{}settle\n", "key tab\n".repeat(4)));
+    assert_eq!(form(&st)["focus"], "openSettings");
+    let st = run(&e, &format!("{FORM}key shift+tab\nsettle\n"));
+    assert_eq!(form(&st)["focus"], "cancel");
+    no_canary(&st);
+}
+
+#[test]
+fn add_writes_the_user_settings_and_starts_with_the_dialog() {
+    let e = env();
+    let vscode = e.ws.join(".vscode");
+    std::fs::create_dir_all(&vscode).unwrap();
+    // the folder's own list: never read for the form, never written (the user layer only)
+    std::fs::write(vscode.join("settings.json"), "{ \"editor.tabSize\": 3, \"ferrum.agent.terminalAgents\": [{\"id\": \"wsx\", \"name\": \"Folder CLI\", \"command\": \"wsx\"}] }\n").unwrap();
+    let ws_before = std::fs::read(vscode.join("settings.json")).unwrap();
+    let script = e.fake_script.to_string_lossy().into_owned();
+    let dump = e.dir.path().join("added.json");
+    let path = e.dir.path().join("added.txt");
+    let text = format!(
+        "{FORM}{}{}{}{ADD}wait-for 20000 /modal/message == \"Start Second CLI (terminal agent) in this folder?\"\nsettle\ndump-state {}\n",
+        fill(0, "Second CLI"),
+        fill(1, FAKE_TERM),
+        fill(2, &script),
+        dump.display()
+    );
+    std::fs::write(&path, text).unwrap();
+    let (code, out) = run_raw(&e, &path, &[], &[]);
+    // the folder's settings are untouched (checked first: a write to the wrong layer fails here)
+    assert_eq!(std::fs::read(vscode.join("settings.json")).unwrap(), ws_before, "the folder's settings changed");
+    // the user settings gained the entry, after the one that was there
+    let list = user_list(&e);
+    assert_eq!(list.len(), 2, "{list:?}");
+    assert_eq!(list[0]["id"], "fake");
+    assert_eq!((list[1]["id"].as_str(), list[1]["name"].as_str(), list[1]["command"].as_str()), (Some("second-cli"), Some("Second CLI"), Some(FAKE_TERM)));
+    assert_eq!(list[1]["args"], json!([script]));
+    assert!(list[1].get("env").is_none(), "{}", list[1]);
+    assert_eq!(code, 0, "{out}");
+    let st = read_dump(&dump);
+    // the form is closed; the new chat shows the first-run dialog; nothing started
+    assert_eq!(form(&st), &Value::Null);
+    let c = chats(&st).iter().find(|c| c["agent"] == "term:second-cli").unwrap_or_else(|| panic!("{:?}", chats(&st)));
+    assert_eq!(c["state"], "confirming", "{c}");
+    assert_eq!(c["pid"], Value::Null, "{c}");
+    assert_eq!(spawns(&st), 0);
+}
+
+#[test]
+fn an_invalid_field_writes_nothing_and_says_why() {
+    let e = env();
+    let before = std::fs::read(&e.user).unwrap();
+    // an empty name
+    let st = run(&e, &format!("{FORM}{}{ADD}", fill(1, "gemini")));
+    assert_eq!(field_error(&st, 0).as_deref(), Some("The name must be 1 to 40 characters."), "{}", form(&st));
+    assert_eq!(form(&st)["open"], true);
+    // a command with a control character (a one-line field turns a typed line break into a space)
+    let st = run(&e, &format!("{FORM}{}{}{ADD}", fill(0, "Gemini CLI"), fill(1, "gem\\tini")));
+    assert!(field_error(&st, 1).is_some_and(|t| t.starts_with("Command must be")), "{}", form(&st));
+    assert_eq!(field_error(&st, 0), None);
+    // an unclosed quote in the arguments
+    let st = run(&e, &format!("{FORM}{}{}{}{ADD}", fill(0, "Gemini CLI"), fill(1, "gemini"), fill(2, "--model \"a b")));
+    assert_eq!(field_error(&st, 2).as_deref(), Some("A double quote is not closed."), "{}", form(&st));
+    let st = run(&e, &format!("{FORM}{}{}{}{ADD}", fill(0, "Gemini CLI"), fill(1, "gemini"), fill(3, "\"--resume")));
+    assert_eq!(field_error(&st, 3).as_deref(), Some("A double quote is not closed."), "{}", form(&st));
+    // nothing was written by any of them
+    assert_eq!(std::fs::read(&e.user).unwrap(), before);
+    assert_eq!(st["agent"]["terminal"]["agents"].as_array().map(Vec::len), Some(1));
+}
+
+#[test]
+fn add_keeps_the_entries_already_there() {
+    let e = env();
+    // a malformed entry the parser rejects, and a comment: both stay as they were
+    let fake = fake_agent(&e.fake_script);
+    let text = format!("{{\n  // my agents\n  \"ferrum.agent.terminalAgents\": [{fake}, {{\"id\": \"Bad!\", \"name\": \"x\"}}]\n}}\n");
+    std::fs::write(&e.user, &text).unwrap();
+    let st = run(&e, &format!("{FORM}{}{}{ADD}wait 300\nsettle\n", fill(0, "Third CLI"), fill(1, "third")));
+    let after = std::fs::read_to_string(&e.user).unwrap();
+    assert!(after.contains("// my agents"), "{after}");
+    let list = user_list_jsonc(&after);
+    assert_eq!(list.len(), 3, "{list:?}");
+    assert_eq!(list[0], fake);
+    assert_eq!(list[1], json!({"id": "Bad!", "name": "x"}));
+    assert_eq!(list[2]["name"], "Third CLI");
+    assert_eq!(st["agent"]["terminal"]["rejected"][0]["index"], 1);
+    // the list changed on disk while the form was open: the other entry is kept, not overwritten
+    let e = env();
+    let other = json!({"id": "other", "name": "Other CLI", "command": "other"});
+    let changed = json!({"ferrum.agent.terminalAgents": [fake_agent(&e.fake_script), other]}).to_string();
+    run(&e, &format!("{FORM}{}{}write-file {} {changed}\n{ADD}settle\n", fill(0, "Fourth CLI"), fill(1, "fourth"), e.user.display()));
+    let list = user_list(&e);
+    let names: Vec<&str> = list.iter().map(|x| x["name"].as_str().unwrap()).collect();
+    assert_eq!(names, ["Fake CLI", "Other CLI", "Fourth CLI"], "{list:?}");
+}
+
+/// The user settings' list of a JSON-with-comments text.
+fn user_list_jsonc(text: &str) -> Vec<Value> {
+    let v = ferrum_workspace::settings::parse_jsonc(text).expect("settings");
+    v.get("ferrum.agent.terminalAgents").and_then(Value::as_array).cloned().unwrap_or_default()
+}
+
+#[test]
+fn nothing_typed_is_ever_run_through_a_shell() {
+    let e = env();
+    let marker = e.ws.join("marker");
+    // one command, as typed: a program named "sh -c touch marker", which is not found
+    let st = run(&e, &format!("{FORM}{}{}{ADD}wait-for 20000 /agent/terminal/agents/1/state != \"checking\"\nsettle\ncmd agent.test.welcome {{\"do\": \"pick\", \"agent\": \"term:sh-c\"}}\nsettle\n", fill(0, "Sh C"), fill(1, "sh -c touch marker")));
+    let list = user_list(&e);
+    assert_eq!((list[1]["command"].as_str(), list[1]["args"].clone()), (Some("sh -c touch marker"), json!([])), "{list:?}");
+    assert_eq!(st["agent"]["terminal"]["agents"][1]["state"], "notFound", "{}", st["agent"]["terminal"]["agents"]);
+    assert_eq!(spawns(&st), 0);
+    assert!(!marker.exists());
+    // with a quote it is refused before anything is written (a command holds no quote)
+    let e = env();
+    let before = std::fs::read(&e.user).unwrap();
+    let st = run(&e, &format!("{FORM}{}{}{ADD}", fill(0, "Sh Q"), fill(1, "sh -c \"touch marker\"")));
+    assert!(field_error(&st, 1).is_some(), "{}", form(&st));
+    assert_eq!(std::fs::read(&e.user).unwrap(), before);
+    assert!(!e.ws.join("marker").exists());
+}
+
+#[test]
+fn a_reserved_or_taken_name_is_refused_in_the_form() {
+    let e = env();
+    let before = std::fs::read(&e.user).unwrap();
+    let mut script = format!("{FORM}{}", fill(1, "gemini"));
+    let cases = [
+        ("Claude Code", "This name is reserved for a built-in agent."),
+        ("codex", "This name is reserved for a built-in agent."),
+        ("Coclex", "This name is reserved for a built-in agent."),
+        ("Fake CLI", "Another agent already has this name."),
+        ("\u{0421}odex", "Use letters, digits, spaces and . _ - + ( ) only."),
+        ("Gem*ini", "Use letters, digits, spaces and . _ - + ( ) only."),
+    ];
+    let dumps: Vec<std::path::PathBuf> = (0..cases.len()).map(|i| e.dir.path().join(format!("name-{i}.json"))).collect();
+    for ((name, _), d) in cases.iter().zip(&dumps) {
+        script.push_str(&format!("{}{ADD}dump-state {}\n", fill(0, name), d.display()));
+    }
+    run(&e, &script);
+    for ((name, want), d) in cases.iter().zip(&dumps) {
+        let st: Value = serde_json::from_str(&std::fs::read_to_string(d).unwrap()).unwrap();
+        assert_eq!(field_error(&st, 0).as_deref(), Some(*want), "{name:?}: {}", form(&st));
+        assert_eq!(form(&st)["open"], true);
+    }
+    assert_eq!(std::fs::read(&e.user).unwrap(), before);
+}
+
+#[test]
+fn the_form_warns_about_keys_in_arguments_and_environment() {
+    let e = env();
+    let painted = e.dir.path().join("painted.json");
+    let st = run(&e, &format!("{FORM}dump-painted {}\n", painted.display()));
+    assert_eq!(form(&st)["keyWarning"], KEY_WARNING);
+    // the painted lines, wrapped to the panel's width, joined again
+    let p: Value = serde_json::from_str(&std::fs::read_to_string(&painted).unwrap()).unwrap();
+    let joined = p.as_array().unwrap().iter().filter(|i| i["kind"] == "text").filter_map(|i| i["text"].as_str()).collect::<Vec<_>>().join(" ");
+    assert!(joined.contains(KEY_WARNING), "the warning is painted whole: {joined}");
+    assert!(joined.contains("Environment variables, the icon letter and what a bell means are set in settings.json."));
+    assert!(joined.contains(STATEMENT), "the statement is painted whole");
+    // nothing typed reaches a log, an error text or a dump key other than the field's own value and the preview
+    let canary = "zq7canary";
+    let cases = [
+        // the arguments do not split: nothing is parsed or written
+        format!("{}{}{}{}", fill(0, canary), fill(1, canary), fill(2, &format!("{canary} \"x")), fill(3, canary)),
+        // the command is refused by the parser
+        format!("{}{}{}{}", fill(0, &format!("{canary} agent")), fill(1, &format!("{canary}\\t")), fill(2, canary), fill(3, canary)),
+    ];
+    let before = std::fs::read(&e.user).unwrap();
+    for typed in cases {
+        let script_path = e.dir.path().join("canary.txt");
+        let dump = e.dir.path().join("canary.json");
+        std::fs::write(&script_path, format!("{FORM}{typed}{ADD}dump-state {}\n", dump.display())).unwrap();
+        let (code, out) = run_raw(&e, &script_path, &[], &[("FERRUM_LOG", "debug")]);
+        assert_eq!(code, 0, "{out}");
+        assert!(!out.contains(canary), "a log line holds what was typed");
+        let st: Value = serde_json::from_str(&std::fs::read_to_string(&dump).unwrap()).unwrap();
+        let mut found = Vec::new();
+        pointers_with(&st, "", canary, &mut found);
+        let allowed = ["/chat/addTerminalAgent/fields/0/value", "/chat/addTerminalAgent/fields/1/value", "/chat/addTerminalAgent/fields/2/value", "/chat/addTerminalAgent/fields/3/value", "/chat/addTerminalAgent/preview/starts", "/chat/addTerminalAgent/preview/continues"];
+        for f in &found {
+            assert!(allowed.contains(&f.as_str()), "{f} holds what was typed: {found:?}");
+        }
+        assert!(found.iter().any(|f| f.ends_with("/value")), "{found:?}");
+        assert!(form(&st)["fields"].as_array().unwrap().iter().any(|f| f["error"].is_string()) || form(&st)["error"].is_string(), "{}", form(&st));
+    }
+    assert_eq!(std::fs::read(&e.user).unwrap(), before);
+}
+
+/// Every JSON pointer of `v` whose string (or key) holds `needle`.
+fn pointers_with(v: &Value, at: &str, needle: &str, out: &mut Vec<String>) {
+    match v {
+        Value::String(s) if s.contains(needle) => out.push(at.to_string()),
+        Value::Array(a) => a.iter().enumerate().for_each(|(i, x)| pointers_with(x, &format!("{at}/{i}"), needle, out)),
+        Value::Object(o) => o.iter().for_each(|(k, x)| {
+            if k.contains(needle) {
+                out.push(format!("{at}/{k} (key)"));
+            }
+            pointers_with(x, &format!("{at}/{k}"), needle, out)
+        }),
+        _ => {}
+    }
+}
+
+#[test]
+fn adding_does_not_raise_the_changed_outside_notice() {
+    let e = env();
+    let st = run(&e, &format!("{FORM}{}{}{ADD}wait 300\nsettle\nwait 300\nsettle\n", fill(0, "Fifth CLI"), fill(1, "fifth")));
+    assert_eq!(user_list(&e).len(), 2);
+    assert_eq!(st["agent"]["terminal"]["counts"]["changedOutside"], 0);
+    assert!(!st["toasts"].as_array().unwrap().iter().any(|t| t["key"] == "agent.terminal.changedOutside"), "{}", st["toasts"]);
+}
+
+#[test]
+fn manage_opens_the_user_settings_file() {
+    let e = env();
+    let text = format!("{{\n  \"editor.tabSize\": 4,\n  \"ferrum.agent.terminalAgents\": [{}]\n}}\n", fake_agent(&e.fake_script));
+    std::fs::write(&e.user, &text).unwrap();
+    let st = run(&e, "cmd workbench.action.chat.manageTerminalAgents\nsettle\n");
+    let path = st["active"]["path"].as_str().unwrap_or_else(|| panic!("{}", st["active"]));
+    assert_eq!(std::path::Path::new(path), e.user.as_path());
+    // at the key: the cursor is on its line (the third)
+    assert_eq!(st["active"]["cursors"][0]["line"], 3, "{}", st["active"]["cursors"]);
+    assert_eq!(std::fs::read_to_string(&e.user).unwrap(), text, "nothing written");
+}
+
+/// An ACP agent ("acp", the fake ACP agent) beside the terminal one; `AGENTS.md` makes its gate ask.
+fn with_acp(e: &Env) {
+    let script = e.dir.path().join("acp.json");
+    std::fs::write(&script, json!({"profile": "claude", "turns": [[{"text": "hello from acp"}]]}).to_string()).unwrap();
+    let acp = json!([{"id": "acp", "name": "Fake ACP", "command": env!("CARGO_BIN_EXE_ferrum-fake-acp-agent"), "args": [script.to_string_lossy()], "preferredMode": "default", "usesClientFs": false, "usesClientTerminal": false}]);
+    let settings = json!({"ferrum.agent.terminalAgents": [fake_agent(&e.fake_script)], "ferrum.agent.defaultAgent": "acp", "ferrum.agent.customAgents": acp});
+    std::fs::write(&e.user, settings.to_string()).unwrap();
+    std::fs::write(e.ws.join("AGENTS.md"), "be nice\n").unwrap();
+}
+
+#[test]
+fn the_statement_is_in_the_dialog_the_gate_the_picker_the_strip_and_the_about_page() {
+    let e = env();
+    // the first-run dialog
+    let st = run(&e, &format!("cmd workbench.action.chat.open\n{}cmd agent.test.welcome {{\"do\": \"pick\", \"agent\": \"term:fake\"}}\nwait-for 20000 /modal/message == \"{TITLE}\"\nsettle\n", resolved()));
+    assert_eq!(st["modal"]["summary"]["footer"], STATEMENT, "{}", st["modal"]);
+    // the gate's dialog: the statement between its message and the files (a
+    // window of its own: its Start remembers the definition)
+    let eg = env();
+    let st = run(&eg, &format!("cmd workbench.action.chat.open\n{}cmd agent.test.welcome {{\"do\": \"pick\", \"agent\": \"term:fake\"}}\nwait-for 20000 /modal/message == \"{TITLE}\"\nsettle\n{}wait-for 20000 /modal/message contains \"Ferrum does not know which files\"\nsettle\n", resolved(), read_and_start()));
+    let detail = st["modal"]["detail"].as_str().unwrap_or_default();
+    let message = st["modal"]["message"].as_str().unwrap_or_default();
+    assert!(detail.starts_with(&format!("{message}\n\n{STATEMENT}\n\n")), "{detail}");
+    // a folder with a file the gate lists: the dialog paints its list, whose first row is the statement
+    let e3 = env();
+    std::fs::write(e3.ws.join("AGENTS.md"), "be nice\n").unwrap();
+    let st = run(&e3, &format!("cmd workbench.action.chat.open\n{}cmd agent.test.welcome {{\"do\": \"pick\", \"agent\": \"term:fake\"}}\nwait-for 20000 /modal/message == \"{TITLE}\"\nsettle\n{}wait-for 20000 /modal/message contains \"Ferrum does not know which files\"\nsettle\n", resolved(), read_and_start()));
+    assert_eq!(st["modal"]["summary"]["details"][0]["text"], STATEMENT, "{}", st["modal"]["summary"]);
+    // an ACP agent's gate does not carry it
+    let e2 = env();
+    with_acp(&e2);
+    let st = run(&e2, "cmd workbench.action.chat.open\nwait-for 60000 /agent/availKind/acp == \"ready\"\ncmd workbench.action.chat.submit {\"text\": \"go\"}\nsettle\nwait-for 20000 /modal/buttons/0 == \"Start Agent\"\nsettle\n");
+    assert!(!st["modal"]["detail"].as_str().unwrap_or_default().contains("A terminal agent runs"), "{}", st["modal"]["detail"]);
+    // the picker rows
+    let st = run(&e, &format!("cmd workbench.action.chat.open\nsettle\n{}cmd workbench.action.chat.selectAgent\nwait-for 5000 /quickInput != null\nsettle\n", resolved()));
+    let q = &st["quickInput"];
+    let at = q["ids"].as_array().unwrap().iter().position(|i| i == "term:fake").unwrap();
+    assert_eq!(q["details"][at], STATEMENT_SHORT);
+    // the form
+    let st = run(&e, FORM);
+    assert_eq!(form(&st)["statement"], STATEMENT);
+    // the strip's Learn more
+    let st = run(&e, &format!("{}click-at /chat/terminal/strip/learnMore\nsettle\n", open()));
+    assert!(st["active"]["text"].as_str().unwrap_or("").contains(STATEMENT), "{}", st["active"]["text"]);
+    // the About page's section
+    let st = run(&e, "cmd workbench.action.chat.learnMore\nsettle\n");
+    let text = st["active"]["text"].as_str().unwrap_or("").to_string();
+    assert!(text.contains("\nTerminal agents\n---------------\n"), "{text}");
+    assert!(text.contains(STATEMENT), "{text}");
+    no_canary(&st);
+}
+
+#[test]
+fn with_the_feature_off_nothing_offers_or_opens_the_form() {
+    let e = env_feature_off();
+    let before = std::fs::read(&e.user).unwrap();
+    for id in ["workbench.action.chat.addTerminalAgent", "workbench.action.chat.manageTerminalAgents"] {
+        let st = run(&e, &format!("cmd workbench.action.chat.open\nsettle\ntry-cmd {id}\nsettle\n"));
+        assert_eq!(form(&st), &Value::Null, "{id}");
+        assert_ne!(st["active"]["path"].as_str().map(std::path::Path::new), Some(e.user.as_path()), "{id}");
+    }
+    // the pickers do not offer it
+    let st = run(&e, "cmd workbench.action.chat.open\nsettle\ncmd workbench.action.chat.selectAgent\nwait-for 5000 /quickInput != null\nsettle\n");
+    assert!(!st["quickInput"]["items"].to_string().contains("Add a terminal agent"), "{}", st["quickInput"]);
+    let st = run(&e, "cmd workbench.action.chat.open\nsettle\ntry-cmd workbench.action.chat.addAgent\nsettle\n");
+    assert!(!st["quickInput"].to_string().contains("Add a terminal agent"), "{}", st["quickInput"]);
+    assert!(!st["agent"]["view"]["acts"].to_string().contains("AddTerminalAgent"));
+    // the About page says it is off, in one sentence
+    let st = run(&e, "cmd workbench.action.chat.learnMore\nsettle\n");
+    let text = st["active"]["text"].as_str().unwrap_or("").to_string();
+    assert!(text.contains("\nTerminal agents\n---------------\n\nTerminal agents is turned off.\n"), "{text}");
+    assert!(!text.contains(STATEMENT));
+    assert_eq!(std::fs::read(&e.user).unwrap(), before, "the settings file is unchanged");
+    // an open form closes when the feature is turned off; nothing of it is written
+    let e = env();
+    let st = run(&e, &format!("{FORM}{}{}cmd ferrum.features.disable {{\"id\": \"terminalAgents\"}}\nwait-for 20000 /agent/terminal/feature == \"off\"\nsettle\n", fill(0, "Sixth CLI"), fill(1, "sixth")));
+    assert_eq!(form(&st), &Value::Null);
+    assert_eq!(user_list(&e).len(), 1, "nothing written");
+}
+
+#[test]
+fn a_skipped_custom_agent_is_told_once() {
+    let e = env_with(Value::Null, json!({"ferrum.agent.customAgents": [{"id": "ev\u{202e}il", "name": "Claude Code", "command": "x"}]}));
+    let sentence = "A custom agent in your settings was skipped: \u{201c}ev\\u{202e}il\u{201d} uses a built-in agent's name.";
+    let told = |st: &Value| st["toasts"].as_array().unwrap().iter().filter(|t| t["message"].as_str().is_some_and(|m| m.contains("A custom agent in your settings was skipped"))).cloned().collect::<Vec<_>>();
+    // told at once, with Show; the settings read again (the file changes): not told again
+    let user = e.user.display().to_string();
+    let settings = std::fs::read_to_string(&e.user).unwrap().replacen('{', "{\"editor.tabSize\": 5, ", 1);
+    let st = run(&e, &format!("settle\nwrite-file {user} {settings}\nwait 300\nsettle\n"));
+    let t = told(&st);
+    assert_eq!(t.len(), 1, "{}", st["toasts"]);
+    assert_eq!(t[0]["message"], sentence);
+    assert_eq!(t[0]["buttons"], json!(["Show"]));
+    assert!(!st.to_string().contains('\u{202e}'), "the id is never raw");
+    // closed, and the settings read again: still not told again in this window
+    let again = settings.replacen("5", "6", 1);
+    let st = run(&e, &format!("settle\ncmd notifications.clearAll\nsettle\nwrite-file {user} {again}\nwait 300\nsettle\n"));
+    assert_eq!(told(&st).len(), 0, "{}", st["toasts"]);
+    // the About page's section has the same line
+    let st = run(&e, "cmd workbench.action.chat.learnMore\nsettle\n");
+    assert!(st["active"]["text"].as_str().unwrap_or("").contains(sentence));
+    // a name refused for another reserved reason: "a reserved name"; Show opens
+    // settings.json at the list
+    let e = env_with(Value::Null, json!({"ferrum.agent.customAgents": [{"id": "bot", "name": "Ferrum Bot", "command": "x"}, {"id": "helper", "name": "Official Helper", "command": "x"}, {"id": "cc", "name": "Claude Code", "command": "x"}]}));
+    let st = run(&e, "settle\n");
+    let t = told(&st);
+    assert_eq!(t.len(), 1, "{}", st["toasts"]);
+    assert_eq!(
+        t[0]["message"],
+        "A custom agent in your settings was skipped: \u{201c}bot\u{201d} uses a reserved name.\nA custom agent in your settings was skipped: \u{201c}helper\u{201d} uses a reserved name.\nA custom agent in your settings was skipped: \u{201c}cc\u{201d} uses a built-in agent's name."
+    );
+    let text = std::fs::read_to_string(&e.user).unwrap().replacen('{', "{\n\"editor.tabSize\": 5,\n", 1);
+    std::fs::write(&e.user, &text).unwrap();
+    let st = run(&e, "settle\nclick-toast Show\nsettle\n");
+    assert_eq!(st["active"]["path"].as_str().map(std::path::Path::new), Some(e.user.as_path()), "{}", st["active"]);
+    assert_eq!(st["active"]["cursors"][0]["line"], 3, "at the key: {}", st["active"]["cursors"]);
+}
+
+
+/// The key warning is in view whenever Add is: in the pinned footer, above
+/// Add, inside the panel, at small window sizes too.
+#[test]
+fn the_key_warning_stays_in_view_with_add() {
+    for (w, h) in [(1024, 600), (800, 400)] {
+        let e = env();
+        let painted = e.dir.path().join("painted.json");
+        let st = run(&e, &format!("resize {w} {h}\nsettle\n{FORM}dump-painted {}\n", painted.display()));
+        let p: Value = serde_json::from_str(&std::fs::read_to_string(&painted).unwrap()).unwrap();
+        let add = &form(&st)["buttons"][1]["rect"];
+        let panel = &st["layout"]["aux"];
+        let n = |v: &Value, k: usize| v[k].as_f64().unwrap();
+        let lines: Vec<&Value> = p.as_array().unwrap().iter().filter(|i| i["kind"] == "text" && i["text"].as_str().is_some_and(|t| t.len() > 3 && KEY_WARNING.contains(t))).collect();
+        let joined = lines.iter().map(|i| i["text"].as_str().unwrap()).collect::<Vec<_>>().join(" ");
+        assert_eq!(joined, KEY_WARNING, "{w}x{h}: {lines:?}");
+        for l in &lines {
+            let (x, y) = (l["x"].as_f64().unwrap(), l["y"].as_f64().unwrap());
+            assert!(y < n(add, 1), "{w}x{h}: above Add: {l} {add}");
+            assert!(x >= n(panel, 0) && y >= n(panel, 1) && y < n(panel, 1) + n(panel, 3), "{w}x{h}: in the panel: {l} {panel}");
+        }
+        assert!(n(add, 3) > 0.0, "{w}x{h}: Add is in view: {add}");
+    }
+}
+
+/// Enter in a field adds.
+#[test]
+fn enter_in_a_field_adds() {
+    let e = env();
+    run(&e, &format!("{FORM}{}{}key enter\nwait 300\nsettle\n", fill(0, "Seventh CLI"), fill(1, "seventh")));
+    let list = user_list(&e);
+    assert_eq!(list.len(), 2, "{list:?}");
+    assert_eq!(list[1]["name"], "Seventh CLI");
+}
+
+/// The list in the file is not a list, or is full: nothing is written, the
+/// form says why.
+#[test]
+fn a_list_that_is_not_a_list_or_is_full_is_not_written() {
+    let e = env_with(json!({"a": 1}), json!({}));
+    let before = std::fs::read(&e.user).unwrap();
+    let st = run(&e, &format!("{FORM}{}{}{ADD}", fill(0, "Eighth CLI"), fill(1, "eighth")));
+    assert_eq!(form(&st)["error"], "The setting ferrum.agent.terminalAgents in settings.json is not a list; nothing was written.", "{}", form(&st));
+    assert_eq!(std::fs::read(&e.user).unwrap(), before);
+    let many: Vec<Value> = (0..32).map(|i| json!({"id": format!("a{i}"), "name": format!("Agent {i}"), "command": FAKE_TERM})).collect();
+    let e = env_with(Value::Array(many), json!({}));
+    let before = std::fs::read(&e.user).unwrap();
+    let st = run(&e, &format!("{FORM}{}{}{ADD}", fill(0, "Ninth CLI"), fill(1, "ninth")));
+    assert_eq!(form(&st)["error"], "Only the first 32 terminal agents are read; remove one in settings.json first.", "{}", form(&st));
+    assert_eq!(std::fs::read(&e.user).unwrap(), before);
+}
+
+/// A custom ACP agent's name is taken too; the argument fields' refusals name
+/// the fields as the form labels them.
+#[test]
+fn a_custom_agents_name_is_taken_and_argument_refusals_name_the_field() {
+    let e = env_with(Value::Null, json!({"ferrum.agent.customAgents": [{"id": "mine", "name": "My ACP", "command": "x"}]}));
+    let before = std::fs::read(&e.user).unwrap();
+    let st = run(&e, &format!("{FORM}{}{}{ADD}", fill(0, "My ACP"), fill(1, "mine")));
+    assert_eq!(field_error(&st, 0).as_deref(), Some("Another agent already has this name."), "{}", form(&st));
+    let many = vec!["x"; 65].join(" ");
+    let st = run(&e, &format!("{FORM}{}{}{}{ADD}", fill(0, "Tenth CLI"), fill(1, "tenth"), fill(2, &many)));
+    assert_eq!(field_error(&st, 2).as_deref(), Some("Arguments holds more than 64 arguments."), "{}", form(&st));
+    let st = run(&e, &format!("{FORM}{}{}{}{ADD}", fill(0, "Tenth CLI"), fill(1, "tenth"), fill(3, &many)));
+    assert_eq!(field_error(&st, 3).as_deref(), Some("Arguments to continue holds more than 64 arguments."), "{}", form(&st));
+    assert_eq!(std::fs::read(&e.user).unwrap(), before);
+}
