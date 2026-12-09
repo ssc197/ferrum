@@ -87,8 +87,6 @@ pub struct Dropdown {
     rows: Vec<(Rect, usize, usize)>,
     /// The dump of the mark painted in each of `rows` (null: none), parallel to it.
     row_marks: Vec<Value>,
-    /// (rect, position in `shown`) of the separator or heading drawn above a row by the last paint.
-    break_rects: Vec<(Rect, usize)>,
     on_pick: Option<Pick>,
 }
 
@@ -174,7 +172,6 @@ impl Dropdown {
     pub fn paint(&mut self, scene: &mut Scene, cx: &mut Cx, area: Rect, th: &UiTheme, m: &Metrics) {
         self.rows.clear();
         self.row_marks.clear();
-        self.break_rects.clear();
         let menu = self.breaks.is_some();
         // room for a leading mark in front of every label (rows without one leave it empty, so the labels align)
         let lead = if self.marks.iter().any(Option::is_some) { m.px(crate::mark::SIZE) + m.px(8.0) } else { 0.0 };
@@ -276,7 +273,7 @@ impl Dropdown {
                 let mut y = yy;
                 let sep = !matches!(self.break_of(i), Break::None) && pos > 0;
                 if sep {
-                    scene.fill_rect(Rect::new(r.x + pad + row_pad, y + m.px(4.0), r.w - (pad + row_pad) * 2.0, 1.0), th.menu_separator);
+                    scene.fill_rect(Rect::new(r.x + pad + row_pad, y + m.px(4.0), r.w - (pad + row_pad) * 2.0, m.px(1.0)), th.menu_separator);
                     y += sep_h;
                 }
                 if let Break::Heading(text) = self.break_of(i) {
@@ -284,7 +281,6 @@ impl Dropdown {
                     let l = crate::view_kit::ellipsize(cx, text, FontId::UI, m.ui_small, (r.w - pad * 2.0 - row_pad * 2.0).max(0.0), th.text_subtle);
                     scene.draw_text_color(&l, Point::new(r.x + pad + row_pad, y + l.baseline_in(hh)), th.text_subtle);
                 }
-                self.break_rects.push((Rect::new(r.x + pad, yy, r.w - pad * 2.0, bh), pos));
                 yy += bh;
             }
             let h = heights[pos] - bh;
@@ -495,7 +491,6 @@ impl Dropdown {
             drag: None,
             rows: Vec::new(),
             row_marks: Vec::new(),
-            break_rects: Vec::new(),
             on_pick: Some(on_pick),
         };
         d.refilter();
@@ -839,7 +834,6 @@ mod tests {
         let mut d = a_menu(None);
         // a row at y 30..56 with its heading drawn above it at 0..30
         d.rows = vec![(Rect::new(0.0, 30.0, 100.0, 26.0), 1, 1)];
-        d.break_rects = vec![(Rect::new(0.0, 0.0, 100.0, 30.0), 1)];
         assert_eq!(d.pointer_row(Point::new(50.0, 10.0)), None, "the heading");
         assert_eq!(d.pointer_row(Point::new(50.0, 40.0)), Some((1, 1)));
         d.point_at(Point::new(50.0, 10.0));

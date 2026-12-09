@@ -680,7 +680,7 @@ fn with_the_feature_off_nothing_is_sent_to_the_server() {
     let (st, _) = run_remote(
         &e,
         &format!(
-            "cmd workbench.action.chat.open\nsettle\ntry-cmd workbench.action.chat.terminal.startAgain {{\"continue\": true}}\ntry-cmd workbench.action.chat.terminal.stop\ncmd workbench.action.chat.newChat {{\"agent\": \"claude-code\"}}\nsettle\n{}settle\ntry-cmd workbench.action.chat.terminal.startAgain {{\"continue\": true}}\nwait 500\nsettle\n",
+            "cmd workbench.action.chat.open\nsettle\ntry-cmd workbench.action.chat.terminal.startAgain {{\"continue\": true}}\ntry-cmd workbench.action.chat.terminal.stop\ncmd workbench.action.chat.newChat {{\"agent\": \"term:fake\"}}\nsettle\n{}settle\ntry-cmd workbench.action.chat.terminal.startAgain {{\"continue\": true}}\nwait 500\nsettle\n",
             pick()
         ),
         &[("FERRUM_TEST_SERVER", w.to_str().unwrap())],

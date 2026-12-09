@@ -690,13 +690,28 @@ fn new_chat_with_the_terminal_id_starts_a_terminal_chat() {
 }
 
 #[test]
+fn new_chat_with_an_agent_that_is_not_ready_shows_its_step_and_keeps_the_selection() {
+    let e = env_two();
+    let s = format!("{}{TWO_READY}{}cmd workbench.action.chat.newChat {{\"agent\": \"codex\"}}\nsettle\nwait 200\nsettle\n{}", started(), dump(&e, "a.json"), dump(&e, "b.json"));
+    plain_run(&e, &s);
+    let (a, b) = (state(&e, "a.json"), state(&e, "b.json"));
+    assert!(b["agent"]["availKind"]["codex"] != "ready", "the test needs Codex not ready: {}", b["agent"]["availKind"]);
+    assert_eq!(b["agent"]["welcome"]["forced"], true, "{}", b["agent"]["welcome"]);
+    assert_eq!(b["agent"]["welcome"]["agent"], "codex", "{}", b["agent"]["welcome"]);
+    assert_eq!(b["agent"]["selected"], a["agent"]["selected"], "the selection stays");
+    assert_eq!(b["agent"]["conns"][0]["session"], a["agent"]["conns"][0]["session"], "the current chat is not ended");
+}
+
+#[test]
 fn new_chat_with_an_unknown_id_starts_nothing() {
     let e = env_two();
-    let s = format!("{}{TWO_READY}{}cmd workbench.action.chat.newChat {{\"agent\": \"no-such-agent\"}}\nsettle\nwait 200\nsettle\n{}", started(), dump(&e, "a.json"), dump(&e, "b.json"));
+    let s = format!("{}{TWO_READY}{TAB}{}cmd workbench.action.chat.newChat {{\"agent\": \"no-such-agent\"}}\nsettle\nwait 200\nsettle\n{}", started(), dump(&e, "a.json"), dump(&e, "b.json"));
     plain_run(&e, &s);
     let (a, b) = (state(&e, "a.json"), state(&e, "b.json"));
     assert_eq!(a["agent"]["conns"][0]["session"], b["agent"]["conns"][0]["session"], "the chat on screen is still the same: {}", b["agent"]["conns"]);
     assert_eq!(b["chat"]["choosing"], Value::Null, "{}", b["chat"]);
+    assert_eq!(b["agent"]["selected"], a["agent"]["selected"], "the selection stays");
+    assert!(b["chat"]["historyTab"] != Value::Null, "an open History tab stays open: {}", b["chat"]);
     assert_eq!(b["agent"]["welcome"]["forced"], false, "no setup step for an agent nobody knows: {}", b["agent"]["welcome"]);
     assert_eq!(b["agent"]["terminal"]["chats"].as_array().map(Vec::len), Some(0));
 }

@@ -228,7 +228,7 @@ fn a_chat_started_after_vault_went_off_has_no_ferrum_server() {
     let srv = server();
     let by = json!({"first": [call("list_connections", json!({}), 41), {"text": "a"}], "second": [call("list_connections", json!({}), 42), {"text": "b"}]});
     let e = claude_and_vault(json!({ "by_text": by }), &srv.origin(), true);
-    let s = format!("{}{OPEN_CLAUDE}{}{}{}{NEW_CHAT}{}{}{}", unlock_lines(), submit("first"), turn_done(0), vault_switch(&e, false), submit("second"), turn_done(1), dump(&e, "a.json"));
+    let s = format!("{}{OPEN_CLAUDE}{}{}{}cmd workbench.action.chat.newChat\n{}{}{}", unlock_lines(), submit("first"), turn_done(0), vault_switch(&e, false), submit("second"), turn_done(1), dump(&e, "a.json"));
     let (code, out) = run_vault(&e, &s);
     assert_eq!(code, 0, "{out}");
     ok_answer(&e, 41);
