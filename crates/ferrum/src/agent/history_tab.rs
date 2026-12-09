@@ -99,6 +99,9 @@ pub struct Tab {
     group_by: GroupBy,
     /// The agent whose chats alone are listed (remembered in `ui-state.json`); `None`: every agent.
     agent_filter: Option<String>,
+    /// The filter in effect for the list as built: `agent_filter`, or `None` for a list that does not
+    /// hold its agent's chats while that agent's own store has not answered in full
+    shown_filter: Option<String>,
     collapsed: BTreeSet<String>,
     sections: Vec<Section>,
     items: Vec<Item>,
@@ -107,6 +110,8 @@ pub struct Tab {
     options: Vec<(String, Mark)>,
     /// The filter's mark and name for the button (the chosen agent's), built with the list.
     filter_mark: Option<Mark>,
+    /// `mark::label` of `filter_mark`, built with it (never per paint).
+    filter_label: Option<String>,
     built: Option<Built>,
     /// The selected row (an index into `items`, always a row).
     selected: Option<usize>,
@@ -120,6 +125,9 @@ pub struct Tab {
     /// that does not paint it: its rects are then not on screen).
     painted_frame: u64,
     sources: Vec<Listing>,
+    /// Whether Claude Code's and Codex's own stores answered the last gather in full (asked, and no
+    /// error); `None`: no gather for this folder yet.
+    answered: Option<[bool; 2]>,
     sources_version: u64,
     closed: bool,
     /// What the last paint drew (dump-state).
@@ -136,11 +144,13 @@ impl Tab {
             untitled: BTreeSet::new(),
             group_by,
             agent_filter,
+            shown_filter: None,
             collapsed: BTreeSet::new(),
             sections: Vec::new(),
             items: Vec::new(),
             options: Vec::new(),
             filter_mark: None,
+            filter_label: None,
             built: None,
             selected: None,
             place: true,
@@ -150,6 +160,7 @@ impl Tab {
             rect: Rect::ZERO,
             painted_frame: 0,
             sources: Vec::new(),
+            answered: None,
             sources_version: 0,
             closed: false,
             painted: Value::Null,
@@ -157,9 +168,11 @@ impl Tab {
         }
     }
 
-    /// The agents' own listings arrived (`history::gather_done`).
-    pub fn set_sources(&mut self, s: Vec<Listing>) {
+    /// The agents' own listings arrived (`history::gather_done`); `answered`: whether Claude Code's
+    /// and Codex's stores answered in full.
+    pub fn set_sources(&mut self, s: Vec<Listing>, answered: [bool; 2]) {
         self.sources = s;
+        self.answered = Some(answered);
         self.sources_version += 1;
     }
 }
@@ -234,6 +247,8 @@ fn rebuild(wb: &mut Workbench, t: &mut Tab) {
     // folder's own (it filters only Ferrum's entries): another folder's listings are dropped.
     if t.built.as_ref().is_some_and(|b| b.key != key) {
         t.sources.clear();
+        // no gather for this folder yet: nothing is known of its stores
+        t.answered = None;
         t.sources_version += 1;
     }
     let mut want = Built { version: wb.agent.history.version, sources: t.sources_version, group_by: t.group_by, query: t.search.text().to_string(), collapsed: t.collapsed.clone(), day: nav::day_now(wb), key: key.clone(), marks: nav::marks_signature(wb), agent_filter: t.agent_filter.clone() };
@@ -270,19 +285,32 @@ fn rebuild(wb: &mut Workbench, t: &mut Tab) {
         .collect();
     // the agents the filter offers: every agent with a chat in the list, whatever the search says
     let mut options = options_of(&configured, &rows);
-    // a filter whose agent has no chat left is cleared (once the agents' own stores have answered:
-    // their chats are not in the list before; the cleared state is kept in memory and written with the
-    // next choice, never from the paint)
+    // A filter whose agent has no chat in the list (once the agents' own stores have answered: their
+    // chats are not in the list before) is not in effect for this list. It is forgotten (in memory, and
+    // in `ui-state.json` with the next write; never from the paint) only when a gather for this folder
+    // showed it: that agent's own store answered in full (Claude Code's and Codex's: asked, no error;
+    // any other agent's chats are Ferrum's own index). A store that was not asked, failed, or a folder
+    // switch with no gather yet keeps the choice.
+    t.shown_filter = t.agent_filter.clone();
     if let Some(f) = t.agent_filter.clone()
         && t.sources_version > 0
         && !options.iter().any(|(a, _)| *a == f)
     {
-        t.agent_filter = None;
-        wb.am.nav.history_agent_filter = None;
-        want.agent_filter = None;
+        t.shown_filter = None;
+        let store_answered = t.answered.is_some_and(|[claude, codex]| match f.as_str() {
+            CLAUDE => claude,
+            CODEX => codex,
+            _ => true,
+        });
+        if store_answered {
+            t.agent_filter = None;
+            wb.am.nav.history_agent_filter = None;
+            want.agent_filter = None;
+        }
     }
-    t.filter_mark = t.agent_filter.as_ref().map(|f| options.iter().find(|(a, _)| a == f).map_or_else(|| nav::mark_in(&configured, f, None), |(_, m)| m.clone()));
-    if let Some(f) = &t.agent_filter {
+    t.filter_mark = t.shown_filter.as_ref().map(|f| options.iter().find(|(a, _)| a == f).map_or_else(|| nav::mark_in(&configured, f, None), |(_, m)| m.clone()));
+    t.filter_label = t.filter_mark.as_ref().map(crate::mark::label);
+    if let Some(f) = &t.shown_filter {
         rows.retain(|r| r.agent == *f);
     }
     let (sections, items) = nav::build(wb, rows, want.group_by, &want.query, &want.collapsed);
@@ -451,8 +479,7 @@ fn paint_tab(wb: &mut Workbench, t: &mut Tab, scene: &mut Scene, cx: &mut Cx, re
     let mut painted_headers = Vec::new();
     let mut count = 0;
     let mut row_outlines = 0;
-    let filter_name = t.filter_mark.as_ref().map(crate::mark::label);
-    let empty_text = empty_text(t.items.is_empty(), t.search.text().trim().is_empty(), filter_name.as_deref());
+    let empty_text = empty_text(t.items.is_empty(), t.search.text().trim().is_empty(), t.filter_label.as_deref());
     if let Some(text) = &empty_text {
         let l = crate::view_kit::ellipsize(cx, text, FontId::UI, m.ui, list.w - m.px(20.0), th.text_subtle);
         scene.draw_text_line(&l, Point::new((list.x + (list.w - l.width()) * 0.5).round(), list.y + m.px(12.0)), m.px(22.0));
@@ -574,7 +601,7 @@ fn paint_tab(wb: &mut Workbench, t: &mut Tab, scene: &mut Scene, cx: &mut Cx, re
             {"label": "By day", "rect": rj(t1), "active": t.group_by == GroupBy::Day},
         ],
         "list": rj(list),
-        "filter": {"agent": t.agent_filter, "text": t.filter_mark.as_ref().map_or_else(|| "All agents".to_string(), crate::mark::label), "rect": rj(filter.0)},
+        "filter": {"agent": t.shown_filter, "text": t.filter_label.as_deref().unwrap_or("All agents"), "rect": rj(filter.0)},
         "empty": empty_text,
         "headers": painted_headers,
         "rows": painted_rows,
@@ -589,12 +616,12 @@ fn paint_tab(wb: &mut Workbench, t: &mut Tab, scene: &mut Scene, cx: &mut Cx, re
 /// built here (the dump has `{agent, text, rect, options, mark}`).
 fn paint_filter(wb: &Workbench, t: &Tab, scene: &mut Scene, cx: &mut Cx, room: Rect, bgs: &crate::mark::Backgrounds) -> (Rect, Rect) {
     let (th, m) = (&wb.theme, &wb.m);
-    let text = t.filter_mark.as_ref().map_or_else(|| "All agents".to_string(), crate::mark::label);
+    let text = t.filter_label.as_deref().unwrap_or("All agents");
     let pad = m.px(6.0);
     let (sq, chev, gap) = (m.px(crate::mark::SIZE), m.px(8.0), m.px(6.0));
     let lead = if t.filter_mark.is_some() { sq + gap } else { 0.0 };
-    let fg = if t.agent_filter.is_some() { th.text_strong } else { th.desc_fg };
-    let full = cx.text().shape(&text, FontId::UI, m.ui_small, fg).width();
+    let fg = if t.shown_filter.is_some() { th.text_strong } else { th.desc_fg };
+    let full = cx.text().shape(text, FontId::UI, m.ui_small, fg).width();
     let w = (pad + lead + full + gap + chev + pad).min(room.w).max(0.0);
     let r = Rect::new(room.x, room.y, w, room.h);
     if t.hover == Some(Hover::Filter) {
@@ -604,11 +631,11 @@ fn paint_filter(wb: &Workbench, t: &Tab, scene: &mut Scene, cx: &mut Cx, room: R
     let mut mr = Rect::ZERO;
     if let Some(mark) = &t.filter_mark {
         mr = Rect::new(x, r.y + ((r.h - sq) * 0.5).round(), sq, sq);
-        crate::mark::paint_on(scene, cx, th, m, mr, mark, t.agent_filter.as_deref().unwrap_or(""), bgs);
+        crate::mark::paint_on(scene, cx, th, m, mr, mark, t.shown_filter.as_deref().unwrap_or(""), bgs);
         x += lead;
     }
     let tw = (r.right() - pad - chev - gap - x).max(0.0);
-    let l = crate::view_kit::ellipsize(cx, &text, FontId::UI, m.ui_small, tw, fg);
+    let l = crate::view_kit::ellipsize(cx, text, FontId::UI, m.ui_small, tw, fg);
     scene.draw_text_line(&l, Point::new(x, r.y), r.h);
     icons::draw(scene, Icon::ChevronDown, Rect::new(r.right() - pad - chev, r.y + ((r.h - chev) * 0.5).round(), chev, chev), th.icon_subtle);
     (r, mr)
@@ -833,21 +860,45 @@ fn set_group(wb: &mut Workbench, t: &mut Tab, g: GroupBy) {
 /// "All agents" and every agent that has a chat in the list, each with its mark. The marks are those
 /// built with the list, copied now.
 fn open_filter(wb: &mut Workbench, t: &Tab) {
-    let mut items = vec![QuickItem { label: "All agents".into(), id: ALL_AGENTS.into(), detail: if t.agent_filter.is_none() { "current".into() } else { String::new() }, ..Default::default() }];
+    let mut items = vec![QuickItem { label: "All agents".into(), id: "0".into(), detail: if t.shown_filter.is_none() { "current".into() } else { String::new() }, ..Default::default() }];
     let mut marks: Vec<Option<(Mark, String)>> = vec![None];
-    for (agent, mark) in &t.options {
-        items.push(QuickItem { label: crate::mark::label(mark), id: agent.clone(), detail: if t.agent_filter.as_deref() == Some(agent) { "current".into() } else { String::new() }, ..Default::default() });
-        marks.push(Some((mark.clone(), agent.clone())));
+    let mut targets: Vec<Option<String>> = vec![None];
+    for (n, (agent, mark, label, id_shown)) in labelled(&t.options).into_iter().enumerate() {
+        items.push(QuickItem { label, description: id_shown, id: (n + 1).to_string(), detail: if t.shown_filter.as_deref() == Some(agent.as_str()) { "current".into() } else { String::new() }, ..Default::default() });
+        marks.push(Some((mark, agent.clone())));
+        targets.push(Some(agent));
     }
-    crate::dropdown::open_marked(wb, t.geo.filter, None, items, marks, Box::new(|wb, cx, it| apply_filter(wb, cx, (it.id != ALL_AGENTS).then(|| it.id.clone()))));
+    crate::dropdown::open_marked(wb, t.geo.filter, None, items, marks, Box::new(move |wb, cx, it| {
+        pick_target(wb, cx, &targets, it);
+    }));
     if let Some(d) = wb.dropdown.as_mut() {
         d.history_filter = true;
         d.bounds = Some(t.rect);
     }
 }
 
-/// The item that stands for every agent (never an agent id: those are at most 64 characters of a settings key).
-const ALL_AGENTS: &str = "\u{0}all-agents";
+/// The filter's choices as listed: (agent, mark, label, description). Two agents with the same label
+/// are told apart by their ids, revealed, in the description.
+fn labelled(options: &[(String, Mark)]) -> Vec<(String, Mark, String, String)> {
+    let labels: Vec<String> = options.iter().map(|(_, m)| crate::mark::label(m)).collect();
+    options
+        .iter()
+        .zip(&labels)
+        .map(|((agent, mark), label)| {
+            let twin = labels.iter().filter(|l| *l == label).count() > 1;
+            (agent.clone(), mark.clone(), label.clone(), if twin { ferrum_agent::policy::reveal(agent) } else { String::new() })
+        })
+        .collect()
+}
+
+/// A choice of the filter's dropdown or Quick Pick: by its position (the item's id is its index in
+/// `targets`; 0 is "All agents"), never by comparing an agent id with a word, so any agent id the
+/// index holds is that agent.
+fn pick_target(wb: &mut Workbench, cx: &mut Cx, targets: &[Option<String>], it: &QuickItem) -> bool {
+    let Some(target) = it.id.parse::<usize>().ok().and_then(|n| targets.get(n)) else { return false };
+    apply_filter(wb, cx, target.clone());
+    true
+}
 
 /// Where the filter's dropdown belongs: the button and the panel, only while the History tab is what
 /// the last paint drew (`dropdown::sync`).
@@ -863,7 +914,8 @@ pub(crate) fn apply_filter(wb: &mut Workbench, cx: &mut Cx, agent: Option<String
         t.agent_filter = agent.clone();
         query_changed(t);
     }
-    wb.am.nav.history_agent_filter = agent;
+    // remembered only within the bound `nav::load_state` reads back, so a choice never half-restores
+    wb.am.nav.history_agent_filter = agent.filter(|a| nav::filter_id_ok(a));
     nav::save_state(wb);
     cx.request_redraw();
 }
@@ -889,12 +941,22 @@ pub(crate) fn filter_options(wb: &mut Workbench) -> Vec<(String, Mark)> {
 /// shows the choice.
 pub(crate) fn filter_pick(wb: &mut Workbench) {
     let current = wb.am.nav.history_agent_filter.clone();
-    let mut items = vec![QuickItem { label: "All agents".into(), id: ALL_AGENTS.into(), description: if current.is_none() { "current".into() } else { String::new() }, ..Default::default() }];
-    for (agent, mark) in filter_options(wb) {
-        items.push(QuickItem { label: crate::mark::label(&mark), description: if current.as_deref() == Some(agent.as_str()) { "current".into() } else { String::new() }, id: agent, ..Default::default() });
+    let mut items = vec![QuickItem { label: "All agents".into(), id: "0".into(), description: if current.is_none() { "current".into() } else { String::new() }, ..Default::default() }];
+    let mut targets: Vec<Option<String>> = vec![None];
+    for (n, (agent, _, label, id_shown)) in labelled(&filter_options(wb)).into_iter().enumerate() {
+        // the id of a twin label first, then "current"
+        let description = match (id_shown.is_empty(), current.as_deref() == Some(agent.as_str())) {
+            (true, true) => "current".to_string(),
+            (false, true) => format!("{id_shown} \u{b7} current"),
+            (_, false) => id_shown,
+        };
+        items.push(QuickItem { label, description, id: (n + 1).to_string(), ..Default::default() });
+        targets.push(Some(agent));
     }
-    crate::quick_input::open_pick(wb, "Filter history by agent", items, |wb, cx, it| {
-        apply_filter(wb, cx, (it.id != ALL_AGENTS).then(|| it.id.clone()));
+    crate::quick_input::open_pick(wb, "Filter history by agent", items, move |wb, cx, it| {
+        if !pick_target(wb, cx, &targets, it) {
+            return;
+        }
         // in the IDE the filtered list is shown (Agent Mode's nav has no filter)
         if !crate::agent_mode::is_agent(wb) {
             open(wb, cx);

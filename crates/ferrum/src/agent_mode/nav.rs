@@ -231,9 +231,15 @@ pub fn load_state(wb: &mut Workbench, v: &Value) {
     }
     nav.group_by = if a.get("groupBy").and_then(Value::as_str) == Some("project") { GroupBy::Project } else { GroupBy::Day };
     nav.tab_group_by = if a.get("historyGroupBy").and_then(Value::as_str) == Some("day") { GroupBy::Day } else { GroupBy::Project };
-    nav.history_agent_filter = a.get("historyAgentFilter").and_then(Value::as_str).filter(|f| !f.is_empty() && f.len() <= 256).map(String::from);
+    nav.history_agent_filter = a.get("historyAgentFilter").and_then(Value::as_str).filter(|f| filter_id_ok(f)).map(String::from);
     nav.collapsed = a.get("collapsed").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(String::from).collect();
     nav.pinned_projects = a.get("pinnedProjects").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(String::from).collect();
+}
+
+/// An agent id the History filter remembers: not empty, at most the index's own id
+/// bound (`history::ID_MAX`, 128 bytes), the same bound when it is chosen and when it is read back.
+pub(crate) fn filter_id_ok(id: &str) -> bool {
+    !id.is_empty() && id.len() <= ferrum_agent::history::ID_MAX
 }
 
 /// The `agentMode` object of `ui-state.json`.

@@ -66,6 +66,8 @@ pub enum Purpose2 {
 struct Gather {
     generation: u64,
     purpose: Purpose2,
+    /// Codex's own store was asked (it runs); else its listing is Ferrum's entries only
+    codex_asked: bool,
     claude: Option<Listing>,
     codex: Option<Listing>,
 }
@@ -405,7 +407,7 @@ fn start_pick(wb: &mut Workbench, _cx: &mut Cx, purpose: Purpose2) {
         // Codex is not running: Ferrum's own entries of its chats are listed
         Some(Listing::default())
     };
-    wb.agent.history.gather = Some(Gather { generation, purpose, claude: None, codex });
+    wb.agent.history.gather = Some(Gather { generation, purpose, codex_asked: codex.is_none(), claude: None, codex });
     // the pick opens at once with Ferrum's own entries (this window's chats included) and
     // is completed when the agents' stores answer
     if purpose != Purpose2::Tab
@@ -433,8 +435,10 @@ fn gather_done(wb: &mut Workbench) {
     let Some((key, _)) = folder(wb) else { return };
     let sources = [g.claude.unwrap_or_default(), g.codex.unwrap_or_default()];
     if g.purpose == Purpose2::Tab {
+        // each store answered in full: it was asked, and its listing has no note (an error is one)
+        let answered = [sources[0].notes.is_empty(), g.codex_asked && sources[1].notes.is_empty()];
         if let Some(t) = wb.agent.history.tab.as_mut() {
-            t.set_sources(sources.into());
+            t.set_sources(sources.into(), answered);
         }
         return;
     }
@@ -517,7 +521,10 @@ pub(crate) fn agent_name(wb: &Workbench, agent: &str) -> String {
                 super::termchat::printed_name(wb, a, stored.as_deref())
             }
         },
-        a => wb.agent.display_name(a),
+        // a configured agent by its entry; a removed one (no entry) by the
+        // name its chats stored, else its id, revealed, " (custom)" when it reads as a built-in's
+        a if wb.agent.entry(a).is_some() => wb.agent.display_name(a),
+        a => crate::mark::label(&crate::agent_mode::nav::mark_in(&crate::agent_mode::nav::configured_agents(wb), a, stored_agent_name(wb, a).as_deref())),
     }
 }
 

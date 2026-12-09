@@ -247,18 +247,16 @@ pub fn label(mark: &Mark) -> String {
     }
 }
 
-/// Does a (revealed) name read as "Claude Code" or "Codex": equal ignoring case and any run of
-/// white space (NBSP, ideographic space and the like count as white space), trimmed? Characters
-/// `reveal` marks are already visible escapes in `name`, so they differ anyway. Not covered:
-/// look-alike letters of other scripts (a Cyrillic "o" in "Codex") and names that merely contain
-/// a built-in's name ("Claude Code 2").
-fn reads_as_builtin(name: &str) -> bool {
-    // no allocation: lists call `label` for every row of a search
-    let is = |want: &str| {
-        let mut words = name.split_whitespace();
-        want.split(' ').all(|w| words.next().is_some_and(|x| x.chars().flat_map(char::to_lowercase).eq(w.chars()))) && words.next().is_none()
-    };
-    is("claude code") || is("codex")
+/// Does a (revealed) name read as "Claude Code" or "Codex"? The registry's one look-alike rule
+/// (`terminal_agent::confusable`, the rule that refuses such a name for a terminal or custom
+/// agent): case, white space and punctuation ignored, look-alike letters of other scripts, digits
+/// read as letters and letter pairs that read as one ("Claucle", "C0dex", "Сodex" with a Cyrillic
+/// "С") read as the built-in. Characters `reveal` marks are already visible escapes in `name`, so
+/// they differ anyway. Not covered: names that merely contain a built-in's name ("Claude Code 2").
+/// (one rule, the registry's, not a second, weaker one here.)
+pub(crate) fn reads_as_builtin(name: &str) -> bool {
+    use ferrum_agent::terminal_agent::confusable;
+    confusable(name, "Claude Code") || confusable(name, "Codex")
 }
 
 /// The dump-state form: `{"kind", "shape", "fallback", "glyph", "name", "rect"}`: the
@@ -901,6 +899,22 @@ mod tests {
         assert_eq!(label(&mark_for(CODEX, None, None)), "Codex");
         assert_eq!(label(&mark_for("term:g", None, Some(("Claude Code", None)))), "Claude Code (terminal)");
         assert_eq!(json_shown(&mark_for(CLAUDE, None, None), None, false)["name"], "Claude Code");
+    }
+
+    /// The rule is the registry's look-alike comparison (`terminal_agent::confusable`):
+    /// letters of other scripts, digits read as letters and run-together words read as the built-in too.
+    #[test]
+    fn a_look_alike_of_a_built_in_says_custom() {
+        for name in ["\u{0421}laude Code", "ClaudeCode", "Claucle Cocle", "C0dex", "Coclex", "(odex", "\u{0421}odex"] {
+            for k in [mark_for("evil", None, Some((name, None))), mark_for("evil", Some(name), None), mark_for(name, None, None)] {
+                assert!(reads_as_builtin(&k.name), "{name:?}");
+                assert!(label(&k).ends_with(" (custom)"), "{name:?}: {}", label(&k));
+            }
+        }
+        // only a whole look-alike: names that hold a built-in's or look like another name stay
+        for name in ["Claude Code 2", "Codexa", "Claude", "My Codex", "Codec"] {
+            assert!(!reads_as_builtin(name), "{name:?}");
+        }
     }
 
     #[test]

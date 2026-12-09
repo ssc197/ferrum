@@ -663,3 +663,184 @@ fn search_and_filter_combine() {
     let st = run(&e, &format!("{HISTORY}type Gemini\nsettle\n"));
     assert_eq!(history_rows(&st).iter().map(|r| r["agent"].as_str().unwrap()).collect::<Vec<_>>(), ["term:gem"]);
 }
+
+
+/// Writes the fixture index with `entries` (and nothing else).
+fn write_index(e: &Env, entries: Value) {
+    std::fs::write(e.state.join("chat-history.json"), json!({"version": 1, "entries": entries, "hidden": [], "cleared": {}, "open": {}}).to_string()).unwrap();
+}
+
+/// An index entry is untrusted: a removed agent whose id reads as a built-in's
+/// ("Claude Code", a Cyrillic look-alike, "codex ") never prints as the built-in, in its row or in the
+/// delete dialog; the real built-in's row is unchanged.
+#[test]
+fn a_removed_agents_id_never_reads_as_a_builtin() {
+    let e = plain();
+    let ws = e.ws.to_string_lossy().into_owned();
+    let cyrillic = "\u{0421}laude Code";
+    write_index(&e, json!([
+        entry(&ws, "claude-code", None, CLAUDE_CHAT, "Real one", 60),
+        entry(&ws, "Claude Code", None, ZETA_CHAT, "Spoof", 120),
+        entry(&ws, cyrillic, None, CODEX_CHAT, "Spoof two", 180),
+        entry(&ws, "codex ", None, TERM_CHAT, "Spoof three", 240),
+    ]));
+    let st = run(&e, &HISTORY.replace("totalRows == 5", "totalRows == 4"));
+    let rows = history_rows(&st);
+    assert_eq!(of_agent(&rows, "claude-code")["mark"]["name"], "Claude Code");
+    for (agent, title) in [("Claude Code", "Spoof"), (cyrillic, "Spoof two"), ("codex ", "Spoof three")] {
+        let r = of_agent(&rows, agent);
+        let name = r["mark"]["name"].as_str().unwrap().to_string();
+        assert!(name.ends_with(" (custom)"), "{agent:?}: {r}");
+        check_label(r, title, &name);
+    }
+    // the delete dialog names the agent revealed, never as the built-in
+    for (agent, id, title) in [("Claude Code", ZETA_CHAT, "Spoof"), (cyrillic, CODEX_CHAT, "Spoof two"), ("codex ", TERM_CHAT, "Spoof three")] {
+        let a = json!({"do": "delete", "folder": ws, "agent": agent, "id": id, "title": title, "updated": 0});
+        let st = run(&e, &format!("{}cmd agent.historyTab.action {a}\nsettle\n", HISTORY.replace("totalRows == 5", "totalRows == 4")));
+        let detail = st["modal"]["detail"].as_str().unwrap_or_else(|| panic!("the delete dialog: {}", st["modal"]));
+        assert!(detail.contains(" (custom) keeps its own record"), "{agent:?}: {detail:?}");
+        for built_in in ["; Claude Code keeps", "; Codex keeps", "; codex  keeps"] {
+            assert!(!detail.contains(built_in), "{agent:?}: {detail:?}");
+        }
+    }
+}
+
+/// The filter's dropdown belongs to the History tab: when the tab is no longer
+/// what is painted (Agent Mode paints another view) the dropdown closes, nothing applied.
+#[test]
+fn the_filter_dropdown_closes_with_its_tab() {
+    let e = plain();
+    let st = run(&e, &format!("{HISTORY}{FILTER_OPEN}cmd ferrum.mode.agent\nsettle\n"));
+    assert_eq!(st["dropdown"], Value::Null, "the dropdown outlived its tab");
+    assert_eq!(ui_state(&e)["agentMode"]["historyAgentFilter"], Value::Null, "nothing was chosen");
+}
+
+/// The keyboard: Down and Enter choose; Escape closes with no change.
+#[test]
+fn the_filter_dropdown_works_from_the_keyboard() {
+    let e = plain();
+    // the current choice ("All agents") is selected first; Down moves to Claude Code; Enter picks it
+    let st = run(&e, &format!("{HISTORY}{FILTER_OPEN}key down\nkey enter\nsettle\n"));
+    assert_eq!(st["dropdown"], Value::Null);
+    assert_eq!(st["chat"]["historyTab"]["filter"]["agent"], "claude-code");
+    assert_eq!(history_rows(&st).iter().map(|r| r["agent"].as_str().unwrap()).collect::<Vec<_>>(), ["claude-code"]);
+    // Escape: closed, the filter as it was
+    forget_filter(&e);
+    let st = run(&e, &format!("{HISTORY}{FILTER_OPEN}key down\nkey down\nkey escape\nsettle\n"));
+    assert_eq!(st["dropdown"], Value::Null);
+    assert_eq!(st["chat"]["historyTab"]["filter"]["agent"], Value::Null);
+    assert_eq!(history_rows(&st).len(), 5);
+    assert_eq!(ui_state(&e)["agentMode"]["historyAgentFilter"], Value::Null);
+}
+
+/// Grouped by day, a filter keeps only its agent's chats under the day headers.
+#[test]
+fn grouping_by_day_under_a_filter() {
+    let e = plain();
+    let st = run(&e, &format!("{HISTORY}click-at /chat/historyTab/toggle/1/rect\nsettle\n{FILTER_OPEN}click-at /dropdown/rows/3/rect\nsettle\n"));
+    let tab = &st["chat"]["historyTab"];
+    assert_eq!(tab["groupBy"], "day", "{tab}");
+    assert_eq!(history_rows(&st).iter().map(|r| r["agent"].as_str().unwrap()).collect::<Vec<_>>(), ["term:gem"]);
+    let headers: Vec<&str> = tab["headers"].as_array().expect("headers").iter().map(|h| h["title"].as_str().unwrap()).collect();
+    assert_eq!(headers.len(), 1, "{headers:?}");
+    assert!(["Today", "Yesterday"].contains(&headers[0]), "{headers:?}");
+}
+
+/// With Terminal agents off the filter still lists the past terminal chats' agents
+/// (by their stored names, "(terminal)"), and chooses them.
+#[test]
+fn the_filter_lists_a_past_terminal_chat_while_terminal_agents_is_off() {
+    let e = world(None, "Old Tool", json!({"ferrum.features.terminalAgents": false}));
+    let st = run(&e, &format!("{HISTORY}{FILTER_OPEN}"));
+    assert_eq!(dropdown_labels(&st), FILTER_LABELS, "{}", st["dropdown"]);
+    let st = run(&e, &format!("{HISTORY}{FILTER_OPEN}click-at /dropdown/rows/4/rect\nsettle\n"));
+    assert_eq!(history_rows(&st).iter().map(|r| r["agent"].as_str().unwrap()).collect::<Vec<_>>(), ["term:gone"]);
+    assert_eq!(st["chat"]["historyTab"]["filter"]["text"], "Old Tool (terminal)");
+}
+
+/// a remembered filter of an agent whose own store did not answer (Codex is not
+/// running here) is not in effect for that list, and stays remembered; one whose store answered
+/// without an error and has no chat is forgotten.
+#[test]
+fn a_remembered_filter_survives_an_unavailable_store() {
+    let e = plain();
+    let ws = e.ws.to_string_lossy().into_owned();
+    write_index(&e, json!([entry(&ws, "zeta", Some("Zeta"), ZETA_CHAT, "Zeta work", 180), entry(&ws, "term:gem", Some("Gemini CLI"), TERM_CHAT, "Gem chat", 240)]));
+    // a later user action writes the state (the toggle By day)
+    let open = format!("{}click-at /chat/historyTab/toggle/1/rect\nsettle\n", HISTORY.replace("totalRows == 5", "totalRows == 2"));
+    std::fs::write(e.cfg.join("ui-state.json"), json!({"agentMode": {"historyAgentFilter": "codex"}}).to_string()).unwrap();
+    let st = run(&e, &open);
+    assert_eq!(history_rows(&st).len(), 2, "not in effect for this list");
+    assert_eq!(st["chat"]["historyTab"]["filter"]["agent"], Value::Null);
+    assert_eq!(ui_state(&e)["agentMode"]["historyAgentFilter"], "codex", "{}", ui_state(&e));
+    // Claude Code's store answered (no chat, no error): that filter is forgotten
+    std::fs::write(e.cfg.join("ui-state.json"), json!({"agentMode": {"historyAgentFilter": "claude-code"}}).to_string()).unwrap();
+    let st = run(&e, &open);
+    assert_eq!(history_rows(&st).len(), 2);
+    assert_eq!(ui_state(&e)["agentMode"]["historyAgentFilter"], Value::Null, "{}", ui_state(&e));
+}
+
+/// Two agents shown with the same label are told apart by their ids (revealed),
+/// in the dropdown and in the palette's Quick Pick.
+#[test]
+fn agents_with_the_same_label_show_their_ids() {
+    let e = plain();
+    let ws = e.ws.to_string_lossy().into_owned();
+    write_index(&e, json!([
+        entry(&ws, "zeta", Some("Zed"), ZETA_CHAT, "One", 60),
+        entry(&ws, "zeta\u{202e}2", Some("Zed"), CODEX_CHAT, "Two", 120),
+        entry(&ws, "claude-code", None, CLAUDE_CHAT, "Three", 180),
+    ]));
+    let open = HISTORY.replace("totalRows == 5", "totalRows == 3");
+    let st = run(&e, &format!("{open}{FILTER_OPEN}"));
+    let rows = st["dropdown"]["rows"].as_array().unwrap().clone();
+    let zed: Vec<&Value> = rows.iter().filter(|r| r["label"] == "Zed").collect();
+    assert_eq!(zed.len(), 2, "{rows:?}");
+    let mut descs: Vec<String> = zed.iter().map(|r| r["description"].as_str().unwrap().to_string()).collect();
+    descs.sort();
+    assert_eq!(descs, ["zeta", "zeta\\u{202e}2"], "{rows:?}");
+    // a label of its own has no id beside it
+    assert_eq!(rows.iter().find(|r| r["label"] == "Claude Code").unwrap()["description"], "");
+    let st = run(&e, &format!("{open}cmd workbench.action.chat.filterHistoryByAgent\nwait-for 5000 /quickInput != null\nsettle\n"));
+    let q = &st["quickInput"];
+    let items: Vec<&str> = q["items"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
+    let descs: Vec<&str> = q["descriptions"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
+    let zed: Vec<&str> = items.iter().zip(&descs).filter(|(l, _)| **l == "Zed").map(|(_, d)| *d).collect();
+    assert_eq!(zed.len(), 2, "{q}");
+    assert!(zed.iter().any(|d| d.starts_with("zeta\\u{202e}2")) && zed.iter().any(|d| d.starts_with("zeta")), "{q}");
+}
+
+/// "All agents" is an item of its own, not an id: an agent whose id equals any
+/// string is that agent. An id longer than the bound is filtered by but never remembered, so it never
+/// half-restores; one within it is remembered and restored.
+#[test]
+fn every_agent_id_is_an_agent_and_long_ids_are_handled_alike() {
+    let e = plain();
+    let ws = e.ws.to_string_lossy().into_owned();
+    let long_ok = "a".repeat(128);
+    let too_long = "b".repeat(129);
+    write_index(&e, json!([
+        entry(&ws, "\u{0}all-agents", Some("Nul"), ZETA_CHAT, "One", 60),
+        entry(&ws, &long_ok, Some("Long"), CODEX_CHAT, "Two", 120),
+        entry(&ws, &too_long, Some("Longer"), CLAUDE_CHAT, "Three", 180),
+    ]));
+    let open = HISTORY.replace("totalRows == 5", "totalRows == 3");
+    let pick = |label: &str| -> Value {
+        forget_filter(&e);
+        let first = run(&e, &format!("{open}{FILTER_OPEN}"));
+        let at = dropdown_labels(&first).iter().position(|l| l == label).unwrap_or_else(|| panic!("{label}: {}", first["dropdown"]));
+        run(&e, &format!("{open}{FILTER_OPEN}click-at /dropdown/rows/{at}/rect\nsettle\n"))
+    };
+    let st = pick("Nul");
+    assert_eq!(history_rows(&st).iter().map(|r| r["title"].as_str().unwrap()).collect::<Vec<_>>(), ["One"], "the agent, not every agent");
+    assert_eq!(st["chat"]["historyTab"]["filter"]["agent"], "\u{0}all-agents");
+    // within the bound: remembered and restored in a new window
+    pick("Long");
+    assert_eq!(ui_state(&e)["agentMode"]["historyAgentFilter"], long_ok.as_str());
+    let st = run(&e, &open.replace("totalRows == 3", "totalRows == 1"));
+    assert_eq!(st["chat"]["historyTab"]["filter"]["agent"], long_ok.as_str());
+    // over it: filtered now, not remembered
+    let st = pick("Longer");
+    assert_eq!(history_rows(&st).iter().map(|r| r["title"].as_str().unwrap()).collect::<Vec<_>>(), ["Three"]);
+    assert_eq!(ui_state(&e)["agentMode"]["historyAgentFilter"], Value::Null, "{}", ui_state(&e));
+}

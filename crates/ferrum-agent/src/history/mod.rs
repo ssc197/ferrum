@@ -36,6 +36,8 @@ pub const LIST_MAX: usize = 100;
 pub const ITEMS_MAX: usize = 4000;
 /// A shown title is at most this many characters.
 pub const TITLE_MAX: usize = 120;
+/// The longest id the index keeps (bytes; [`valid_id`]).
+pub const ID_MAX: usize = 128;
 /// A shown message or tool output is at most this many bytes.
 pub const TEXT_MAX: usize = 64 * 1024;
 
@@ -195,7 +197,7 @@ pub fn one_line(s: &str, max: usize) -> String {
 /// A session id an agent store may use as a file name / argument: 1-128 characters of
 /// ASCII letters, digits, `-` and `_` (Claude Code uuids, Codex thread ids).
 pub fn valid_id(id: &str) -> bool {
-    !id.is_empty() && id.len() <= 128 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    !id.is_empty() && id.len() <= ID_MAX && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
 /// A Claude Code session id: a lowercase / uppercase hex uuid (8-4-4-4-12).
