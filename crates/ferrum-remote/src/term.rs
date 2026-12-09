@@ -273,6 +273,7 @@ impl RemoteTerminal {
             gate,
             notify: cfg.notify,
             expect_launch,
+            chat: false,
         };
         RemoteTerminal::open(conn, open, waker)
     }

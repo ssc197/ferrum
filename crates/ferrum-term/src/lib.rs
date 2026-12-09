@@ -95,15 +95,38 @@ pub struct TerminalConfig {
     /// child itself exited on it; never by number, so a recycled id is never signalled).
     /// Before 6.9 such members stay after a normal close.
     ///
+    /// The child's SESSION too: a job-control shell puts each `cmd &` in
+    /// a process group of its own, in the shell's session, which no signal to the group
+    /// reaches. The watcher sends SIGKILL to every process of this user whose session id
+    /// (`/proc/<pid>/stat`) is the child's pid (never pid 1, never itself; each pinned by a
+    /// pidfd and checked again before the signal) before the group's; a normal close sends
+    /// them the hangup with the child's and, once the same 500 ms grace is over, SIGKILL to
+    /// what is left. Only while the session id surely names the child's session: the watcher
+    /// not once the pty thread reaps the child (it writes a byte on the pipe before each of
+    /// its reaps: when it sees the child has exited, while the child is still a zombie, and
+    /// before its closing code's reap, also on an error path), a close only
+    /// when the child was running as it began. So a job left behind by a shell that exited
+    /// on its own is not stopped by either. Remaining window: a child that exits between the
+    /// pty thread's `waitid(WNOWAIT)` check and the reap right after it (two syscalls) is
+    /// told just after the reap; a server killed in those microseconds leaves the watcher a
+    /// session id freed for at most as long as it takes to notice (far too short for the pid
+    /// numbers to go round). The scan uses `/proc` only when it is of this process's pid
+    /// namespace (`/proc/self` reads as its own pid). Members that are set-uid or not
+    /// dumpable (their `/proc` entry is not this user's) are skipped; a process that called
+    /// `setsid` left the session and is not touched; a `disown`ed job still in the session is
+    /// stopped. Reaps outside the pty thread are not told (`ferrum-server`'s graceful
+    /// shutdown reaps any child it can as a last step, about a second before it exits).
+    ///
     /// What it guarantees: a program that ignores hangup still dies with Ferrum. It is NOT a
     /// barrier against a program that wants to survive: running as the user, it can leave
     /// the group (`setsid`, `setpgid`, a double fork into a new session), kill or stop the
     /// watcher, or reopen the pipe through `/proc` and write the stand-down byte. Also not
-    /// covered: descendants that left the group for ordinary reasons (a job-control shell's
-    /// jobs, daemons) or became another user (set-uid). Before Linux 6.9 the group is only
-    /// reached while the child itself is unreaped: when the child dies of the hangup and is
-    /// reaped first, members that ignore hangup survive. Before Linux 5.3 (no pidfd), without
-    /// `/proc`, or when the watcher cannot be started, [`Terminal::spawn`] fails.
+    /// covered: descendants that left the session (daemons), the jobs a shell left after it
+    /// exited on its own (above), or ones that became another user (set-uid). Before Linux
+    /// 6.9 the group is only reached while the child itself is unreaped: when the child dies
+    /// of the hangup and is reaped first, members that ignore hangup survive. Before Linux
+    /// 5.3 (no pidfd), without `/proc`, or when the watcher cannot be started,
+    /// [`Terminal::spawn`] fails.
     ///
     /// Other Unix systems (macOS): no effect (a warning is logged), only the kernel's hangup
     /// remains, so a program that ignores hangup survives a crash there. Windows: no effect
@@ -389,6 +412,7 @@ impl Terminal {
         let child = Arc::new(sys::ChildControl::new(&pty, cfg.die_with_parent)?);
 
         let shared = Arc::new(Shared::new(waker, ws));
+        let _ = shared.child.set(child.clone());
         let osc52 = cfg.osc52;
         let tcfg = TermConfig { scrolling_history: cfg.scrollback_lines, ..TermConfig::default() };
         let term = Arc::new(FairMutex::new(Term::new(
@@ -1071,19 +1095,25 @@ fn wait_exited(shared: &Shared, limit: Duration) -> bool {
 /// Hangup -> (grace) -> kill escalation (Unix: SIGHUP / SIGKILL to the process group;
 /// Windows: close the pseudoconsole / terminate the job), then stops the pty thread and
 /// joins it (which reaps the child and closes the pty). `deadline` bounds the total wait;
-/// returns true if everything was torn down.
+/// returns true if everything was torn down. `session`: the child was running when the close
+/// began, so its session id still names its session (see `stop_session`).
 fn finish_shutdown(
     shared: &Shared,
     sender: &pty_loop::LoopSender,
     child: &sys::ChildControl,
     thread: JoinHandle<()>,
     deadline: Option<Instant>,
+    session: bool,
 ) -> bool {
     let start = Instant::now();
     let left = |want: Duration| match deadline {
         Some(d) => want.min(d.saturating_duration_since(Instant::now())),
         None => want,
     };
+    // `die_with_parent` (Linux): the other processes of the child's
+    // SESSION (a job-control shell's `cmd &` runs in a group of its own there, which the
+    // group's hangup never reaches) get the hangup too
+    let jobs = session && child.signal_session(HANGUP) > 0;
     if !shared.exited.load(Ordering::Acquire) && !wait_exited(shared, left(Duration::from_millis(500))) {
         child.kill();
         wait_exited(shared, left(Duration::from_millis(1000)));
@@ -1100,12 +1130,48 @@ fn finish_shutdown(
         }
         child.kill_group_left();
     }
+    if session {
+        stop_session(child, jobs, start, deadline);
+    }
     if deadline.is_some() && !shared.exited.load(Ordering::Acquire) {
         return false;
     }
     sender.send(Msg::Shutdown);
     let _ = thread.join();
     true
+}
+
+/// SIGHUP (Unix; unused on Windows, where the session signals are no-ops).
+#[cfg(unix)]
+const HANGUP: i32 = libc::SIGHUP;
+#[cfg(not(unix))]
+const HANGUP: i32 = 1;
+#[cfg(unix)]
+const KILL: i32 = libc::SIGKILL;
+#[cfg(not(unix))]
+const KILL: i32 = 9;
+
+/// The end of the hangup's grace for the child's session (`jobs`: some
+/// member got the hangup): waits while one is left, within the grace of 500 ms from `start`
+/// and the deadline (a check every 20 ms, only during a close), then SIGKILL to what is left,
+/// in a few passes (what a member forked before a SIGKILL landed). Trusted only because the
+/// child was running when the close began (`finish_shutdown`'s `session`): its session id
+/// then still names its session (the child was reaped during this close, at most about a
+/// second and a half ago, far too little for the pid numbers to go round `pid_max` to a new
+/// session of that number; and while any member lives the number is not free at all).
+fn stop_session(child: &sys::ChildControl, jobs: bool, start: Instant, deadline: Option<Instant>) {
+    if jobs {
+        let grace = start + Duration::from_millis(500);
+        let end = deadline.map_or(grace, |d| d.min(grace));
+        while child.signal_session(0) > 0 && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+    for _ in 0..4 {
+        if child.signal_session(KILL) == 0 {
+            break;
+        }
+    }
 }
 
 impl Terminal {
@@ -1115,11 +1181,12 @@ impl Terminal {
     /// background exactly as with a plain drop.
     pub fn shutdown_blocking(mut self, timeout: Duration) -> bool {
         let deadline = Instant::now() + timeout;
-        if !self.shared.exited.load(Ordering::Acquire) {
+        let running = !self.shared.exited.load(Ordering::Acquire);
+        if running {
             self.child.hangup(&self.sender);
         }
         let Some(thread) = self.thread.take() else { return true };
-        if finish_shutdown(&self.shared, &self.sender, &self.child, thread, Some(deadline)) {
+        if finish_shutdown(&self.shared, &self.sender, &self.child, thread, Some(deadline), running) {
             true
         } else {
             // Timed out (the child was killed but is not reaped yet). The join
@@ -1151,13 +1218,14 @@ impl Terminal {
     }
 
     fn end_now(&mut self) {
-        if !self.shared.exited.load(Ordering::Acquire) {
+        let running = !self.shared.exited.load(Ordering::Acquire);
+        if running {
             self.child.hangup(&self.sender);
         }
         let Some(thread) = self.thread.take() else { return };
         let (shared, sender, child) = (self.shared.clone(), self.sender.clone(), self.child.clone());
         let spawned = std::thread::Builder::new().name("ferrum-term-reaper".into()).spawn(move || {
-            finish_shutdown(&shared, &sender, &child, thread, None);
+            finish_shutdown(&shared, &sender, &child, thread, None, running);
             // the child is reaped: the `die_with_parent` watcher stands down
             // here, so its wait (up to a second for a stopped watcher) never runs on the thread
             // that drops the terminal later
@@ -1168,6 +1236,9 @@ impl Terminal {
             log::warn!("cannot spawn terminal reaper: {e}");
             if !self.shared.exited.load(Ordering::Acquire) {
                 self.child.kill();
+            }
+            if running {
+                self.child.signal_session(KILL);
             }
             self.sender.send(Msg::Shutdown);
         }

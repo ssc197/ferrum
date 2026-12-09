@@ -13,6 +13,12 @@
 //! and in-folder entries, OSC 52 denied whatever the client asks, `die_with_parent` (a
 //! watcher kills it if the server dies). Notifications and progress (event kinds 6 and 7) and
 //! the visibility values 3 / 4 only for a terminal opened with `notify`, agent or not.
+//!
+//! A terminal in a chat
+//! is the host user's shell started by the server's own
+//! rules ([`TermSvc::open_chat`]): no `FERRUM_` name and no `FERRUM_REMOTE` in its environment,
+//! no client variable, OSC 52 denied, `die_with_parent` (on Linux its background jobs, in its
+//! session, stop with it too), no frame while hidden.
 
 use crate::host::{Cx, Service};
 use ferrum_remote_proto::msg::{self, Msg, TermEventW, TermRowW, code};
@@ -31,6 +37,25 @@ const MAX_UNACKED: u64 = 2;
 /// `pidfd_open`): the sentence the client shows instead of the raw error.
 pub const NO_WATCHER: &str = "This system cannot make sure a terminal agent stops when Ferrum stops (Linux 5.3 or later is needed), so terminal agents are not started.";
 
+/// A terminal in a chat that cannot start because this system cannot make sure it stops with
+/// the server: the sentence the client shows instead of the raw error.
+pub const CHAT_NO_WATCHER: &str = "This system cannot make sure the shell stops when Ferrum stops (Linux 5.3 or later is needed), so it was not started. Use the terminal panel.";
+
+/// Any other failure to start a terminal in a chat: fixed, no path, program or value in it.
+pub const CHAT_NOT_STARTED: &str = "The shell could not be started.";
+
+/// The refusal of `chat` beside a terminal-agent field (`agent_host`, `gate`, `expect`,
+/// `expect_launch`): a chat terminal is never a terminal agent, nor the other way round.
+pub const CHAT_NOT_AN_AGENT: &str = "refused: a terminal in a chat cannot carry the fields of a terminal agent; nothing was started";
+
+/// The refusal of a chat terminal's `shell` that is not an absolute path (nothing is looked
+/// up by name or relative to a folder). Fixed: the program is not named.
+pub const CHAT_RELATIVE_SHELL: &str = "refused: the shell of a terminal in a chat must be an absolute path; nothing was started";
+
+/// The refusal of a chat terminal that carries client variables (`OpenTerminal.env` not
+/// empty): its environment is the server's alone (the client sends none). Fixed: no name.
+pub const CHAT_NO_ENV: &str = "refused: a terminal in a chat cannot carry environment variables; nothing was started";
+
 pub struct TermSvc {
     t: Option<Terminal>,
     buf: RenderBuf,
@@ -38,8 +63,9 @@ pub struct TermSvc {
     acked: u64,
     /// `OpenTerminal.notify`: events of kinds 6 and 7, and the visibility values 3 / 4.
     notify: bool,
-    /// A terminal agent: OSC 52 stays denied whatever `TermOsc52` asks.
-    agent: bool,
+    /// A terminal agent or a terminal in a chat: OSC 52 stays denied whatever `TermOsc52`
+    /// asks, and no frame is sent while it is hidden.
+    guarded: bool,
     /// `Opened.info`: a terminal agent's real program, `exec` then `pre`, one per line.
     info: String,
 }
@@ -86,6 +112,15 @@ fn spawn_error(e: &anyhow::Error, agent: bool) -> String {
     }
 }
 
+/// The failure text of a terminal in a chat that did not start: a fixed sentence, never the
+/// raw error (which may name the program or a path).
+fn chat_spawn_error(e: &anyhow::Error) -> String {
+    match format!("{e:#}").contains("die_with_parent") {
+        true => CHAT_NO_WATCHER.to_string(),
+        false => CHAT_NOT_STARTED.to_string(),
+    }
+}
+
 fn mods(m: u8) -> TermMods {
     TermMods { shift: m & 1 != 0, ctrl: m & 2 != 0, alt: m & 4 != 0 }
 }
@@ -100,6 +135,11 @@ fn button(b: u8) -> MouseButton {
 
 impl TermSvc {
     pub fn open(cx: &Cx, o: msg::OpenTerminal) -> Result<TermSvc, (u16, String)> {
+        // with `terminal-chat` hidden by the debug switch this server
+        // answers like a protocol 19 one: `chat` is not read (a plain terminal)
+        if o.chat && !crate::switches::without_cap(ferrum_remote_proto::version::CAP_TERMINAL_CHAT) {
+            return TermSvc::open_chat(cx, o);
+        }
         if o.agent_host != 0 {
             return TermSvc::open_agent(cx, o);
         }
@@ -126,7 +166,56 @@ impl TermSvc {
         };
         let t = Terminal::spawn(cfg, cx.waker.clone()).map_err(|e| (code::IO, spawn_error(&e, false)))?;
         apply_visibility(&t, o.visibility, o.notify);
-        Ok(TermSvc { t: Some(t), buf: RenderBuf::new(), seq: 0, acked: 0, notify: o.notify, agent: false, info: String::new() })
+        Ok(TermSvc { t: Some(t), buf: RenderBuf::new(), seq: 0, acked: 0, notify: o.notify, guarded: false, info: String::new() })
+    }
+
+    /// A terminal in a chat (`OpenTerminal.chat`): the host user's shell, by these rules, each
+    /// refusal a fixed sentence:
+    ///
+    /// 1. refused beside any terminal-agent field (`agent_host`, `gate`, `expect`, a
+    ///    non-empty `expect_launch`): [`CHAT_NOT_AN_AGENT`]; refused with any client variable
+    ///    (`env` not empty): [`CHAT_NO_ENV`];
+    /// 2. the program is `shell` when it is an absolute path ([`CHAT_RELATIVE_SHELL`]
+    ///    otherwise), else the login shell (`env::login_shell`: `$SHELL`, the `/etc/passwd`
+    ///    shell, `/bin/sh`); the arguments as sent;
+    /// 3. the working directory as a plain terminal's;
+    /// 4. the environment: the captured login environment (waited for, as `open_agent` does)
+    ///    without any `FERRUM_` name; no `FERRUM_REMOTE`; this server's own `FERRUM_` names
+    ///    removed (`INHERITED_ENV_REMOVED`);
+    /// 5. `die_with_parent`; OSC 52 denied whatever is asked; no frame while hidden.
+    fn open_chat(cx: &Cx, o: msg::OpenTerminal) -> Result<TermSvc, (u16, String)> {
+        use ferrum_agent::terminal_agent::{INHERITED_ENV_REMOVED, removed_from_inherited};
+        let refuse = |m: &str| (code::REFUSED, m.to_string());
+        if o.agent_host != 0 || o.gate.is_some() || o.expect.is_some() || !o.expect_launch.0.is_empty() {
+            return Err(refuse(CHAT_NOT_AN_AGENT));
+        }
+        if !o.env.is_empty() {
+            return Err(refuse(CHAT_NO_ENV));
+        }
+        let shell = match o.shell {
+            Some(s) if std::path::Path::new(&s).is_absolute() => s,
+            Some(_) => return Err(refuse(CHAT_RELATIVE_SHELL)),
+            None => crate::env::login_shell(),
+        };
+        let cwd = o.cwd.as_ref().map(|c| c.to_native()).filter(|c| c.is_dir());
+        let login = crate::loginenv::vars();
+        let env: Vec<(String, String)> = login.iter().filter(|(k, _)| !removed_from_inherited(k)).cloned().collect();
+        let cfg = TerminalConfig {
+            shell: Some(shell),
+            args: o.args,
+            cwd,
+            env,
+            env_remove: INHERITED_ENV_REMOVED.iter().map(|n| n.to_string()).collect(),
+            notify: o.notify,
+            die_with_parent: true,
+            cols: o.cols,
+            rows: o.rows,
+            scrollback_lines: (o.scrollback as usize).min(100_000),
+            osc52: Osc52Policy::Deny,
+        };
+        let t = Terminal::spawn(cfg, cx.waker.clone()).map_err(|e| (code::IO, chat_spawn_error(&e)))?;
+        apply_visibility(&t, o.visibility, o.notify);
+        Ok(TermSvc { t: Some(t), buf: RenderBuf::new(), seq: 0, acked: 0, notify: o.notify, guarded: true, info: String::new() })
     }
 
     /// A terminal agent: the server's checks (`agent::check_terminal_agent`), then the real
@@ -167,7 +256,7 @@ impl TermSvc {
         };
         let t = Terminal::spawn(cfg, cx.waker.clone()).map_err(|e| (code::IO, spawn_error(&e, true)))?;
         apply_visibility(&t, o.visibility, o.notify);
-        Ok(TermSvc { t: Some(t), buf: RenderBuf::new(), seq: 0, acked: 0, notify: o.notify, agent: true, info })
+        Ok(TermSvc { t: Some(t), buf: RenderBuf::new(), seq: 0, acked: 0, notify: o.notify, guarded: true, info })
     }
 
     pub fn pid(&self) -> u32 {
@@ -189,7 +278,7 @@ impl TermSvc {
         // and each frame's ack would ask for the next one while the program writes (a flood
         // woke the window at the round trip's rate). The snapshot stays dirty: the frame goes
         // out when the client shows the chat again (its `TermVisibility` ends here).
-        if self.agent && t.visibility() == Visibility::Hidden {
+        if self.guarded && t.visibility() == Visibility::Hidden {
             return;
         }
         if !t.snapshot(&mut self.buf) {
@@ -346,8 +435,8 @@ impl Service for TermSvc {
                 }
                 t.set_palette(pal);
             }
-            // a terminal agent's OSC 52 stays denied
-            Msg::TermOsc52(o) if !self.agent => t.set_osc52_policy(if o.policy == 1 { Osc52Policy::Allow } else { Osc52Policy::Deny }),
+            // a terminal agent's or a chat terminal's OSC 52 stays denied
+            Msg::TermOsc52(o) if !self.guarded => t.set_osc52_policy(if o.policy == 1 { Osc52Policy::Allow } else { Osc52Policy::Deny }),
             Msg::TermMouse(me) => {
                 let kind = match me.kind {
                     0 => MouseKind::Press(button(me.button)),
@@ -420,5 +509,15 @@ mod tests {
         let e = anyhow::anyhow!("No such file or directory (os error 2)");
         assert_eq!(spawn_error(&e, true), "cannot start the terminal agent: No such file or directory (os error 2)");
         assert_eq!(spawn_error(&e, false), "cannot start the shell: No such file or directory (os error 2)");
+    }
+
+    /// A terminal in a chat that did not start fails with a fixed sentence: the watcher's own,
+    /// else one that names no program, path or value.
+    #[test]
+    fn a_chat_terminal_that_does_not_start_fails_with_a_fixed_sentence() {
+        let e = anyhow::anyhow!("die_with_parent: pidfd_open: Function not implemented (os error 38)");
+        assert_eq!(chat_spawn_error(&e), CHAT_NO_WATCHER);
+        let e = anyhow::anyhow!("cannot exec /home/zq7canary/shell: No such file or directory (os error 2)");
+        assert_eq!(chat_spawn_error(&e), CHAT_NOT_STARTED);
     }
 }
