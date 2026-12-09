@@ -1466,6 +1466,7 @@ fn remote_terminal(wb: &Workbench, a: &Approved, r: &RemoteStart, pass: &GatePas
                 gate: None,
                 notify: cfg.notify,
                 expect_launch: ferrum_remote::msg_types::LaunchW(ag.expect_launch),
+                chat: false,
             };
             return Ok(Box::new(move || HostTerminal::Remote { t: ferrum_remote::RemoteTerminal::open(&conn, open, waker), frames: 0, started: false }));
         }
