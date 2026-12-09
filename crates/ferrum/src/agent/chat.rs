@@ -1261,7 +1261,7 @@ impl SidebarView for ChatView {
             let foc = [k_chat.is_some_and(|k| self.is_focus(k)), self.is_focus(k_review), self.is_focus(k_hist)];
             let active = if history { super::review::Tab::History } else { super::review::Tab::Chat };
             super::review::paint_header(wb, scene, cx, header, &tabs, active, hot, foc);
-            self.painted.tabs = vec![("Chat", tabs.chat, !history), ("Review", tabs.review, false), ("History", tabs.history, history)];
+            self.painted.tabs = vec![("Agent", tabs.chat, !history), ("Review", tabs.review, false), ("History", tabs.history, history)];
             self.painted.review_count = tabs.count;
             let b = m.px(22.0);
             let follow_on = wb.agent.follow.mode != super::follow::Mode::Off;

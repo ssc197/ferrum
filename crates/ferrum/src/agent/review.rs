@@ -805,7 +805,7 @@ pub fn header_tabs(wb: &Workbench, cx: &mut Cx, header: Rect) -> HeaderTabs {
     let count = review_count(wb);
     let mut x = header.x + m.px(16.0);
     let mut out = [Rect::ZERO; 3];
-    for (i, label) in ["Chat", "Review", "History"].iter().enumerate() {
+    for (i, label) in ["Agent", "Review", "History"].iter().enumerate() {
         // widths with the semibold face, so a tab does not move when it becomes active
         let mut w = cx.text().shape(label, tab_font(true), m.ui, th.fg).width();
         if i == 1 && count > 0 {
@@ -825,7 +825,7 @@ pub fn paint_header(wb: &Workbench, scene: &mut Scene, cx: &mut Cx, header: Rect
     let th = &wb.theme;
     let m = wb.m;
     scene.fill_rect(Rect::new(header.x, header.bottom() - 1.0, header.w, 1.0), th.panel_divider);
-    for (i, (label, r)) in [("Chat", tabs.chat), ("Review", tabs.review), ("History", tabs.history)].into_iter().enumerate() {
+    for (i, (label, r)) in [("Agent", tabs.chat), ("Review", tabs.review), ("History", tabs.history)].into_iter().enumerate() {
         let on = i == active as usize;
         let fg = if on { th.panel_title_active_fg } else if hot[i] { th.fg } else { th.panel_title_inactive_fg };
         let l = cx.text().shape(label, tab_font(on), m.ui, fg);

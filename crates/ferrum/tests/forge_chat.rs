@@ -45,7 +45,7 @@ fn header_has_chat_review_history_new_and_more_in_keyboard_order() {
     ok(&e, &format!("{OPEN}settle\n{}", dump(&e, "h.json")), &[&p(&e.ws)]);
     let st = state(&e, "h.json");
     let h = &st["chat"]["header"];
-    assert_eq!(h["tabs"].as_array().map(|t| t.iter().map(|x| x["label"].clone()).collect::<Vec<_>>()), Some(vec![json!("Chat"), json!("Review"), json!("History")]), "{h}");
+    assert_eq!(h["tabs"].as_array().map(|t| t.iter().map(|x| x["label"].clone()).collect::<Vec<_>>()), Some(vec![json!("Agent"), json!("Review"), json!("History")]), "{h}");
     assert_eq!(h["tabs"][0]["active"], true, "{h}");
     assert_eq!(h["tabs"][2]["active"], false, "History is underlined only while its list shows: {h}");
     let acts: Vec<String> = st["agent"]["view"]["acts"].as_array().unwrap().iter().map(|a| a["act"].as_str().unwrap().to_string()).collect();
