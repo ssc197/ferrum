@@ -793,6 +793,36 @@ mod tests {
         assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 
+    /// The list states step away from the background in order: background, hover, inactive selection,
+    /// active selection; each step at least this far (Forge and Light 1.07; Dark and Oxide are held at what
+    /// they measure today, Oxide's selection step being the weakest at 1.039) on the editor and the side bar.
+    #[test]
+    fn list_hover_and_selections_step_in_order_in_every_builtin_theme() {
+        const FLOORS: &[(&str, [f32; 3])] = &[("Ferrum Forge", [1.07; 3]), ("Ferrum Light", [1.07; 3]), ("Ferrum Dark", [1.12, 1.08, 1.03]), ("Ferrum Oxide", [1.12, 1.08, 1.03])];
+        let mut failures = Vec::new();
+        for name in Theme::BUILTIN_NAMES {
+            let t = Theme::builtin(name).expect("built in");
+            let floor = FLOORS.iter().find(|(n, _)| *n == t.name).unwrap_or_else(|| panic!("no floor for {}", t.name)).1;
+            let ed = key(&t, "editor.background", Color::rgb(0));
+            for bg_key in ["editor.background", "sideBar.background"] {
+                let bg = key(&t, bg_key, ed);
+                let steps: Vec<Color> = ["list.hoverBackground", "list.inactiveSelectionBackground", "list.activeSelectionBackground"].iter().map(|k| key(&t, k, bg)).collect();
+                let (hover, inactive, active) = (steps[0], steps[1], steps[2]);
+                // the same side of the background, farther at each step
+                if !(contrast(hover, bg) < contrast(inactive, bg) && contrast(inactive, bg) < contrast(active, bg)) {
+                    failures.push(format!("{}: on {bg_key} the order background < hover < inactive < active is broken", t.name));
+                }
+                for (what, a, b, min) in [("background to hover", bg, hover, floor[0]), ("hover to inactive selection", hover, inactive, floor[1]), ("inactive to active selection", inactive, active, floor[2])] {
+                    let r = contrast(a, b);
+                    if r < min {
+                        failures.push(format!("{}: {what} on {bg_key} = {r:.3} < {min}", t.name));
+                    }
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
     #[test]
     fn ferrum_keys_fall_back_for_themes_without_them() {
         let src = r##"{ "name": "Plain", "type": "dark", "colors": {

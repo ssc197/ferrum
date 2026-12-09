@@ -529,16 +529,20 @@ fn paint_full(wb: &mut Workbench, scene: &mut Scene, cx: &mut Cx, gi: usize, r: 
     let bx = m.px(16.0);
     let row = m.px(22.0);
     let boxr = Rect::new(left, (y + (row - bx) * 0.5).round(), bx, bx);
+    let lab = cx.text().shape("Show this page on startup", FontId::UI, m.px(12.0), th.text_subtle);
+    let check_r = Rect::new(left, y, bx + m.px(8.0) + lab.width().ceil(), row);
+    let n_check = items.len();
+    if is_hover(n_check) {
+        // the list hover fill over the rectangle that takes the click, under the box and the label
+        scene.fill_rounded(check_r, m.px(4.0), th.list_hover_bg);
+    }
     if checked {
         scene.fill_rounded(boxr, m.px(4.0), th.fg);
         crate::view_kit::draw_glyph(scene, crate::view_kit::Glyph::Check, boxr.inset(m.px(2.0)), th.editor_bg);
     } else {
         scene.border(boxr, 1.0, m.px(4.0), th.switch_off_border);
     }
-    let lab = cx.text().shape("Show this page on startup", FontId::UI, m.px(12.0), th.text_subtle);
     scene.draw_text_line(&lab, Point::new(boxr.right() + m.px(8.0), y), row);
-    let check_r = Rect::new(left, y, bx + m.px(8.0) + lab.width().ceil(), row);
-    let n_check = items.len();
     if is_focus(n_check) {
         ring(scene, check_r, m.px(4.0));
     }

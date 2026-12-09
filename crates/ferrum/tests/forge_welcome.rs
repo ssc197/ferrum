@@ -506,3 +506,63 @@ fn the_compact_page_rows_show_the_hover_too() {
     assert_eq!(hover_fills(&fills, r), 1);
     assert_eq!(all_hover_fills(&fills), 1);
 }
+
+#[test]
+fn the_startup_checkbox_shows_the_hover_fill_over_its_click_rectangle() {
+    let e = env(None);
+    let st = run_empty(&e, "settle");
+    let cb = rect(&st["welcome"]["checkbox"]);
+    let (_, fills) = hovered(&e, &move_to(&cb));
+    assert_eq!(hover_fills(&fills, &cb), 1, "the checkbox row has no hover fill");
+    assert_eq!(all_hover_fills(&fills), 1);
+    let (st, _) = hovered(&e, &move_to(&cb));
+    assert_eq!(st["welcome"]["hover"], "Show on startup", "{}", st["welcome"]);
+}
+
+/// Opens an overlay with `open`, then moves the pointer over Start rows: no frame is asked for, nothing is
+/// hovered, and the hand is not shown.
+fn overlay_swallows_moves(open: &str, up: &str) {
+    let e = env(None);
+    let (start, _, _) = layout(&e);
+    let a = e.root.join("a.json");
+    let script = format!(
+        "settle\n{open}\nsettle\nassert-state {up}\ndump-state {}\nmove {} {}\nmove {} {}\nmove {} {}\nsettle",
+        a.display(),
+        spot(&start[1]).0,
+        spot(&start[1]).1,
+        spot(&start[2]).0,
+        spot(&start[2]).1,
+        spot(&start[3]).0,
+        spot(&start[3]).1,
+    );
+    let st = run_empty(&e, &script);
+    let a: Value = serde_json::from_str(&std::fs::read_to_string(&a).unwrap()).unwrap();
+    assert_eq!(a["redraws"], st["redraws"], "moving over the page under an overlay asked for frames: {} -> {}", a["redraws"], st["redraws"]);
+    assert!(st["welcome"]["hover"].is_null(), "{}", st["welcome"]);
+    assert_eq!(st["cursor"], "Default", "the hand shows under an overlay");
+}
+
+#[test]
+fn a_pointer_over_the_page_under_an_open_menu_asks_for_no_frame_and_hovers_nothing() {
+    overlay_swallows_moves("click-at /titleBar/menus/0", "/menuOpen \"File\"");
+}
+
+#[test]
+fn a_pointer_over_the_page_under_an_open_dropdown_asks_for_no_frame_and_hovers_nothing() {
+    // The compact page (a folder is open): the agent menu is a dropdown over it.
+    let e = env(None);
+    // (the chat opens beside the page first, so the rows are measured with it open)
+    let (code, out, st) = run_args(&e, "1440x900", &[&e.ws], "settle\ncmd workbench.action.chat.open\nsettle", None);
+    assert_eq!(code, 0, "{out}");
+    let rows: Vec<Vec<f64>> = st["welcome"]["rows"].as_array().unwrap().iter().map(rect).collect();
+    let a = e.root.join("a.json");
+    let pts: String = rows.iter().take(3).map(|r| format!("move {} {}\n", r[0] + r[2] * 0.5, r[1] + r[3] * 0.5)).collect();
+    let script = format!("settle\ncmd workbench.action.chat.open\nsettle\ncmd workbench.action.chat.selectAgent\nwait-for 5000 /dropdown != null\nsettle\ndump-state {}\n{pts}settle", a.display());
+    let (code, out, st) = run_args(&e, "1440x900", &[&e.ws], &script, None);
+    assert_eq!(code, 0, "{out}");
+    let a: Value = serde_json::from_str(&std::fs::read_to_string(&a).unwrap()).unwrap();
+    assert!(a["dropdown"].is_object(), "no dropdown: {}", a["dropdown"]);
+    assert_eq!(a["redraws"], st["redraws"], "moving over the page under a dropdown asked for frames: {} -> {}", a["redraws"], st["redraws"]);
+    assert!(st["welcome"]["hover"].is_null(), "{}", st["welcome"]);
+    assert_eq!(st["cursor"], "Default");
+}

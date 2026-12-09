@@ -401,7 +401,10 @@ impl Workbench {
         }
         // 2. Menus.
         if self.handle_menus(ev, cx) {
-            cx.request_redraw();
+            // a pointer move asks for a frame itself, only when the menu's highlight changed
+            if !matches!(ev, Event::MouseMove { .. }) {
+                cx.request_redraw();
+            }
             return;
         }
         // 2b. The anchored dropdown of a composer control (it gives way to any other overlay).
@@ -409,7 +412,10 @@ impl Workbench {
             self.dropdown = None;
         }
         if self.dropdown.is_some() && crate::dropdown::event(self, ev, cx) {
-            cx.request_redraw();
+            // a pointer move asks for a frame itself, only when the highlighted row changed
+            if !matches!(ev, Event::MouseMove { .. }) {
+                cx.request_redraw();
+            }
             return;
         }
         // 3. Quick input.
@@ -742,8 +748,10 @@ impl Workbench {
                 },
                 Event::MouseMove { pos, .. } => {
                     let h = menu.hit(*pos);
-                    if h.is_some() {
+                    let mut changed = false;
+                    if h.is_some() && menu.selected != h {
                         menu.selected = h;
+                        changed = true;
                     }
                     // Hovering another title switches menus.
                     if !is_ctx
@@ -751,6 +759,10 @@ impl Workbench {
                         && self.menu_open.as_ref().is_some_and(|(cur, _)| *cur != i)
                     {
                         self.open_menu(i);
+                        changed = true;
+                    }
+                    if changed {
+                        cx.request_redraw();
                     }
                     return true;
                 }
