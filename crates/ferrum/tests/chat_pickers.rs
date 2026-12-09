@@ -654,10 +654,57 @@ fn a_resize_moves_the_dropdown_with_its_control() {
     assert!(r[0] >= 0.0 && r[0] + r[2] <= 900.5, "{r:?}");
 }
 
+/// Two agents that can start a chat: `fake` and `fakeb`.
+fn env_two() -> Env {
+    let e = env_fake();
+    let mut st: Value = serde_json::from_str(&std::fs::read_to_string(e.cfg.join("settings.json")).unwrap()).unwrap();
+    let mut b = st["ferrum.agent.customAgents"][0].clone();
+    b["id"] = json!("fakeb");
+    b["name"] = json!("Fake B");
+    st["ferrum.agent.customAgents"].as_array_mut().unwrap().push(b);
+    std::fs::write(e.cfg.join("settings.json"), st.to_string()).unwrap();
+    e
+}
+
+const TWO_READY: &str = "wait-for 60000 /agent/availKind/fakeb == \"ready\"\n";
+
+#[test]
+fn new_chat_with_an_agent_argument_starts_that_agents_chat() {
+    let e = env_two();
+    let s = format!("{OPEN}{TWO_READY}cmd workbench.action.chat.newChat {{\"agent\": \"fakeb\"}}\nsettle\n{}", dump(&e, "n.json"));
+    plain_run(&e, &s);
+    let n = state(&e, "n.json");
+    assert_eq!(n["chat"]["agent"], "fakeb", "{}", n["chat"]);
+    assert!(n["chat"]["composer"]["placeholder"].as_str().is_some_and(|t| t.contains("Fake B")), "{}", n["chat"]["composer"]);
+}
+
+#[test]
+fn new_chat_with_the_terminal_id_starts_a_terminal_chat() {
+    let e = env_two();
+    let s = format!("{OPEN}{TWO_READY}cmd workbench.action.chat.newChat {{\"agent\": \"term:_shell\"}}\nsettle\n{}", dump(&e, "n.json"));
+    plain_run(&e, &s);
+    let n = state(&e, "n.json");
+    let chats = n["agent"]["terminal"]["chats"].as_array().unwrap_or_else(|| panic!("{}", n["agent"]["terminal"]));
+    assert_eq!(chats.len(), 1, "{chats:?}");
+    assert_eq!(chats[0]["agent"], "term:_shell");
+}
+
+#[test]
+fn new_chat_with_an_unknown_id_starts_nothing() {
+    let e = env_two();
+    let s = format!("{}{TWO_READY}{}cmd workbench.action.chat.newChat {{\"agent\": \"no-such-agent\"}}\nsettle\nwait 200\nsettle\n{}", started(), dump(&e, "a.json"), dump(&e, "b.json"));
+    plain_run(&e, &s);
+    let (a, b) = (state(&e, "a.json"), state(&e, "b.json"));
+    assert_eq!(a["agent"]["conns"][0]["session"], b["agent"]["conns"][0]["session"], "the chat on screen is still the same: {}", b["agent"]["conns"]);
+    assert_eq!(b["chat"]["choosing"], Value::Null, "{}", b["chat"]);
+    assert_eq!(b["agent"]["welcome"]["forced"], false, "no setup step for an agent nobody knows: {}", b["agent"]["welcome"]);
+    assert_eq!(b["agent"]["terminal"]["chats"].as_array().map(Vec::len), Some(0));
+}
+
 #[test]
 fn another_chat_by_command_closes_the_dropdown_and_applies_nothing() {
     let e = env_fake();
-    let s = format!("{}{OPEN_MODEL}cmd workbench.action.chat.newChat\nsettle\nwait 200\nsettle\n{}", started(), dump(&e, "n.json"));
+    let s = format!("{}{OPEN_MODEL}cmd workbench.action.chat.newChat {{\"agent\": \"fake\"}}\nsettle\nwait 200\nsettle\n{}", started(), dump(&e, "n.json"));
     plain_run(&e, &s);
     let n = state(&e, "n.json");
     assert_eq!(n["dropdown"], Value::Null, "{n}");

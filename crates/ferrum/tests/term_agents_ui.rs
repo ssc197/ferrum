@@ -390,7 +390,7 @@ fn an_osc_52_write_is_refused_and_said_once_per_chat() {
     let st = run(
         &e,
         &format!(
-            "{}wait-for 20000 /chat/terminal/screen contains \"after-osc52\"\nsettle\ndump-state {}\ncmd notifications.clearAll\nsettle\ncmd workbench.action.chat.newChat\nsettle\ncmd agent.test.welcome {{\"do\": \"pick\", \"agent\": \"term:fake\"}}\nwait-for 60000 /agent/terminal/chats/1/state == \"running\"\nwait-for 20000 /chat/terminal/screen contains \"after-osc52\"\nsettle\n",
+            "{}wait-for 20000 /chat/terminal/screen contains \"after-osc52\"\nsettle\ndump-state {}\ncmd notifications.clearAll\nsettle\ncmd workbench.action.chat.newChat {{\"agent\": \"claude-code\"}}\nsettle\ncmd agent.test.welcome {{\"do\": \"pick\", \"agent\": \"term:fake\"}}\nwait-for 60000 /agent/terminal/chats/1/state == \"running\"\nwait-for 20000 /chat/terminal/screen contains \"after-osc52\"\nsettle\n",
             open(),
             one.display()
         ),
@@ -509,7 +509,7 @@ fn a_chat_that_stops_being_shown_tells_its_program_it_lost_the_focus() {
     run(
         &e,
         &format!(
-            "{}{WAIT_READY}type x\nwait-for 20000 /chat/terminal/screen contains \"focus-events-on\"\nsettle\ncmd workbench.action.chat.newChat\nsettle\nwait-for 20000 /agent/terminal/chats/0/state == \"exited\"\n",
+            "{}{WAIT_READY}type x\nwait-for 20000 /chat/terminal/screen contains \"focus-events-on\"\nsettle\ncmd workbench.action.chat.newChat {{\"agent\": \"claude-code\"}}\nsettle\nwait-for 20000 /agent/terminal/chats/0/state == \"exited\"\n",
             open()
         ),
     );
@@ -988,7 +988,7 @@ fn a_hidden_chats_title_wakes_only_while_a_list_is_shown() {
     let st = run(
         &e,
         &format!(
-            "{}{WAIT_READY}cmd workbench.action.chat.newChat\nsettle\nwait-for 20000 /agent/terminal/chats/0/visibility == \"Hidden\"\nwait 1200\nsettle\ndump-state {}\n\
+            "{}{WAIT_READY}cmd workbench.action.chat.newChat {{\"agent\": \"claude-code\"}}\nsettle\nwait-for 20000 /agent/terminal/chats/0/visibility == \"Hidden\"\nwait 1200\nsettle\ndump-state {}\n\
              chat-term-send a\nwait 800\nsettle\ndump-state {}\nchat-term-send b\nwait-for 20000 /agent/terminal/chats/0/notice == \"phase-one-done\"\nsettle\n\
              click-at /chat/header/tabs/2/rect\nsettle\nwait 300\n{keys}wait-for 20000 /agent/terminal/chats/0/title == \"s19\"\nsettle\n",
             open(),

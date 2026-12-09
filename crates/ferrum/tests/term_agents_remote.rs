@@ -545,7 +545,7 @@ fn a_stopped_remote_chat_tells_its_program_nothing() {
         &e,
         &format!(
             "{}{WAIT_READY}type x\nwait-for 20000 /chat/terminal/screen contains \"focus-events-on\"\nsettle\n\
-             cmd workbench.action.chat.terminal.stop\nwait-for 20000 /agent/terminal/chats/0/state == \"exited\"\nsettle\nadvance 500\nkey tab\nsettle\nresize 900 640\nsettle\nchat-term-send abc\nsettle\nblur\nsettle\ncmd workbench.action.chat.newChat\nsettle\n",
+             cmd workbench.action.chat.terminal.stop\nwait-for 20000 /agent/terminal/chats/0/state == \"exited\"\nsettle\nadvance 500\nkey tab\nsettle\nresize 900 640\nsettle\nchat-term-send abc\nsettle\nblur\nsettle\ncmd workbench.action.chat.newChat {{\"agent\": \"claude-code\"}}\nsettle\n",
             start_until("running")
         ),
         &[("FERRUM_TEST_SERVER", w.to_str().unwrap())],
@@ -659,7 +659,7 @@ fn a_finished_remote_chat_lets_its_host_channel_go() {
             "{}{WAIT_READY}assert-state /agent/terminal/liveAgentHosts 1\nchat-term-send x\nwait-for 20000 /agent/terminal/chats/0/state == \"exited\"\nsettle\n\
              cmd workbench.test.remote.kill\nwait-for 10000 /remote/state == \"disconnected\"\nsettle\n\
              cmd ferrum.remote.reconnect\nwait-for 30000 /remote/state == \"connected\"\nassert-state /remote/generation 2\nsettle\n\
-             cmd workbench.action.chat.newChat\nsettle\n{}wait-for 30000 /agent/terminal/resolving == false\nsettle\n",
+             cmd workbench.action.chat.newChat {{\"agent\": \"claude-code\"}}\nsettle\n{}wait-for 30000 /agent/terminal/resolving == false\nsettle\n",
             start_until("running"),
             resolved(),
         ),
@@ -680,7 +680,7 @@ fn with_the_feature_off_nothing_is_sent_to_the_server() {
     let (st, _) = run_remote(
         &e,
         &format!(
-            "cmd workbench.action.chat.open\nsettle\ntry-cmd workbench.action.chat.terminal.startAgain {{\"continue\": true}}\ntry-cmd workbench.action.chat.terminal.stop\ncmd workbench.action.chat.newChat\nsettle\n{}settle\ntry-cmd workbench.action.chat.terminal.startAgain {{\"continue\": true}}\nwait 500\nsettle\n",
+            "cmd workbench.action.chat.open\nsettle\ntry-cmd workbench.action.chat.terminal.startAgain {{\"continue\": true}}\ntry-cmd workbench.action.chat.terminal.stop\ncmd workbench.action.chat.newChat {{\"agent\": \"claude-code\"}}\nsettle\n{}settle\ntry-cmd workbench.action.chat.terminal.startAgain {{\"continue\": true}}\nwait 500\nsettle\n",
             pick()
         ),
         &[("FERRUM_TEST_SERVER", w.to_str().unwrap())],
@@ -864,7 +864,7 @@ fn a_review_comparison_never_crosses_a_reconnect() {
             "{}{WAIT_READY}write-file {ws}/x.txt hi\nchat-term-send x\nwait-for 20000 /agent/terminal/chats/0/state == \"exited\"\nwait-for 20000 /agent/terminal/counts/snapshots == 2\nsettle\n\
              cmd workbench.test.remote.kill\nwait-for 10000 /remote/state == \"disconnected\"\nsettle\n\
              cmd ferrum.remote.reconnect\nwait-for 30000 /remote/state == \"connected\"\nassert-state /remote/generation 2\nsettle\n\
-             cmd workbench.action.chat.newChat\nsettle\n{}wait-for 60000 /agent/terminal/chats/1/state == \"running\"\nwait-for 20000 /agent/terminal/counts/snapshots == 3\nsettle\n\
+             cmd workbench.action.chat.newChat {{\"agent\": \"claude-code\"}}\nsettle\n{}wait-for 60000 /agent/terminal/chats/1/state == \"running\"\nwait-for 20000 /agent/terminal/counts/snapshots == 3\nsettle\n\
              write-file {ws}/y.txt hi\n\
              cmd agent.test.history {{\"do\": \"open\", \"agent\": \"term:fake\", \"of\": \"firstTerminal\"}}\nsettle\nwait-for 20000 /agent/terminal/chats/0/shown == true\n\
              cmd agent.reviewLastTurn\nsettle\nwait 1500\nsettle\n",

@@ -1027,7 +1027,7 @@ fn nothing_starts_while_the_feature_is_off() {
     let st = run(
         &e,
         &format!(
-            "settle\ntry-cmd workbench.action.chat.terminal.startAgain {{\"continue\": true}}\ntry-cmd workbench.action.chat.terminal.stop\ncmd workbench.action.chat.newChat\nsettle\n{}settle\ntry-cmd workbench.action.chat.terminal.startAgain {{\"continue\": true}}\nwait 500\nsettle\n",
+            "settle\ntry-cmd workbench.action.chat.terminal.startAgain {{\"continue\": true}}\ntry-cmd workbench.action.chat.terminal.stop\ncmd workbench.action.chat.newChat {{\"agent\": \"claude-code\"}}\nsettle\n{}settle\ntry-cmd workbench.action.chat.terminal.startAgain {{\"continue\": true}}\nwait 500\nsettle\n",
             pick("term:fake")
         ),
     );
@@ -1336,10 +1336,10 @@ fn a_live_connection_that_asked_again_behind_a_terminal_question_is_driven_once(
         &e,
         &format!(
             "{ACP_SEND}{ACP_GATE_UP}advance 500\nclick-at /modal/rects/0\nsettle\nwait-for 20000 /agent/conns/0/turns/0/running == false\nsettle\n\
-             cmd workbench.action.chat.newChat\nsettle\n{}{}{}{READ_AND_START}{GATE_UP}dump-state {}\n\
+             cmd workbench.action.chat.newChat {{\"agent\": \"acp\"}}\nsettle\n{}{}{}{READ_AND_START}{GATE_UP}dump-state {}\n\
              cmd agent.test.regate {{\"agent\": \"acp\"}}\nsettle\ndump-state {}\n\
              advance 500\nclick-at /modal/rects/1\nsettle\n{ACP_GATE_UP}dump-state {}\nadvance 500\nclick-at /modal/rects/0\nsettle\n\
-             cmd workbench.action.chat.newChat\nsettle\n{}{GATE_UP}dump-state {}\nadvance 500\nclick-at /modal/rects/1\nsettle\nwait-for 20000 /agent/terminal/chats/1/state == \"ended\"\nsettle\n",
+             cmd workbench.action.chat.newChat {{\"agent\": \"acp\"}}\nsettle\n{}{GATE_UP}dump-state {}\nadvance 500\nclick-at /modal/rects/1\nsettle\nwait-for 20000 /agent/terminal/chats/1/state == \"ended\"\nsettle\n",
             resolved(0),
             pick("term:fake"),
             dialog_up("Fake CLI"),

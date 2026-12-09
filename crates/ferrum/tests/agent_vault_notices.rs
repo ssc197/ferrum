@@ -26,7 +26,7 @@ fn submit(text: &str) -> String {
     format!("cmd workbench.action.chat.submit {{\"text\": \"{text}\"}}\n")
 }
 
-const NEW_CHAT: &str = "cmd workbench.action.chat.newChat\n";
+const NEW_CHAT: &str = "cmd workbench.action.chat.newChat {\"agent\": \"claude-code\"}\n"; // Names the agent it gets
 
 /// A read of `project`'s stage (allowed by rule: no card).
 fn read(project: &str, id: u64) -> Value {
