@@ -183,6 +183,8 @@ pub fn open(wb: &mut Workbench, cx: &mut Cx) {
         wb.notify(crate::notify::Level::Info, &why);
         return;
     }
+    // the History tab takes the body: an open add form closes (nothing written)
+    super::termchat::form::close(wb);
     if wb.agent.history.tab.is_none() {
         wb.agent.history.tab = Some(Tab::new(wb.am.nav.tab_group_by, wb.am.nav.history_agent_filter.clone()));
     }

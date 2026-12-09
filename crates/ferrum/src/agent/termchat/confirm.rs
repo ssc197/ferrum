@@ -29,8 +29,9 @@ use crate::workbench::Workbench;
 /// The tag of the first-run dialog.
 pub const CONFIRM_DIALOG: &str = "agent-terminal-confirm";
 
-/// What a terminal agent is, in the dialog
-pub const STATEMENT: &str = "A terminal agent runs in its own terminal. Ferrum does not see or control what it does: no permission cards, no modes, no attachments, no edit attribution, no Vault. It runs with your own rights in this folder.";
+/// What a terminal agent is, in the dialog: the form's
+/// statement, the one text of it.
+pub const STATEMENT: &str = super::form::STATEMENT;
 
 /// The "On" row of a start on this machine.
 pub const THIS_COMPUTER: &str = "This computer";

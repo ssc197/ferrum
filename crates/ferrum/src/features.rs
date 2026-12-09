@@ -443,7 +443,11 @@ pub fn install(wb: &mut Workbench, f: Feature) {
             crate::agent_mode::register_agents(wb);
         }
         // The terminal chats' commands, tagged `terminalAgents`.
-        Feature::TerminalAgents => crate::agent::termchat::register(wb),
+        Feature::TerminalAgents => {
+            crate::agent::termchat::register(wb);
+            // Add Terminal Agent..., Manage Terminal Agents...
+            crate::agent::termchat::form::register(wb);
+        }
         // The Collaboration commands are registered, tagged, with the built-in ones.
         Feature::Collaboration => {}
         // Vault is installed on its own, with Agents on or off.

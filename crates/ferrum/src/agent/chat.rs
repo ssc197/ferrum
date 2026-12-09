@@ -82,6 +82,8 @@ enum Act {
     CancelChoice,
     /// "+ Add another agent" (the agents installed but not added: `added.rs`).
     AddAgent,
+    /// "Add a terminal agent..." (the form in the chat's body).
+    AddTerminalAgent,
     Attach,
     RemoveAttachment(usize),
     ToggleTool(String),
@@ -1240,6 +1242,21 @@ impl SidebarView for ChatView {
         // composer; `meter` stays in dump-state
         self.meter = wb.agent.current().and_then(|(_, rt, s)| rt.session(s)).and_then(|s| s.usage).filter(|u| u.1 > 0).map(|(used, size)| (used, size, used * 100 / size));
 
+        // ---- the Add a terminal agent form: the chat's body, in place of the chat
+        if super::termchat::form::is_open(wb) {
+            self.input.set_focused(false);
+            self.transcript_rect = Rect::ZERO;
+            self.content_h = 0.0;
+            if self.focus.is_some() && self.focus_index().is_none() {
+                self.focus = None;
+            }
+            super::termchat::form::paint(wb, scene, cx, full_body, focused && self.focus.is_none());
+            self.mirror(wb, None);
+            wb.agent.view_state["inputShown"] = json!(false);
+            wb.agent.view_state["forge"]["composer"] = Value::Null;
+            return;
+        }
+
         // ---- the History tab: the chat list under the header, in place of the chat
         if !agent_mode && wb.agent.history.tab.is_some() {
             self.input.set_focused(false);
@@ -1756,6 +1773,21 @@ impl SidebarView for ChatView {
     fn event(&mut self, wb: &mut Workbench, ev: &Event, cx: &mut Cx, _rect: Rect) -> bool {
         let now = wb.clock.now();
         self.take_back(wb);
+        // the add form takes the keys and the text while no header button has the
+        // focus, and the pointer in its area (a press there takes the focus from the header)
+        if super::termchat::form::is_open(wb) {
+            if matches!(ev, Event::MouseDown { .. }) && super::termchat::form::event(wb, ev, cx, false) {
+                self.focus_at(None);
+                return true;
+            }
+            let keys = self.focus.is_none();
+            if !matches!(ev, Event::MouseDown { .. }) && super::termchat::form::event(wb, ev, cx, keys) {
+                return true;
+            }
+            if keys && let Event::KeyDown { .. } | Event::TextInput(_) = ev {
+                return true;
+            }
+        }
         // the History tab takes the keys, the text and the mouse in its area
         if wb.agent.history.tab.is_some() && !centre::is_agent(wb) {
             let keyish = matches!(ev, Event::KeyDown { .. } | Event::TextInput(_) | Event::ImePreedit { .. });
@@ -2754,7 +2786,10 @@ impl ChatView {
 
     fn activate(&mut self, wb: &mut Workbench, cx: &mut Cx, act: Act, clicked: bool) {
         match act {
-            Act::NewChat => super::new_chat(wb, cx),
+            Act::NewChat => {
+                super::termchat::form::close(wb);
+                super::new_chat(wb, cx)
+            }
             Act::More if centre::is_agent(wb) => centre::header_menu(wb, self.painted.more, !clicked),
             Act::TitleRename => centre::rename(wb, cx),
             Act::ProjectChip => centre::chip_clicked(wb, self.painted.chip),
@@ -2811,7 +2846,11 @@ impl ChatView {
                 wb.open_file(cx, &p, OpenOptions::default());
             }
             Act::History => show_history_tab(wb, cx),
-            Act::ChatTab => super::history_tab::close(wb),
+            Act::ChatTab => {
+                super::history_tab::close(wb);
+                // back to the chat: the add form closes, nothing written
+                super::termchat::form::close(wb);
+            }
             Act::Follow => super::follow::toggle(wb, cx),
             Act::ReviewTab => super::review::open_last(wb, cx),
             Act::Input => {}
@@ -2834,6 +2873,7 @@ impl ChatView {
             }
             Act::CancelChoice => wb.agent.choice = None,
             Act::AddAgent => super::added::show_add(wb),
+            Act::AddTerminalAgent => super::termchat::form::open(wb, cx),
             // the plus icon: the system's file dialog; the in-app list where there is none
             Act::Attach => {
                 if !crate::dialogs::attach_chat(wb, cx) {
@@ -3102,6 +3142,11 @@ impl ChatView {
         if !super::added::not_added(wb).is_empty() {
             y += m.px(2.0);
             let _ = self.link(scene, cx, wb, Point::new(at.x, y), "+ Add another agent", Act::AddAgent);
+            y += m.px(24.0);
+        }
+        // never while the feature is off; a handoff is not offered to a terminal agent
+        if !handoff && crate::features::terminal_agents_on(wb) {
+            let _ = self.link(scene, cx, wb, Point::new(at.x, y), ADD_TERMINAL_AGENT_LABEL, Act::AddTerminalAgent);
             y += m.px(24.0);
         }
         if handoff {
@@ -5547,8 +5592,16 @@ pub fn show_history_tab(wb: &mut Workbench, cx: &mut Cx) {
 /// 64 characters of a settings key).
 const ADD_AGENT_ITEM: &str = "\u{0}add-agent";
 
-/// statement (`form::STATEMENT_SHORT`) and replaces this literal with it.
-const TERMINAL_PICK_STATEMENT: &str = "Terminal agent \u{b7} no permission cards, modes, attachments, edit attribution or Vault";
+/// The line under a terminal agent's name in the pickers. changed:
+/// the statement's own constant.
+const TERMINAL_PICK_STATEMENT: &str = super::termchat::form::STATEMENT_SHORT;
+
+/// The pickers' last item: the add form. The id is longer than any agent id (a custom
+/// agent's is at most 64 bytes, a terminal agent's 37), so it is never one.
+pub(crate) const ADD_TERMINAL_AGENT_ITEM: &str = "\u{0}add-terminal-agent: the form in the chat's body, never an agent id of any kind";
+
+/// Its label.
+pub(crate) const ADD_TERMINAL_AGENT_LABEL: &str = "Add a terminal agent...";
 
 pub fn pick_agent(wb: &mut Workbench, _cx: &mut Cx) {
     super::ensure_detect(wb, false);
@@ -5574,11 +5627,19 @@ pub fn pick_agent(wb: &mut Workbench, _cx: &mut Cx) {
     if !super::added::not_added(wb).is_empty() {
         items.push(QuickItem { label: "+ Add another agent...".into(), description: String::new(), detail: "Installed agents you have not added to Ferrum yet".into(), id: ADD_AGENT_ITEM.into(), ..Default::default() });
     }
+    //  the last item, while the feature is in effect
+    if crate::features::terminal_agents_on(wb) {
+        items.push(QuickItem { label: ADD_TERMINAL_AGENT_LABEL.into(), id: ADD_TERMINAL_AGENT_ITEM.into(), ..Default::default() });
+    }
     // the agent is fixed per chat: choosing one opens a new chat with it (the old chat
     // stays in the history)
     crate::quick_input::open_pick(wb, "Start a chat with", items, |wb, cx, it| {
         if it.id == ADD_AGENT_ITEM {
             super::added::show_add(wb);
+            return;
+        }
+        if it.id == ADD_TERMINAL_AGENT_ITEM {
+            super::termchat::form::open(wb, cx);
             return;
         }
         if super::termchat::is_terminal(&it.id) {
@@ -5885,6 +5946,18 @@ pub fn learn_more(wb: &mut Workbench, cx: &mut Cx) {
     }
     text.push_str("\n\nThis folder's own agent configuration\n-------------------------------------\n\n");
     text.push_str("A folder can ship configuration for agents (CLAUDE.md, .claude/, .mcp.json, AGENTS.md, .codex/).\nBefore every start of an agent Ferrum checks it and, when there is any, shows what it found and asks.\nClaude Code through Ferrum starts without the folder's settings, MCP servers and hooks; the user setting\n`ferrum.agent.claude.projectSettings: true` loads them (and hooks).\nInstruction files may still be read by the agent.\n");
+    //  the terminal agents: the plain statement, or one sentence while the feature is off;
+    // the custom agents skipped for their name
+    text.push_str("\nTerminal agents\n---------------\n\n");
+    if crate::features::terminal_agents_on(wb) {
+        text.push_str(super::termchat::form::STATEMENT);
+        text.push('\n');
+    } else {
+        text.push_str("Terminal agents is turned off.\n");
+    }
+    for line in &wb.agent.skipped_lines {
+        text.push_str(&format!("\n{line}\n"));
+    }
     text.push_str("\nSettings (user settings only; a folder cannot set them)\n-------------------------------------------------------\n\n");
     text.push_str("ferrum.agent.enabled            turn agents off\nferrum.agent.defaultAgent       the agent you chose (Chat: Choose Agent... changes it)\nferrum.agent.agents.<id>.mode   the mode an agent starts in\nferrum.agent.claude.projectSettings   load this folder's Claude Code settings, MCP servers and hooks\nferrum.agent.customAgents       your own ACP agents\n");
     let id = wb.docs.open_virtual("agent-about", "About Agents in Ferrum", "Read-only");
@@ -5911,6 +5984,7 @@ pub fn dump_chat(wb: &Workbench) -> Value {
         o.insert("choosing".into(), json!(wb.agent.choice.as_ref().map(|c| format!("{c:?}"))));
         o.insert("placement".into(), crate::agent_mode::layout::placement(wb));
         o.insert("historyTab".into(), super::history_tab::dump(wb));
+        o.insert("addTerminalAgent".into(), super::termchat::form::dump(wb));
     }
     v
 }

@@ -45,6 +45,7 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 
 pub mod confirm;
+pub mod form;
 pub mod review;
 pub mod signals;
 pub mod view;
@@ -414,8 +415,8 @@ pub fn reload(wb: &mut Workbench, from_file_event: bool) {
     }
     if outside {
         t.counts.changed_outside += 1;
-        // "Show": the settings file
-        let show = ToastAction::new("Show", "workbench.action.openSettingsJson", Value::Null);
+        // "Show": the settings file at the list
+        let show = ToastAction::new("Show", "workbench.action.chat.manageTerminalAgents", Value::Null);
         wb.toasts.push_keyed(CHANGED_OUTSIDE, Level::Warning, CHANGED_OUTSIDE_TEXT, vec![show], true);
     }
     ensure_resolved(wb);
@@ -1728,6 +1729,8 @@ pub fn learn_more(wb: &mut Workbench, cx: &mut Cx) {
     let mut text = String::new();
     text.push_str("About terminal agents in Ferrum\n===============================\n\n");
     text.push_str(&format!("{name} runs as a program in a terminal that is the body of this chat. Type in the terminal: your keys go to the program.\n\n"));
+    // the plain statement, whole
+    text.push_str(&format!("{}\n\n", form::STATEMENT));
     text.push_str("What Ferrum does\n----------------\n\n");
     text.push_str("- It starts the program you named in your user settings (ferrum.agent.terminalAgents), after showing it to you once per computer and asking before the first start in a folder.\n");
     text.push_str("- It ends the program when you stop the chat, switch folders, turn terminal agents off or quit.\n");

@@ -105,7 +105,7 @@ fn the_first_start_shows_the_real_program_and_starts_only_after_start() {
     assert!(at("Ferrum starts:") < at(&e.bin.join("fakeint").to_string_lossy()) && at(&e.bin.join("fakeint").to_string_lossy()) < at(&script.to_string_lossy()) && at(&script.to_string_lossy()) < at("--alpha"));
     assert_eq!(before["modal"]["buttons"], json!(["Start", "Cancel"]));
     assert_eq!(before["modal"]["default"], "Cancel");
-    assert!(before["modal"]["summary"]["footer"].as_str().unwrap().starts_with("A terminal agent runs in its own terminal."));
+    assert!(before["modal"]["summary"]["footer"].as_str().unwrap().starts_with("A terminal agent runs in its own terminal inside the chat.")); // the statement of the form
     nothing_started(&before);
     assert_eq!(chats(&before)[0]["state"], "confirming");
     // after Start and the folder's question: started, from what was shown
