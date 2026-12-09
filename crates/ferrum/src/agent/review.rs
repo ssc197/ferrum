@@ -1266,6 +1266,11 @@ impl ReviewView {
                 };
                 para(cx, scene, &mut y, t, th.desc_fg, false);
                 status = Some(t);
+                // (Terminal in chat) the shell started before its snapshot was complete
+                if tr::ahead(wb, chat) {
+                    para(cx, scene, &mut y, tr::AHEAD_TEXT, th.warning_icon, false);
+                    lines.push(json!({"text": tr::AHEAD_TEXT, "ahead": true}));
+                }
             }
             Some(c) => {
                 if dropped {
@@ -1277,6 +1282,12 @@ impl ReviewView {
                     status = Some(tr::STALE_TEXT);
                 }
                 let root = super::hostfs::root_display(wb);
+                // (Terminal in chat) the list's first row: the shell started before its
+                // snapshot was complete
+                if c.ahead {
+                    para(cx, scene, &mut y, tr::AHEAD_TEXT, th.warning_icon, false);
+                    lines.push(json!({"text": tr::AHEAD_TEXT, "ahead": true}));
+                }
                 if c.partial {
                     // the first row of the list
                     para(cx, scene, &mut y, tr::PARTIAL_TEXT, th.warning_icon, false);

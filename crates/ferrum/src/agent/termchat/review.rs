@@ -2,7 +2,9 @@
 //!
 //! The folder is snapshotted FIRST in every start ([`before_for_start`]):
 //! the start waits for it, then resolves the program, asks the first-run dialog and the folder's
-//! gate, and spawns at once after the gate. The snapshot is compared with a new snapshot when the
+//! gate, and spawns at once after the gate.
+//! The Terminal entry's start does not wait: its snapshot is taken beside it
+//! ([`begin_beside`]), and Review says when the shell started before it was complete. The snapshot is compared with a new snapshot when the
 //! program ends ([`ended`]) and when the user opens Review or presses Refresh ([`refresh`]).
 //! Never on a timer. Every snapshot runs on the snapshot thread (`guard::snapshot_for`, the
 //! turns' own starter), one at a time; the UI thread only polls the result on the wake the thread
@@ -53,6 +55,10 @@ pub const COMPARING_TEXT: &str = "Comparing the folder\u{2026}";
 /// Compared; nothing differs.
 pub const NO_CHANGES_TEXT: &str = "No changes in this folder since the chat started.";
 
+/// (Terminal in chat) The first row of the list of a
+/// Terminal entry's chat whose shell started before its "before" snapshot was complete.
+pub const AHEAD_TEXT: &str = "This chat started before Ferrum finished its snapshot of this folder: changes from its first moments may be missing.";
+
 /// The chat's state line while its start waits for the folder's "before" snapshot
 /// Stop ends the wait.
 pub const WAIT_TEXT: &str = "Comparing the folder before the start\u{2026}";
@@ -69,12 +75,18 @@ pub struct Changes {
     pub dirs: BTreeSet<PathBuf>,
     /// A snapshot was over the entry or time bound: some changes may be missing.
     pub partial: bool,
+    /// The program started before its "before" snapshot was complete: what it did in
+    /// its first moments may be in that snapshot already ([`AHEAD_TEXT`]).
+    pub ahead: bool,
     pub at_ms: i64,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Kind {
     Before,
+    /// (Terminal in chat) The "before" snapshot of a Terminal entry's start, taken
+    /// beside it: the start never waits for it ([`begin_beside`]).
+    Beside,
     After,
 }
 
@@ -97,6 +109,8 @@ struct Entry {
     approx: bool,
     /// The "before" snapshot was over its bound (`Snap::truncated`), kept past a drop.
     truncated: bool,
+    /// The program started before this snapshot was complete ([`AHEAD_TEXT`]).
+    ahead: bool,
     changes: Option<Changes>,
 }
 
@@ -109,6 +123,16 @@ struct Held {
     generation: u64,
     start: u64,
     before: Snap,
+}
+
+/// A Terminal entry's chat whose shell runs while its "before" snapshot is still on its
+/// way: the snapshot, when it comes, becomes the run's ([`beside_arrived`]).
+struct Beside {
+    root: PathBuf,
+    /// The start the snapshot is for.
+    start: u64,
+    /// The shell ended meanwhile ([`Review::seq`]): compared as soon as the snapshot comes.
+    ended: Option<u64>,
 }
 
 struct Job {
@@ -127,6 +151,8 @@ pub struct Review {
     entries: BTreeMap<String, Entry>,
     /// The starts that have their "before" snapshot and have not spawned yet.
     held: BTreeMap<String, Held>,
+    /// The Terminal entry's chats that run ahead of their "before" snapshot.
+    beside: BTreeMap<String, Beside>,
     job: Option<Job>,
     queue: VecDeque<(String, Kind, u64)>,
     /// Remote "before" snapshots let go: their slots are released on the host they are on
@@ -203,6 +229,55 @@ pub(super) fn before_for_start(wb: &mut Workbench, chat: &str) -> Before {
     if wb.agent.term.review.waiting(chat, Kind::Before) { Before::Wait } else { Before::Failed(NO_SNAPSHOT_TEXT) }
 }
 
+/// (Terminal in chat) The "before" snapshot of the
+/// start of the Terminal entry's chat `chat`, taken BESIDE the start: the snapshot thread walks
+/// the folder while the shell is looked for and started, and nothing waits for it. Taken by the
+/// spawn: the run has it ([`started`]); still on its way at the spawn: the run is ahead of it,
+/// and Review says so ([`AHEAD_TEXT`]). A snapshot that cannot be taken leaves the run without
+/// one (Review: [`NO_SNAPSHOT_YET_TEXT`]); the shell runs anyway. Nothing is hooked into what
+/// is typed.
+pub(super) fn begin_beside(wb: &mut Workbench, chat: &str) {
+    let Some(root) = crate::agent::root(wb) else { return };
+    let generation = wb.host.generation();
+    let t = &mut wb.agent.term.review;
+    // what an earlier start of this chat left of its own snapshot
+    let s = t.held.remove(chat).map(|h| h.before);
+    drop_snap(t, s);
+    t.beside.remove(chat);
+    t.queue.retain(|(c, k, _)| !(c == chat && *k == Kind::Beside));
+    if t.job.as_ref().is_some_and(|j| j.chat == chat && j.kind == Kind::Beside) {
+        // (its thread finishes and its send fails: nothing of it is used)
+        t.job = None;
+    }
+    let start = t.next();
+    // tests (a debug build's scripted run only; a release binary holds no such name): every start
+    // takes a snapshot of its own, as `before_for_start`
+    #[cfg(debug_assertions)]
+    let own = wb.start.test_mode && std::env::var_os("FERRUM_TEST_TERMINAL_FRESH_BEFORE").is_some();
+    #[cfg(not(debug_assertions))]
+    let own = false;
+    if !own && let Some(before) = guard::ready_before_snapshot(wb) {
+        wb.agent.term.review.held.insert(chat.to_string(), Held { root, generation, start, before });
+        // (another chat's snapshot waits behind the one dropped above, if one was)
+        pump(wb);
+        return;
+    }
+    wb.agent.term.review.queue.push_back((chat.to_string(), Kind::Beside, start));
+    pump(wb);
+}
+
+/// The start the "before" snapshot on its way for `chat` is for (taken beside it).
+fn beside_start(t: &Review, chat: &str) -> Option<u64> {
+    t.job.as_ref().filter(|j| j.chat == chat && j.kind == Kind::Beside).map(|j| j.start).or_else(|| t.queue.iter().find(|(c, k, _)| c == chat && *k == Kind::Beside).map(|(_, _, s)| *s))
+}
+
+/// Does `chat`'s run (or the run it is ahead of) start before its snapshot was
+/// complete? Review says so ([`AHEAD_TEXT`]).
+pub fn ahead(wb: &Workbench, chat: &str) -> bool {
+    let t = &wb.agent.term.review;
+    t.beside.contains_key(chat) || t.entries.get(chat).is_some_and(|e| e.ahead)
+}
+
 /// Does the start of `chat` hold its "before" snapshot of this folder (the spawn's last check)?
 pub(super) fn holds(wb: &Workbench, chat: &str) -> bool {
     let root = crate::agent::root(wb);
@@ -274,12 +349,28 @@ fn cap(wb: &mut Workbench) {
 /// The program of terminal chat `chat` was started (`termchat::spawn`, right after the process
 /// began): the start's "before" snapshot is the run's; what the last comparison said is gone.
 pub fn started(wb: &mut Workbench, chat: &str) {
+    let root = crate::agent::root(wb);
+    let shell = super::chat_is_shell(wb, chat);
     let t = &mut wb.agent.term.review;
     if let Some(h) = t.held.remove(chat) {
         let (approx, truncated) = (h.before.approx, h.before.truncated);
-        let old = t.entries.insert(chat.to_string(), Entry { root: h.root, start: h.start, running: true, ended: 0, again: false, before: Some(h.before), approx, truncated, changes: None });
+        let old = t.entries.insert(chat.to_string(), Entry { root: h.root, start: h.start, running: true, ended: 0, again: false, before: Some(h.before), approx, truncated, ahead: false, changes: None });
         free(t, old);
         cap(wb);
+        flush_released(wb);
+    } else if let Some(start) = beside_start(t, chat) {
+        // the Terminal entry's shell runs ahead of its snapshot: an earlier run's list
+        // is not this one's
+        let old = t.entries.remove(chat);
+        free(t, old);
+        if let Some(root) = root {
+            t.beside.insert(chat.to_string(), Beside { root, start, ended: None });
+        }
+        flush_released(wb);
+    } else if shell {
+        // its snapshot could not be taken: no earlier run's list stands for this one
+        let old = t.entries.remove(chat);
+        free(t, old);
         flush_released(wb);
     }
     wb.agent.chat_dirty = true;
@@ -291,10 +382,11 @@ pub(super) fn start_over(wb: &mut Workbench, chat: &str) {
     let t = &mut wb.agent.term.review;
     let s = t.held.remove(chat).map(|h| h.before);
     drop_snap(t, s);
-    t.queue.retain(|(c, k, _)| !(c == chat && *k == Kind::Before));
+    t.queue.retain(|(c, k, _)| !(c == chat && matches!(k, Kind::Before | Kind::Beside)));
+    t.beside.remove(chat);
     flush_released(wb);
     let t = &mut wb.agent.term.review;
-    if t.job.as_ref().is_some_and(|j| j.chat == chat && j.kind == Kind::Before) {
+    if t.job.as_ref().is_some_and(|j| j.chat == chat && matches!(j.kind, Kind::Before | Kind::Beside)) {
         // (its thread finishes and its send fails: nothing of it is used)
         t.job = None;
         pump(wb);
@@ -309,6 +401,10 @@ pub fn ended(wb: &mut Workbench, chat: &str) {
     if let Some(e) = t.entries.get_mut(chat) {
         e.running = false;
         e.ended = n;
+    }
+    // a shell that ended ahead of its snapshot is compared when the snapshot comes
+    if let Some(b) = t.beside.get_mut(chat) {
+        b.ended = Some(n);
     }
     refresh(wb, chat);
 }
@@ -362,7 +458,7 @@ fn pump(wb: &mut Workbench) {
     while wb.agent.term.review.job.is_none() {
         let Some((chat, kind, start)) = wb.agent.term.review.queue.pop_front() else { return };
         let before = match kind {
-            Kind::Before => None,
+            Kind::Before | Kind::Beside => None,
             Kind::After => {
                 let root = crate::agent::root(wb);
                 // queued before a reconnect: not sent to the host of now
@@ -387,13 +483,21 @@ fn pump(wb: &mut Workbench) {
                 }
             }
         };
-        match guard::snapshot_for(wb, before, kind == Kind::After) {
+        // tests (a debug build's scripted run only; a release binary holds no such
+        // name): the "before" snapshot of a Terminal entry's start cannot be taken
+        #[cfg(debug_assertions)]
+        let no_snapshot = kind == Kind::Beside && wb.start.test_mode && std::env::var_os("FERRUM_TEST_TERMINAL_NO_SNAPSHOT").is_some();
+        #[cfg(not(debug_assertions))]
+        let no_snapshot = false;
+        let rx = if no_snapshot { None } else { guard::snapshot_for(wb, before, kind == Kind::After) };
+        match rx {
             Some(rx) => wb.agent.term.review.job = Some(Job { chat, start, generation: wb.host.generation(), kind, rx }),
-            None => {
-                if kind == Kind::Before {
-                    super::fail(wb, &chat, NO_SNAPSHOT_TEXT);
-                }
-            }
+            None => match kind {
+                Kind::Before => super::fail(wb, &chat, NO_SNAPSHOT_TEXT),
+                // the shell runs (or starts) without one: Review says so
+                Kind::Beside => beside_failed(wb, &chat, start),
+                Kind::After => {}
+            },
         }
     }
 }
@@ -409,6 +513,7 @@ pub fn on_wake(wb: &mut Workbench, cx: &mut Cx) -> bool {
     let Job { chat, start, generation, kind, .. } = wb.agent.term.review.job.take().expect("job");
     match kind {
         Kind::Before => before_arrived(wb, cx, &chat, start, generation, result),
+        Kind::Beside => beside_arrived(wb, &chat, start, generation, result),
         Kind::After => after_arrived(wb, &chat, start, result),
     }
     pump(wb);
@@ -455,6 +560,62 @@ fn before_arrived(wb: &mut Workbench, cx: &mut Cx, chat: &str, start: u64, gener
     }
 }
 
+/// The "before" snapshot taken beside the start of the Terminal entry's chat `chat`
+/// arrived: before the spawn, the start holds it (the run has it, no note); after it, the running
+/// (or ended) shell's run gets it, marked ahead; a chat that went, or another start's, drops it.
+fn beside_arrived(wb: &mut Workbench, chat: &str, start: u64, generation: u64, result: SnapResult) {
+    let root = crate::agent::root(wb);
+    let starting = wb.agent.term.chats.iter().any(|c| c.id == chat && c.state == super::State::Confirming);
+    match result {
+        Ok((snap, _)) => {
+            wb.agent.term.review.snapshots += 1;
+            let t = &mut wb.agent.term.review;
+            match t.beside.get(chat).map(|b| (b.start == start, Some(&b.root) == root.as_ref())) {
+                Some((true, true)) => {
+                    let Some(b) = t.beside.remove(chat) else { return };
+                    let (approx, truncated) = (snap.approx, snap.truncated);
+                    let entry = Entry { root: b.root, start, running: b.ended.is_none(), ended: b.ended.unwrap_or(0), again: false, before: Some(snap), approx, truncated, ahead: true, changes: None };
+                    let old = t.entries.insert(chat.to_string(), entry);
+                    free(t, old);
+                    cap(wb);
+                    if b.ended.is_some() {
+                        refresh(wb, chat);
+                    }
+                }
+                // the folder was switched since: nothing of it is compared in another folder
+                Some((true, false)) => {
+                    t.beside.remove(chat);
+                    drop_snap(t, Some(snap));
+                }
+                // another start's
+                Some((false, _)) => drop_snap(t, Some(snap)),
+                None => match root {
+                    // the shell was not started yet: its start holds it
+                    Some(root) if starting => {
+                        t.held.insert(chat.to_string(), Held { root, generation, start, before: snap });
+                    }
+                    _ => drop_snap(t, Some(snap)),
+                },
+            }
+        }
+        Err(e) => {
+            // (the reason is the remote host's or the thread's: no path, no content)
+            log::warn!("terminal chat snapshot failed: {e}");
+            beside_failed(wb, chat, start);
+        }
+    }
+}
+
+/// The snapshot beside the start of `chat` (`start`) could not be taken: its run has
+/// none; the shell is not touched.
+fn beside_failed(wb: &mut Workbench, chat: &str, start: u64) {
+    let t = &mut wb.agent.term.review;
+    if t.beside.get(chat).is_some_and(|b| b.start == start) {
+        t.beside.remove(chat);
+    }
+    wb.agent.chat_dirty = true;
+}
+
 fn after_arrived(wb: &mut Workbench, chat: &str, start: u64, result: SnapResult) {
     match result {
         Ok((after, diff)) => {
@@ -474,6 +635,7 @@ fn after_arrived(wb: &mut Workbench, chat: &str, start: u64, result: SnapResult)
                 dirs: d.iter().filter(|d| d.after.is_some_and(|s| s.kind == 'd')).map(|d| d.path.clone()).collect(),
                 rows: d.into_iter().map(|d| Unannounced { path: d.path, change: d.change.as_str(), dangerous: d.dangerous, saved: None }).collect(),
                 partial: partial || e.truncated,
+                ahead: e.ahead,
                 at_ms: ferrum_agent::util::now_ms() as i64,
             });
             if std::mem::take(&mut e.again) {
@@ -524,6 +686,7 @@ pub fn forget(wb: &mut Workbench, chat: &str) {
     let s = t.held.remove(chat).map(|h| h.before);
     drop_snap(t, s);
     t.queue.retain(|(c, _, _)| c != chat);
+    t.beside.remove(chat);
     free(t, old);
     flush_released(wb);
     let t = &mut wb.agent.term.review;
@@ -541,6 +704,7 @@ pub fn forget_all(wb: &mut Workbench) {
     let t = &mut wb.agent.term.review;
     let old: Vec<Entry> = std::mem::take(&mut t.entries).into_values().collect();
     let held: Vec<Held> = std::mem::take(&mut t.held).into_values().collect();
+    t.beside.clear();
     t.queue.clear();
     t.job = None;
     // released on the host they are on: the feature Terminal agents off keeps the
@@ -567,6 +731,7 @@ pub fn dump(wb: &Workbench, chat: &str) -> Value {
             "dangerous": u.dangerous,
         })).collect::<Vec<_>>(),
         "partial": c.partial,
+        "ahead": c.ahead,
         "at": c.at_ms,
     })
 }

@@ -3172,7 +3172,8 @@ impl ChatView {
             y += m.px(24.0);
         }
         // never while the feature is off; a handoff is not offered to a terminal agent
-        if !handoff && crate::features::terminal_agents_on(wb) {
+        // (and only where the old definitions exist)
+        if !handoff && crate::features::terminal_agents_on(wb) && super::termchat::old_definitions_on(wb) {
             let _ = self.link(scene, cx, wb, Point::new(at.x, y), ADD_TERMINAL_AGENT_LABEL, Act::AddTerminalAgent);
             y += m.px(24.0);
         }
@@ -5652,7 +5653,7 @@ pub fn pick_agent(wb: &mut Workbench, _cx: &mut Cx) {
         items.push(QuickItem { label: "+ Add another agent...".into(), description: String::new(), detail: "Installed agents you have not added to Ferrum yet".into(), id: ADD_AGENT_ITEM.into(), ..Default::default() });
     }
     //  the last item, while the feature is in effect
-    if crate::features::terminal_agents_on(wb) {
+    if crate::features::terminal_agents_on(wb) && super::termchat::old_definitions_on(wb) {
         items.push(QuickItem { label: ADD_TERMINAL_AGENT_LABEL.into(), id: ADD_TERMINAL_AGENT_ITEM.into(), ..Default::default() });
     }
     // the agent is fixed per chat: choosing one opens a new chat with it (the old chat

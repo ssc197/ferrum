@@ -401,6 +401,33 @@ pub fn shell_on(wb: &Workbench) -> bool {
     on(wb)
 }
 
+/// Chat `chat` is the Terminal entry's.
+pub(crate) fn chat_is_shell(wb: &Workbench, chat: &str) -> bool {
+    wb.agent.term.chats.iter().any(|c| c.id == chat && is_shell(&c.agent))
+}
+
+/// The user-defined terminal agents of `ferrum.agent.terminalAgents` exist only in a
+/// debug build's scripted test run, where the old suites still run them. Everywhere else
+/// (always in a release build) none is read, listed or offered: no rows, no cards, no form, no
+/// "Add a terminal agent...", no "changed outside" notice, no resolution; a settings file that
+/// still has the key is left as it is, silently. The Terminal entry does not depend on this.
+pub fn old_definitions_on(wb: &Workbench) -> bool {
+    cfg!(debug_assertions) && wb.start.test_mode && !release_like()
+}
+
+/// Tests (a debug build's scripted run only; a release binary holds no such name): this run
+/// behaves as a release build does ([`old_definitions_on`] false).
+#[cfg(debug_assertions)]
+fn release_like() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("FERRUM_TEST_TERMINAL_NO_OLD_DEFINITIONS").is_some())
+}
+
+#[cfg(not(debug_assertions))]
+fn release_like() -> bool {
+    true
+}
+
 /// The configured terminal agent `agent_id` (`term:<id>`); none while the feature is off.
 pub fn agent<'a>(wb: &'a Workbench, agent_id: &str) -> Option<&'a TerminalAgent> {
     let id = agent_id.strip_prefix(terminal_agent::ID_PREFIX)?;
@@ -440,6 +467,24 @@ pub fn reload(wb: &mut Workbench, from_file_event: bool) {
         wb.toasts.dismiss_key(CHANGED_OUTSIDE);
         return;
     }
+    // outside a debug build's test run no definition is read: the key is ignored
+    // silently (no notice, no rewrite of the file)
+    if !old_definitions_on(wb) {
+        let t = &mut wb.agent.term;
+        let had = !t.agents.is_empty() || !t.rejected.is_empty();
+        t.agents.clear();
+        t.rejected.clear();
+        t.avail.clear();
+        t.own_write = false;
+        t.loaded = true;
+        t.resolved_for = None;
+        t.resolve_rx = None;
+        wb.toasts.dismiss_key(CHANGED_OUTSIDE);
+        if had {
+            wb.agent.chat_dirty = true;
+        }
+        return;
+    }
     let value = ferrum_workspace::settings::lookup(wb.settings.user_layer(), KEY);
     let other_names: Vec<String> = wb.agent.entries.iter().map(|e| e.display_name.clone()).collect();
     let (agents, rejected) = terminal_agent::parse(value.as_ref(), &other_names);
@@ -468,6 +513,10 @@ pub fn reload(wb: &mut Workbench, from_file_event: bool) {
 
 /// This window writes the list (the form; the test hook): no notice for it.
 pub fn set_user(wb: &mut Workbench, value: Value) -> anyhow::Result<()> {
+    // no definition is written where none is read
+    if !old_definitions_on(wb) {
+        return Ok(());
+    }
     wb.agent.term.own_write = true;
     let r = wb.settings.set_user(KEY, value);
     super::reload_settings(wb);
@@ -481,7 +530,8 @@ pub fn set_user(wb: &mut Workbench, value: Value) -> anyhow::Result<()> {
 /// most one at a time (a change while it runs waits for it and starts again). Nothing is looked
 /// for in Restricted Mode.
 pub fn ensure_resolved(wb: &mut Workbench) {
-    if !on(wb) {
+    // no definition, no resolution thread
+    if !on(wb) || !old_definitions_on(wb) {
         return;
     }
     let roots: Vec<PathBuf> = super::hostfs::root_display(wb).into_iter().collect();
@@ -758,6 +808,8 @@ pub fn dump(wb: &Workbench) -> Value {
             "reviewSnapshot": review::has_snapshot(wb, &c.id),
             // its snapshot is another agent host's: the last list stays, no Refresh
             "reviewStale": review::stale(wb, &c.id),
+            // the shell started before its snapshot was complete: Review says so
+            "reviewAhead": review::ahead(wb, &c.id),
             // what was approved: never a value of the definition
             "approved": c.approved.as_ref().map(|a| json!({"fingerprint": ferrum_agent::sha256::hex(&a.fingerprint), "host": a.host, "resume": a.resume, "program": a.program.exec.to_string_lossy()})),
             // what the first-run dialog asks about: approves nothing
@@ -1493,6 +1545,8 @@ fn start_shell(wb: &mut Workbench, chat: &str) {
         c.resumed = false;
         c.state = State::Confirming;
     }
+    // Review's "before" snapshot, beside the start: the spawn never waits for it
+    review::begin_beside(wb, chat);
     wb.agent.chat_dirty = true;
 }
 

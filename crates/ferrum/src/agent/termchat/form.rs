@@ -112,17 +112,23 @@ impl Default for Form {
 }
 
 /// The form's commands (registered by `features::install` inside the feature's scope: tagged
-/// `terminalAgents`). Neither is externally callable.
+/// `terminalAgents`). Neither is externally callable. Listed in the palette only where
+/// the old definitions exist (`termchat::old_definitions_on`: a debug build's test run); elsewhere
+/// they do nothing.
 pub fn register(wb: &mut Workbench) {
     use crate::commands::Command;
     let c = &mut wb.commands;
-    c.register(Command::new("workbench.action.chat.addTerminalAgent", "Add Terminal Agent...", |wb, cx, _| open(wb, cx)).category("Chat"));
-    c.register(Command::new("workbench.action.chat.manageTerminalAgents", "Manage Terminal Agents...", |wb, cx, _| manage(wb, cx)).category("Chat"));
+    c.register(Command::new("workbench.action.chat.addTerminalAgent", "Add Terminal Agent...", |wb, cx, _| open(wb, cx)).category("Chat").palette_when(super::old_definitions_on));
+    c.register(Command::new("workbench.action.chat.manageTerminalAgents", "Manage Terminal Agents...", |wb, cx, _| manage(wb, cx)).category("Chat").palette_when(super::old_definitions_on));
 }
 
 /// `workbench.action.chat.addTerminalAgent` and the pickers' "Add a terminal agent...": the
 /// chat with the form in its body. While the feature is off: its off text only.
 pub fn open(wb: &mut Workbench, cx: &mut Cx) {
+    // no definition is added where none is read
+    if !super::old_definitions_on(wb) {
+        return;
+    }
     if !crate::features::terminal_agents_on(wb) {
         wb.notify(crate::notify::Level::Info, crate::features::terminal_agents_off_text(wb));
         return;
@@ -154,6 +160,10 @@ pub fn is_open(wb: &mut Workbench) -> bool {
 
 /// `workbench.action.chat.manageTerminalAgents`: the user `settings.json`, at the list.
 pub fn manage(wb: &mut Workbench, cx: &mut Cx) {
+    // no list of definitions where none is read
+    if !super::old_definitions_on(wb) {
+        return;
+    }
     if !crate::features::terminal_agents_on(wb) {
         wb.notify(crate::notify::Level::Info, crate::features::terminal_agents_off_text(wb));
         return;

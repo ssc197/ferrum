@@ -451,3 +451,215 @@ fn the_shell_is_started_by_the_path_that_was_checked() {
     assert!(!evil_marker.exists(), "the folder's program ran");
     assert_eq!(argv0, link.to_string_lossy().as_bytes(), "argv[0] is the path the shell was chosen by");
 }
+
+// ---------------------------------------------------------------- Review beside the start
+
+/// Review's first row when the snapshot was not ready at the spawn.
+const AHEAD: &str = "This chat started before Ferrum finished its snapshot of this folder: changes from its first moments may be missing.";
+/// Review with no snapshot to compare with (`termchat::review::NO_SNAPSHOT_YET_TEXT`).
+const NO_SNAPSHOT_YET: &str = "No snapshot of the folder was taken for this chat.";
+/// The old wait line of a definition's start: never shown for the entry.
+const WAIT_TEXT: &str = "Comparing the folder before the start\u{2026}";
+const REVIEW_ID: &str = "workbench.view.agentReview";
+/// Opens Review on the shown chat (a comparison starts).
+const OPEN_REVIEW: &str = "cmd agent.reviewLastTurn\nsettle\n";
+
+/// Review's terminal section as painted (`/auxViews/<Review>/state/terminal`).
+fn review_view(st: &Value) -> &Value {
+    let v = st["auxViews"].as_array().expect("auxViews").iter().find(|v| v["id"] == REVIEW_ID).unwrap_or_else(|| panic!("no Review view: {}", st["auxViews"]));
+    &v["state"]["terminal"]
+}
+
+/// The texts of Review's rows as painted.
+fn review_rows(st: &Value) -> Vec<String> {
+    review_view(st)["rows"].as_array().map(|r| r.iter().filter_map(|x| x["text"].as_str().map(str::to_string)).collect()).unwrap_or_default()
+}
+
+fn snapshots(st: &Value) -> u64 {
+    st["agent"]["terminal"]["counts"]["snapshots"].as_u64().expect("counts.snapshots")
+}
+
+fn wait_snapshots(n: u64) -> String {
+    format!("wait-for 30000 /agent/terminal/counts/snapshots == {n}\nsettle\n")
+}
+
+#[test]
+fn the_snapshot_does_not_hold_the_start() {
+    // a folder whose snapshot walks for 3 s: the shell runs before it is taken
+    let e = shell_env();
+    let mark = e.dir.path().join("ran");
+    set_script(&e, &format!("mark {}\nread-key\n", mark.display()));
+    let (mid, picked) = (e.dir.path().join("mid.json"), e.dir.path().join("picked.json"));
+    let st = run_args(&e, &format!("{OPEN_CHAT}{PICK}{}{START_FAKE}{}{}", dump(&picked), dump(&mid), wait_snapshots(1)), &[], &[("FERRUM_TEST_UNWATCHED_WALK_MS", "3000")]);
+    let (p, m) = (read_json(&picked), read_json(&mid));
+    assert_eq!(spawns(&m), 1, "{}", m["agent"]["terminal"]);
+    assert_eq!(chats(&m)[0]["state"], "running");
+    assert_eq!(snapshots(&m), 0, "the start waited for the snapshot");
+    assert!(wait_file_exists(&mark), "the shell ran");
+    for (s, when) in [(&p, "after the pick"), (&m, "while it runs")] {
+        assert_ne!(chats(s)[0]["stateText"], WAIT_TEXT, "{when}: {}", chats(s)[0]);
+        assert!(!s.to_string().contains(WAIT_TEXT), "{when}: the old wait line");
+    }
+    // the snapshot arrived afterwards: the running chat has it
+    assert_eq!(chats(&st)[0]["state"], "running");
+    assert_eq!(chats(&st)[0]["reviewSnapshot"], true, "{}", chats(&st)[0]);
+    assert_eq!(spawns(&st), 1);
+}
+
+#[test]
+fn a_start_ahead_of_the_snapshot_is_said_in_review() {
+    let e = shell_env();
+    set_script(&e, "read-key\n");
+    let early = e.dir.path().join("early.json");
+    let st = run_args(
+        &e,
+        &format!("{OPEN_CHAT}{}{OPEN_REVIEW}{}{}{OPEN_REVIEW}{}", open_terminal(), dump(&early), wait_snapshots(1), wait_snapshots(2)),
+        &[],
+        &[("FERRUM_TEST_UNWATCHED_WALK_MS", "2000")],
+    );
+    // before the snapshot arrived: Review says so
+    let a = read_json(&early);
+    assert_eq!(snapshots(&a), 0, "{}", a["agent"]["terminal"]);
+    assert_eq!(chats(&a)[0]["reviewAhead"], true, "{}", chats(&a)[0]);
+    assert!(review_rows(&a).iter().any(|r| r == AHEAD), "{}", review_view(&a));
+    // compared: the list's first row
+    assert_eq!(chats(&st)[0]["reviewAhead"], true, "{}", chats(&st)[0]);
+    let rows = review_rows(&st);
+    assert_eq!(rows.first().map(String::as_str), Some(AHEAD), "{}", review_view(&st));
+    assert_eq!(rows.iter().filter(|r| *r == AHEAD).count(), 1, "said once: {rows:?}");
+    assert_eq!(chats(&st)[0]["review"]["ahead"], true, "{}", chats(&st)[0]["review"]);
+}
+
+#[test]
+fn a_snapshot_ready_at_the_spawn_has_no_note() {
+    // the shell's lookup answers after 2 s: the snapshot of the small folder is taken by then
+    let e = shell_env();
+    set_script(&e, "read-key\n");
+    let at_spawn = e.dir.path().join("spawn.json");
+    let st = run_args(&e, &format!("{OPEN_CHAT}{}{}{OPEN_REVIEW}{}", open_terminal(), dump(&at_spawn), wait_snapshots(2)), &[], &[("FERRUM_TEST_TERMINAL_RESOLVE_MS", "2000")]);
+    let s = read_json(&at_spawn);
+    assert_eq!(snapshots(&s), 1, "the snapshot was ready at the spawn: {}", s["agent"]["terminal"]);
+    assert_eq!(chats(&s)[0]["reviewAhead"], false, "{}", chats(&s)[0]);
+    assert_eq!(chats(&s)[0]["reviewSnapshot"], true, "{}", chats(&s)[0]);
+    assert_eq!(chats(&st)[0]["reviewAhead"], false);
+    assert!(!review_rows(&st).iter().any(|r| r == AHEAD), "{}", review_view(&st));
+    assert!(!st.to_string().contains(AHEAD), "the sentence is shown");
+    assert_eq!(review_view(&st)["status"], Value::Null, "{}", review_view(&st));
+    assert_eq!(chats(&st)[0]["review"]["rows"], json!([]), "{}", chats(&st)[0]["review"]);
+}
+
+#[test]
+fn a_failed_snapshot_still_starts_the_shell_and_review_says_so() {
+    let e = shell_env();
+    let mark = e.dir.path().join("ran");
+    set_script(&e, &format!("mark {}\nread-key\n", mark.display()));
+    let st = run_args(&e, &format!("{OPEN_CHAT}{}settle\n{OPEN_REVIEW}wait 500\nsettle\n", open_terminal()), &[], &[("FERRUM_TEST_TERMINAL_NO_SNAPSHOT", "1")]);
+    assert_eq!(spawns(&st), 1);
+    assert!(wait_file_exists(&mark), "the shell ran");
+    let c = &chats(&st)[0];
+    assert_eq!(c["state"], "running", "{c}");
+    assert!(c["error"].is_null(), "{c}");
+    assert_eq!(c["reviewSnapshot"], false, "{c}");
+    assert_eq!(review_view(&st)["status"], NO_SNAPSHOT_YET, "{}", review_view(&st));
+    assert_eq!(snapshots(&st), 0, "{}", st["agent"]["terminal"]);
+    no_modal(&st, "after a failed snapshot");
+    // a world without the failure: the start gets its snapshot
+    let e = shell_env();
+    let st = run(&e, &format!("{OPEN_CHAT}{}{}", open_terminal(), wait_snapshots(1)));
+    assert_eq!(chats(&st)[0]["reviewSnapshot"], true, "{}", chats(&st)[0]);
+}
+
+#[test]
+fn files_written_after_the_snapshot_are_listed() {
+    let e = shell_env();
+    set_script(&e, "read-key\n");
+    let late = e.ws.join("late.txt");
+    let st = run_args(
+        &e,
+        &format!("{OPEN_CHAT}{}{}write-file {} hi\n{OPEN_REVIEW}{}", open_terminal(), wait_snapshots(1), late.display(), wait_snapshots(2)),
+        &[],
+        &[("FERRUM_TEST_UNWATCHED_WALK_MS", "1000")],
+    );
+    let rows: Vec<(String, String)> = chats(&st)[0]["review"]["rows"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{}", chats(&st)[0]["review"]))
+        .iter()
+        .map(|r| (r["path"].as_str().unwrap().trim_start_matches(&format!("{}/", e.ws.display())).to_string(), r["change"].as_str().unwrap().to_string()))
+        .collect();
+    assert_eq!(rows, vec![("late.txt".to_string(), "created".to_string())]);
+    assert!(review_rows(&st).iter().any(|r| r.contains("late.txt created")), "{}", review_view(&st));
+}
+
+// ---------------------------------------------------------------- the old definitions
+
+/// A run as a release build makes it: no user-defined terminal agent is read or offered
+/// (`termchat::old_definitions_on` false).
+const RELEASE_LIKE: (&str, &str) = ("FERRUM_TEST_TERMINAL_NO_OLD_DEFINITIONS", "1");
+
+#[test]
+fn a_release_like_run_offers_no_definition_and_no_form() {
+    let e = shell_env();
+    let other = script_file(&e, "read-key\n");
+    // the user settings still hold definitions (one valid, one rejected)
+    let mut s: Value = serde_json::from_str(&std::fs::read_to_string(&e.user).unwrap()).unwrap();
+    s["ferrum.agent.terminalAgents"] = json!([fake_agent(&e.fake_script), {"id": "Bad Id", "name": "Bad", "command": FAKE_TERM}]);
+    std::fs::write(&e.user, s.to_string()).unwrap();
+    // a rewrite from outside, later: another definition
+    let mut rewritten = s.clone();
+    rewritten["ferrum.agent.terminalAgents"] = json!([fake_agent(&e.fake_script), {"id": "other", "name": "Other CLI", "command": FAKE_TERM, "args": [other.to_string_lossy()]}]);
+    let rewritten = rewritten.to_string();
+    let p = |n: &str| e.dir.path().join(n);
+    let steps = format!(
+        "{OPEN_CHAT}settle\n{}\
+         cmd workbench.action.showCommands\nwait-for 5000 /quickInput != null\ntext terminal agent\nsettle\n{}key escape\nsettle\n\
+         cmd workbench.action.chat.addTerminalAgent\nsettle\n{}\
+         cmd workbench.action.chat.manageTerminalAgents\nsettle\n{}\
+         cmd workbench.action.chat.selectAgent\nwait-for 5000 /quickInput != null\nsettle\n{}key escape\nsettle\n\
+         try-cmd workbench.action.chat.addAgent\nsettle\n{}key escape\nsettle\n\
+         write-file {} {rewritten}\nwait 800\nsettle\n{}\
+         {}settle\n",
+        dump(&p("first.json")),
+        dump(&p("palette.json")),
+        dump(&p("add.json")),
+        dump(&p("manage.json")),
+        dump(&p("select.json")),
+        dump(&p("addagent.json")),
+        e.user.display(),
+        dump(&p("rewritten.json")),
+        open_terminal(),
+    );
+    let st = run_args(&e, &steps, &[], &[RELEASE_LIKE]);
+    for n in ["first.json", "add.json", "manage.json", "rewritten.json"] {
+        let d = read_json(&p(n));
+        let t = &d["agent"]["terminal"];
+        assert_eq!(t["agents"], json!([]), "{n}: {t}");
+        assert_eq!(t["rejected"], json!([]), "{n}: {t}");
+        assert_eq!(t["rows"], json!([]), "{n}: {t}");
+        assert_eq!(t["counts"]["resolveJobs"], 0, "{n}: no resolution thread: {t}");
+        assert_eq!(t["counts"]["changedOutside"], 0, "{n}: {t}");
+        assert!(!d["toasts"].to_string().contains("changedOutside"), "{n}: {}", d["toasts"]);
+        assert!(!d.to_string().contains("changed outside Ferrum"), "{n}: the notice");
+        assert_eq!(d["chat"]["addTerminalAgent"], Value::Null, "{n}: the form: {}", d["chat"]["addTerminalAgent"]);
+        assert!(!d["agent"]["view"]["acts"].to_string().contains("AddTerminalAgent"), "{n}: {}", d["agent"]["view"]["acts"]);
+        assert!(!d.to_string().contains("Fake CLI"), "{n}: a definition is shown");
+    }
+    // the two commands are not in the palette's list and do nothing
+    let items = read_json(&p("palette.json"))["quickInput"]["items"].to_string();
+    for c in ["Add Terminal Agent", "Manage Terminal Agents"] {
+        assert!(!items.contains(c), "the palette offers {c}: {items}");
+    }
+    assert_ne!(read_json(&p("manage.json"))["active"]["path"].as_str().map(Path::new), Some(e.user.as_path()), "Manage Terminal Agents opened the settings");
+    // Select Agent... and Add Agent... offer no "Add a terminal agent..."
+    for n in ["select.json", "addagent.json"] {
+        let d = read_json(&p(n));
+        assert!(!d["quickInput"].to_string().contains("Add a terminal agent"), "{n}: {}", d["quickInput"]);
+        assert!(!d["quickInput"].to_string().contains("Fake CLI"), "{n}: {}", d["quickInput"]);
+    }
+    // the file was never rewritten; the Terminal entry still runs
+    assert_eq!(std::fs::read_to_string(&e.user).unwrap(), rewritten, "the user's settings were rewritten");
+    let c = &chats(&st)[0];
+    assert_eq!((c["agent"].as_str(), c["state"].as_str()), (Some("term:_shell"), Some("running")), "{c}");
+    assert_eq!(spawns(&st), 1);
+    assert_eq!(st["agent"]["terminal"]["agents"], json!([]));
+    no_modal(&st, "in a release-like run");
+}
