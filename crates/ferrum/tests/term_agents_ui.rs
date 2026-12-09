@@ -1887,3 +1887,106 @@ fn a_custom_agents_name_is_taken_and_argument_refusals_name_the_field() {
     assert_eq!(field_error(&st, 3).as_deref(), Some("Arguments to continue holds more than 64 arguments."), "{}", form(&st));
     assert_eq!(std::fs::read(&e.user).unwrap(), before);
 }
+
+// ---------------------------------------------------------------- screenshots
+
+/// Pictures, in order: the History tab with four marks and
+/// the filter open, a terminal chat, the add form, the first-run dialog, Agent Mode with a waiting
+/// terminal row. It renders for real (not `--no-render`), so it
+/// needs the software renderer and the bundled fonts, and it starts nothing but the fake terminal
+/// agent. Run on request:
+/// `FERRUM_SHOTS=/some/dir cargo test -p ferrum --test term_agents_ui -- --ignored screenshots`
+/// (the directory defaults to `/tmp/ferrum-term-agents-shots`). The pictures are evidence for a
+/// reader, not golden images: nothing compares them.
+#[test]
+#[ignore]
+fn screenshots() {
+    let dir = std::path::PathBuf::from(std::env::var("FERRUM_SHOTS").unwrap_or_else(|_| "/tmp/ferrum-term-agents-shots".into()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let shot = |n: &str| format!("shot {}\n", dir.join(format!("{n}.png")).display());
+    // `run_raw` of the harness, rendering: the same cleared environment, a size and a screenshot path
+    let render = |e: &Env, script: &str, size: &str, opts: &[&str]| {
+        let sp = e.dir.path().join("shots-script.txt");
+        std::fs::write(&sp, script).unwrap();
+        let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_ferrum"));
+        cmd.arg("--size").arg(size).arg("--screenshot").arg(dir.join("unused.png")).arg("--script").arg(&sp).args(opts).arg(&e.ws);
+        cmd.env_clear()
+            .env("PATH", test_path(e))
+            .env("HOME", &e.home)
+            .env("USERPROFILE", &e.home)
+            .env("LANG", "C.UTF-8")
+            .env("SHELL", "/bin/sh")
+            .env("XDG_CONFIG_HOME", e.dir.path().join("xdg-config"))
+            .env("XDG_DATA_HOME", e.dir.path().join("xdg"))
+            .env("FERRUM_CONFIG_DIR", &e.cfg)
+            .env("FERRUM_STATE_DIR", &e.state)
+            .env("FERRUM_SCRATCH_DIR", &e.scratch)
+            .env("FERRUM_LOG", "warn")
+            .env("FERRUM_ROUTINES_OS_LOG", e.dir.path().join("os.log"));
+        let o = term_env::common::output(&mut cmd);
+        assert_eq!(o.status.code(), Some(0), "{}\n{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+    };
+
+    // 1. the History tab: one chat of each kind of agent (Claude Code, Codex, a custom ACP agent,
+    //    a terminal agent), the filter open
+    let e = env();
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64;
+    let ws = e.ws.to_string_lossy().into_owned();
+    let entry = |agent: &str, name: Option<&str>, id: &str, title: &str, age_s: i64| {
+        let t = now - age_s * 1000;
+        let mut v = json!({"folder": ws, "agent": agent, "id": id, "title": title, "created": t, "updated": t, "messages": 2});
+        if let Some(n) = name {
+            v["agentName"] = json!(n);
+        }
+        v
+    };
+    let entries = json!([
+        entry("claude-code", None, "c1111111-1111-4111-8111-111111111111", "Fix the parser", 60),
+        entry("codex", None, "c2222222-2222-4222-8222-222222222222", "Write the docs", 120),
+        entry("zeta", Some("Zeta"), "c3333333-3333-4333-8333-333333333333", "Zeta work", 180),
+        entry("term:fake", Some("Fake CLI"), "t-00000000000000a1", "Fake chat", 240),
+    ]);
+    std::fs::write(e.state.join("chat-history.json"), json!({"version": 1, "entries": entries, "hidden": [], "cleared": {}, "open": {}}).to_string()).unwrap();
+    let s = format!(
+        "cmd workbench.action.chat.open\nsettle\nclick-at /chat/header/tabs/2/rect\nwait-for 20000 /chat/historyTab/totalRows == 4\nsettle\n{}click-at /chat/historyTab/filter/rect\nwait-for 5000 /dropdown != null\nsettle\n{}",
+        shot("term-agents-history"),
+        shot("term-agents-history-filter")
+    );
+    render(&e, &s, "1440x900", &[]);
+
+    // 2. a terminal chat running the fake, and 4. the first-run dialog before anything is read
+    let e = env();
+    set_script(&e, "raw\nprint \\e[1mFake CLI\\e[0m ready\\n\nprint a terminal agent paints its own screen here\\n\nread-key\n");
+    let s = format!(
+        "cmd workbench.action.chat.open\n{}cmd agent.test.welcome {{\"do\": \"pick\", \"agent\": \"term:fake\"}}\nwait-for 20000 /modal/message == \"{TITLE}\"\nsettle\n{}{}{GATE_START}wait-for 60000 /agent/terminal/chats/0/state == \"running\"\nwait-for 20000 /chat/terminal/screen contains \"paints its own screen\"\nsettle\n{}",
+        resolved(),
+        shot("term-agents-first-run"),
+        read_and_start(),
+        shot("term-agents-chat")
+    );
+    render(&e, &s, "1440x900", &[]);
+
+    // 3. the add form
+    let e = env();
+    let s = format!("{FORM}{}{}{}", fill(0, "Gemini CLI"), fill(1, "gemini"), shot("term-agents-add-form"));
+    render(&e, &s, "1440x900", &[]);
+
+    // 5. Agent Mode: a second chat is on screen, the first one rang its bell and waits
+    let e = env();
+    set_script(&e, "raw\nread-key\nbell\nread-key\n");
+    let s = format!(
+        "{}wait-for 20000 /agent/terminal/chats/0/state == \"running\"\nsettle\ncmd ferrum.agentMode.newChat\nsettle\nchat-term-send x\nwait-for 20000 /agent/terminal/chats/0/attention == \"waiting\"\nsettle\n{}",
+        open_start_only(),
+        shot("term-agents-agent-mode-waiting")
+    );
+    render(&e, &s, "1440x900", &["--agent"]);
+}
+
+/// The first start of the default fake as [`open`] does it, without the wait for `running`.
+fn open_start_only() -> String {
+    format!(
+        "cmd workbench.action.chat.open\n{}cmd agent.test.welcome {{\"do\": \"pick\", \"agent\": \"term:fake\"}}\nwait-for 20000 /modal/message == \"{TITLE}\"\nsettle\n{}{GATE_START}",
+        resolved(),
+        read_and_start()
+    )
+}

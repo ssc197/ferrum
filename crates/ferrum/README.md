@@ -235,6 +235,19 @@ runs) and Ferrum's index (`<state dir>/chat-history.json`, 0600), grouped Today 
 Rename Chat..., Delete Chat from History..., Clear Chat History.... State:
 `wb.agent.history`.
 
+a command-line program named in the USER setting `ferrum.agent.terminalAgents` (a list of at
+most 32 `{id, name, command, args, resumeArgs, env, icon, bell}`; never read from a workspace
+file, and read only while the feature Terminal agents, `ferrum.features.terminalAgents`, and
+Agents are on) runs as a chat whose body is a terminal. State: `wb.agent.term`; dump-state
+`/agent/terminal`. Commands: `workbench.action.chat.addTerminalAgent` ("Chat: Add Terminal
+Agent..."), `.manageTerminalAgents` (opens `settings.json` at the key), `.terminal.startAgain`,
+`.terminal.stop` (all `terminalAgents`), and `workbench.action.chat.filterHistoryByAgent`
+(`agents`: History filtered by agent). A start passes `agent::unavailable`, the first-run dialog
+(`termchat::confirm`), the folder's gate and a folder snapshot for Review, and runs only what the
+dialog showed. The user setting `ferrum.agent.vendorLogos` (default true) chooses the vendors'
+logos or Ferrum's drawn marks for Claude Code and Codex. Tests use the fake
+`ferrum-fake-term-agent` through `tests/term_env/`, never a real agent.
+
 CODE (CLAUDE.AI) sections of the same view (the two cloud sections only when the user
 settings `ferrum.routines.codexCloud.enabled` / `ferrum.routines.claudeCloud.enabled` turn
 them on and they have something to show: `cloud_ui::codex_visible`, `cloud_ui::claude_vis`;
