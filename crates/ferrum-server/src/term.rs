@@ -206,6 +206,7 @@ impl TermSvc {
             cwd,
             env,
             env_remove: INHERITED_ENV_REMOVED.iter().map(|n| n.to_string()).collect(),
+            argv0: None,
             notify: o.notify,
             die_with_parent: true,
             cols: o.cols,
