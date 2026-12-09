@@ -912,7 +912,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn the_folder_at_the_root_refuses_the_setting_and_falls_back() {
-        let w = world(serde_json::json!({"terminal.integrated.shell.linux": installed("root-sh")}), serde_json::json!({}));
+        let tools = tempfile::tempdir().unwrap();
+        let w = world(serde_json::json!({"terminal.integrated.shell.linux": installed(&tools, "root-sh")}), serde_json::json!({}));
         let mut f = facts(&w, Os::Linux, None);
         f.root = Some(PathBuf::from("/"));
         let spec = local(&f).unwrap();
