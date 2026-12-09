@@ -540,7 +540,7 @@ fn eight_hidden_floods(prime: &str, flood_step: &str) -> (Value, Value, bool) {
     let (a, b) = (e.dir.path().join("a.json"), e.dir.path().join("b.json"));
     let mut s = format!("{}{WAIT_READY}chat-term-send x\n", open());
     for i in 1..8 {
-        s.push_str(&format!("cmd workbench.action.chat.newChat\nsettle\n{}wait-for 20000 /chat/terminal/screen contains \"fake-ready\"\nsettle\nchat-term-send x\n", again_start_of("fake", i)));
+        s.push_str(&format!("cmd workbench.action.chat.newChat {{\"agent\": \"claude-code\"}}\nsettle\n{}wait-for 20000 /chat/terminal/screen contains \"fake-ready\"\nsettle\nchat-term-send x\n", again_start_of("fake", i)));
     }
     s.push_str(&format!("cmd workbench.action.chat.close\nwait 300\n{BLUR}wait 700\ndump-state {}\nwait 3000\ndump-state {}\n", a.display(), b.display()));
     let st = run(&e, &s);
@@ -629,7 +629,7 @@ fn an_idle_window_with_an_ended_chat_and_a_waiting_mark_is_idle() {
     let st = run(
         &e,
         &format!(
-            "cmd workbench.action.chat.open\n{}{WAIT_READY}chat-term-send x\nwait-for 20000 /agent/terminal/chats/0/state == \"exited\"\nsettle\ncmd workbench.action.chat.newChat\nsettle\n{}{WAIT_READY}chat-term-send x\nwait-for 20000 /agent/terminal/chats/1/attention == \"waiting\"\nsettle\nwait 500\n{BLUR}wait 300\nwait-for 20000 /agent/detecting == false\nwait-quiet 1000 20000\ndump-state {}\nwait 3000\ndump-state {}\n", // Detection over, the window quiet
+            "cmd workbench.action.chat.open\n{}{WAIT_READY}chat-term-send x\nwait-for 20000 /agent/terminal/chats/0/state == \"exited\"\nsettle\ncmd workbench.action.chat.newChat {{\"agent\": \"claude-code\"}}\nsettle\n{}{WAIT_READY}chat-term-send x\nwait-for 20000 /agent/terminal/chats/1/attention == \"waiting\"\nsettle\nwait 500\n{BLUR}wait 300\nwait-for 20000 /agent/detecting == false\nwait-quiet 1000 20000\ndump-state {}\nwait 3000\ndump-state {}\n", // detection over, the window quiet
             first_start_of(0, "fake", "Fake CLI", 0),
             first_start_of(1, "fake2", "Fake CLI two", 1),
             a.display(),
@@ -859,7 +859,7 @@ fn every_printed_name_says_terminal() {
          focus\nsettle\n{HISTORY_TAB}{}click-at /chat/historyTab/filter/rect\nsettle\n{}key escape\nsettle\n\
          cmd agent.test.history {{\"do\": \"deleteDialog\", \"agent\": \"term:fake\", \"of\": \"firstTerminal\", \"title\": \"A chat\"}}\nwait-for 5000 /modal != null\nsettle\n{}advance 500\nclick-at /modal/rects/1\nsettle\n\
          cmd agent.test.history {{\"do\": \"open\", \"agent\": \"term:fake\", \"of\": \"firstTerminal\"}}\nsettle\n{BLUR}chat-term-send z\nwait-for 20000 /agent/terminal/chats/0/state == \"exited\"\nsettle\n{}\
-         focus\nsettle\ncmd workbench.action.chat.newChat\nsettle\n{}{}{}{}{GATE_START}{}{}",
+         focus\nsettle\ncmd workbench.action.chat.newChat {{\"agent\": \"claude-code\"}}\nsettle\n{}{}{}{}{GATE_START}{}{}",
         resolved(0),
         resolved(1),
         resolved(2),
@@ -1006,7 +1006,7 @@ fn a_second_claude_as_a_terminal_agent_gets_nothing_of_the_bridge() {
     let d = e.dir.path();
     let (a, b) = (d.join("a.json"), d.join("b.json"));
     let script = format!(
-        "{}{CLAUDE_TURN}dump-state {}\nwait-for 60000 /agent/terminal/counts/changedOutside >= 1\n{}cmd workbench.action.chat.newChat\nsettle\n{}{}{}{}{GATE_START}{}wait 500\nsettle\ndump-state {}\n",
+        "{}{CLAUDE_TURN}dump-state {}\nwait-for 60000 /agent/terminal/counts/changedOutside >= 1\n{}cmd workbench.action.chat.newChat {{\"agent\": \"claude-code\"}}\nsettle\n{}{}{}{}{GATE_START}{}wait 500\nsettle\ndump-state {}\n",
         agent_vault_env::unlock_lines(),
         a.display(),
         resolved(0),
@@ -1104,7 +1104,7 @@ fn the_vault_address_never_reaches_a_terminal_agent() {
     let inherited = format!("http://127.0.0.1:9/k/{CANARY}-vault");
     let st = run_args(
         &e,
-        &format!("{}{CLAUDE_TURN}cmd workbench.action.chat.newChat\nsettle\n{}{WAIT_READY}", agent_vault_env::unlock_lines(), first_start_of(0, "fake", "Fake CLI", 0)),
+        &format!("{}{CLAUDE_TURN}cmd workbench.action.chat.newChat {{\"agent\": \"claude-code\"}}\nsettle\n{}{WAIT_READY}", agent_vault_env::unlock_lines(), first_start_of(0, "fake", "Fake CLI", 0)),
         &[],
         &[("FERRUM_VAULT_URL", &inherited), ("Ferrum_Vault_Url", &inherited), ("FAKE_CLAUDE_VAULT_URL_OUT", &urls.to_string_lossy())],
     );
@@ -1138,7 +1138,7 @@ fn no_env_value_in_any_dump_log_toast_or_error() {
     let (st, log) = run_logged(
         &e,
         &format!(
-            "cmd workbench.action.chat.open\n{}{}{}{TITLE_UP}dump-state {}\n{}{GATE_START}{}{WAIT_READY}dump-state {}\n{BLUR}chat-term-send x\nwait-for 20000 /agent/terminal/chats/0/toasted == true\nsettle\ndump-state {}\nchat-term-send y\nwait-for 20000 /agent/terminal/chats/0/state == \"exited\"\nsettle\nfocus\nsettle\ncmd workbench.action.chat.newChat\nsettle\n{}wait-for 20000 /agent/terminal/chats/1/state == \"ended\"\nsettle\ndump-state {}\n",
+            "cmd workbench.action.chat.open\n{}{}{}{TITLE_UP}dump-state {}\n{}{GATE_START}{}{WAIT_READY}dump-state {}\n{BLUR}chat-term-send x\nwait-for 20000 /agent/terminal/chats/0/toasted == true\nsettle\ndump-state {}\nchat-term-send y\nwait-for 20000 /agent/terminal/chats/0/state == \"exited\"\nsettle\nfocus\nsettle\ncmd workbench.action.chat.newChat {{\"agent\": \"claude-code\"}}\nsettle\n{}wait-for 20000 /agent/terminal/chats/1/state == \"ended\"\nsettle\ndump-state {}\n",
             resolved(0),
             resolved(1),
             pick("term:fake"),
@@ -1261,7 +1261,7 @@ fn with_the_feature_off_no_route_starts_a_terminal_agent() {
             e.user.display(),
             rewritten
         );
-        let tail = if agents_on { format!("cmd workbench.action.chat.newChat\nsettle\n{CLAUDE_TURN}") } else { String::new() };
+        let tail = if agents_on { format!("cmd workbench.action.chat.newChat {{\"agent\": \"claude-code\"}}\nsettle\n{CLAUDE_TURN}") } else { String::new() };
         let st = run(&e, &format!("{ide}{tail}"));
         nothing_of_a_terminal_agent(&st, &mark, &e, label);
         let items = read_dump(&pal)["quickInput"]["items"].to_string();
@@ -1660,7 +1660,7 @@ fn a_remote_programs_output_after_its_chat_was_deleted_reaches_nothing() {
     let st = remote::run_remote(
         &e,
         &format!(
-            "{}{WAIT_READY}cmd workbench.action.chat.newChat\nsettle\n{}wait-for 60000 /agent/terminal/chats/1/state == \"running\"\n{WAIT_READY}{BLUR}chat-term-send x\ncmd agent.test.history {{\"do\": \"delete\", \"agent\": \"term:fake\", \"of\": \"terminal\", \"title\": \"A chat\"}}\nwait 1500\nsettle\n",
+            "{}{WAIT_READY}cmd workbench.action.chat.newChat {{\"agent\": \"claude-code\"}}\nsettle\n{}wait-for 60000 /agent/terminal/chats/1/state == \"running\"\n{WAIT_READY}{BLUR}chat-term-send x\ncmd agent.test.history {{\"do\": \"delete\", \"agent\": \"term:fake\", \"of\": \"terminal\", \"title\": \"A chat\"}}\nwait 1500\nsettle\n",
             remote::start(),
             pick("term:fake")
         ),
@@ -1744,7 +1744,7 @@ fn the_vault_and_the_endpoint_are_nowhere_in_the_terminal_child() {
     let user = json!({"ferrum.agent.terminalAgents": [def.clone()], "ferrum.agent.defaultAgent": "claude-code"});
     std::fs::write(&e.user, user.to_string()).unwrap();
     let script = format!(
-        "{}{CLAUDE_TURN}cmd workbench.action.chat.newChat\nsettle\ndump-state {}\nwait-for 60000 /agent/terminal/counts/changedOutside >= 1\n{}{WAIT_READY}dump-state {}\nwait 3000\n",
+        "{}{CLAUDE_TURN}cmd workbench.action.chat.newChat {{\"agent\": \"claude-code\"}}\nsettle\ndump-state {}\nwait-for 60000 /agent/terminal/counts/changedOutside >= 1\n{}{WAIT_READY}dump-state {}\nwait 3000\n",
         agent_vault_env::unlock_lines(),
         a.display(),
         first_start_of(0, "fake", "Fake CLI", 0),

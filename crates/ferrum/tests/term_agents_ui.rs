@@ -390,7 +390,7 @@ fn an_osc_52_write_is_refused_and_said_once_per_chat() {
     let st = run(
         &e,
         &format!(
-            "{}wait-for 20000 /chat/terminal/screen contains \"after-osc52\"\nsettle\ndump-state {}\ncmd notifications.clearAll\nsettle\ncmd workbench.action.chat.newChat\nsettle\ncmd agent.test.welcome {{\"do\": \"pick\", \"agent\": \"term:fake\"}}\nwait-for 60000 /agent/terminal/chats/1/state == \"running\"\nwait-for 20000 /chat/terminal/screen contains \"after-osc52\"\nsettle\n",
+            "{}wait-for 20000 /chat/terminal/screen contains \"after-osc52\"\nsettle\ndump-state {}\ncmd notifications.clearAll\nsettle\ncmd workbench.action.chat.newChat {{\"agent\": \"claude-code\"}}\nsettle\ncmd agent.test.welcome {{\"do\": \"pick\", \"agent\": \"term:fake\"}}\nwait-for 60000 /agent/terminal/chats/1/state == \"running\"\nwait-for 20000 /chat/terminal/screen contains \"after-osc52\"\nsettle\n",
             open(),
             one.display()
         ),
