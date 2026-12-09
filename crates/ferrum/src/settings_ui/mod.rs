@@ -689,6 +689,11 @@ impl EditorPane for SettingsEditor {
     fn paint(&mut self, wb: &mut Workbench, scene: &mut Scene, cx: &mut Cx, rect: Rect, focused: bool) {
         controls::paint(self, wb, scene, cx, rect, focused);
     }
+    fn tooltip_at(&mut self, _wb: &Workbench, pos: Point) -> Option<crate::tooltip::Target> {
+        // the row's gear (the one icon-only button of the editor): VS Code's "More Actions..."
+        let (_, g) = self.painted.gear.filter(|(_, g)| g.contains(pos))?;
+        Some(crate::tooltip::Target::new(g, "More Actions...", crate::tooltip::Place::Below))
+    }
     fn event(&mut self, wb: &mut Workbench, ev: &Event, cx: &mut Cx, _rect: Rect) -> bool {
         match ev {
             Event::KeyDown { .. } | Event::TextInput(_) | Event::ImePreedit { .. } => self.key(wb, cx, ev),

@@ -72,6 +72,42 @@ enum Hit {
     RowAction(usize, RAct),
 }
 
+impl Hit {
+    /// The tooltip of an icon-only button or toggle (`None`: a row). Exhaustive: a new hit
+    /// must say whether it needs one. VS Code's wording; the key comes from `tip_command`.
+    fn tip_text(self) -> Option<&'static str> {
+        Some(match self {
+            Hit::ToggleReplace => "Toggle Replace",
+            Hit::Case => "Match Case",
+            Hit::Word => "Match Whole Word",
+            Hit::Regex => "Use Regular Expression",
+            Hit::ReplaceAll => "Replace All",
+            Hit::Details => "Toggle Search Details",
+            Hit::Refresh => "Refresh",
+            Hit::Clear => "Clear Search Results",
+            Hit::Collapse => "Collapse All",
+            Hit::RowAction(_, RAct::ReplaceOne) => "Replace",
+            Hit::RowAction(_, RAct::ReplaceFile) => "Replace All",
+            Hit::RowAction(_, RAct::Dismiss) => "Dismiss",
+            Hit::Row(_) => return None,
+        })
+    }
+
+    fn tip_command(self) -> Option<&'static str> {
+        match self {
+            Hit::Case => Some("toggleSearchCaseSensitive"),
+            Hit::Word => Some("toggleSearchWholeWord"),
+            Hit::Regex => Some("toggleSearchRegex"),
+            Hit::ReplaceAll => Some("search.action.replaceAll"),
+            Hit::Details => Some("workbench.action.search.toggleQueryDetails"),
+            Hit::Refresh => Some("search.action.refreshSearchResults"),
+            Hit::Clear => Some("search.action.clearSearchResults"),
+            Hit::Collapse => Some("search.action.collapseSearchResults"),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 enum Status {
     Idle,
@@ -1328,8 +1364,21 @@ impl SidebarView for SearchView {
         redraw
     }
 
+    fn tooltip_at(&mut self, wb: &Workbench, pos: Point) -> Option<crate::tooltip::Target> {
+        // the topmost button under the pointer; a button of the results only where they show
+        let (r, h) = self.hits.iter().rev().find(|(r, h)| r.contains(pos) && (!matches!(h, Hit::Row(_) | Hit::RowAction(..)) || self.list_rect.contains(pos)))?;
+        let t = h.tip_text()?;
+        let t = match h.tip_command() {
+            Some(c) => wb.tip_with_key(t, c),
+            None => t.to_string(),
+        };
+        Some(crate::tooltip::Target::new(*r, t, crate::tooltip::Place::Below))
+    }
+
     fn dump_state(&self) -> Value {
         json!({
+            // every icon button and toggle as last painted, with its tooltip
+            "tips": self.hits.iter().filter(|(r, h)| !matches!(h, Hit::Row(_) | Hit::RowAction(..)) || self.list_rect.intersects(r)).filter_map(|(r, h)| Some(json!({"tip": h.tip_text()?, "rect": [r.x, r.y, r.w, r.h]}))).collect::<Vec<_>>(),
             "query": self.query.text(),
             "replace": self.replace.text(),
             "include": self.include.text(),

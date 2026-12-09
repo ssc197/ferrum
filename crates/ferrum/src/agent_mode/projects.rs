@@ -281,6 +281,21 @@ fn hit(wb: &Workbench, pos: Point) -> Option<(usize, Hit)> {
     None
 }
 
+/// The tooltip of a project row's "+" and "..." buttons under `pos`.
+pub fn tooltip_at(wb: &Workbench, pos: Point) -> Option<(Rect, String)> {
+    if super::pages::page(wb) != super::pages::AgentPage::Projects {
+        return None;
+    }
+    let (i, h) = hit(wb, pos)?;
+    let pg = &wb.am.pages.projects;
+    let (_, plus, more) = pg.lines.get(i)?;
+    match h {
+        Hit::NewChat => Some((*plus, format!("New chat in {}", pg.rows.get(i)?.name))),
+        Hit::More => Some((*more, "More Actions...".to_string())),
+        Hit::Row => None,
+    }
+}
+
 /// Pointer events over the page body. True when used.
 pub fn pointer(wb: &mut Workbench, ev: &Event, cx: &mut Cx) -> bool {
     match ev {

@@ -61,6 +61,21 @@ enum Act {
     DiscardAll,
 }
 
+impl Act {
+    /// VS Code's titles of the row and section buttons (their tooltips).
+    fn title(self) -> &'static str {
+        match self {
+            Act::Open => "Open File",
+            Act::Stage => "Stage Changes",
+            Act::Unstage => "Unstage Changes",
+            Act::Discard => "Discard Changes",
+            Act::StageAll => "Stage All Changes",
+            Act::UnstageAll => "Unstage All Changes",
+            Act::DiscardAll => "Discard All Changes",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum RowKind {
     Header(Section),
@@ -174,6 +189,33 @@ enum Hit {
     RowAction(usize, Act),
     /// A button of the notice shown in place of the repository ([`Notice`]).
     Notice(NoticeAct),
+}
+
+impl Hit {
+    /// The tooltip of an icon-only button (`None`: the hit has its own text, or is a row or
+    /// a field). Exhaustive: a new hit must say whether it is an icon button.
+    fn tip_text(self) -> Option<String> {
+        Some(match self {
+            Hit::Refresh => "Refresh".to_string(),
+            Hit::More | Hit::WtMore => "More Actions...".to_string(),
+            Hit::WtRefresh => "Refresh Worktrees".to_string(),
+            Hit::WtClean => "Clean Up Safe Worktrees".to_string(),
+            Hit::WtRowAction(_, a) => a.title().to_string(),
+            Hit::RowAction(_, a) => a.title().to_string(),
+            Hit::Action | Hit::Input | Hit::Commit | Hit::Init | Hit::Row(_) | Hit::Notice(_) => return None,
+        })
+    }
+
+    /// The command a button runs, for the key in its tooltip.
+    fn tip_command(self) -> Option<&'static str> {
+        match self {
+            Hit::Refresh => Some("git.refresh"),
+            Hit::WtRefresh => Some("git.worktrees.refresh"),
+            Hit::WtClean => Some("git.worktrees.cleanSafe"),
+            Hit::WtRowAction(_, a) => Some(a.command()),
+            _ => None,
+        }
+    }
 }
 
 /// What the view shows while it has no repository state: loading, still loading on a slow
@@ -793,6 +835,17 @@ impl SidebarView for ScmView {
         false
     }
 
+    fn tooltip_at(&mut self, wb: &Workbench, pos: Point) -> Option<crate::tooltip::Target> {
+        // the topmost icon button under the pointer; a button of the list only where the list shows
+        let (r, h) = self.hits.iter().rev().find(|(r, h)| r.contains(pos) && (!in_list(h) || self.list_rect.contains(pos)))?;
+        let t = h.tip_text()?;
+        let t = match h.tip_command() {
+            Some(c) => wb.tip_with_key(&t, c),
+            None => t,
+        };
+        Some(crate::tooltip::Target::new(*r, t, crate::tooltip::Place::Below))
+    }
+
     fn dump_state(&self) -> Value {
         let sh = self.s.borrow();
         let groups = build_groups(sh.state.as_deref());
@@ -839,6 +892,8 @@ impl SidebarView for ScmView {
             wt_hits.insert(key, json!([r.x, r.y, r.w, r.h]));
         }
         json!({
+            // every icon-only button as last painted, with its tooltip
+            "tips": self.hits.iter().filter(|(r, h)| !in_list(h) || self.list_rect.intersects(r)).filter_map(|(r, h)| Some(json!({"tip": h.tip_text()?, "rect": [r.x, r.y, r.w, r.h]}))).collect::<Vec<_>>(),
             "wtHits": wt_hits,
             "listRows": rows,
             "selected": self.selected,

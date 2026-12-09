@@ -452,6 +452,26 @@ fn tone_color(wb: &Workbench, t: Tone) -> Color {
     }
 }
 
+/// The tooltip of a Routines button (`None`: a header or a row).
+pub fn tip_of(h: &RHit) -> Option<String> {
+    Some(match h {
+        RHit::HeaderAct(cmd) => RSec::ALL.iter().flat_map(|s| s.actions().iter()).find(|a| a.1 == *cmd)?.2.to_string(),
+        RHit::Act(_, act) => match act {
+            Act::Add => "New Routine...",
+            Act::Refresh => "Refresh",
+            Act::Run => "Run Now",
+            Act::Pause => "Pause",
+            Act::Resume => "Resume",
+            Act::Edit => "Edit...",
+            Act::More => "More Actions...",
+            Act::Diff => "Show Diff",
+            Act::Apply => "Apply",
+        }
+        .to_string(),
+        RHit::Header(_) | RHit::Row(_) | RHit::Link(..) => return None,
+    })
+}
+
 fn glyph(sc: &mut Scene, act: Act, r: Rect, c: Color) {
     let s = r.w.min(r.h);
     let (cx, cy) = (r.x + r.w * 0.5, r.y + r.h * 0.5);

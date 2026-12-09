@@ -47,6 +47,36 @@ const OVERLAP: usize = 64 << 10;
 /// chunk it finished.
 static WAKER: std::sync::OnceLock<crate::workbench::Waker> = std::sync::OnceLock::new();
 
+impl FindHit {
+    /// VS Code's tooltip title of a find widget button and the command whose key it names
+    /// (`None`: not a button). Exhaustive: a new hit must say whether it is an icon-only
+    /// button. The key is the keymap's (`Workbench::find_tip`), so a rebind shows.
+    pub fn tip(self) -> Option<(&'static str, &'static str)> {
+        Some(match self {
+            FindHit::ToggleReplace => ("Toggle Replace", "editor.action.toggleFindReplace"),
+            FindHit::Case => ("Match Case", "toggleFindCaseSensitive"),
+            FindHit::Word => ("Match Whole Word", "toggleFindWholeWord"),
+            FindHit::Regex => ("Use Regular Expression", "toggleFindRegex"),
+            FindHit::Prev => ("Previous Match", "editor.action.previousMatchFindAction"),
+            FindHit::Next => ("Next Match", "editor.action.nextMatchFindAction"),
+            FindHit::Close => ("Close", "closeFindWidget"),
+            FindHit::ReplaceOne => ("Replace", "editor.action.replaceOne"),
+            FindHit::ReplaceAll => ("Replace All", "editor.action.replaceAll"),
+            FindHit::FindInput | FindHit::ReplaceInput | FindHit::Body => return None,
+        })
+    }
+
+    /// The `when` fragment of the binding the widget names in its tooltip (VS Code shows
+    /// the key that works in the field: Enter, not F3).
+    pub fn tip_context(self) -> &'static str {
+        match self {
+            FindHit::Prev | FindHit::Next => "findInputFocussed",
+            FindHit::ReplaceOne => "replaceInputFocussed",
+            _ => "",
+        }
+    }
+}
+
 pub fn set_waker(w: crate::workbench::Waker) {
     let _ = WAKER.set(w);
 }
@@ -347,6 +377,24 @@ impl FindWidget {
             Some(i) => format!("{} of {}", i + 1, total),
             None => format!("? of {total}"),
         }
+    }
+
+    /// The tooltip of the button under `p`: its rect and text.
+    pub fn tooltip_at(&self, p: Point) -> Option<(Rect, FindHit)> {
+        if !self.visible || !self.rect.contains(p) {
+            return None;
+        }
+        let (r, h) = self.hits.hit_rect(p)?;
+        h.tip()?;
+        Some((r, h))
+    }
+
+    /// Every button as last painted, with its tooltip (dump-state).
+    pub fn tips(&self) -> Vec<(Rect, FindHit)> {
+        if !self.visible {
+            return Vec::new();
+        }
+        self.hits.entries().iter().filter_map(|(r, h)| h.tip().map(|_| (*r, *h))).collect()
     }
 
     pub fn hit(&self, p: Point) -> Option<FindHit> {

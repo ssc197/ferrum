@@ -24,6 +24,10 @@ pub trait EditorPane {
     /// State for `dump-state`.
     fn dump_state(&self) -> serde_json::Value;
     fn as_any_mut(&mut self) -> &mut dyn Any;
+    /// The tooltip of the pane's own icon-only buttons under `pos` (icon tooltips).
+    fn tooltip_at(&mut self, _wb: &Workbench, _pos: ferrum_gfx::Point) -> Option<crate::tooltip::Target> {
+        None
+    }
     /// Called after every UI wake. True to redraw.
     fn on_wake(&mut self, _wb: &mut Workbench, _cx: &mut Cx) -> bool {
         false

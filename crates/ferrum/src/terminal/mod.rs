@@ -217,6 +217,17 @@ pub(crate) enum UiHit {
     KillActive,
 }
 
+impl UiHit {
+    /// The tooltip of an icon-only button (`None`: a tab). Exhaustive.
+    fn tip(self) -> Option<(&'static str, &'static str)> {
+        match self {
+            UiHit::New => Some(("New Terminal", "workbench.action.terminal.new")),
+            UiHit::Kill(_) | UiHit::KillActive => Some(("Kill Terminal", "workbench.action.terminal.kill")),
+            UiHit::Tab(_) => None,
+        }
+    }
+}
+
 /// Geometry of the last paint, used for input.
 #[derive(Clone, Default)]
 pub(crate) struct Geo {
@@ -760,12 +771,8 @@ fn draw_plus(scene: &mut Scene, r: Rect, c: Color) {
 }
 
 fn draw_trash(scene: &mut Scene, r: Rect, c: Color) {
-    let w = r.w;
-    scene.fill_rect(Rect::new(r.x, r.y + w * 0.12, w, 1.0), c); // lid
-    scene.fill_rect(Rect::new(r.x + w * 0.35, r.y, w * 0.3, 1.0), c); // handle
-    scene.border(Rect::new(r.x + w * 0.12, r.y + w * 0.2, w * 0.76, r.h - w * 0.2), 1.0, 1.0, c);
-    scene.fill_rect(Rect::new(r.x + w * 0.4, r.y + w * 0.38, 1.0, r.h * 0.45), c);
-    scene.fill_rect(Rect::new(r.x + w * 0.6, r.y + w * 0.38, 1.0, r.h * 0.45), c);
+    // The codicon trash on the pixel grid (`icons::ink::trash`)
+    crate::icons::ink::trash(scene, r, c);
 }
 
 impl PanelView for TerminalView {
@@ -787,6 +794,12 @@ impl PanelView for TerminalView {
             t.surface.term.focus(focused);
         }
         self.touch();
+    }
+
+    fn tooltip_at(&mut self, wb: &Workbench, pos: Point) -> Option<crate::tooltip::Target> {
+        let (r, h) = self.geo.hits.iter().find(|(r, h)| r.contains(pos) && !matches!(h, UiHit::Tab(_)))?;
+        let (title, cmd) = h.tip()?;
+        Some(crate::tooltip::Target::new(*r, wb.tip_with_key(title, cmd), crate::tooltip::Place::Below))
     }
 
     fn context_keys(&self, focused: bool, keys: &mut ContextKeys) {
@@ -833,6 +846,8 @@ impl PanelView for TerminalView {
             // The tab list's rows and their kill buttons as last painted (`click-at`).
             "listRows": self.geo.hits.iter().filter(|(_, h)| matches!(h, UiHit::Tab(_))).map(|(r, _)| json!([r.x, r.y, r.w, r.h])).collect::<Vec<_>>(),
             "killButtons": self.geo.hits.iter().filter(|(_, h)| matches!(h, UiHit::Kill(_))).map(|(r, _)| json!([r.x, r.y, r.w, r.h])).collect::<Vec<_>>(),
+            // every icon-only button as last painted, with its tooltip
+            "tips": self.geo.hits.iter().filter_map(|(r, h)| Some(json!({"tip": h.tip()?.0, "rect": [r.x, r.y, r.w, r.h]}))).collect::<Vec<_>>(),
             "find": json!({
                 "open": self.find.open,
                 "query": self.find.input.text(),

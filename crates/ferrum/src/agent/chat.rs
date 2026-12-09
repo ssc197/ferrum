@@ -1013,8 +1013,46 @@ impl ChatView {
         scene.draw_text_line(&l, Point::new((r.x + (r.w - l.width()) * 0.5).round(), r.y), r.h);
     }
 
+    /// The tooltip text of action `a` (`None`: it names itself with its own text). Every
+    /// action painted through [`ChatView::icon_act`] (an icon-only button) must have one.
+    fn act_tip(&self, wb: &Workbench, a: &Act) -> Option<String> {
+        Some(match a {
+            Act::More => "More Actions...".to_string(),
+            Act::NewChat => wb.tip_with_key("New Chat", "workbench.action.chat.newChat"),
+            Act::History => wb.tip_with_key("Show Chats...", "workbench.action.chat.history"),
+            Act::Follow => "Stop Following the Agent".to_string(),
+            Act::ReviewTab => "Review Changes".to_string(),
+            Act::Gauge => {
+                let (used, size, _) = self.meter?;
+                let k = |n: u64| if n >= 1000 { format!("{}k", n / 1000) } else { n.to_string() };
+                format!("Context used: {} of {} tokens \u{2014} click for details", k(used), k(size))
+            }
+            Act::Send if self.painted.stop.is_some() => "Send (queues while busy)".to_string(),
+            Act::Send => "Send (Enter)".to_string(),
+            Act::Stop => "Stop".to_string(),
+            Act::Attach => "Attach File".to_string(),
+            Act::Undo(_) => crate::agent_mode::pane::UNDO_TOOLTIP.to_string(),
+            Act::Changes => wb.tip_with_key("Show or Hide Changes", crate::agent_mode::pane::TOGGLE_CHANGES),
+            Act::ProjectChip => "Project".to_string(),
+            Act::TitleRename => "Rename (F2)".to_string(),
+            Act::Copy(_) => "Copy".to_string(),
+            Act::Queue(_, q) => match q {
+                super::send::QueueAction::Edit => "Edit".to_string(),
+                super::send::QueueAction::Remove => "Remove".to_string(),
+                super::send::QueueAction::Send => "Send".to_string(),
+                super::send::QueueAction::SendNow => "Send Now".to_string(),
+            },
+            Act::GaugeClose => "Close".to_string(),
+            Act::CatchupDismiss => "Dismiss".to_string(),
+            _ => return None,
+        })
+    }
+
     /// A 22 x 22 icon button: `ferrum.icon.subtle`, the toolbar hover, radius 6.
     fn icon_act(&mut self, scene: &mut Scene, wb: &Workbench, r: Rect, act: Act, active: bool, draw: impl FnOnce(&mut Scene, Rect, Color)) {
+        // an icon-only button names itself on hover: painting one with no tooltip is a bug
+        // (`every_icon_act_has_a_tooltip` checks the sources too)
+        debug_assert!(self.act_tip(wb, &act).is_some(), "the icon button {act:?} has no tooltip");
         let i = self.push(r, act);
         let th = &wb.theme;
         let m = wb.m;
@@ -2373,28 +2411,9 @@ impl SidebarView for ChatView {
         if let Some((r, t)) = self.queued_tips.iter().find(|(r, _)| r.contains(pos)) {
             return Some(crate::tooltip::Target::new(*r, t.clone(), crate::tooltip::Place::Above));
         }
-        let (r, a) = self.acts.iter().enumerate().find(|(i, (r, _))| r.contains(pos) && !self.covered(*i, pos)).map(|(_, x)| x)?;
-        let t = match a {
-            Act::More => "More Actions...".to_string(),
-            Act::NewChat => wb.tip_with_key("New Chat", "workbench.action.chat.newChat"),
-            Act::History => wb.tip_with_key("Show Chats...", "workbench.action.chat.history"),
-            Act::Follow => "Stop Following the Agent".to_string(),
-            Act::ReviewTab => "Review Changes".to_string(),
-            Act::Gauge => {
-                let (used, size, _) = self.meter?;
-                let k = |n: u64| if n >= 1000 { format!("{}k", n / 1000) } else { n.to_string() };
-                format!("Context used: {} of {} tokens \u{2014} click for details", k(used), k(size))
-            }
-            Act::Send if self.painted.stop.is_some() => "Send (queues while busy)".to_string(),
-            Act::Send => "Send (Enter)".to_string(),
-            Act::Stop => "Stop".to_string(),
-            Act::Attach => "Attach File".to_string(),
-            Act::Undo(_) => crate::agent_mode::pane::UNDO_TOOLTIP.to_string(),
-            Act::Changes => wb.tip_with_key("Show or Hide Changes", crate::agent_mode::pane::TOGGLE_CHANGES),
-            Act::ProjectChip => "Project".to_string(),
-            Act::TitleRename => "Rename (F2)".to_string(),
-            _ => return None,
-        };
+        // the topmost act, as a click finds it (the catch-up banner's Dismiss lies over the banner's own act)
+        let (r, a) = &self.acts[self.act_at(pos)?];
+        let t = self.act_tip(wb, a)?;
         Some(crate::tooltip::Target::new(*r, t, crate::tooltip::Place::Below))
     }
 
@@ -3423,11 +3442,8 @@ impl ChatView {
         let dim = q.steering;
         self.icon_act(scene, wb, ed, Act::Queue(key, Q::Edit), false, |s, r, c| super::follow::draw_pencil(s, r, if dim { c.fade(0.5) } else { c }));
         self.icon_act(scene, wb, sn, Act::Queue(key, send), false, |s, r, c| {
-            let c = if dim { c.fade(0.5) } else { c };
-            let (ax, top, bot) = (r.x + r.w * 0.5, r.y + r.h * 0.05, r.bottom() - r.h * 0.05);
-            s.line(Point::new(ax, top + 1.0), Point::new(ax, bot), 1.5, c);
-            s.line(Point::new(ax - r.w * 0.38, top + r.h * 0.4), Point::new(ax, top + 0.5), 1.5, c);
-            s.line(Point::new(ax + r.w * 0.38, top + r.h * 0.4), Point::new(ax, top + 0.5), 1.5, c);
+            // An arrow up to a bar, not the composer's plain arrow
+            crate::icons::ink::send_now(s, r, if dim { c.fade(0.5) } else { c });
         });
         self.icon_act(scene, wb, rm, Act::Queue(key, Q::Remove), false, |s, r, c| icons::draw(s, Icon::Close, r, if dim { c.fade(0.5) } else { c }));
         if let Some(n) = &note {
@@ -4094,7 +4110,7 @@ impl ChatView {
                                 let hl = shape(cx, &name, m.px(12.0), th.desc_fg);
                                 scene.draw_text_line(&hl, Point::new(x + av + m.px(8.0), yy), av);
                                 let cr = Rect::new(tr.right() - pad - m.px(22.0), yy - m.px(2.0), m.px(22.0), m.px(22.0));
-                                self.icon_act(scene, wb, cr, Act::Copy(text.clone()), false, |s, r, c| view_kit::draw_glyph(s, view_kit::Glyph::OpenFile, r, c));
+                                self.icon_act(scene, wb, cr, Act::Copy(text.clone()), false, |s, r, c| view_kit::draw_glyph(s, view_kit::Glyph::Copy, r.inset(-(wb.m.px(16.0) - r.w.min(r.h)) * 0.5), c)); // (icon redraw: the 16 px box in the same slot) changed (icon tooltips): was OpenFile
                                 yy += m.px(28.0);
                             }
                             if let Some(l) = laid.get(&ri) {
@@ -6217,5 +6233,38 @@ mod at_query_tests {
         // the signature or the index's version changed: built again
         assert_eq!(c.get((2, 0), true, "evil", || build("Renamed")).name, "Renamed");
         assert_eq!(c.get((2, 1), true, "evil", || build("Reloaded")).name, "Reloaded");
+    }
+}
+
+/// Icon-only buttons name themselves (icon tooltips): the guard.
+#[cfg(test)]
+mod icon_tip_tests {
+    /// Every action painted through `icon_act` (in this file and in `chat/`) has an arm in
+    /// `act_tip`. A new icon button without a tooltip fails here (and in a debug build the
+    /// `icon_act` call itself asserts when it is painted).
+    #[test]
+    fn every_icon_act_has_a_tooltip() {
+        let chat = include_str!("chat.rs");
+        let tip = {
+            let from = chat.find("fn act_tip(").expect("act_tip");
+            let body = &chat[from..];
+            &body[..body.find("\n    }\n").expect("end of act_tip")]
+        };
+        let mut seen = Vec::new();
+        for (file, src) in [("chat.rs", chat), ("chat/select.rs", include_str!("chat/select.rs")), ("chat/centre.rs", include_str!("chat/centre.rs"))] {
+            let src = src.split("#[cfg(test)]").next().unwrap();
+            for line in src.lines().filter(|l| l.contains("icon_act(")) {
+                let rest = &line[line.find("icon_act(").unwrap()..];
+                // the act is the first `Act::Name` of the call
+                let Some(i) = rest.find("Act::") else { continue };
+                let name: String = rest[i + 5..].chars().take_while(|c| c.is_alphanumeric()).collect();
+                assert!(tip.contains(&format!("Act::{name}")), "{file}: the icon button Act::{name} has no arm in act_tip: {}", line.trim());
+                seen.push(name);
+            }
+        }
+        // the scan found the buttons it should (a renamed helper would make it vacuous)
+        for n in ["Follow", "NewChat", "More", "Attach", "Queue", "GaugeClose", "CatchupDismiss", "Copy"] {
+            assert!(seen.iter().any(|s| s == n), "the scan did not see {n}: {seen:?}");
+        }
     }
 }
