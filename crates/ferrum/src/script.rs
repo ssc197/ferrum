@@ -5,7 +5,7 @@
 //! Script steps (one per line, `#` comments):
 //! `key ctrl+shift+p` (space-separated keys = sequence), `type hello`, `click x y`,
 //! `rclick x y`, `mclick x y`, `dblclick x y`, `tripleclick x y`, `drag x1 y1 x2 y2`,
-//! `move x y`, `scroll x y dy`, `cmd <id> [json args]`, `wait <ms>`, `settle`,
+//! `move x y`, `scroll x y dy`, `cmd <id> [json args]`, `wait <ms>`, `hold <ms>`, `wait-quiet <q> <t>`, `settle`,
 //! `shot <path.png>`, `dump-painted <path.json>`, `assert-text <substr>`, `assert-no-text <substr>`,
 //! `assert-state <json-pointer> <json value>`, `dump-state <path.json>`,
 //! `resize w h`, `write-file <path> <text with \n escapes>`, `blur`, `focus`.
@@ -790,6 +790,35 @@ impl Runner {
                 self.pump(ms);
             }
             "settle" => self.settle(),
+            // wait-quiet <quiet_ms> <timeout_ms>: pump until the window has had no wake, no
+            // repaint and no armed timer for <quiet_ms> in a row (background work such as
+            // detection and watchers settled); an error after <timeout_ms>
+            "wait-quiet" => {
+                let (q, t) = rest.split_once(' ').context("wait-quiet <quiet_ms> <timeout_ms>")?;
+                let (q, t): (u64, u64) = (q.trim().parse().context("quiet_ms")?, t.trim().parse().context("timeout_ms")?);
+                let end = Instant::now() + Duration::from_millis(t);
+                let mut since = Instant::now();
+                let mut seen = (self.wb.wakes, self.wb.redraws);
+                loop {
+                    self.pump(50);
+                    let now = (self.wb.wakes, self.wb.redraws);
+                    if now != seen || !self.wb.timers.list.is_empty() {
+                        seen = now;
+                        since = Instant::now();
+                    } else if since.elapsed() >= Duration::from_millis(q) {
+                        break;
+                    }
+                    if Instant::now() >= end {
+                        bail!("wait-quiet: the window was not quiet for {q} ms within {t} ms");
+                    }
+                }
+            }
+            // hold <ms>: the runner sleeps without handling a wake (tests: what arrives meanwhile
+            // is handled in one wake afterwards)
+            "hold" => {
+                let ms: u64 = rest.parse().context("hold <ms>")?;
+                std::thread::sleep(Duration::from_millis(ms));
+            }
             "wait-state" => {
                 // wait-state [timeout_ms] <json-pointer> <json value>: pump until the state
                 // matches. The timeout is optional (default 10 s); pointers start with '/'.

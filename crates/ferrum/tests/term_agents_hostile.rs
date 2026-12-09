@@ -275,6 +275,21 @@ fn a_clipboard_read_request_gets_no_answer() {
     no_canary(&st);
 }
 
+/// A title report (XTWINOPS 21), a setting report (DECRQSS) and a terminfo
+/// report (XTGETTCAP) get no answer: after them a status query, and the first bytes back are its
+/// answer (ESC [ 0 n). (The title, set first, would otherwise come back to the program.)
+#[test]
+fn title_setting_and_terminfo_reports_get_no_answer() {
+    let e = env();
+    let got = e.dir.path().join("answer");
+    set_script(
+        &e,
+        &format!("{READY}title held-title-q4\nprint \\e[21t\nprint \\eP$qm\\e\\\\\nprint \\eP$q\\x22p\\e\\\\\nprint \\eP+q544e;636f6c6f7273\\e\\\\\nprint \\e[5n\nread-bytes 4 {}\nread-key\n", got.display()),
+    );
+    run(&e, &format!("{}{WAIT_READY}", open()));
+    assert_eq!(bytes_of(&got), "1b5b306e", "the first answer is the status, no report");
+}
+
 /// The fake opener (`xdg-open` and `open`) in the world's own `PATH` folder: each target it is
 /// given is appended to the returned log. Nothing of the real `PATH` is involved.
 fn fake_opener(e: &Env) -> PathBuf {
@@ -324,6 +339,31 @@ fn osc8_links_with_other_schemes_do_not_open() {
     std::thread::sleep(Duration::from_millis(300));
     let lines = if lines.is_empty() { lines } else { opened(&log, 99).into_iter().take(99).collect() };
     assert_eq!(lines, vec!["https://example.org/pin".to_string()], "only the https link opens");
+}
+
+/// A link of the program that the platform's
+/// opener cannot open (no opener on `PATH`) is not written to the log with its address (the link
+/// is the program's text).
+#[test]
+fn a_link_that_fails_to_open_is_not_logged() {
+    let links = format!("print \\e]8;;https://example.org/{CANARY}-link\\e\\\\HTTPSLINK\\e]8;;\\e\\\\\\n\nprint links-done\\n\nread-key\n");
+    let wait = "wait-for 20000 /chat/terminal/screen contains \"links-done\"\nsettle\n";
+    let g = {
+        let e = env();
+        set_script(&e, &links);
+        grid_of(&e, &format!("{}{wait}", open()))
+    };
+    let e = env();
+    // no opener anywhere on the run's PATH (its own folder only): the open fails
+    assert!(!e.bin.join("xdg-open").exists() && !e.bin.join("open").exists());
+    set_script(&e, &links);
+    let (x, y) = (g.0 + g.2 * 3.5, g.1 + g.3 * 0.5);
+    let bin = e.bin.to_string_lossy().into_owned();
+    let (st, log) = run_logged(&e, &format!("{}{wait}ctrlclick {x} {y}\nsettle\nwait 500\n", open()), &[], &[("FERRUM_LOG", "trace"), ("PATH", &bin)]);
+    assert!(st["chat"]["terminal"]["screen"].as_str().unwrap_or_default().starts_with("HTTPSLINK"));
+    assert!(log.contains("TRACE ferrum::workbench::paint: paint"), "a positive control: the editor's trace lines are in the log");
+    assert!(!log.contains(CANARY), "the log holds the link's address");
+    assert!(log.contains("opening a link failed"), "the failed open was logged (without its address)");
 }
 
 // ---------------------------------------------------------------- bounded and revealed
@@ -495,7 +535,8 @@ fn a_flood_of_output_in_a_hidden_chat_costs_no_wakes() {
 fn eight_hidden_floods(prime: &str, flood_step: &str) -> (Value, Value, bool) {
     let e = env();
     let done = e.dir.path().join("a-flood-ended");
-    set_script(&e, &format!("{prime}{READY}read-key\nflood 20000000 {flood_step}\nmark {}\nread-key\n", done.display()));
+    let progress = e.dir.path().join("progress");
+    set_script(&e, &format!("{prime}{READY}read-key\nflood-log {} 20000000 {flood_step}\nmark {}\nread-key\n", progress.display(), done.display())); // each program logs its progress
     let (a, b) = (e.dir.path().join("a.json"), e.dir.path().join("b.json"));
     let mut s = format!("{}{WAIT_READY}chat-term-send x\n", open());
     for i in 1..8 {
@@ -509,6 +550,21 @@ fn eight_hidden_floods(prime: &str, flood_step: &str) -> (Value, Value, bool) {
         assert_eq!(c["visibility"], "Hidden", "{c}");
     }
     assert!(b["chat"]["historyTab"].is_null() && b["agentMode"]["nav"].is_null(), "no list on screen");
+    // each hidden terminal was still read inside the measured window: its
+    // program's steps done grew between the two dumps (a hidden pty no longer read would block
+    // its program and cost no wakes: the budgets would pass without measuring anything)
+    let at = |f: &str| std::fs::metadata(e.dir.path().join(f)).and_then(|m| m.modified()).unwrap();
+    let (ta, tb) = (at("a.json"), at("b.json"));
+    let ms = |t: std::time::SystemTime| t.duration_since(std::time::UNIX_EPOCH).unwrap().as_millis();
+    let logs: Vec<PathBuf> = std::fs::read_dir(e.dir.path()).unwrap().flatten().map(|x| x.path()).filter(|p| p.file_name().unwrap().to_string_lossy().starts_with("progress-")).collect();
+    assert_eq!(logs.len(), 8, "{logs:?}");
+    for log in &logs {
+        let lines: Vec<(u128, u64)> = std::fs::read_to_string(log).unwrap().lines().filter_map(|l| l.split_once(' ').and_then(|(t, n)| Some((t.parse().ok()?, n.parse().ok()?)))).collect();
+        let done_by = |t: u128| lines.iter().filter(|x| x.0 <= t).map(|x| x.1).max().unwrap_or(0);
+        let (na, nb) = (done_by(ms(ta)), done_by(ms(tb)));
+        eprintln!("a hidden program's steps: {na} -> {nb} in the window");
+        assert!(nb > na, "a hidden terminal was not read inside the measured window: {na} -> {nb}");
+    }
     (a, b, done.exists())
 }
 
@@ -550,7 +606,8 @@ fn an_idle_window_with_a_silent_terminal_chat_is_idle() {
     let e = env();
     set_script(&e, "read-key\n");
     let (a, b) = (e.dir.path().join("a.json"), e.dir.path().join("b.json"));
-    run(&e, &format!("{}wait 500\n{BLUR}wait 300\ndump-state {}\nwait 3000\ndump-state {}\n", open(), a.display(), b.display()));
+    // detection over and the window quiet before the window measured
+    run(&e, &format!("{}wait 500\n{BLUR}wait 300\nwait-for 20000 /agent/detecting == false\nwait-quiet 1000 20000\ndump-state {}\nwait 3000\ndump-state {}\n", open(), a.display(), b.display()));
     let (a, b) = (read_dump(&a), read_dump(&b));
     assert_eq!(chats(&b)[0]["state"], "running");
     eprintln!("idle, a silent terminal chat, 3 s: wakes {} -> {}, redraws {} -> {}, timers {} -> {}", a["wakes"], b["wakes"], a["redraws"], b["redraws"], a["timers"], b["timers"]);
@@ -572,7 +629,7 @@ fn an_idle_window_with_an_ended_chat_and_a_waiting_mark_is_idle() {
     let st = run(
         &e,
         &format!(
-            "cmd workbench.action.chat.open\n{}{WAIT_READY}chat-term-send x\nwait-for 20000 /agent/terminal/chats/0/state == \"exited\"\nsettle\ncmd workbench.action.chat.newChat\nsettle\n{}{WAIT_READY}chat-term-send x\nwait-for 20000 /agent/terminal/chats/1/attention == \"waiting\"\nsettle\nwait 500\n{BLUR}wait 300\ndump-state {}\nwait 3000\ndump-state {}\n",
+            "cmd workbench.action.chat.open\n{}{WAIT_READY}chat-term-send x\nwait-for 20000 /agent/terminal/chats/0/state == \"exited\"\nsettle\ncmd workbench.action.chat.newChat\nsettle\n{}{WAIT_READY}chat-term-send x\nwait-for 20000 /agent/terminal/chats/1/attention == \"waiting\"\nsettle\nwait 500\n{BLUR}wait 300\nwait-for 20000 /agent/detecting == false\nwait-quiet 1000 20000\ndump-state {}\nwait 3000\ndump-state {}\n", // Detection over, the window quiet
             first_start_of(0, "fake", "Fake CLI", 0),
             first_start_of(1, "fake2", "Fake CLI two", 1),
             a.display(),
@@ -706,8 +763,11 @@ fn bare_names(v: &Value) -> Vec<String> {
                 let marked = o.get("mark").is_some_and(|m| m["kind"] == "terminal") || o.get("kind").is_some_and(|k| k == "terminal");
                 for (k, x) in o {
                     let p = format!("{at}/{k}");
+                    // a tooltip beside the mark says "(terminal"
+                    // itself (it is read without the mark)
+                    let tip = k.to_ascii_lowercase().contains("tip");
                     match x {
-                        Value::String(s) if NAMES.iter().any(|n| s.contains(n)) && !s.contains("(terminal") && !marked => out.push(format!("{p} = {s:?}")),
+                        Value::String(s) if NAMES.iter().any(|n| s.contains(n)) && !s.contains("(terminal") && (!marked || tip) => out.push(format!("{p} = {s:?}")),
                         _ => walk(x, &p, out),
                     }
                 }
@@ -729,10 +789,18 @@ fn bare_names(v: &Value) -> Vec<String> {
     // detection results (the built-in Codex's own hint says "Install Codex CLI": not a name);
     // Agent Mode's title bar, which shows the chat's title, and a chat's default title is
     // title bar carries no mark), and the OS window title made of it (`/title`)
-    const DATA: [&str; 6] = ["/agent/terminal/agents/", "/agent/terminal/chats/", "/chat/addTerminalAgent/", "/agent/avail/", "/agentMode/titleBar/title", "/title = "];
+    // of the stored chats only their `name`, `title` and
+    // `agentName`; of the form only its fields' typed `value`
+    const DATA: [&str; 4] = ["/agent/terminal/agents/", "/agent/avail/", "/agentMode/titleBar/title", "/title = "];
+    fn data(p: &str) -> bool {
+        let field = |prefix: &str, keys: &[&str]| {
+            p.strip_prefix(prefix).and_then(|r| r.split_once('/')).is_some_and(|(i, rest)| i.parse::<usize>().is_ok() && keys.iter().any(|k| rest.starts_with(&format!("{k} = "))))
+        };
+        DATA.iter().any(|d| p.starts_with(d)) || field("/agent/terminal/chats/", &["name", "title", "agentName"]) || field("/chat/addTerminalAgent/fields/", &["value"])
+    }
     let mut out = Vec::new();
     walk(v, "", &mut out);
-    out.retain(|p| !DATA.iter().any(|d| p.starts_with(d)));
+    out.retain(|p| !data(p));
     out
 }
 
@@ -1097,6 +1165,7 @@ fn no_env_value_in_any_dump_log_toast_or_error() {
     }
     assert!(holding(&st, CANARY, &[]).is_empty(), "the last dump holds a value at {:?}", holding(&st, CANARY, &[]));
     assert!(log.lines().count() > 20, "the trace log was written");
+    assert!(log.contains("TRACE ferrum::workbench::paint: paint"), "a positive control: the editor's trace lines are in the log");
     assert!(!log.contains(CANARY), "the log holds an environment value");
 }
 
@@ -1116,6 +1185,7 @@ fn no_terminal_text_in_the_log() {
     let (st, log) = run_logged(&e, &format!("{}{WAIT_READY}{BLUR}chat-term-send x\nwait-for 20000 /agent/terminal/chats/0/notice == \"log-done\"\nsettle\nfocus\nsettle\n", open()), &[], &[("FERRUM_LOG", "trace")]);
     assert!(st["chat"]["terminal"]["screen"].as_str().unwrap_or_default().contains(&format!("{s}-printed")), "the program printed");
     assert!(log.lines().count() > 20, "the trace log was written");
+    assert!(log.contains("TRACE ferrum::workbench::paint: paint"), "a positive control: the editor's trace lines are in the log");
     // the plain text, and `vte`'s form of it (each byte as a quoted character)
     let quoted: String = CANARY.chars().map(|c| format!("{c:?}")).collect();
     assert!(!log.contains(CANARY), "the log holds the program's text");
@@ -1446,6 +1516,7 @@ fn what_is_typed_in_the_add_form_reaches_only_the_settings_the_dialog_and_the_ch
         &[("FERRUM_LOG", "trace")],
     );
     assert!(log.lines().count() > 20, "the trace log was written");
+    assert!(log.contains("TRACE ferrum::workbench::paint: paint"), "a positive control: the editor's trace lines are in the log");
     assert!(!log.contains(CANARY), "the log holds what was typed in the form");
     assert!(std::fs::read_to_string(&e.user).unwrap().contains(&typed), "the settings file holds the arguments");
     assert!(bytes_of(&argf).lines().any(|l| l == typed), "the child got the argument");
@@ -1485,6 +1556,12 @@ mod remote {
 
     /// Runs `script` in a remote window on the world's folder; the dump at its end.
     pub fn run_remote(e: &Env, script: &str) -> Value {
+        run_remote_with(e, script, &[]).0
+    }
+
+    /// [`run_remote`] with more variables for the editor (and so for the server it starts); also
+    /// the editor's output (its log, the server's lines in it as `server: ...`).
+    pub fn run_remote_with(e: &Env, script: &str, extra: &[(&str, &str)]) -> (Value, String) {
         let key = format!("test+Ubuntu:{}", e.ws.display());
         ferrum::trust::record_key_to(&e.cfg.join("workspace-trust.json"), &key, ferrum::trust::identity_full(&e.ws), true, None).unwrap();
         let dump = e.dir.path().join("remote-dump.json");
@@ -1504,10 +1581,11 @@ mod remote {
             .env("FERRUM_SCRATCH_DIR", &e.scratch)
             .env("FERRUM_LOG", "warn")
             .env("FERRUM_TEST_SERVER", server_bin());
+        cmd.envs(extra.iter().copied());
         let out = term_env::common::output(&mut cmd);
         let text = format!("{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
-        assert_eq!(out.status.code(), Some(0), "{text}");
-        read_dump(&dump)
+        assert_eq!(out.status.code(), Some(0), "the remote run failed (its output is not shown: it may hold the canary)");
+        (read_dump(&dump), text)
     }
 
     /// The first start of the fake on the host: chat 0 running.
@@ -1614,4 +1692,178 @@ fn a_hidden_remote_chats_screen_arrives_when_it_is_shown_again() {
     );
     assert_eq!(read_dump(&e.dir.path().join("hidden.json"))["agent"]["terminal"]["chats"][0]["visibility"], "Hidden");
     assert!(st["chat"]["terminal"]["screen"].as_str().unwrap_or_default().contains("printed-while-hidden"));
+}
+
+/// The names and contents of every file under `dir` (recursively), for before / after listings.
+fn listing_of(dir: &Path) -> std::collections::BTreeMap<String, Vec<u8>> {
+    fn walk(d: &Path, root: &Path, out: &mut std::collections::BTreeMap<String, Vec<u8>>) {
+        for x in std::fs::read_dir(d).into_iter().flatten().flatten() {
+            let p = x.path();
+            if p.is_dir() {
+                walk(&p, root, out);
+            } else {
+                out.insert(p.strip_prefix(root).unwrap().to_string_lossy().into_owned(), std::fs::read(&p).unwrap_or_default());
+            }
+        }
+    }
+    let mut out = std::collections::BTreeMap::new();
+    walk(dir, dir, &mut out);
+    out
+}
+
+/// What a terminal child's environment holds, exactly (names): the world's own variables of
+/// `term_env::run_raw` without Ferrum's (and the test's `FAKE_CLAUDE_VAULT_URL_OUT`, inherited
+/// like any other), and the terminal's own (`TERM`, `COLORTERM`, `TERM_PROGRAM`; `USER`,
+/// `WINDOWID` and `ALACRITTY_WINDOW_ID` from the emulator's spawn).
+const CHILD_ENV_NAMES: &[&str] = &[
+    "ALACRITTY_WINDOW_ID", "COLORTERM", "FAKE_CLAUDE_VAULT_URL_OUT", "HOME", "LANG", "PATH", "SHELL", "TERM", "TERM_PROGRAM", "USER", "USERPROFILE",
+    "WINDOWID", "XDG_CONFIG_HOME", "XDG_DATA_HOME",
+];
+
+/// The Vault observed from the child. The Vault unlocked with a quick key on,
+/// a built-in agent (the fake `claude`) with the local endpoint running in the same window, then
+/// a terminal agent: its arguments are exactly its definition's; its environment's names are
+/// exactly [`CHILD_ENV_NAMES`]; no value holds an endpoint address or its port; no file was
+/// written for it in the folder, the state, the scratch or the home folder; it holds no
+/// descriptor but its terminal (0, 1, 2); the endpoint's chats did not change; the built-in
+/// agent is still alive.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_vault_and_the_endpoint_are_nowhere_in_the_terminal_child() {
+    use ferrum_vault::model::Auth;
+    let e = env_with(Value::Null, json!({"ferrum.agent.defaultAgent": "claude-code"}));
+    claude_on_path(&e, json!([[{"text": "hi"}]]));
+    let key = agent_vault_env::canary(1).0;
+    let quick = ferrum_vault::model::quick_template("stage-azure", "http://127.0.0.1:9/api", Auth::Bearer { token: "token".into() }, true).expect("a quick template");
+    let keys: &[(&str, &[(&str, &str)])] = &[("stage-azure/default", &[("token", key.as_str())])];
+    agent_vault_env::seed_vault(&e.cfg, &[quick], keys, &[(&e.ws.to_string_lossy(), "stage-azure")]);
+    let d = e.dir.path();
+    let (envf, argf, fdsf, urls, a, b) = (d.join("env"), d.join("args"), d.join("fds"), d.join("vault-url.txt"), d.join("a.json"), d.join("b.json"));
+    let def = agent_def(&e, "fake", "Fake CLI", &format!("env-to {}\nargs-to {}\nfds-to {}\n{READY}read-key\n", envf.display(), argf.display(), fdsf.display()), &["--one", "two words"], json!({}));
+    let script_path = def["args"][0].as_str().unwrap().to_string();
+    let user = json!({"ferrum.agent.terminalAgents": [def.clone()], "ferrum.agent.defaultAgent": "claude-code"});
+    std::fs::write(&e.user, user.to_string()).unwrap();
+    let script = format!(
+        "{}{CLAUDE_TURN}cmd workbench.action.chat.newChat\nsettle\ndump-state {}\nwait-for 60000 /agent/terminal/counts/changedOutside >= 1\n{}{WAIT_READY}dump-state {}\nwait 3000\n",
+        agent_vault_env::unlock_lines(),
+        a.display(),
+        first_start_of(0, "fake", "Fake CLI", 0),
+        b.display()
+    );
+    let dirs = [e.ws.clone(), e.state.clone(), e.scratch.clone(), e.home.clone()];
+    let (_, (before, claude_alive)) = run_watching(&e, &script, &[("FAKE_CLAUDE_VAULT_URL_OUT", &urls.to_string_lossy())], |over| {
+        let end = Instant::now() + Duration::from_secs(240);
+        while !a.exists() {
+            assert!(!over() && Instant::now() < end, "the built-in's turn never ended");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let before: Vec<_> = dirs.iter().map(|d| listing_of(d)).collect();
+        // the handshake: a second definition from outside, which the window waits for
+        let mut later = user.clone();
+        later["ferrum.agent.terminalAgents"] = json!([def.clone(), {"id": "later", "name": "Later CLI", "command": "not-on-any-path-xq"}]);
+        std::fs::write(&e.user, later.to_string()).unwrap();
+        // while the editor still runs (its last 3 s): the built-in agent's process is alive
+        while !b.exists() {
+            assert!(!over() && Instant::now() < end, "the terminal agent never started");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let pids: Vec<u64> = claude_log(&e).iter().filter_map(|l| l["pid"].as_u64()).collect();
+        let alive = pids.first().is_some_and(|p| std::fs::read_to_string(format!("/proc/{p}/stat")).is_ok_and(|s| !s.rsplit_once(')').unwrap().1.trim_start().starts_with('Z')));
+        (before, alive)
+    });
+    let (a, b) = (read_dump(&a), read_dump(&b));
+    // the endpoint was live and the built-in agent had its address
+    assert_eq!(a["vault"]["endpoint"]["listening"], true, "{}", a["vault"]["endpoint"]);
+    let given = std::fs::read_to_string(&urls).unwrap_or_default();
+    let port = given.lines().find_map(|u| u.split("127.0.0.1:").nth(1).and_then(|r| r.split('/').next()).map(str::to_string)).expect("the built-in agent's address");
+    assert!(claude_alive, "the built-in agent's process ended");
+    // the arguments: exactly the definition's
+    assert_eq!(bytes_of(&argf), format!("{script_path}\n--one\ntwo words\n"));
+    // the environment: exactly these names; no address, port or key
+    let text = std::fs::read_to_string(&envf).unwrap();
+    let names: Vec<String> = env_names(&text).into_iter().collect();
+    assert_eq!(names, CHILD_ENV_NAMES.iter().map(|s| s.to_string()).collect::<Vec<_>>(), "the terminal child's environment");
+    for line in text.lines() {
+        let v = line.split_once('=').map(|x| x.1).unwrap_or_default();
+        assert!(!v.contains("/k/") && !v.contains(&format!(":{port}")) && !v.contains(CANARY), "a value of the environment names the endpoint or a key");
+    }
+    assert_eq!(agent_vault_env::found(text.as_bytes(), &agent_vault_env::needles(1, None)), None);
+    // its descriptors: the terminal only
+    let fds = std::fs::read_to_string(&fdsf).unwrap();
+    let fd: Vec<(u32, String)> = fds.lines().map(|l| { let (n, t) = l.split_once(' ').unwrap(); (n.parse().unwrap(), t.to_string()) }).collect();
+    assert_eq!(fd.iter().map(|x| x.0).collect::<Vec<_>>(), vec![0, 1, 2], "descriptors the terminal child inherited: {fds}");
+    assert!(fd.iter().all(|x| x.1.starts_with("/dev/pts/")), "{fds}");
+    // the endpoint's chats: as before; the hub: nothing for it
+    assert_eq!(b["vault"]["endpoint"]["chats"], a["vault"]["endpoint"]["chats"], "{}", b["vault"]["endpoint"]);
+    assert_eq!(b["vault"]["endpoint"]["connChats"], a["vault"]["endpoint"]["connChats"]);
+    assert_eq!(b["vault"]["hub"]["attached"], a["vault"]["hub"]["attached"]);
+    // no file was written for it: the folder, the scratch and the home folder as they were; the
+    // state folder only gained the start's own records
+    let after: Vec<_> = dirs.iter().map(|d| listing_of(d)).collect();
+    for (i, what) in ["the folder", "the state folder", "the scratch folder", "the home folder"].iter().enumerate() {
+        let new: Vec<&String> = after[i].keys().filter(|k| before[i].get(*k) != after[i].get(*k)).collect();
+        let allowed: &[&str] = if i == 1 { &["terminal-agents.json", "chat-history.json", "ui-state.json"] } else { &[] };
+        assert!(new.iter().all(|f| allowed.contains(&f.as_str())), "{what}: written for the start: {new:?}");
+    }
+}
+
+/// On a remote host neither the editor's log nor the server's (its lines in
+/// the editor's log, both at trace) holds a terminal agent's text or a value of its definition's
+/// environment. Positive controls: the editor's trace lines and the server's lines are there.
+#[cfg(target_os = "linux")]
+#[test]
+fn no_terminal_text_in_the_remote_servers_log() {
+    let e = env();
+    let s = format!("{CANARY}-remote");
+    let steps = format!(
+        "{READY}read-key\nprint {s}-printed\\n\nosc 9;{s}-9\nosc 777;notify;{s}-777t;{s}-777b\ntitle {s}-title\nosc 1337;File={s}-unhandled\nprint \\eP{s}-dcs\\e\\\\\nprint \\e[999;{s}z\nosc 9;log-done\nread-key\n"
+    );
+    write_agents(&e, json!([agent_def(&e, "fake", "Fake CLI", &steps, &[], json!({"ZQ_SETTING": format!("{s}-env")}))]), json!({}));
+    let (st, log) = remote::run_remote_with(
+        &e,
+        &format!("{}{WAIT_READY}{BLUR}chat-term-send x\nwait-for 30000 /agent/terminal/chats/0/notice == \"log-done\"\nsettle\n", remote::start()),
+        &[("FERRUM_LOG", "trace"), ("FERRUM_SERVER_LOG", "trace")],
+    );
+    assert!(st["chat"]["terminal"]["screen"].as_str().unwrap_or_default().contains(&format!("{s}-printed")), "the program printed");
+    assert!(log.contains("TRACE ferrum::workbench::paint: paint"), "the editor's trace lines are in the log");
+    // the server's own lines (its debug lines among them), and one it always writes
+    assert!(log.lines().any(|l| l.contains("server: ferrum-server [DEBUG]")), "the server's debug lines are in the log");
+    assert!(log.contains("server: ferrum-server [INFO] ferrum_server::loginenv: login environment of"), "the server's lines are in the log");
+    let quoted: String = CANARY.chars().map(|c| format!("{c:?}")).collect();
+    assert!(!log.contains(CANARY), "the log holds the program's text or its environment");
+    assert!(!log.contains(&quoted), "the log holds the program's text, as the parser quotes it");
+}
+
+/// A remote chat hidden (the chat view closed, the window unfocused): its
+/// notification, its bell and its exit all reach the editor (the notice, the toasts, the row's
+/// state, the exit code).
+#[cfg(target_os = "linux")]
+#[test]
+fn a_hidden_remote_chat_still_brings_its_notification_bell_and_exit() {
+    let e = env();
+    set_script(&e, &format!("{READY}read-key\nsleep 1500\nosc 9;hidden-note\nbell\nsleep 2500\nexit 4\n"));
+    let (a, b) = (e.dir.path().join("a.json"), e.dir.path().join("b.json"));
+    let st = remote::run_remote(
+        &e,
+        &format!(
+            "{}{WAIT_READY}chat-term-send x\ncmd workbench.action.chat.close\nwait 200\n{BLUR}dump-state {}\nwait-for 30000 /agent/terminal/chats/0/notice == \"hidden-note\"\nsettle\ndump-state {}\nwait-for 30000 /agent/terminal/chats/0/state == \"exited\"\nsettle\n",
+            remote::start(),
+            a.display(),
+            b.display()
+        ),
+    );
+    let (a, b) = (read_dump(&a), read_dump(&b));
+    assert_eq!(chats(&a)[0]["visibility"], "Hidden", "{}", chats(&a)[0]);
+    assert_eq!(chats(&a)[0]["notice"], Value::Null, "the note came while hidden");
+    // the notification and the bell, while hidden: the row waits, the toast quotes it
+    let c = &chats(&b)[0];
+    assert_eq!((c["visibility"].as_str(), c["state"].as_str(), c["attention"].as_str()), (Some("Hidden"), Some("running"), Some("waiting")), "{c}");
+    let says: Vec<Value> = term_toasts(&b).into_iter().filter(|t| t["message"].as_str().is_some_and(|m| m.contains("says: \"hidden-note\""))).collect();
+    assert_eq!(says.len(), 1, "{}", b["toasts"]);
+    // then the exit: the row ended, the exit code, the exit toast (it takes the chat's toast)
+    let c = &chats(&st)[0];
+    assert_eq!(c["remote"], true, "{c}");
+    assert_eq!((c["state"].as_str(), c["code"].as_i64(), c["rowState"].as_str()), (Some("exited"), Some(4), Some("ended")), "{c}");
+    let exit: Vec<Value> = term_toasts(&st).into_iter().filter(|t| t["message"] == "Fake CLI (terminal agent) exited with code 4").collect();
+    assert_eq!(exit.len(), 1, "{}", st["toasts"]);
 }

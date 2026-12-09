@@ -347,7 +347,7 @@ where
                 OscOut::Progress(p) => shared.push_progress(p),
             });
             // the payload of one endless OSC past the cap is not the emulator's
-            // (`osc::EMULATOR_CAP`): its parser would keep it all
+            // (`osc::Caps`): its parser would keep it all
             match state.osc.skips() {
                 [] => state.parser.advance(&mut **term, &buf[..unprocessed]),
                 skips => {

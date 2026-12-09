@@ -32,17 +32,23 @@
 //! * `size`: prints `size:<cols>x<rows>` and a newline, from the terminal.
 //! * `env-to <file>`: its environment, one `NAME=value` per line, mode 0600.
 //! * `args-to <file>`: its arguments after the program name, one per line.
+//! * `fds-to <file>` (Linux): its open file descriptors, `<fd> <target>` per line (the target of
+//!   `/proc/self/fd/<fd>`), read before the file is opened; the directory's own descriptor is
+//!   left out.
 //! * `cwd-to <file>`, `pid-to <file>`: the working directory, the process id.
 //! * `mark <file>`: creates the file (proof that the step ran).
 //! * `write <relative path> <text>`: a file in the working directory (folders are created).
 //! * `rm <relative path>`: removes that file from the working directory (a deleted file in Review).
 //! * `flood <n> <step>`: the step `n` times, flushed once at the end.
+//! * `flood-log <prefix> <n> <step>`: as `flood`, and every 256 steps appends `<ms since the
+//!   epoch> <steps done>` to `<prefix>-<pid>` (a hidden terminal is still read: tests).
 //! * `spawn <pid file> <script file>`: starts this program again on that script, in the same
 //!   process group, without input, and writes the new pid to the pid file (a grandchild).
 //! * `ignore-hup`: from now on SIGHUP does nothing.
 //! * `wait-hup`: blocks until SIGHUP, then writes `hup` to the file named by `FAKE_TERM_HUP`
 //!   (if set) and goes on. With `ignore-hup` before it, the process survives the hangup.
 //! * `block`: blocks for ever (until a signal that kills it).
+//! * `sleep <ms>`: waits that long (output written before it is flushed first).
 //! * `exit <code>`: exits with that code. The end of the script is `exit 0`.
 //!
 //! An unknown step exits with code 97 (a line on stderr); a step that cannot do its work
@@ -330,6 +336,27 @@ fn step(line: &str) {
             let s: String = std::env::args_os().skip(1).map(|a| format!("{}\n", a.to_string_lossy())).collect();
             write_file(&path_arg(rest, word), s.as_bytes(), false);
         }
+        "fds-to" => {
+            let mut lines = Vec::new();
+            let dir = std::fs::read_dir("/proc/self/fd").unwrap_or_else(|_| die(FAILED, "fds-to needs /proc"));
+            let mut fds: Vec<(u32, String)> = dir
+                .flatten()
+                .filter_map(|e| {
+                    let fd: u32 = e.file_name().to_string_lossy().parse().ok()?;
+                    let target = std::fs::read_link(e.path()).ok()?;
+                    Some((fd, target.to_string_lossy().into_owned()))
+                })
+                .collect();
+            fds.sort();
+            for (fd, target) in fds {
+                // the listing's own descriptor (a directory that is gone once it is closed)
+                if target.starts_with("/proc/") && target.ends_with("/fd") {
+                    continue;
+                }
+                lines.push(format!("{fd} {target}\n"));
+            }
+            write_file(&path_arg(rest, word), lines.concat().as_bytes(), false);
+        }
         "cwd-to" => {
             let cwd = std::env::current_dir().map(|d| d.to_string_lossy().into_owned()).unwrap_or_default();
             write_file(&path_arg(rest, word), format!("{cwd}\n").as_bytes(), false);
@@ -356,6 +383,27 @@ fn step(line: &str) {
             let n: u64 = n.parse().unwrap_or_else(|_| die(FAILED, "flood needs a count"));
             for _ in 0..n {
                 step(inner);
+            }
+        }
+        "sleep" => {
+            let ms: u64 = rest.trim().parse().unwrap_or_else(|_| die(FAILED, "sleep needs milliseconds"));
+            flush();
+            std::thread::sleep(std::time::Duration::from_millis(ms));
+        }
+        "flood-log" => {
+            // flood-log <file prefix> <n> <step>: as flood, and every 256 steps appends
+            // "<ms since the epoch> <steps done>" to <prefix>-<pid> (its progress, for tests)
+            let mut it = rest.splitn(3, ' ');
+            let (prefix, n, inner) = (it.next().unwrap_or(""), it.next().unwrap_or(""), it.next().unwrap_or(""));
+            let n: u64 = n.parse().unwrap_or_else(|_| die(FAILED, "flood-log needs a count"));
+            let file = format!("{prefix}-{}", std::process::id());
+            for i in 0..n {
+                step(inner);
+                if i % 256 == 0 {
+                    let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+                    let line = format!("{ms} {i}\n");
+                    let _ = std::fs::OpenOptions::new().append(true).create(true).open(&file).and_then(|mut f| f.write_all(line.as_bytes()));
+                }
             }
         }
         "spawn" => {

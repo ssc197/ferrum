@@ -894,3 +894,24 @@ fn a_review_comparison_never_crosses_a_reconnect() {
         assert!(forget.iter().all(|f| new_slots.contains(f) && *f != new_slots[0]), "an old slot (or the new chat's) was released: {snaps:?}");
     }
 }
+
+/// a remote program's last title and notification, and the lost link right
+/// after them, handled in one wake: the chat is lost and the title and the notification were
+/// still taken (the signals in order, then the end).
+#[test]
+fn the_last_signals_before_a_lost_link_in_the_same_wake_are_kept() {
+    let e = env();
+    set_script(&e, &format!("{READY}read-key\ntitle Last words title\nosc 9;last words\nread-key\n"));
+    let (st, _) = run_remote(
+        &e,
+        &format!(
+            "{}{WAIT_READY}blur\nchat-term-send x\nhold 3000\ncmd workbench.test.remote.kill\nhold 2000\nsettle\nwait-for 30000 /agent/terminal/chats/0/state == \"lost\"\nsettle\n",
+            start_until("running")
+        ),
+        &[],
+    );
+    let c = chat(&st, 0);
+    assert_eq!(c["state"], "lost", "{c}");
+    assert_eq!(c["notice"], "last words", "{c}");
+    assert_eq!(c["title"], "Last words title", "{c}");
+}

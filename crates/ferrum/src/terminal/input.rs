@@ -31,7 +31,8 @@ pub fn open_uri(uri: &str) -> bool {
     let uri = uri.to_string();
     std::thread::spawn(move || {
         if let Err(e) = ferrum_platform::open::open_url(&uri) {
-            log::warn!("opening {uri} failed: {e}");
+            // never the address: it is the program's text
+            log::warn!("opening a link failed: {}", e.kind());
         }
     });
     true

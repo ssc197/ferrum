@@ -353,3 +353,69 @@ fn user_input_backlog_is_capped_with_backpressure() {
     assert!(accepted >= 1);
     assert!(t.input_backlog() <= 16 * 1024 * 1024);
 }
+
+/// a long title pushed on the emulator's title stack (`CSI 22 t`, up to 4096
+/// entries) is kept only as long as the title cap (4 KiB): a 64 KiB title pushed 4096 times
+/// grew the process by about 256 MiB when every OSC could be 2 MiB.
+#[test]
+fn a_long_title_pushed_on_the_title_stack_stays_bounded() {
+    let _g = serial();
+    let dir = std::env::temp_dir().join(format!("ferrum-title-stack-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let done = dir.join("done");
+    let script = format!(
+        "printf '\\033]2;'; head -c 65536 /dev/zero | tr '\\0' T; printf '\\007'; i=0; while [ $i -lt 4096 ]; do printf '\\033[22t'; i=$((i+1)); done; printf 'pushed\\n'; touch '{}'; sleep 30",
+        done.display()
+    );
+    let before = rss_kb();
+    let (waker, _) = counting_waker();
+    let t = Terminal::spawn(cfg(&script), waker).unwrap();
+    let mut buf = RenderBuf::new();
+    wait_until("the pushes", || {
+        t.snapshot(&mut buf);
+        let _ = t.poll();
+        done.exists()
+    });
+    // what the program wrote before the marker is parsed: the screen shows the line
+    wait_until("the last line", || {
+        t.snapshot(&mut buf);
+        let _ = t.poll();
+        (0..buf.rows).any(|r| buf.row_text(r).contains("pushed"))
+    });
+    let grown = rss_kb().saturating_sub(before);
+    eprintln!("a 64 KiB title pushed 4096 times: rss +{grown} kB");
+    drop(t);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(grown < 48 * 1024, "the title stack grew the process by {grown} kB");
+}
+
+/// One cell with endless combining characters: what a snapshot takes of it
+/// (and a remote frame carries) is at most `MAX_ZEROWIDTH` characters (each snapshot copied all
+/// 200 000, 800 KB, and a frame carried them). (The emulator's own cell keeps them all: its memory grows with
+/// what the program writes into that one cell.)
+#[test]
+fn a_cell_with_endless_combining_characters_is_cut_in_the_snapshot() {
+    let _g = serial();
+    let dir = std::env::temp_dir().join(format!("ferrum-zw-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let done = dir.join("done");
+    // 'e' then 200 000 x U+0301 (2 bytes each), then a line the screen shows
+    let script = format!("printf 'e'; head -c 200000 /dev/zero | tr '\\0' '\\001' | sed 's/\\x01/\\xcc\\x81/g'; printf '\\nshown\\n'; touch '{}'; sleep 30", done.display());
+    let (waker, _) = counting_waker();
+    let t = Terminal::spawn(cfg(&script), waker).unwrap();
+    let mut buf = RenderBuf::new();
+    wait_until("the output", || {
+        t.snapshot(&mut buf);
+        let _ = t.poll();
+        done.exists() && (0..buf.rows).any(|r| buf.row_text(r).contains("shown"))
+    });
+    let row = (0..buf.rows).find(|&r| buf.row_text(r).starts_with('e')).expect("the row of the cell");
+    let z = buf.cell(row, 0).zerowidth.as_deref().unwrap_or(&[]);
+    assert!(!z.is_empty() && z.iter().all(|&c| c == '\u{301}'), "{}", z.len());
+    eprintln!("a cell with 200 000 combining characters: a snapshot takes {}", z.len());
+    assert_eq!(z.len(), MAX_ZEROWIDTH, "the combining characters a snapshot takes of one cell");
+    drop(t);
+    let _ = std::fs::remove_dir_all(&dir);
+}

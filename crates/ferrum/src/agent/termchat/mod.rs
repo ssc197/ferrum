@@ -1623,9 +1623,11 @@ fn surfaces_on_wake(wb: &mut Workbench) -> bool {
                 }
                 ev @ (HostTermEvent::Title(_) | HostTermEvent::Bell | HostTermEvent::Notify { .. } | HostTermEvent::Progress(_)) => signalled.push((c.id.clone(), ev)),
                 HostTermEvent::Failed(why) if matches!(c.state, State::Starting | State::Running) && !s.exited => { // not after an exit of this wake
-                    c.state = State::Lost(lost_text(&why));
+                    // lost where it is applied, after the signals
+                    // that came before it in this wake (as an exit)
                     s.exited = true;
                     ended.push(c.id.clone());
+                    signalled.push((c.id.clone(), HostTermEvent::Failed(why)));
                 }
                 // the program tried to set the clipboard (refused): said once per chat
                 HostTermEvent::ClipboardStoreBlocked => blocked.push(c.id.clone()),
@@ -1637,6 +1639,15 @@ fn surfaces_on_wake(wb: &mut Workbench) -> bool {
     }
     wb.agent.term.counts.exits += ended.len() as u64;
     for (id, ev) in signalled {
+        // the lost link: Lost here, in order
+        if let HostTermEvent::Failed(why) = &ev {
+            if let Some(c) = chat_mut(wb, &id)
+                && matches!(c.state, State::Starting | State::Running)
+            {
+                c.state = State::Lost(lost_text(why));
+            }
+            continue;
+        }
         if let HostTermEvent::Exit(code) = ev
             && let Some(c) = chat_mut(wb, &id)
             && matches!(c.state, State::Starting | State::Running)
