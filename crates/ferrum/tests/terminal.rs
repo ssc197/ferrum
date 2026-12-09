@@ -652,7 +652,7 @@ fn the_panel_dump_keeps_every_key() {
     let o = run(&e, &format!("{PRELUDE}type echo DUMP-$((1+1))\\n\nwait-term 10000 \\nDUMP-2"), &["--no-render"]);
     ok(&o);
     let s = &o.state["panelViews"][1]["state"];
-    assert_eq!(keys(s), ["active", "find", "glyphs", "killButtons", "listRows", "paints", "screen", "symbolHint", "tabs"]);
+    assert_eq!(keys(s), ["active", "find", "glyphs", "killButtons", "listRows", "paints", "screen", "symbolHint", "tabs", "tips"]);
     assert_eq!(keys(&s["find"]), ["match", "open", "query", "rect"]);
     assert_eq!(
         keys(o.tab(0)),
