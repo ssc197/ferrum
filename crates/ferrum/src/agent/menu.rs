@@ -161,16 +161,20 @@ fn picked(wb: &mut Workbench, cx: &mut Cx, it: &QuickItem, at: Option<(Control, 
         super::added::show_add_at(wb, at, keyboard);
         return;
     }
-    // a pick on the Projects page starts the chat on the chat page
-    if matches!(at, Some((Control::ProjectsRow(_), _))) {
-        crate::agent_mode::pages::close(wb, cx);
-    }
-    let anchor = at.map(|(_, r)| r);
+    // a pick on the Projects page starts the chat on the chat page; its row is gone with the page,
+    // so what follows (the Windows question) is anchored at a control that is still on screen
+    let at = match at {
+        Some((Control::ProjectsRow(_), _)) => {
+            crate::agent_mode::pages::close(wb, cx);
+            super::menu_control(wb)
+        }
+        other => other,
+    };
     if super::termchat::is_shell(&it.id) {
         // the entry's start, at this control; the selected ACP agent is never a terminal id
         super::history_tab::close(wb);
         wb.agent.choice = None;
-        super::pick_terminal(wb, cx, anchor, keyboard);
+        super::pick_terminal(wb, cx, at, keyboard);
         return;
     }
     if super::termchat::is_terminal(&it.id) {

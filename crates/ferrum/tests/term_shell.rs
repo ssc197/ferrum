@@ -1379,3 +1379,133 @@ fn while_the_shell_is_looked_for_the_line_says_starting_the_shell() {
     assert_eq!(chats(&m)[0]["stateText"], "Starting the shell\u{2026}", "{}", chats(&m)[0]);
     assert_eq!(chats(&st)[0]["state"], "running");
 }
+
+// ---------------------------------------------------------------- the join: the question opens at the menu's control
+
+/// The + of the chat header, then the Terminal row of the real menu (row 0), the question open.
+const PLUS_TERMINAL: &str = "click-at /chat/header/newChat\nsettle\nclick-at /dropdown/rows/0/rect\nsettle\n";
+
+fn question_labels(st: &Value) -> Vec<String> {
+    st["dropdown"]["rows"].as_array().unwrap_or_else(|| panic!("no menu: {}", st["dropdown"])).iter().map(|r| r["label"].as_str().unwrap().to_string()).collect()
+}
+
+/// Terminal from the real menu in a Windows local folder: the question is a menu at the + that was
+/// clicked (not the Quick Pick), no row highlighted for a click, no chat until it is answered; a
+/// pick starts the chat with the answer.
+#[test]
+fn the_question_from_the_menu_opens_at_the_plus_and_a_pick_starts_the_chat() {
+    let e = shell_env();
+    set_script(&e, "read-key\n");
+    let (a, b) = (e.dir.path().join("a.json"), e.dir.path().join("b.json"));
+    let st = run_args(&e, &format!("{OPEN_CHAT}{}{PLUS_TERMINAL}{}click-at /dropdown/rows/1/rect\nwait-for 60000 /agent/terminal/counts/spawns == 1\nsettle\n", dump(&a), dump(&b)), &[], ASK);
+    let (a, b) = (read_json(&a), read_json(&b));
+    assert_eq!(b["dropdown"]["anchor"], a["chat"]["header"]["newChat"], "at the + that was clicked: {}", b["dropdown"]);
+    assert_eq!(question_labels(&b), ["PowerShell", "Command Prompt"]);
+    assert!(b["dropdown"]["selected"].is_null(), "a click highlights nothing: {}", b["dropdown"]);
+    assert!(b["quickInput"].is_null(), "not the Quick Pick: {}", b["quickInput"]);
+    assert!(chats(&b).is_empty(), "no chat before the answer: {}", b["agent"]["terminal"]["chats"]);
+    assert_eq!(chats(&st).len(), 1);
+    assert_eq!(chats(&st)[0]["shellChoice"], "Command Prompt", "{}", chats(&st)[0]);
+    assert_eq!(chats(&st)[0]["state"], "running");
+    assert!(st["dropdown"].is_null());
+}
+
+/// Escape at the question that the real menu opened: no chat, nothing started.
+#[test]
+fn escape_at_the_question_from_the_menu_makes_no_chat() {
+    let e = shell_env();
+    set_script(&e, "read-key\n");
+    let st = run_args(&e, &format!("{OPEN_CHAT}{PLUS_TERMINAL}key escape\nsettle\nwait 300\nsettle\n"), &[], ASK);
+    assert!(st["dropdown"].is_null() && st["quickInput"].is_null());
+    assert!(chats(&st).is_empty(), "{}", st["agent"]["terminal"]["chats"]);
+    nothing_started(&st);
+}
+
+/// The keyboard route: Ctrl+L opens the menu, Down to Terminal, Enter: the question's first row is
+/// highlighted, at the same + (the menu was opened there).
+#[test]
+fn the_keyboard_route_highlights_the_questions_first_row() {
+    let e = shell_env();
+    set_script(&e, "read-key\n");
+    let (a, b) = (e.dir.path().join("a.json"), e.dir.path().join("b.json"));
+    let st = run_args(&e, &format!("{OPEN_CHAT}{}key ctrl+l\nsettle\nkey down\nkey enter\nsettle\n{}key enter\nwait-for 60000 /agent/terminal/counts/spawns == 1\nsettle\n", dump(&a), dump(&b)), &[], ASK);
+    let (a, b) = (read_json(&a), read_json(&b));
+    assert_eq!(question_labels(&b), ["PowerShell", "Command Prompt"], "{}", b["dropdown"]);
+    assert_eq!(b["dropdown"]["selected"], 0, "the first row is highlighted: {}", b["dropdown"]);
+    assert_eq!(b["dropdown"]["anchor"], a["chat"]["header"]["newChat"], "{}", b["dropdown"]);
+    assert!(chats(&b).is_empty());
+    assert_eq!(chats(&st)[0]["shellChoice"], "PowerShell");
+}
+
+/// The question belongs to the + like the menu did: a resize moves it, hiding the chat closes it and
+/// nothing is started, no chat is made.
+#[test]
+fn the_question_follows_the_plus_and_closes_when_the_chat_is_hidden() {
+    let e = shell_env();
+    set_script(&e, "read-key\n");
+    let (a, b, c) = (e.dir.path().join("a.json"), e.dir.path().join("b.json"), e.dir.path().join("c.json"));
+    let st = run_args(&e, &format!("{OPEN_CHAT}{PLUS_TERMINAL}{}resize 900 520\nsettle\nwait 200\nsettle\n{}cmd workbench.action.chat.close\nsettle\nwait 200\nsettle\n{}", dump(&a), dump(&b), dump(&c)), &[], ASK);
+    let (a, b, c) = (read_json(&a), read_json(&b), read_json(&c));
+    assert_ne!(a["chat"]["header"]["newChat"], b["chat"]["header"]["newChat"], "the resize moved the +");
+    assert_eq!(b["dropdown"]["anchor"], b["chat"]["header"]["newChat"], "follows the +: {}", b["dropdown"]);
+    assert_eq!(question_labels(&b), ["PowerShell", "Command Prompt"]);
+    assert!(c["dropdown"].is_null() && c["quickInput"].is_null(), "closed with its control: {}", c["dropdown"]);
+    assert!(chats(&c).is_empty(), "no chat: {}", c["agent"]["terminal"]["chats"]);
+    nothing_started(&st);
+}
+
+/// Agent Mode: nav New chat, Terminal: the question at the nav button.
+#[test]
+fn agent_modes_new_chat_asks_the_question_at_the_nav_button() {
+    let e = shell_env();
+    set_script(&e, "read-key\n");
+    let (a, b) = (e.dir.path().join("a.json"), e.dir.path().join("b.json"));
+    let st = run_args(&e, &format!("settle\n{}click-at /agentMode/nav/newChat\nsettle\nclick-at /dropdown/rows/0/rect\nsettle\n{}", dump(&a), dump(&b)), &["--agent"], ASK);
+    let (a, b) = (read_json(&a), read_json(&b));
+    assert_eq!(question_labels(&b), ["PowerShell", "Command Prompt"], "{}", b["dropdown"]);
+    assert_eq!(b["dropdown"]["anchor"], a["agentMode"]["nav"]["newChat"], "at the nav's New chat: {}", b["dropdown"]);
+    assert!(b["quickInput"].is_null());
+    assert!(chats(&st).is_empty());
+}
+
+/// The Projects page's + closes the page before the pick: the question opens at a control that is
+/// still there (the nav's New chat) or the Quick Pick, never a menu that closes on its first frame.
+#[test]
+fn the_projects_pages_plus_asks_the_question_at_a_live_control() {
+    let e = shell_env();
+    set_script(&e, "read-key\n");
+    let page = "cmd ferrum.agentMode.showProjects\nsettle\n";
+    let (p, a, b) = (e.dir.path().join("p.json"), e.dir.path().join("a.json"), e.dir.path().join("b.json"));
+    let st = run_args(&e, &format!("settle\n{}{page}{}", dump(&a), dump(&p)), &["--agent"], ASK);
+    let pg = read_json(&p);
+    let i = pg["agentMode"]["projects"]["rows"].as_array().and_then(|r| r.iter().position(|r| r["newChat"].is_array() || r["key"].is_string())).unwrap_or_else(|| panic!("{}", pg["agentMode"]["projects"]));
+    let _ = st;
+    let hover = format!("move 700 500\nwait 50\nmove-to /agentMode/projects/rows/{i}/rect\nwait 100\nsettle\n");
+    let steps = format!("settle\n{page}{hover}click-at /agentMode/projects/rows/{i}/newChat\nsettle\nclick-at /dropdown/rows/0/rect\nsettle\nwait 200\nsettle\n{}", dump(&b));
+    let st = run_args(&e, &steps, &["--agent"], ASK);
+    let b = read_json(&b);
+    let a = read_json(&a);
+    assert_ne!(b["agentMode"]["page"], "projects", "the page gave way: {}", b["agentMode"]["page"]);
+    // the nav is shown in Agent Mode: the question is anchored at its New chat, not the Quick Pick
+    assert_eq!(question_labels(&b), ["PowerShell", "Command Prompt"], "{}", b["dropdown"]);
+    assert_eq!(b["dropdown"]["anchor"], a["agentMode"]["nav"]["newChat"], "at a control that is on screen: {}", b["dropdown"]);
+    assert!(b["quickInput"].is_null(), "{}", b["quickInput"]);
+    let _ = &st;
+    assert!(chats(&b).is_empty(), "no chat before the answer");
+}
+
+/// A start that is refused asks nothing: with eight shells running, Terminal from the real menu
+/// makes the chat that says the limit, no question.
+#[test]
+fn a_refusal_from_the_menu_asks_nothing_and_says_why() {
+    let e = shell_env();
+    let mut steps = String::from(OPEN_CHAT);
+    for i in 1..=8 {
+        steps.push_str(&format!("{ASK_AND_PICK_FIRST}wait-for 60000 /agent/terminal/counts/spawns == {i}\n"));
+    }
+    steps.push_str(&format!("{PLUS_TERMINAL}wait-for 20000 /agent/terminal/chats/8/state == \"ended\"\nsettle\n"));
+    let st = run_args(&e, &steps, &[], ASK);
+    assert!(st["dropdown"].is_null() && st["quickInput"].is_null(), "no question: {}", st["dropdown"]);
+    assert_eq!(chats(&st)[8]["error"], LIMIT_TEXT);
+    no_modal(&st, "after the refusal");
+}

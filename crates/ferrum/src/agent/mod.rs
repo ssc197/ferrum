@@ -1400,8 +1400,8 @@ pub(crate) fn start_chat_with(wb: &mut Workbench, cx: &mut Cx, id: &str, cards: 
         history_tab::close(wb);
         wb.agent.choice = None;
         if termchat::is_shell(id) {
-            let anchor = menu_anchor(wb);
-            pick_terminal(wb, cx, anchor, true);
+            let at = menu_control(wb);
+            pick_terminal(wb, cx, at, true);
         } else {
             termchat::new_chat(wb, cx, id);
         }
@@ -1437,19 +1437,12 @@ pub(crate) fn menu_control(wb: &mut Workbench) -> Option<(menu::Control, ferrum_
     candidates.iter().find_map(|c| menu::control_rect(wb, c).map(|r| (c.clone(), r)))
 }
 
-/// [`menu_control`]'s rect.
-pub(crate) fn menu_anchor(wb: &mut Workbench) -> Option<ferrum_gfx::Rect> {
-    menu_control(wb).map(|(_, r)| r)
-}
-
 /// The one route of every user-facing start of the Terminal entry: the agent menu's pick, the
-/// command with the entry's id, New Terminal. `anchor` is the control the menu was opened at (the
-/// plus button, Agent Mode's New chat; `None`: no control on screen) and `keyboard` whether it was
-/// opened by a key.
-pub(crate) fn pick_terminal(wb: &mut Workbench, cx: &mut Cx, anchor: Option<ferrum_gfx::Rect>, keyboard: bool) {
-    // Termchat::new_chat_at(wb, cx, SHELL_ID, anchor, keyboard)
-    let _ = (anchor, keyboard);
-    termchat::new_chat(wb, cx, ferrum_agent::terminal_agent::SHELL_ID);
+/// command with the entry's id, New Terminal. `at` is the control the menu was opened at and where
+/// it is (the plus button, Agent Mode's New chat; `None`: no control on screen, the Windows question
+/// then opens at the Quick Pick) and `keyboard` whether it was opened by a key.
+pub(crate) fn pick_terminal(wb: &mut Workbench, cx: &mut Cx, at: Option<(menu::Control, ferrum_gfx::Rect)>, keyboard: bool) {
+    termchat::new_chat_at(wb, cx, ferrum_agent::terminal_agent::SHELL_ID, at, keyboard);
 }
 
 /// New Chat with no argument (the key, the palette) and Select Agent...: the agent menu at the

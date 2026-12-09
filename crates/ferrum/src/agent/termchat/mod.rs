@@ -871,13 +871,14 @@ pub fn new_chat(wb: &mut Workbench, cx: &mut Cx, agent_id: &str) {
     new_chat_at(wb, cx, agent_id, None, false);
 }
 
-/// [`new_chat`] from the control that was clicked (`anchor`) or the keyboard (`keyboard`): where
-/// the Windows question opens. No chat is made until it is answered; a start that would be
-/// refused anyway asks nothing (the chat is made and says why).
-pub fn new_chat_at(wb: &mut Workbench, cx: &mut Cx, agent_id: &str, anchor: Option<ferrum_gfx::Rect>, keyboard: bool) {
+/// [`new_chat`] from the control that was clicked (`at`: the control and where it is) or the keyboard
+/// (`keyboard`): where the Windows question opens, belonging to that control. No chat is made until
+/// it is answered; a start that would be refused anyway asks nothing (the chat is made and says why).
+pub fn new_chat_at(wb: &mut Workbench, cx: &mut Cx, agent_id: &str, at: Option<(super::menu::Control, ferrum_gfx::Rect)>, keyboard: bool) {
     if is_shell(agent_id) && asks_here(wb) && question_refusal(wb).is_none() {
         let then: ShellThen = Box::new(|wb, cx, name| make_chat(wb, cx, SHELL_ID, Some(name)));
-        return ask_shell(wb, anchor, keyboard, then);
+        let (control, anchor) = at.map_or((None, None), |(c, r)| (Some(c), Some(r)));
+        return ask_shell(wb, anchor, control, keyboard, then);
     }
     make_chat(wb, cx, agent_id, None);
 }
@@ -1584,9 +1585,10 @@ fn question_refusal(wb: &Workbench) -> Option<String> {
 
 /// The Windows question: PowerShell or Command Prompt, each time, no default, nothing remembered
 /// (nothing is written to settings or state). A menu at `anchor` (the control that was clicked);
-/// with none, the Quick Pick (no control on screen). `keyboard` highlights the first row, a click
-/// none. A pick runs `then` with the fixed name; Escape runs nothing.
-fn ask_shell(wb: &mut Workbench, anchor: Option<ferrum_gfx::Rect>, keyboard: bool, then: ShellThen) {
+/// with none, the Quick Pick (no control on screen). With a `control` the menu belongs to it: it
+/// follows it on a resize and closes, starting nothing, when it is gone. `keyboard` highlights the
+/// first row, a click none. A pick runs `then` with the fixed name; Escape runs nothing.
+fn ask_shell(wb: &mut Workbench, anchor: Option<ferrum_gfx::Rect>, control: Option<super::menu::Control>, keyboard: bool, then: ShellThen) {
     let items: Vec<crate::quick_input::QuickItem> = [shell::POWERSHELL, shell::COMMAND_PROMPT]
         .into_iter()
         .map(|n| crate::quick_input::QuickItem { label: n.into(), id: n.into(), ..Default::default() })
@@ -1601,7 +1603,12 @@ fn ask_shell(wb: &mut Workbench, anchor: Option<ferrum_gfx::Rect>, keyboard: boo
         then(wb, cx, name);
     };
     match anchor {
-        Some(at) => crate::dropdown::open_menu(wb, at, None, items, vec![None, None], vec![crate::dropdown::Break::None, crate::dropdown::Break::None], keyboard.then_some(0), Box::new(pick)),
+        Some(at) => {
+            crate::dropdown::open_menu(wb, at, None, items, vec![None, None], vec![crate::dropdown::Break::None, crate::dropdown::Break::None], keyboard.then_some(0), Box::new(pick));
+            if let Some(d) = wb.dropdown.as_mut() {
+                d.control = control;
+            }
+        }
         None => crate::quick_input::open_pick(wb, "Start Terminal with", items, pick),
     }
     wb.agent.chat_dirty = true;
@@ -2461,7 +2468,8 @@ pub(crate) fn start_again_at(wb: &mut Workbench, cx: &mut Cx, args: &Value, anch
                 }
                 start(wb, cx, &chat, resume);
             });
-            return ask_shell(wb, anchor, keyboard, then);
+            // the banner button has no Control of its own: its menu keeps its anchor
+            return ask_shell(wb, anchor, None, keyboard, then);
         }
     }
     start(wb, cx, &chat, resume);
@@ -2484,9 +2492,9 @@ pub fn register(wb: &mut Workbench) {
     c.register(
         Command::new("workbench.action.chat.newTerminal", "New Terminal", |wb, cx, _| {
             super::open_chat(wb, cx);
-            // the + button of the chat header when it is on screen
-            let anchor = super::menu_anchor(wb);
-            super::pick_terminal(wb, cx, anchor, true);
+            // the control of the menu (the + button of the chat header, Agent Mode's New chat) when on screen
+            let at = super::menu_control(wb);
+            super::pick_terminal(wb, cx, at, true);
             cx.request_redraw();
         })
         .category("Chat"),
