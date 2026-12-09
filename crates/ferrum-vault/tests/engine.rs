@@ -20,8 +20,8 @@ use ferrum_vault::secret::{Bound, MemorySecrets, SecretId, SecretSource, SecretV
 use serde_json::json;
 
 const TOKEN: &str = "tok-0123456789abcdef/+=";
-const USER: &str = "pk-ex-9e21aa30c621c1e7";
-const PASS: &str = "sk-ex-17bd67322781478d\"x";
+const USER: &str = "pk-ex-1111222233334444";
+const PASS: &str = "sk-ex-5555666677778888\"x";
 const OTHER: &str = "other-instance-secret-0042";
 
 fn fixtures() -> PathBuf {

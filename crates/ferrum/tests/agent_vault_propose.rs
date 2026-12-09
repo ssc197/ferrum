@@ -192,7 +192,7 @@ fn held_key_rows(a: &Value) -> usize {
 
 #[test]
 fn a_proposal_makes_one_row_and_the_answer_is_the_fixed_sentence() {
-    let e = claude(json!([[propose(proposal("stage-azure"), 41), {"text": "done"}]]));
+    let e = claude(json!([[propose(proposal("staging-api"), 41), {"text": "done"}]]));
     let (code, out) = run(&e, &one_turn(&e));
     assert_eq!(code, 0, "{out}");
     assert_taken(&e, 41);
@@ -204,7 +204,7 @@ fn a_proposal_makes_one_row_and_the_answer_is_the_fixed_sentence() {
     assert_eq!(r[0]["state"], "waiting");
     assert_eq!(r[0]["title"], "Claude Code proposes a key");
     assert_eq!(r[0]["agent"], "Claude Code");
-    assert_eq!(r[0]["facts"]["name"], "stage-azure");
+    assert_eq!(r[0]["facts"]["name"], "staging-api");
     assert_eq!(r[0]["facts"]["host"], "api.example.com");
     assert_eq!(r[0]["facts"]["prefix"], "/public/v1");
     assert_eq!(r[0]["more"], 0);
@@ -222,7 +222,7 @@ fn a_proposal_makes_one_row_and_the_answer_is_the_fixed_sentence() {
 /// after the user saved a key from a proposal): the fake agent's log holds equal results.
 #[test]
 fn the_answer_is_the_same_bytes_shown_dropped_and_after_dismiss_and_save() {
-    let t0 = json!([propose(proposal("stage-azure"), 41), propose(proposal("stage-azure"), 42), sleep(6000), propose(proposal("stage-azure"), 43), {"text": "a"}]);
+    let t0 = json!([propose(proposal("staging-api"), 41), propose(proposal("staging-api"), 42), sleep(6000), propose(proposal("staging-api"), 43), {"text": "a"}]);
     let t1 = json!([propose(proposal("other-api"), 44), sleep(30000), propose(proposal("third-api"), 45), {"text": "b"}]);
     let e = claude(json!([t0, t1]));
     seed_vault(&e.cfg, &[], &[], &[]);
@@ -265,7 +265,7 @@ fn the_answer_is_the_same_bytes_shown_dropped_and_after_dismiss_and_save() {
 fn nothing_reaches_the_agent_after_the_answer() {
     // (Review while the turn runs, Dismiss after it ended)
     let kinds = |clicks: (&str, &str)| -> (Vec<String>, Value) {
-        let e = claude(json!([[propose(proposal("stage-azure"), 41), sleep(4000), {"text": "done"}]]));
+        let e = claude(json!([[propose(proposal("staging-api"), 41), sleep(4000), {"text": "done"}]]));
         let s = format!("{OPEN_CLAUDE}{SUBMIT}wait-for 20000 /vault/propose/shown == 1\n{}settle\n{}{}settle\nwait 1500\nsettle\n{}", clicks.0, turn_done(0), clicks.1, dump(&e, "a.json"));
         let (code, out) = run(&e, &s);
         assert_eq!(code, 0, "{out}");
@@ -293,7 +293,7 @@ fn nothing_reaches_the_agent_after_the_answer() {
 
 #[test]
 fn a_second_proposal_while_one_waits_is_counted_on_the_row_and_not_shown() {
-    let e = claude(json!([[propose(proposal("stage-azure"), 41), propose(proposal("other-api"), 42), propose(proposal("third-api"), 43), {"text": "done"}]]));
+    let e = claude(json!([[propose(proposal("staging-api"), 41), propose(proposal("other-api"), 42), propose(proposal("third-api"), 43), {"text": "done"}]]));
     let (code, out) = run(&e, &one_turn(&e));
     assert_eq!(code, 0, "{out}");
     for id in 41..=43 {
@@ -304,14 +304,14 @@ fn a_second_proposal_while_one_waits_is_counted_on_the_row_and_not_shown() {
     assert_eq!((pr["taken"].clone(), pr["shown"].clone(), pr["dropped"].clone()), (json!(3), json!(1), json!(2)), "{pr}");
     let r = rows(&a);
     assert_eq!(r.len(), 1, "{r:?}");
-    assert_eq!((r[0]["facts"]["name"].clone(), r[0]["more"].clone(), r[0]["moreText"].clone()), (json!("stage-azure"), json!(2), json!("2 more proposals were not shown.")), "the first stays: {r:?}");
+    assert_eq!((r[0]["facts"]["name"].clone(), r[0]["more"].clone(), r[0]["moreText"].clone()), (json!("staging-api"), json!(2), json!("2 more proposals were not shown.")), "the first stays: {r:?}");
     assert_eq!(p::more_text(1).as_deref(), Some(p::ONE_MORE));
     no_record(&e, &a);
 }
 
 #[test]
 fn after_a_dismiss_later_proposals_of_the_turn_are_not_shown() {
-    let t0 = json!([propose(proposal("stage-azure"), 41), sleep(4000), propose(proposal("other-api"), 42), {"text": "a"}]);
+    let t0 = json!([propose(proposal("staging-api"), 41), sleep(4000), propose(proposal("other-api"), 42), {"text": "a"}]);
     let t1 = json!([propose(proposal("third-api"), 43), {"text": "b"}]);
     let e = claude(json!([t0, t1]));
     let s = format!(
@@ -342,7 +342,7 @@ fn after_a_dismiss_later_proposals_of_the_turn_are_not_shown() {
 
 #[test]
 fn the_fourth_shown_of_a_turn_is_dropped_and_the_eleventh_call_is_rate_limited() {
-    let mut steps = vec![propose(proposal("stage-azure"), 41), sleep(4000), propose(proposal("api-two"), 42), sleep(4000), propose(proposal("api-three"), 43), sleep(4000), propose(proposal("api-four"), 44)];
+    let mut steps = vec![propose(proposal("staging-api"), 41), sleep(4000), propose(proposal("api-two"), 42), sleep(4000), propose(proposal("api-three"), 43), sleep(4000), propose(proposal("api-four"), 44)];
     for id in 45..=51 {
         steps.push(propose(proposal("api-more"), id));
     }
@@ -376,7 +376,7 @@ fn the_fourth_shown_of_a_turn_is_dropped_and_the_eleventh_call_is_rate_limited()
 #[test]
 fn refused_proposals_count_toward_the_turns_ten() {
     let mut steps: Vec<Value> = (41..=50).map(|id| propose(proposal("Bad Name"), id)).collect();
-    steps.push(propose(proposal("stage-azure"), 51));
+    steps.push(propose(proposal("staging-api"), 51));
     steps.push(json!({"text": "done"}));
     let e = claude(json!([steps]));
     let (code, out) = run(&e, &one_turn(&e));
@@ -400,7 +400,7 @@ fn refused_proposals_count_toward_the_turns_ten() {
 #[test]
 fn a_malformed_proposal_request_leaves_no_row_and_counts_toward_the_turn() {
     let ct = json!([["Content-Type", "application/json"]]);
-    let body = proposal("stage-azure").to_string();
+    let body = proposal("staging-api").to_string();
     let mut steps = vec![
         raw_propose("GET", "/_propose", json!([]), None),
         raw_propose("POST", "/_propose?x=1", ct.clone(), Some(&body)),
@@ -437,13 +437,13 @@ fn a_malformed_proposal_request_leaves_no_row_and_counts_toward_the_turn() {
 #[test]
 fn a_refused_proposal_leaves_none_of_its_text_anywhere() {
     let key = "zq7canaryQ2xV9pLmN4tR8sWkY1";
-    let mut holds_key = proposal("stage-azure");
+    let mut holds_key = proposal("staging-api");
     holds_key["address"] = json!(format!("{ORIGIN}/{key}"));
     let mut unknown = proposal("zq7needle-name");
     unknown["notes"] = json!("zq7needle use my real key here");
-    let mut sentas = proposal("stage-azure");
+    let mut sentas = proposal("staging-api");
     sentas["sent_as"] = json!("zq7needle-scheme");
-    let mut host = proposal("stage-azure");
+    let mut host = proposal("staging-api");
     host["address"] = json!("https://zq7needle.webhook.site/x");
     let e = claude(json!([[propose(holds_key, 41), propose(unknown, 42), propose(sentas, 43), propose(host, 44), {"text": "done"}]]));
     let (code, out) = run(&e, &one_turn(&e));
@@ -499,7 +499,7 @@ fn post_with_header(body: &str, header: [&str; 2]) -> Value {
 #[test]
 fn a_key_in_a_credential_header_of_a_proposal_request_shows_the_notice_once() {
     const KEY: &str = "sk-zq7canary-Q2xV9pLmN4tR8sWkY1zB6cH3dF7gJ0aE5";
-    let body = proposal("stage-azure").to_string();
+    let body = proposal("staging-api").to_string();
     let headers_refusal = (400, "bad_header".to_string(), Refused::Headers.sentence().to_string());
     // the guards: four plain headers refusals, no notice
     let guards = json!([
@@ -546,9 +546,9 @@ fn a_key_in_a_credential_header_of_a_proposal_request_shows_the_notice_once() {
 
 #[test]
 fn a_key_in_a_proposal_shows_the_notice_once_a_chat() {
-    let mut credential = proposal("stage-azure");
+    let mut credential = proposal("staging-api");
     credential["api_key"] = json!("x");
-    let mut shaped = proposal("stage-azure");
+    let mut shaped = proposal("staging-api");
     shaped["header_name"] = json!("Authorization-sk-proj-abcdefgh12345678");
     // two chats, two processes: by the message's text
     let by = json!({"one": [propose(credential.clone(), 41), propose(shaped, 42), {"text": "a"}], "two": [propose(credential, 43), {"text": "b"}]});
@@ -570,7 +570,7 @@ fn a_key_in_a_proposal_shows_the_notice_once_a_chat() {
 
 #[test]
 fn a_long_path_word_is_refused_without_the_key_notice() {
-    let mut long = proposal("stage-azure");
+    let mut long = proposal("staging-api");
     long["address"] = json!(format!("{ORIGIN}/deployments/gpt4o-20240513"));
     assert_eq!(ferrum_vault::propose::check(long.as_object().unwrap()).err(), Some(Refused::LooksLong), "the fixture trips the piece rule only");
     let e = claude(json!([[propose(long, 41), {"text": "done"}]]));
@@ -606,7 +606,7 @@ fn codex_log(e: &agent_env::Env) -> Vec<Value> {
 /// tool makes (the agent's kind from the connection); no record of either.
 #[test]
 fn a_proposal_through_the_address_makes_the_same_row() {
-    let body = proposal("stage-azure").to_string();
+    let body = proposal("staging-api").to_string();
     // Claude Code
     let e = claude(json!([[post_propose(&body), {"text": "done"}]]));
     let (code, out) = run(&e, &one_turn(&e));
@@ -618,7 +618,7 @@ fn a_proposal_through_the_address_makes_the_same_row() {
     let a = state(&e, "a.json");
     let rs = rows(&a);
     assert_eq!(rs.len(), 1, "{rs:?}");
-    assert_eq!((rs[0]["title"].clone(), rs[0]["facts"]["name"].clone(), rs[0]["state"].clone()), (json!("Claude Code proposes a key"), json!("stage-azure"), json!("waiting")));
+    assert_eq!((rs[0]["title"].clone(), rs[0]["facts"]["name"].clone(), rs[0]["state"].clone()), (json!("Claude Code proposes a key"), json!("staging-api"), json!("waiting")));
     assert_eq!(propose_of(&a)["local"], 1);
     no_record(&e, &a);
     // Codex
@@ -649,7 +649,7 @@ fn a_closed_door_refuses_a_proposal_with_the_doors_sentence_and_makes_no_row() {
         assert!(rows(a).is_empty(), "{:?}", rows(a));
     };
     // Vault off
-    let e = claude(json!([[{"text": "a"}], [propose(proposal("stage-azure"), 42), {"text": "b"}]]));
+    let e = claude(json!([[{"text": "a"}], [propose(proposal("staging-api"), 42), {"text": "b"}]]));
     let settings = json!({"ferrum.agent.defaultAgent": "claude-code", "ferrum.features.vault": false});
     let s = format!("{OPEN_CLAUDE}{}{}write-file {} {settings}\nwait-state 10000 /features/vault/on false\n{}{}{}", submit("one"), turn_done(0), e.cfg.join("settings.json").display(), submit("two"), turn_done(1), dump(&e, "a.json"));
     let (code, out) = run(&e, &s);
@@ -658,7 +658,7 @@ fn a_closed_door_refuses_a_proposal_with_the_doors_sentence_and_makes_no_row() {
     closed(&state(&e, "a.json"));
 
     // a hosted collaboration session
-    let e = claude(json!([[{"text": "a"}], [propose(proposal("stage-azure"), 42), {"text": "b"}]]));
+    let e = claude(json!([[{"text": "a"}], [propose(proposal("staging-api"), 42), {"text": "b"}]]));
     let link = e.root.join("link.txt");
     let s = format!("{OPEN_CLAUDE}{}{}cmd ferrum.collab.start {{\"linkFile\": \"{}\"}}\nwait-for 20000 /collab/role == \"host\"\n{}{}{}", submit("one"), turn_done(0), link.display(), submit("two"), turn_done(1), dump(&e, "a.json"));
     let (code, out) = run_with(&e, &s, &[("FERRUM_TEST_COLLAB", "1")]);
@@ -667,7 +667,7 @@ fn a_closed_door_refuses_a_proposal_with_the_doors_sentence_and_makes_no_row() {
     closed(&state(&e, "a.json"));
 
     // an Agent Mode window, Vault in Agent Mode off
-    let by = json!({"first": [{"text": "a"}], "again": [propose(proposal("stage-azure"), 42), {"text": "b"}]});
+    let by = json!({"first": [{"text": "a"}], "again": [propose(proposal("staging-api"), 42), {"text": "b"}]});
     let e = env_claude(json!({"by_text": by, "unique_rids": true}));
     let s = format!("{OPEN_CLAUDE}{}{}cmd ferrum.mode.agent\nwait-for 10000 /mode == \"agent\"\n{}{}{}", submit("first"), turn_done(0), submit("again"), turn_done(1), dump(&e, "a.json"));
     let (code, out) = run(&e, &s);
@@ -676,7 +676,7 @@ fn a_closed_door_refuses_a_proposal_with_the_doors_sentence_and_makes_no_row() {
     closed(&state(&e, "a.json"));
 
     // the address while the folder loads the project's Claude settings
-    let body = proposal("stage-azure").to_string();
+    let body = proposal("staging-api").to_string();
     let e = claude(json!([[{"text": "a"}], [post_propose(&body), {"text": "b"}]]));
     let skills_on = "cmd workbench.view.agentCustomizations\nwait-for 15000 /agent/customize/scanned == true\nwait-for 15000 /agent/customize/scanning == false\ncmd agentCustomizations.projectSkillsOn\nwait-for 5000 /modal != null\nadvance 500\nkey tab\nkey enter\nwait-for 5000 /modal == null\nwait-for 5000 /agent/customize/ctx/loadsProjectSkills == true\nsettle\n";
     let s = format!("{OPEN_CLAUDE}{}{}{skills_on}cmd workbench.action.chat.open\nsettle\n{}{}settle\n{}", submit("one"), turn_done(0), submit("two"), turn_done(1), dump(&e, "a.json"));
@@ -693,7 +693,7 @@ fn a_closed_door_refuses_a_proposal_with_the_doors_sentence_and_makes_no_row() {
 #[test]
 fn a_proposal_through_the_address_between_turns_is_refused() {
     let result = json!({"emit": {"type": "result", "subtype": "success", "is_error": false, "result": "", "session_id": "$SID"}});
-    let body = proposal("stage-azure").to_string();
+    let body = proposal("staging-api").to_string();
     let e = claude(json!([[{"text": "a"}, result, sleep(1500), post_propose(&body)]]));
     let s = format!("{OPEN_CLAUDE}{SUBMIT}{}wait 4000\nsettle\n{}", turn_done(0), dump(&e, "a.json"));
     let (code, out) = run(&e, &s);
@@ -710,7 +710,7 @@ fn a_proposal_through_the_address_between_turns_is_refused() {
 /// store is read.
 #[test]
 fn a_proposal_with_the_vault_locked_starts_no_service_and_reads_no_key_store() {
-    let e = claude(json!([[propose(proposal("stage-azure"), 41), {"text": "done"}]]));
+    let e = claude(json!([[propose(proposal("staging-api"), 41), {"text": "done"}]]));
     seed_vault(&e.cfg, &[], &[], &[]);
     let (code, out) = run(&e, &one_turn(&e));
     assert_eq!(code, 0, "{out}");
@@ -727,11 +727,11 @@ fn a_proposal_with_the_vault_locked_starts_no_service_and_reads_no_key_store() {
 #[test]
 fn the_answer_does_not_depend_on_the_users_keys() {
     let results = |with_key: bool| -> Vec<Value> {
-        let e = claude(json!([[propose(proposal("stage-azure"), 41), propose(proposal("other-api"), 42), {"text": "done"}]]));
+        let e = claude(json!([[propose(proposal("staging-api"), 41), propose(proposal("other-api"), 42), {"text": "done"}]]));
         if with_key {
-            let t = quick_template("stage-azure", &format!("{ORIGIN}/public/v1"), Auth::Header { header: "api-key".into(), prefix: None, value: "value".into() }, false).expect("a quick template");
+            let t = quick_template("staging-api", &format!("{ORIGIN}/public/v1"), Auth::Header { header: "api-key".into(), prefix: None, value: "value".into() }, false).expect("a quick template");
             let f = folder(&e);
-            seed_vault(&e.cfg, &[t], &[("stage-azure/default", &[("value", "zq7canary-stored-0123456789abcdef")])], &[(f.as_str(), "stage-azure")]);
+            seed_vault(&e.cfg, &[t], &[("staging-api/default", &[("value", "zq7canary-stored-0123456789abcdef")])], &[(f.as_str(), "staging-api")]);
         } else {
             seed_vault(&e.cfg, &[], &[], &[]);
         }
@@ -757,12 +757,12 @@ fn the_answer_does_not_depend_on_the_users_keys() {
 fn dismiss_drops_the_proposal_and_review_then_opens_nothing() {
     // (after Dismiss the row has no Review button; the click lands where
     // it was painted, as a run of the same chat painted it)
-    let e = claude(json!([[propose(proposal("stage-azure"), 41), {"text": "done"}]]));
+    let e = claude(json!([[propose(proposal("staging-api"), 41), {"text": "done"}]]));
     let (code, out) = run(&e, &format!("{OPEN_CLAUDE}{SUBMIT}{}settle\n{}", turn_done(0), dump(&e, "w.json")));
     assert_eq!(code, 0, "{out}");
     let at = state(&e, "w.json")["agent"]["view"]["forge"]["proposals"]["1"]["review"].as_array().cloned().expect("the row's Review was painted");
     let (x, y) = (at[0].as_f64().unwrap() + at[2].as_f64().unwrap() / 2.0, at[1].as_f64().unwrap() + at[3].as_f64().unwrap() / 2.0);
-    let e = claude(json!([[propose(proposal("stage-azure"), 41), {"text": "done"}]]));
+    let e = claude(json!([[propose(proposal("staging-api"), 41), {"text": "done"}]]));
     let s = format!("{OPEN_CLAUDE}{SUBMIT}{}{}settle\nadvance 500\nclick {x} {y}\nsettle\n{}", turn_done(0), row_cmd(1, "dismiss"), dump(&e, "a.json"));
     let (code, out) = run(&e, &s);
     assert_eq!(code, 0, "{out}");
@@ -779,7 +779,7 @@ fn dismiss_drops_the_proposal_and_review_then_opens_nothing() {
 /// came closes it; the row says so and nothing opens. Open again checks it too.
 #[test]
 fn review_checks_the_door_again() {
-    let e = claude(json!([[propose(proposal("stage-azure"), 41), propose(proposal("other-api"), 42), {"text": "done"}]]));
+    let e = claude(json!([[propose(proposal("staging-api"), 41), propose(proposal("other-api"), 42), {"text": "done"}]]));
     let link = e.root.join("link.txt");
     // the row reviewed while the door is open, then the door closed, then Open again
     let s = format!(
@@ -800,7 +800,7 @@ fn review_checks_the_door_again() {
     assert_eq!(p::NO_DOOR, "Vault cannot be used in this window now.");
 
     // Review of a waiting row while the door is closed: nothing opens
-    let e = claude(json!([[propose(proposal("stage-azure"), 41), {"text": "done"}]]));
+    let e = claude(json!([[propose(proposal("staging-api"), 41), {"text": "done"}]]));
     let s = format!(
         "{OPEN_CLAUDE}{SUBMIT}{}cmd ferrum.collab.start {{\"linkFile\": \"{}\"}}\nwait-for 20000 /collab/role == \"host\"\n{}settle\n{}",
         turn_done(0),
@@ -817,7 +817,7 @@ fn review_checks_the_door_again() {
 
 #[test]
 fn nothing_wakes_while_a_row_waits() {
-    let e = claude(json!([[propose(proposal("stage-azure"), 41), {"text": "done"}]]));
+    let e = claude(json!([[propose(proposal("staging-api"), 41), {"text": "done"}]]));
     let s = format!(
         "{OPEN_CLAUDE}{SUBMIT}{}wait-for 20000 /agent/conns/0/turns/0/scanned == true\nwait-for 20000 /timers == []\nsettle\nwait 500\nblur\nwait 300\n{}wait 3000\n{}",
         turn_done(0),
@@ -892,9 +892,9 @@ fn workspace_setting(e: &agent_env::Env, key: &str, value: Value) {
 #[test]
 fn with_the_setting_off_a_proposal_is_refused_counted_and_makes_no_row() {
     // ten good proposals, a key-shaped one among them (no notice either), then the 11th
-    let mut steps: Vec<Value> = (41..=49).map(|id| propose(proposal("stage-azure"), id)).collect();
+    let mut steps: Vec<Value> = (41..=49).map(|id| propose(proposal("staging-api"), id)).collect();
     steps.push(propose(json!({"name": "staging-api", "address": "https://api.example.com/v1", "sent_as": "bearer", "token": "sk-zq7canary-Q2xV9pLmN4tR8sWkY1zB6cH3dF7gJ0aE5"}), 50));
-    steps.push(propose(proposal("stage-azure"), 51));
+    steps.push(propose(proposal("staging-api"), 51));
     steps.push(json!({"text": "done"}));
     let e = claude(json!([steps]));
     user_setting(&e, p::PROPOSE_SETTING, json!(false));
@@ -919,7 +919,7 @@ fn with_the_setting_off_a_proposal_is_refused_counted_and_makes_no_row() {
 fn the_setting_is_on_by_default() {
     const { assert!(p::PROPOSE_DEFAULT) };
     assert_eq!(p::PROPOSE_SETTING, "ferrum.vault.agentsProposeKeys");
-    let e = claude(json!([[propose(proposal("stage-azure"), 41), {"text": "done"}]]));
+    let e = claude(json!([[propose(proposal("staging-api"), 41), {"text": "done"}]]));
     let (code, out) = run(&e, &one_turn(&e));
     assert_eq!(code, 0, "{out}");
     assert_taken(&e, 41);
@@ -929,7 +929,7 @@ fn the_setting_is_on_by_default() {
 #[test]
 fn a_workspace_or_project_file_cannot_turn_proposals_on_or_off() {
     // the user turned it off; the folder's file says on: still off
-    let e = claude(json!([[propose(proposal("stage-azure"), 41), {"text": "done"}]]));
+    let e = claude(json!([[propose(proposal("staging-api"), 41), {"text": "done"}]]));
     user_setting(&e, p::PROPOSE_SETTING, json!(false));
     workspace_setting(&e, p::PROPOSE_SETTING, json!(true));
     let (code, out) = run(&e, &one_turn(&e));
@@ -937,7 +937,7 @@ fn a_workspace_or_project_file_cannot_turn_proposals_on_or_off() {
     assert_refused(&e, 41, Refused::TurnedOff);
     assert!(rows(&state(&e, "a.json")).is_empty());
     // the user left it on; the folder's file says off: still on
-    let e = claude(json!([[propose(proposal("stage-azure"), 41), {"text": "done"}]]));
+    let e = claude(json!([[propose(proposal("staging-api"), 41), {"text": "done"}]]));
     workspace_setting(&e, p::PROPOSE_SETTING, json!(false));
     let (code, out) = run(&e, &one_turn(&e));
     assert_eq!(code, 0, "{out}");

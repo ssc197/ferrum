@@ -170,7 +170,7 @@ mod tests {
             format!("http://127.0.0.1:49731/k/{t42}"),
             format!("http://127.0.0.1:49731/k/{t44}"),
             format!("http://127.0.0.1:49731/k/{T43}/"),
-            format!("http://127.0.0.1:49731/k/{T43}/stage-azure"),
+            format!("http://127.0.0.1:49731/k/{T43}/staging-api"),
             format!("http://127.0.0.1:49731/k/{T43}?x=1"),
             format!("http://127.0.0.1:49731/k/{T43}#f"),
             format!("https://127.0.0.1:49731/k/{T43}"),

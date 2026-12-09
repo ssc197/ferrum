@@ -184,7 +184,7 @@
      "name": {
       "type": "string",
       "pattern": "^[a-z][a-z0-9-]{0,31}$",
-      "description": "The name the user will say, like stage-azure"
+      "description": "The name the user will say, like staging-api"
      },
      "address": {
       "type": "string",

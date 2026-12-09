@@ -829,7 +829,7 @@ fn agent_headers_cannot_set_what_ferrum_sets() {
 #[test]
 fn agent_text_is_bounded_and_cleaned_in_answers() {
     let mut f = Fx::new();
-    let hostile = format!("\u{202e}\u{200b}cou\u{0}ncils/{}", "\u{2066}x".repeat(60));
+    let hostile = format!("\u{202e}\u{200b}cat\u{0}alogs/{}", "\u{2066}x".repeat(60));
     let (code, message) = err(f.fetch(get(&hostile, "/x")));
     assert_eq!(code, "unknown_connection");
     assert!(!message.chars().any(|c| c.is_control() || ('\u{2000}'..='\u{206f}').contains(&c)), "{message:?}");

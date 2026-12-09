@@ -32,7 +32,7 @@ const KDF: KdfParams = KdfParams { m_kib: 64, t: 1, p: 1 };
 const KEY: &str = "zq7canary-quick-0123456789/+=abc";
 /// Another key, for a second connection.
 const KEY2: &str = "zq7canary-other-9876543210/+=xyz";
-const NAME: &str = "stage-azure";
+const NAME: &str = "staging-api";
 const NOT_ON: &str = "is not a connection turned on for this folder";
 const SECRET_IN_REQUEST: &str = "the request contains a stored secret; the agent never needs one";
 
@@ -337,7 +337,7 @@ fn quick_add_writes_template_instance_key_and_switch_in_one_vault_write() {
     assert_eq!(t.methods, ["GET", "HEAD", "POST", "PUT", "PATCH"]);
     assert_eq!((t.limits.per_second, t.limits.concurrent, t.limits.timeout_secs), (5, 4, 30));
     assert!(t.test.is_none() && !t.allow_http && t.fixed_headers.is_empty() && t.agent_headers.is_empty());
-    let r = Reference::parse("stage-azure/default").unwrap();
+    let r = Reference::parse("staging-api/default").unwrap();
     let i = c.instance(&r).expect("its one instance");
     assert_eq!(i.fields_set.get("token").map(|s| s.len), Some(KEY.len()));
     assert_eq!(c.instances_of(NAME).count(), 1);
@@ -345,7 +345,7 @@ fn quick_add_writes_template_instance_key_and_switch_in_one_vault_write() {
     // The sealed copy and the key: in the same write.
     let copy = f.copy();
     assert_eq!(copy.templates.get(NAME), Some(&seal::sealable(t)));
-    assert!(copy.instances.contains_key("stage-azure/default"));
+    assert!(copy.instances.contains_key("staging-api/default"));
     assert!(copy.folders.get("/w").is_some_and(|s| s.on.iter().any(|n| n == NAME)));
     let v = f.vault();
     assert_eq!(v.get(&SecretId::conn(&r, "token")).map(|k| k.expose().to_string()), Some(KEY.to_string()));
@@ -408,7 +408,7 @@ fn quick_add_checks_the_base_url_the_name_and_the_key_as_the_forms_do() {
     let e = refused(f.run(quick_cmd(raw(shaped, &base), KEY, Some("/w"))));
     assert_eq!(e.message, model::KEY_SHAPED);
     assert_eq!(model::quick_template(shaped, &base, bearer(), true).unwrap_err(), model::KEY_SHAPED);
-    let e = refused(f.run(quick_cmd(raw("Stage Azure", &base), KEY, Some("/w"))));
+    let e = refused(f.run(quick_cmd(raw("Staging API", &base), KEY, Some("/w"))));
     assert_eq!(e.code, FailureCode::Invalid);
     let e = refused(f.run(quick_cmd(raw(NAME, &base), "abcdefg", Some("/w"))));
     assert_eq!(e.code, FailureCode::Invalid);
@@ -501,8 +501,8 @@ fn a_quick_key_is_a_single_connection_until_it_gets_a_second_environment() {
     let t = model::quick_template(NAME, &f.base(), bearer(), false).unwrap();
     assert!(model::is_single(&t));
     assert_eq!(t.environments[0].reads, Reads::Ask, "reads_allow is the caller's");
-    assert_eq!(model::quick_name("Stage Azure"), NAME);
-    assert_eq!(model::quick_name("stage_azure"), NAME);
+    assert_eq!(model::quick_name("Staging API"), NAME);
+    assert_eq!(model::quick_name("staging_api"), NAME);
     assert_eq!(model::quick_name(" Stage"), "-stage", "no other change");
     let mut projects = t.clone();
     projects.has_projects = true;
@@ -518,7 +518,7 @@ fn a_quick_key_is_a_single_connection_until_it_gets_a_second_environment() {
     let (code, message) = err(f.mcp(ChatMode::Asking, get(NAME, "/v1/items")));
     assert_eq!((code.as_str(), message), ("unknown_connection", ONE_ENVIRONMENT_ONLY.replace("{name}", NAME)));
     // Its full name still works.
-    assert_eq!(ok(f.mcp(ChatMode::Asking, get("stage-azure/default", "/v1/items")))["status"], 200);
+    assert_eq!(ok(f.mcp(ChatMode::Asking, get("staging-api/default", "/v1/items")))["status"], 200);
     f.assert_no_key_anywhere();
 }
 
@@ -528,7 +528,7 @@ fn a_quick_key_is_a_single_connection_until_it_gets_a_second_environment() {
 fn a_one_segment_name_fetches_the_single_connection() {
     let mut f = Fx::new();
     f.quick(Some("/w")).unwrap();
-    for conn in [NAME, "stage-azure/default"] {
+    for conn in [NAME, "staging-api/default"] {
         let v = ok(f.mcp(ChatMode::Asking, get(conn, "/v1/items")));
         assert_eq!(v["status"], 200, "{conn}");
         assert!(v.get("dropped").is_none(), "the MCP door drops nothing");
@@ -540,7 +540,7 @@ fn a_one_segment_name_fetches_the_single_connection() {
     let v = ok(f.local(ChatMode::Asking, NAME, AgentRequest::get("/v1/items")));
     assert_eq!(v["status"], 200);
     let log = f.log(NAME);
-    assert!(log.iter().filter(|l| l.contains("stage-azure/default")).count() >= 3, "{log:?}");
+    assert!(log.iter().filter(|l| l.contains("staging-api/default")).count() >= 3, "{log:?}");
     f.assert_no_key_anywhere();
 }
 
@@ -697,7 +697,7 @@ fn quick_add_with_a_test_writes_only_after_it_passes() {
         other => panic!("{other:?}"),
     };
     f.run(Command::ResolvePending { pending, save: true }).unwrap();
-    let r = Reference::parse("stage-azure/default").unwrap();
+    let r = Reference::parse("staging-api/default").unwrap();
     assert_eq!(f.files().instance(&r).and_then(|i| i.last_test.as_ref()).map(|t| t.ok), Some(false));
     assert!(f.folders().is_on("/w", NAME) && f.drift().is_empty());
     f.assert_no_key_anywhere();
@@ -830,7 +830,7 @@ fn a_basic_quick_key_keeps_only_the_user_name_in_plain_text() {
         (&[], &[("password", KEY)], QUICK_PLAIN),
         (&[("username", KEY)], &[("password", KEY2)], model::KEY_SHAPED),
         (&[("username", "alice")], &[], QUICK_NEEDS_KEY),
-        (&[("username", "alice")], &[("password", KEY), ("username", KEY2)], "stage-azure/default: the template stage-azure has no such secret field"),
+        (&[("username", "alice")], &[("password", KEY), ("username", KEY2)], "staging-api/default: the template staging-api has no such secret field"),
     ];
     for (n, (plain, secrets, sentence)) in refusals.into_iter().enumerate() {
         let e = refused(f.run(basic_quick(&f, plain, secrets)));
@@ -838,7 +838,7 @@ fn a_basic_quick_key_keeps_only_the_user_name_in_plain_text() {
         assert_eq!(f.bytes(), before, "case {n}: nothing written");
     }
     f.run(basic_quick(&f, &[("username", "alice")], &[("password", KEY)])).unwrap();
-    let r = Reference::parse("stage-azure/default").unwrap();
+    let r = Reference::parse("staging-api/default").unwrap();
     assert_eq!(f.files().instance(&r).unwrap().plain, BTreeMap::from([("username".to_string(), "alice".to_string())]));
     ok(f.mcp(ChatMode::Asking, get(NAME, "/v1/items")));
     use base64::Engine as _;
@@ -858,9 +858,9 @@ fn a_planted_instance_of_the_name_is_refused_and_nothing_is_sealed() {
     {
         let mut v = f.vault();
         let mut copy = v.sealed().cloned().unwrap_or_default();
-        let mut i = Instance::new(&Reference::parse("stage-azure/default").unwrap());
+        let mut i = Instance::new(&Reference::parse("staging-api/default").unwrap());
         i.label = Some("planted".into());
-        copy.instances.insert("stage-azure/default".into(), seal::SealedInstance::of(&i));
+        copy.instances.insert("staging-api/default".into(), seal::SealedInstance::of(&i));
         v.apply_sealed(Vec::new(), Some(copy)).unwrap();
     }
     let before = f.bytes();
@@ -875,7 +875,7 @@ fn a_planted_instance_of_the_name_is_refused_and_nothing_is_sealed() {
     assert_eq!(f.bytes(), before, "nothing written");
     let copy = f.copy();
     assert!(!copy.templates.contains_key(NAME));
-    assert_eq!(copy.instances.get("stage-azure/default").and_then(|i| i.label.as_deref()), Some("planted"), "the planted entry is not sealed over or along");
+    assert_eq!(copy.instances.get("staging-api/default").and_then(|i| i.label.as_deref()), Some("planted"), "the planted entry is not sealed over or along");
 }
 
 /// A stored key sent as the connection's name is a key in the request on both
@@ -956,9 +956,9 @@ fn a_key_as_the_basic_user_name_is_added_and_is_a_secret_everywhere() {
         (&[("username", KEY)], &[], QUICK_NEEDS_KEY),
         (&[("username", KEY)], &[("username", KEY)], QUICK_PLAIN),
         (&[], &[], QUICK_NEEDS_KEY),
-        (&[], &[("password", KEY)], "stage-azure/default: the template stage-azure has no such secret field"),
+        (&[], &[("password", KEY)], "staging-api/default: the template staging-api has no such secret field"),
         // the key's own rule: at least 8 characters
-        (&[], &[("username", "short")], "stage-azure/default: username is too short to be kept out of responses safely (at least 8 characters)"),
+        (&[], &[("username", "short")], "staging-api/default: username is too short to be kept out of responses safely (at least 8 characters)"),
     ];
     for (n, (plain, secrets, sentence)) in refusals.into_iter().enumerate() {
         let e = refused(f.run(lone_quick(&f, plain, secrets)));
@@ -973,7 +973,7 @@ fn a_key_as_the_basic_user_name_is_added_and_is_a_secret_everywhere() {
     assert_eq!(f.bytes(), before, "nothing written");
 
     f.run(lone_quick(&f, &[], &[("username", KEY)])).unwrap();
-    let r = Reference::parse("stage-azure/default").unwrap();
+    let r = Reference::parse("staging-api/default").unwrap();
     let inst = f.files().instance(&r).unwrap().clone();
     assert!(inst.plain.is_empty(), "nothing plain");
     assert_eq!(inst.fields_set.keys().collect::<Vec<_>>(), ["username"]);
@@ -981,7 +981,7 @@ fn a_key_as_the_basic_user_name_is_added_and_is_a_secret_everywhere() {
     let j: Value = serde_json::from_slice(&std::fs::read(f.root().join("connections.json")).unwrap()).unwrap();
     assert_eq!(j["templates"][0]["auth"], json!({"scheme": "basic", "username": "username", "password": "", "username_is_secret": true}));
     let copy = f.copy();
-    assert!(copy.instances.get("stage-azure/default").is_some_and(|i| format!("{i:?}").find(KEY).is_none()));
+    assert!(copy.instances.get("staging-api/default").is_some_and(|i| format!("{i:?}").find(KEY).is_none()));
     // sent as `Basic base64("<key>:")`
     ok(f.mcp(ChatMode::Asking, get(NAME, "/v1/items")));
     assert_eq!(f.server.requests().pop().unwrap().header("authorization"), Some(lone_sent(KEY).as_str()));
@@ -1070,9 +1070,9 @@ fn basic_sent_forms_in_list_and_describe_headers_are_refused_and_spend_the_turn(
 
 const PASS2: &str = "another correct horse battery staple";
 
-/// The key of `stage-azure/default`'s field `field` in `v`.
+/// The key of `staging-api/default`'s field `field` in `v`.
 fn quick_key(v: &VaultFile, field: &str) -> Option<String> {
-    v.get(&SecretId::conn(&Reference::parse("stage-azure/default").unwrap(), field)).map(|k| k.expose().to_string())
+    v.get(&SecretId::conn(&Reference::parse("staging-api/default").unwrap(), field)).map(|k| k.expose().to_string())
 }
 
 /// QuickAdd in a key-store vault (the default form): the save makes the vault when there is
@@ -1088,7 +1088,7 @@ fn quick_add_in_a_key_store_vault_made_by_the_save_and_in_one_that_exists() {
     assert_eq!(v.kind(), KeyKind::KeyStore);
     assert_eq!(quick_key(&v, "token").as_deref(), Some(KEY));
     let copy = v.sealed().cloned().unwrap();
-    assert!(copy.templates.contains_key(NAME) && copy.instances.contains_key("stage-azure/default"));
+    assert!(copy.templates.contains_key(NAME) && copy.instances.contains_key("staging-api/default"));
     assert!(copy.folders.get("/w").is_some_and(|s| s.on.iter().any(|n| n == NAME)));
     assert!(VaultFile::open(&f.root(), Unlock::Passphrase(&sv(PASS))).is_err(), "no passphrase opens it");
     assert!(f.drift().is_empty(), "{:?}", f.drift());
@@ -1106,7 +1106,7 @@ fn quick_add_in_a_key_store_vault_made_by_the_save_and_in_one_that_exists() {
     let v = VaultFile::open(&f.root(), Unlock::KeyStore(&*ks)).unwrap();
     assert_eq!(quick_key(&v, "token"), None);
     let copy = v.sealed().cloned().unwrap();
-    assert!(!copy.templates.contains_key(NAME) && !copy.instances.contains_key("stage-azure/default"));
+    assert!(!copy.templates.contains_key(NAME) && !copy.instances.contains_key("staging-api/default"));
     assert!(!copy.folders.get("/w").is_some_and(|s| s.on.iter().any(|n| n == NAME)));
     assert!(f.drift().is_empty(), "{:?}", f.drift());
     f.assert_no_key_anywhere();

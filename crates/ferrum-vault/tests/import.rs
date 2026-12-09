@@ -15,7 +15,7 @@ const FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/catal
 
 fn loremapi() -> Template {
     serde_json::from_value(serde_json::json!({
-        "name": "loremapi", "description": "Prompt management", "base_url": "https://cloud.loremapi.com",
+        "name": "loremapi", "description": "Prompt management", "base_url": "https://cloud.loremapi.example",
         "has_projects": true,
         "environments": [{"name": "stage", "reads": "allow"}, {"name": "tst", "reads": "allow"}, {"name": "prod", "protected": true}],
         "auth": {"scheme": "basic", "username": "public_key", "password": "secret_key"},
@@ -183,11 +183,11 @@ fn title_column_with_a_pattern() {
 #[test]
 fn json_both_shapes() {
     let t = loremapi();
-    let flat = r#"[{"project": "Catalog", "environment": "stage", "public_key": "pk-12345678", "secret_key": "sk-12345678", "base_url": "https://eu.cloud.loremapi.com", "var.region": "eu"},
+    let flat = r#"[{"project": "Catalog", "environment": "stage", "public_key": "pk-12345678", "secret_key": "sk-12345678", "base_url": "https://eu.cloud.loremapi.example", "var.region": "eu"},
                    {"project": "billing", "env": "prod", "Public-Key": "pk-87654321", "secret_key": "sk-87654321"}]"#;
     let rows = rows_from_json(&t, &src(flat)).unwrap();
     assert_eq!(rows.len(), 2);
-    assert_eq!(rows[0].base_url.as_deref(), Some("https://eu.cloud.loremapi.com"));
+    assert_eq!(rows[0].base_url.as_deref(), Some("https://eu.cloud.loremapi.example"));
     assert_eq!(rows[0].vars["region"], "eu");
     assert_eq!(rows[1].secrets["public_key"].expose(), "pk-87654321");
     let nested = r#"{"catalog": {"stage": {"public_key": "pk-12345678", "secret_key": "sk-12345678"}, "tst": {"public_key": "pk-22345678", "secret_key": "sk-22345678"}},
@@ -236,7 +236,7 @@ fn env_files_with_a_pattern() {
     let text2 = "EX_STAGE_CATALOG_PUBLIC_KEY=pk-12345678\nEX_STAGE_CATALOG_SECRET_KEY=sk-12345678\nEX_TST_BILLING_PUBLIC_KEY=pk-12345678\nEX_TST_BILLING_SECRET_KEY=sk-12345678\n";
     let e2 = env_entries(&src(text2)).unwrap();
     let n2: Vec<&str> = e2.iter().map(|e| e.name.as_str()).collect();
-    assert_eq!(propose_env_pattern(&t, &n2).as_deref(), Some("LF_{ENV}_{PROJECT}_{FIELD}"));
+    assert_eq!(propose_env_pattern(&t, &n2).as_deref(), Some("EX_{ENV}_{PROJECT}_{FIELD}"));
     // No projects.
     let e3 = env_entries(&src("STRIPE_LIVE_SECRET_KEY=sk_live_12345678\nSTRIPE_TEST_SECRET_KEY=sk_test_12345678\n")).unwrap();
     let n3: Vec<&str> = e3.iter().map(|e| e.name.as_str()).collect();
