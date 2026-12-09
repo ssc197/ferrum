@@ -217,6 +217,12 @@ pub fn refresh(wb: &mut Workbench) {
     if let Some(q) = wb.quick.as_mut() {
         let keep = q.computed_for.as_deref() == Some(text.as_str());
         q.set_items(items, keep);
+        if text.trim().is_empty()
+            && let Some(i) = q.preselect.as_ref().and_then(|id| q.items.iter().position(|it| &it.id == id))
+        {
+            q.selected = i;
+            q.move_selection(0);
+        }
         if !keep && matches!(q.mode, QuickMode::Path(_)) {
             crate::dialogs::simple::default_selection(q);
         }

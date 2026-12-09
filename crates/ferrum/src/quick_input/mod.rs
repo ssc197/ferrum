@@ -92,6 +92,9 @@ pub struct QuickInput {
     pub secret: Option<SecretInput>,
     pub items: Vec<QuickItem>,
     pub selected: usize,
+    /// The id of the row to select again whenever the filter is empty (the agent menu's Quick Pick:
+    /// the agent used last, so deleting what was typed never leaves Terminal selected).
+    pub preselect: Option<String>,
     pub scroll: usize,
     pub title: String,
     /// Informational line shown instead of / above items (go to line, prompts).
@@ -132,6 +135,7 @@ impl QuickInput {
             secret: None,
             items: Vec::new(),
             selected: 0,
+            preselect: None,
             scroll: 0,
             title: String::new(),
             message: String::new(),

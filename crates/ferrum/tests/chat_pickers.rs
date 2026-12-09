@@ -1333,6 +1333,39 @@ fn opened_with_the_key_and_no_agent_used_the_first_ai_agent_row_is_highlighted()
     assert_eq!(sel, 1, "the first AI agent row, not Terminal: {labels:?}");
 }
 
+/// The Quick Pick fallback: after a letter is typed and deleted (the filter is empty again) the
+/// preselected row is again the agent used last, never Terminal (the first row).
+#[test]
+fn the_quick_pick_fallback_preselects_again_when_the_filter_is_emptied() {
+    let e = env_two();
+    let s = format!("{OPEN}{TWO_READY}cmd workbench.action.chat.close\nsettle\n{NEW_CHAT_KEY}type a\nsettle\nkey backspace\nsettle\n{}", dump(&e, "q.json"));
+    plain_run(&e, &s);
+    let q = state(&e, "q.json");
+    assert_eq!(q["quickInput"]["text"], "", "{}", q["quickInput"]);
+    let (sel, items) = quick_selected(&q);
+    assert_eq!(items[0], "Terminal");
+    assert_eq!(items[sel], "Fake Agent", "the agent used last again, not Terminal: {items:?}");
+}
+
+/// "The first AI row" (the keyboard highlight and the fallback preselect when no agent was used)
+/// prefers an agent that is ready over one that cannot start; with none ready, the first AI row.
+#[test]
+fn the_first_ai_row_prefers_a_ready_agent() {
+    // Codex is added but not installed here; the default agent has no row, so no agent counts as used
+    let e = env_two_with(json!({"ferrum.agent.defaultAgent": "nope", "ferrum.agent.addedAgents": ["codex", "fake", "fakeb"]}));
+    let s = format!("{OPEN}{TWO_READY}{NEW_CHAT_KEY}{}cmd workbench.action.chat.close\nsettle\n{NEW_CHAT_KEY}{}", dump(&e, "k.json"), dump(&e, "q.json"));
+    plain_run(&e, &s);
+    let k = state(&e, "k.json");
+    let labels = menu_labels(&k);
+    let codex = labels.iter().position(|l| l == "Codex").unwrap_or_else(|| panic!("{labels:?}"));
+    let first_ready = labels.iter().position(|l| l.starts_with("Fake")).unwrap();
+    assert!(codex < first_ready, "the not-ready agent is listed first, or the test shows nothing: {labels:?}");
+    let sel = k["dropdown"]["selected"].as_u64().unwrap_or_else(|| panic!("{}", k["dropdown"])) as usize;
+    assert_eq!(labels[sel], labels[first_ready], "a ready agent: {labels:?}");
+    let (qsel, items) = quick_selected(&state(&e, "q.json"));
+    assert_eq!(items[qsel], labels[first_ready], "{items:?}");
+}
+
 /// A not-ready agent picked from the menu is not remembered as the agent used last.
 #[test]
 fn a_not_ready_agent_picked_is_not_remembered_as_the_agent_used_last() {

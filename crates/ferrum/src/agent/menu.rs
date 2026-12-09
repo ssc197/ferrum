@@ -116,7 +116,17 @@ fn used_last(wb: &Workbench, items: &[QuickItem]) -> Option<usize> {
         .into_iter()
         .flatten()
         .find_map(|id| items.iter().position(|it| it.id == id && !super::termchat::is_terminal(&it.id)))
-        .or_else(|| items.iter().position(|it| !super::termchat::is_shell(&it.id) && it.id != ADD_MORE_ID))
+        .or_else(|| first_ai_row(wb, items))
+}
+
+/// The first AI agent row, preferring an agent that is ready (Enter then starts a chat); when none
+/// is ready, the first AI row.
+fn first_ai_row(wb: &Workbench, items: &[QuickItem]) -> Option<usize> {
+    let ai = |it: &QuickItem| !super::termchat::is_shell(&it.id) && it.id != ADD_MORE_ID;
+    items
+        .iter()
+        .position(|it| ai(it) && super::welcome::row_state(wb, &it.id) == super::welcome::RowState::Ready)
+        .or_else(|| items.iter().position(ai))
 }
 
 /// Open the menu at `at` (the control that was clicked and where it is; `None`: no control on screen,
@@ -149,6 +159,8 @@ pub fn open_agent_menu(wb: &mut Workbench, _cx: &mut Cx, at: Option<(Control, Re
             if let Some(q) = wb.quick.as_mut() {
                 q.selected = pre.min(q.items.len().saturating_sub(1));
                 q.move_selection(0);
+                // emptying the filter again selects it again
+                q.preselect = q.items.get(q.selected).map(|it| it.id.clone());
             }
         }
     }
