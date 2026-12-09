@@ -113,6 +113,12 @@ impl ChildControl {
     pub(crate) fn kill_group_left(&self) {}
     /// No watcher process here (the Job Object): a no-op (see the Unix one).
     pub(crate) fn stand_down_watch(&self) {}
+    /// The Job Object ends the whole tree: nothing to find by session (see the Unix one).
+    pub(crate) fn signal_session(&self, _sig: i32) -> usize {
+        0
+    }
+    /// No watcher process here: a no-op (see the Unix one).
+    pub(crate) fn note_reaped(&self) {}
     /// Terminate the shell and everything it started (the job). Without a job (creation
     /// failed) the console close still ends attached processes.
     pub(crate) fn kill(&self) {

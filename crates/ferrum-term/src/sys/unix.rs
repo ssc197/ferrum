@@ -116,6 +116,30 @@ impl ChildControl {
             w.group_signal(libc::SIGKILL);
         }
     }
+    /// `die_with_parent` (Linux): `sig` to every process of the child's SESSION (the child is
+    /// a session leader: its pid is the session id), found in `/proc` ([`signal_session`]):
+    /// also the jobs a job-control shell put in groups of their own (`cmd &`), which the
+    /// group's signals never reach. The number of processes signalled; 0 without a watcher
+    /// (the plain terminal panel: unchanged) and on other systems. The caller makes sure the
+    /// session id still names the child's session: the child was running, or reaped moments
+    /// before, when the close began ([`crate::Terminal::end`]).
+    pub(crate) fn signal_session(&self, sig: libc::c_int) -> usize {
+        #[cfg(target_os = "linux")]
+        if self.watch().is_some() {
+            return signal_session(self.pid as libc::pid_t, sig);
+        }
+        let _ = sig;
+        0
+    }
+    /// The pty thread reaped the child while this process runs: the watcher no longer trusts
+    /// the child's session id to name the child's session (a session left empty frees its
+    /// number), so if this process dies later it kills only the group, through the pidfd.
+    pub(crate) fn note_reaped(&self) {
+        #[cfg(target_os = "linux")]
+        if let Some(w) = self.watch().as_ref() {
+            w.note_reaped();
+        }
+    }
     /// The watcher, stood down and reaped on THIS thread (a reaper thread, after the child was
     /// reaped or killed); a second call, and the last owner's drop after it,
     /// do nothing.
@@ -156,9 +180,14 @@ impl ChildControl {
 ///   is closed: this process died (also by SIGKILL); it then sends SIGKILL to the child's
 ///   process group through the pidfd (`PIDFD_SIGNAL_PROCESS_GROUP`, Linux 6.9: the group is
 ///   named by the kernel's pid object, never by a number that could be reused; it also
-///   reaches members left after the child itself exited) and exits. A byte on the pipe
-///   ([`Drop`]: a normal close) makes it exit without signalling anything; [`Drop`] then
-///   reaps it (at most a one-second wait, then SIGKILL through its pidfd).
+///   reaches members left after the child itself exited) and exits. Before that group kill it
+///   sends SIGKILL to every process of the child's SESSION ([`signal_session`]: a job-control
+///   shell's `cmd &` runs in a group of its own, in the shell's session),
+///   unless the byte `r` came first ([`ParentWatch::note_reaped`]: the child was reaped while
+///   this process ran, so its session id may no longer name its session). KILL at once, no
+///   grace: nobody is left to wait one out, and the group gets SIGKILL too. Any other byte on
+///   the pipe ([`Drop`]: a normal close) makes it exit without signalling anything; [`Drop`]
+///   then reaps it (at most a one-second wait, then SIGKILL through its pidfd).
 ///
 /// Kernels before 6.9 (no group flag): the group is signalled by number only while the
 /// child is still unreaped (checked through the pidfd just before): its number is then
@@ -279,6 +308,16 @@ impl ParentWatch {
         Ok(Some(ParentWatch { stand_down: write, child: child_pidfd, pid, pidfd }))
     }
 
+    /// The pty thread reaped the child: one byte `r` on the pipe (see [`ParentWatch`]).
+    fn note_reaped(&self) {
+        use std::os::fd::AsRawFd;
+        // SAFETY: a one-byte write to a pipe we own (it holds at most this byte and the
+        // stand-down byte: it cannot block).
+        unsafe {
+            libc::write(self.stand_down.as_raw_fd(), b"r".as_ptr().cast(), 1);
+        }
+    }
+
     /// `sig` to the terminal child's process group through the child's pidfd
     /// (`PIDFD_SIGNAL_PROCESS_GROUP`, Linux 6.9): `Some(true)` sent, `Some(false)` the group is
     /// empty, `None` the kernel has no group flag (or refused).
@@ -301,7 +340,8 @@ impl Drop for ParentWatch {
     /// after a second).
     fn drop(&mut self) {
         use std::os::fd::AsRawFd;
-        // SAFETY: a one-byte write to a pipe we own (cannot block: the pipe is empty), a
+        // SAFETY: a one-byte write to a pipe we own (cannot block: the pipe holds at most the
+        // byte of `note_reaped`), a
         // poll on one valid pollfd, a signal through the watcher's pidfd, and a wait for our
         // own child (it cannot be reaped by anyone else).
         unsafe {
@@ -325,8 +365,10 @@ impl Drop for ParentWatch {
 /// The watcher's body (see [`ParentWatch`]); `pid_arg`: the terminal child's pid. Checks it
 /// was started as `ParentWatch` starts it (fd 3 a pipe's read end, fd 4 a pidfd), otherwise
 /// exits with status 2 and no output: run by hand it does nothing, and handed a pipe and a
-/// pidfd of its caller's choosing it can only kill a group its caller could kill itself.
-/// Opens nothing, reads no configuration, allocates nothing. Never returns.
+/// pidfd of its caller's choosing it can only kill a group (and a session: this user's
+/// processes only) its caller could kill itself. Reads no configuration and allocates
+/// nothing; opens nothing until the spawning process is gone (then `/proc`, for the session:
+/// [`signal_session`]). Never returns.
 #[cfg(target_os = "linux")]
 pub(crate) fn ptywatch_main(pid_arg: Option<std::ffi::OsString>) -> ! {
     use std::os::unix::ffi::OsStrExt;
@@ -371,8 +413,13 @@ pub(crate) fn ptywatch_main(pid_arg: Option<std::ffi::OsString>) -> ! {
         }
         libc::prctl(libc::PR_SET_NAME, c"ferrum-ptywatch".as_ptr() as libc::c_ulong, 0, 0, 0);
         let mut byte = 0u8;
+        let mut reaped = false;
         loop {
             let n = libc::read(WATCH_READ_FD, (&mut byte as *mut u8).cast(), 1);
+            if n == 1 && byte == b'r' {
+                reaped = true; // the child was reaped: its session id is not trusted any more
+                continue;
+            }
             if n == 1 {
                 libc::_exit(0); // stand down
             }
@@ -380,6 +427,15 @@ pub(crate) fn ptywatch_main(pid_arg: Option<std::ffi::OsString>) -> ! {
                 continue;
             }
             break; // end of file: the spawning process is gone
+        }
+        // the shell's session first (its jobs in groups of their own), a few passes for what
+        // was forked before a SIGKILL landed; then the group, as before
+        if !reaped {
+            for _ in 0..SESSION_PASSES {
+                if signal_session(child, libc::SIGKILL) == 0 {
+                    break;
+                }
+            }
         }
         if libc::syscall(libc::SYS_pidfd_send_signal, WATCH_PIDFD, libc::SIGKILL, none, PIDFD_SIGNAL_PROCESS_GROUP) != 0
             && errno() == libc::EINVAL
@@ -390,6 +446,127 @@ pub(crate) fn ptywatch_main(pid_arg: Option<std::ffi::OsString>) -> ! {
         }
         libc::_exit(0)
     }
+}
+
+/// [`signal_session`] with SIGKILL: at most this many passes (a pass that signals nothing ends
+/// them); each catches what a member forked before the previous pass's SIGKILL landed.
+#[cfg(target_os = "linux")]
+pub(crate) const SESSION_PASSES: usize = 4;
+
+/// [`signal_session`]: at most this many `/proc` entries per pass (Linux's largest `pid_max`).
+#[cfg(target_os = "linux")]
+const MAX_PROC_ENTRIES: usize = 1 << 22;
+
+/// The pid of a `/proc/<pid>/stat` line (`stat`; the file owned by `owner`) when that process
+/// may be signalled as a member of session `sid`: its session (field 6) is `sid`, it belongs
+/// to `uid` (this process's user), it is not pid 1 and not `me`. The command name (field 2)
+/// may hold spaces and parentheses: the fields after it are read after the LAST `)`. Anything
+/// malformed: `None`. Pure (no allocation): the watcher runs it.
+#[cfg(target_os = "linux")]
+pub(crate) fn session_member(stat: &[u8], owner: u32, sid: i32, uid: u32, me: i32) -> Option<i32> {
+    fn dec(b: &[u8]) -> Option<i32> {
+        if b.is_empty() || b.len() > 10 {
+            return None;
+        }
+        let mut n: i32 = 0;
+        for &c in b {
+            if !c.is_ascii_digit() {
+                return None;
+            }
+            n = n.checked_mul(10)?.checked_add((c - b'0') as i32)?;
+        }
+        Some(n)
+    }
+    let open = stat.iter().position(|&b| b == b'(')?;
+    let close = stat.iter().rposition(|&b| b == b')')?;
+    if close < open {
+        return None;
+    }
+    let pid = dec(stat[..open].strip_suffix(b" ")?)?;
+    // after the command: state (3), ppid (4), process group (5), session (6)
+    let mut fields = stat[close + 1..].split(|&b| b == b' ').filter(|f| !f.is_empty());
+    let session = dec(fields.nth(3)?)?;
+    (sid > 1 && session == sid && owner == uid && pid > 1 && pid != me).then_some(pid)
+}
+
+/// `sig` to every process in session `sid` ([`session_member`]: this user's, never pid 1 or
+/// this process), found by one bounded pass over `/proc`; returns how many were signalled.
+/// Each candidate is pinned by a pidfd and its `stat` read AGAIN after that: the signal goes
+/// through the pidfd, so it reaches exactly the process whose session was checked (a pid
+/// recycled between the reads names another process; the pidfd does not follow it). Pure
+/// syscalls on the stack: no allocation (the watcher runs it). The caller vouches that `sid`
+/// names the terminal child's session (see [`ChildControl::signal_session`] and the watcher).
+#[cfg(target_os = "linux")]
+fn signal_session(sid: libc::pid_t, sig: libc::c_int) -> usize {
+    use std::os::fd::AsRawFd;
+    /// The pid named by `/proc` entry `name` when it is a member to signal.
+    unsafe fn member(proc_fd: libc::c_int, name: &[u8], sid: i32, uid: u32, me: i32) -> Option<i32> {
+        let mut path = [0u8; 32];
+        if name.is_empty() || name.len() > 16 {
+            return None;
+        }
+        path[..name.len()].copy_from_slice(name);
+        path[name.len()..name.len() + 6].copy_from_slice(b"/stat\0");
+        // SAFETY: a NUL-terminated path in `path`; fd, stat and buffer are locals.
+        unsafe {
+            let fd = libc::openat(proc_fd, path.as_ptr().cast(), libc::O_RDONLY | libc::O_CLOEXEC);
+            if fd < 0 {
+                return None;
+            }
+            let mut st: libc::stat = std::mem::zeroed();
+            let ok = libc::fstat(fd, &mut st) == 0;
+            // the fields up to the session fit (the command name is at most 64 bytes)
+            let mut buf = [0u8; 512];
+            let n = libc::read(fd, buf.as_mut_ptr().cast(), buf.len());
+            libc::close(fd);
+            if !ok || n <= 0 {
+                return None;
+            }
+            session_member(&buf[..n as usize], st.st_uid, sid, uid, me)
+        }
+    }
+    let mut hits = 0;
+    // SAFETY (whole body): plain syscalls on fds opened here and on stack buffers.
+    unsafe {
+        let (uid, me) = (libc::getuid(), libc::getpid());
+        let proc_fd = libc::open(c"/proc".as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC);
+        if proc_fd < 0 {
+            return 0;
+        }
+        let mut buf = [0u64; 1024]; // 8 KiB, aligned for `linux_dirent64`
+        let mut seen = 0usize;
+        'pass: loop {
+            let n = libc::syscall(libc::SYS_getdents64, proc_fd, buf.as_mut_ptr(), std::mem::size_of_val(&buf));
+            if n <= 0 {
+                break;
+            }
+            let bytes = std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), n as usize);
+            let mut off = 0;
+            // linux_dirent64: d_ino (8), d_off (8), d_reclen (2), d_type (1), d_name (NUL-ended)
+            while off + 19 < bytes.len() {
+                let reclen = u16::from_ne_bytes([bytes[off + 16], bytes[off + 17]]) as usize;
+                if reclen < 20 || off + reclen > bytes.len() {
+                    break 'pass;
+                }
+                let name = &bytes[off + 19..off + reclen];
+                let name = &name[..name.iter().position(|&b| b == 0).unwrap_or(name.len())];
+                off += reclen;
+                seen += 1;
+                if seen > MAX_PROC_ENTRIES {
+                    break 'pass;
+                }
+                let Some(pid) = member(proc_fd, name, sid, uid, me) else { continue };
+                let Ok(pidfd) = pidfd_open(pid) else { continue };
+                if member(proc_fd, name, sid, uid, me) == Some(pid)
+                    && libc::syscall(libc::SYS_pidfd_send_signal, pidfd.as_raw_fd(), sig, std::ptr::null::<libc::siginfo_t>(), 0 as libc::c_uint) == 0
+                {
+                    hits += 1;
+                }
+            }
+        }
+        libc::close(proc_fd);
+    }
+    hits
 }
 
 /// Other Unix systems: no parent-death mechanism (see `TerminalConfig::die_with_parent`).
@@ -474,4 +651,44 @@ pub(crate) fn env_exec_main(mut args: std::env::ArgsOs) -> ! {
 pub(crate) fn path_from_url_path(bytes: Vec<u8>) -> Option<PathBuf> {
     use std::os::unix::ffi::OsStringExt;
     Some(PathBuf::from(std::ffi::OsString::from_vec(bytes)))
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod session_tests {
+    use super::session_member;
+
+    const UID: u32 = 1000;
+    const ME: i32 = 777;
+
+    /// The selection of a session's members from `/proc/<pid>/stat` lines:
+    /// field 6 after the LAST `)` (a command name may hold spaces and parentheses), only this
+    /// user's processes, never pid 1, never this process, nothing from a malformed line.
+    #[test]
+    fn the_session_scan_selects_only_this_users_members_of_the_session() {
+        let pick = |line: &str, owner: u32, sid: i32| session_member(line.as_bytes(), owner, sid, UID, ME);
+        // a job in a group of its own (5001), in session 4200
+        assert_eq!(pick("5001 (sleep) S 4200 5001 4200 34816 5001 4194304 0 0", UID, 4200), Some(5001));
+        // the leader itself
+        assert_eq!(pick("4200 (sh) S 4100 4200 4200 34816 4200 4194560 0 0", UID, 4200), Some(4200));
+        // a command name with ") (" and spaces in it
+        assert_eq!(pick("5002 (a) (b c) S 4200 5002 4200 34816 5002 0 0", UID, 4200), Some(5002));
+        // a command name that looks like the fields: the real session is after the last `)`
+        let tricky = "5003 (x) S 1 1 4200 () R 1 5003 999 34816 5003 0";
+        assert_eq!(pick(tricky, UID, 4200), None, "read before the last `)`");
+        assert_eq!(pick(tricky, UID, 999), Some(5003));
+        // another session, another user, pid 1, this process
+        assert_eq!(pick("5004 (sleep) S 4200 5004 4300 0 -1 0", UID, 4200), None);
+        assert_eq!(pick("5005 (sudo) S 4200 5005 4200 0 -1 0", 0, 4200), None, "another user");
+        assert_eq!(pick("1 (init) S 0 1 4200 0 -1 0", UID, 4200), None, "pid 1");
+        assert_eq!(pick(&format!("{ME} (ferrum-ptywatch) S 1 {ME} 4200 0 -1 0"), UID, 4200), None, "this process");
+        // a session id of 0 or 1 is never ours (kernel threads, init)
+        assert_eq!(pick("5006 (kworker) I 2 0 0 0 -1 0", UID, 0), None);
+        assert_eq!(pick("5007 (x) S 1 1 1 0 -1 0", UID, 1), None);
+        // malformed: no parentheses, no pid, short, not digits, overflow
+        for bad in ["5008 sleep S 4200 5008 4200", "(sleep) S 4200 5009 4200", "5010 (sleep) S 4200", "5011 (sleep) S 4200 5011 42x0 0", "5012x (sleep) S 1 1 4200 0", "99999999999 (s) S 1 1 4200 0", ""] {
+            assert_eq!(pick(bad, UID, 4200), None, "{bad:?}");
+        }
+        // a truncated read past the session field still parses
+        assert_eq!(pick("5013 (sleep) S 4200 5013 4200", UID, 4200), Some(5013));
+    }
 }

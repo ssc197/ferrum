@@ -17,7 +17,8 @@
 //! A terminal in a chat
 //! is the host user's shell started by the server's own
 //! rules ([`TermSvc::open_chat`]): no `FERRUM_` name and no `FERRUM_REMOTE` in its environment,
-//! OSC 52 denied, `die_with_parent`, no frame while hidden.
+//! no client variable, OSC 52 denied, `die_with_parent` (on Linux its background jobs, in its
+//! session, stop with it too), no frame while hidden.
 
 use crate::host::{Cx, Service};
 use ferrum_remote_proto::msg::{self, Msg, TermEventW, TermRowW, code};
@@ -50,6 +51,10 @@ pub const CHAT_NOT_AN_AGENT: &str = "refused: a terminal in a chat cannot carry 
 /// The refusal of a chat terminal's `shell` that is not an absolute path (nothing is looked
 /// up by name or relative to a folder). Fixed: the program is not named.
 pub const CHAT_RELATIVE_SHELL: &str = "refused: the shell of a terminal in a chat must be an absolute path; nothing was started";
+
+/// The refusal of a chat terminal that carries client variables (`OpenTerminal.env` not
+/// empty): its environment is the server's alone (the client sends none). Fixed: no name.
+pub const CHAT_NO_ENV: &str = "refused: a terminal in a chat cannot carry environment variables; nothing was started";
 
 pub struct TermSvc {
     t: Option<Terminal>,
@@ -130,7 +135,9 @@ fn button(b: u8) -> MouseButton {
 
 impl TermSvc {
     pub fn open(cx: &Cx, o: msg::OpenTerminal) -> Result<TermSvc, (u16, String)> {
-        if o.chat {
+        // with `terminal-chat` hidden by the debug switch this server
+        // answers like a protocol 19 one: `chat` is not read (a plain terminal)
+        if o.chat && !crate::switches::without_cap(ferrum_remote_proto::version::CAP_TERMINAL_CHAT) {
             return TermSvc::open_chat(cx, o);
         }
         if o.agent_host != 0 {
@@ -165,20 +172,24 @@ impl TermSvc {
     /// refusal a fixed sentence:
     ///
     /// 1. refused beside any terminal-agent field (`agent_host`, `gate`, `expect`, a
-    ///    non-empty `expect_launch`): [`CHAT_NOT_AN_AGENT`];
+    ///    non-empty `expect_launch`): [`CHAT_NOT_AN_AGENT`]; refused with any client variable
+    ///    (`env` not empty): [`CHAT_NO_ENV`];
     /// 2. the program is `shell` when it is an absolute path ([`CHAT_RELATIVE_SHELL`]
     ///    otherwise), else the login shell (`env::login_shell`: `$SHELL`, the `/etc/passwd`
     ///    shell, `/bin/sh`); the arguments as sent;
     /// 3. the working directory as a plain terminal's;
     /// 4. the environment: the captured login environment (waited for, as `open_agent` does)
-    ///    without any `FERRUM_` name, then the client's variables without any such name; no
-    ///    `FERRUM_REMOTE`; this server's own `FERRUM_` names removed (`INHERITED_ENV_REMOVED`);
+    ///    without any `FERRUM_` name; no `FERRUM_REMOTE`; this server's own `FERRUM_` names
+    ///    removed (`INHERITED_ENV_REMOVED`);
     /// 5. `die_with_parent`; OSC 52 denied whatever is asked; no frame while hidden.
     fn open_chat(cx: &Cx, o: msg::OpenTerminal) -> Result<TermSvc, (u16, String)> {
         use ferrum_agent::terminal_agent::{INHERITED_ENV_REMOVED, removed_from_inherited};
         let refuse = |m: &str| (code::REFUSED, m.to_string());
         if o.agent_host != 0 || o.gate.is_some() || o.expect.is_some() || !o.expect_launch.0.is_empty() {
             return Err(refuse(CHAT_NOT_AN_AGENT));
+        }
+        if !o.env.is_empty() {
+            return Err(refuse(CHAT_NO_ENV));
         }
         let shell = match o.shell {
             Some(s) if std::path::Path::new(&s).is_absolute() => s,
@@ -187,8 +198,7 @@ impl TermSvc {
         };
         let cwd = o.cwd.as_ref().map(|c| c.to_native()).filter(|c| c.is_dir());
         let login = crate::loginenv::vars();
-        let mut env: Vec<(String, String)> = login.iter().filter(|(k, _)| !removed_from_inherited(k) && !o.env.iter().any(|(c, _)| c == k)).cloned().collect();
-        env.extend(o.env.iter().filter(|(k, _)| !removed_from_inherited(k)).cloned());
+        let env: Vec<(String, String)> = login.iter().filter(|(k, _)| !removed_from_inherited(k)).cloned().collect();
         let cfg = TerminalConfig {
             shell: Some(shell),
             args: o.args,

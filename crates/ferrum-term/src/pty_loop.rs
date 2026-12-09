@@ -522,6 +522,10 @@ where
                 match event.key {
                     PTY_CHILD_EVENT_TOKEN => {
                         if let Some(tty::ChildEvent::Exited(status)) = self.pty.next_child_event() {
+                            // reaped just now (`try_wait`): tell the watcher at once
+                            if let Some(f) = self.shared.on_reap.get() {
+                                f();
+                            }
                             // Drain whatever the child wrote before dying.
                             self.drain_on_exit(&mut state, &mut buf, !pty_closed);
                             self.term.lock().exit();

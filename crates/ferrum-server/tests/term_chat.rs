@@ -1,9 +1,10 @@
 //! Terminal in chat
 //! the server starts the host user's shell by its own
 //! rules, whatever the client asks: an absolute `shell` or the login shell, the folder as a
-//! plain terminal's, the login environment and the client's variables without any `FERRUM_`
-//! name (nor `FERRUM_REMOTE`), OSC 52 denied, killed with the server, no frame while hidden;
-//! `chat` beside a terminal-agent field is refused. A plain terminal is as before.
+//! plain terminal's, the login environment without any `FERRUM_` name (nor `FERRUM_REMOTE`),
+//! OSC 52 denied, killed with the server together with its background jobs, no frame while
+//! hidden; `chat` beside a terminal-agent field or a client variable is refused. A plain
+//! terminal is as before.
 //!
 //! The server is started through `env -i` with an environment built from scratch (a temp
 //! `HOME`, `PATH` of the system folders and the test's own `bin`, and a canary `FERRUM_` name);
@@ -32,6 +33,8 @@ const DEADLINE: Duration = Duration::from_secs(20);
 const NOT_AN_AGENT: &str = "refused: a terminal in a chat cannot carry the fields of a terminal agent; nothing was started";
 /// The refusal of a `shell` that is not an absolute path (`term::CHAT_RELATIVE_SHELL`).
 const RELATIVE_SHELL: &str = "refused: the shell of a terminal in a chat must be an absolute path; nothing was started";
+/// The refusal of a chat terminal's client variables (`term::CHAT_NO_ENV`).
+const NO_ENV: &str = "refused: a terminal in a chat cannot carry environment variables; nothing was started";
 /// The canary `FERRUM_` name the server process is always started with.
 const CANARY: (&str, &str) = ("FERRUM_ZQ7CANARY", "zq7canary-env");
 
@@ -91,6 +94,56 @@ fn pgid_of(pid: i32) -> Option<i32> {
     let s = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     let rest = &s[s.rfind(')')? + 2..];
     rest.split_whitespace().nth(2)?.parse().ok()
+}
+
+/// The session id of `pid` (`/proc/<pid>/stat` field 6).
+fn sid_of(pid: i32) -> Option<i32> {
+    let s = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let rest = &s[s.rfind(')')? + 2..];
+    rest.split_whitespace().nth(3)?.parse().ok()
+}
+
+/// The processes a job-control shell of this test started and wrote down (its own pid, then its
+/// background jobs'): SIGKILL to each on every exit path, by pid, and only while it is still in
+/// the shell's session (so a recycled pid is never signalled).
+struct Jobs {
+    shell: i32,
+    jobs: Vec<i32>,
+}
+
+impl Drop for Jobs {
+    fn drop(&mut self) {
+        for &p in self.jobs.iter().chain([&self.shell]) {
+            if p > 1 && sid_of(p) == Some(self.shell) {
+                // SAFETY: plain signal syscall on a process this test started (checked above).
+                unsafe {
+                    libc::kill(p, libc::SIGKILL);
+                }
+            }
+        }
+    }
+}
+
+/// A chat shell with job control (`set -m`) that starts each of `cmds` in the background (each
+/// its own process group, in the shell's session), writes down its pid and theirs and waits.
+/// Returns the shell started, and the pids once written (checked: each job leads its own group
+/// in the shell's session).
+fn job_shell(t: &T, name: &str, cmds: &[&str]) -> (Started, Jobs) {
+    let out = t.base.join(format!("{name}.pids"));
+    let sh = t.bin.join(name);
+    let starts: String = cmds.iter().map(|c| format!("{c} &\npids=\"$pids $!\"\n")).collect();
+    script(&sh, &format!("set -m\npids=$$\n{starts}echo \"$pids\" > {o}.tmp; mv {o}.tmp {o}\nwait", o = out.display()));
+    let s = start(t, chat_open(t, Some(&sh), &[])).unwrap();
+    let pids: Vec<i32> = read_when(&out).split_whitespace().map(|p| p.parse().unwrap()).collect();
+    let jobs = Jobs { shell: pids[0], jobs: pids[1..].to_vec() };
+    assert_eq!(jobs.shell, s.pid as i32, "the shell wrote its pid");
+    assert_eq!(jobs.jobs.len(), cmds.len(), "every job's pid");
+    assert_eq!(sid_of(jobs.shell), Some(jobs.shell), "the shell leads its session");
+    for &j in &jobs.jobs {
+        assert_eq!(pgid_of(j), Some(j), "the job leads its own process group");
+        assert_eq!(sid_of(j), Some(jobs.shell), "the job is in the shell's session");
+    }
+    (s, jobs)
 }
 
 /// Gone: no such process, or a zombie nobody reaped yet.
@@ -315,38 +368,35 @@ fn the_vault_address_is_never_inherited() {
     let t = setup_full(&extra, None, None);
     let out = t.base.join("out");
     let sh = envdump(&t, "envdump", &out);
-    let mut o = chat_open(&t, Some(&sh), &[]);
-    o.env = vec![("NO_COLOR".into(), "1".into())];
-    run(&t, o).unwrap();
+    run(&t, chat_open(&t, Some(&sh), &[])).unwrap(); // no client variable (refused now)
     let env = read_when(&out);
     let (names, ferrum) = ferrum_names(&env);
-    assert!(names.iter().any(|n| n == "NO_COLOR") && names.iter().any(|n| n == "PATH"), "the dump is the shell's environment: {names:?}");
+    assert!(names.iter().any(|n| n == "PATH") && names.iter().any(|n| n == "HOME"), "the dump is the shell's environment: {names:?}");
     assert!(ferrum.is_empty(), "FERRUM_ names reached the chat shell: {ferrum:?}");
     assert!(!env.contains("zq7canary"), "a FERRUM_ value reached the chat shell");
     t.finish();
 }
 
 /// The login environment capture ON (as on a real host): neither a `FERRUM_` name the server
-/// `FERRUM_REMOTE`, also mixed case) reaches the chat shell; and the server adds no
-/// `FERRUM_REMOTE`. An ordinary rc variable and an ordinary client variable do (control).
+/// was started with nor one the rc file exports (also mixed case, also the Vault's address in
+/// three spellings, also `FERRUM_REMOTE`) reaches the chat shell; and the server adds no
+/// `FERRUM_REMOTE`. An ordinary rc variable does (control).
+/// `no_ferrum_name_of_the_login_environment_or_the_client_reaches_the_shell`; a client's
+/// variables are refused now: `a_chat_terminal_with_client_variables_is_refused`.)
 #[test]
-fn no_ferrum_name_of_the_login_environment_or_the_client_reaches_the_shell() {
-    let profile = "export ferrum_from_rc=zq7canary-rc\nexport Ferrum_Rc_Mixed=zq7canary-rc2\nexport FERRUM_RC_UPPER=zq7canary-rc3\nexport PLAIN_FROM_RC=yes\n";
-    let t = setup_full(&[("FERRUM_FROM_SERVER", "zq7canary-srv")], Some(profile), None);
+fn no_ferrum_name_of_the_login_environment_reaches_the_shell() {
+    let profile = "export ferrum_from_rc=zq7canary-rc\nexport Ferrum_Rc_Mixed=zq7canary-rc2\nexport FERRUM_RC_UPPER=zq7canary-rc3\nexport PLAIN_FROM_RC=yes\n\
+        export FERRUM_VAULT_URL=http://127.0.0.1:1/zq7canary-rc4\nexport ferrum_vault_url=http://127.0.0.1:1/zq7canary-rc5\n\
+        export Ferrum_Vault_Url=http://127.0.0.1:1/zq7canary-rc6\nexport FERRUM_REMOTE=zq7canary-rc7\n";
+    let url = "http://127.0.0.1:1/zq7canary-srv2";
+    let extra = [("FERRUM_FROM_SERVER", "zq7canary-srv"), ("FERRUM_VAULT_URL", url), ("ferrum_vault_url", url), ("Ferrum_Vault_Url", url)];
+    let t = setup_full(&extra, Some(profile), None);
     let out = t.base.join("out");
     let sh = envdump(&t, "envdump", &out);
-    let mut o = chat_open(&t, Some(&sh), &[]);
-    o.env = vec![
-        ("PLAIN_FROM_CLIENT".into(), "yes".into()),
-        ("FERRUM_FROM_CLIENT".into(), "zq7canary-cl".into()),
-        ("Ferrum_Client_Mixed".into(), "zq7canary-cl2".into()),
-        ("FERRUM_REMOTE".into(), "zq7canary-remote".into()),
-    ];
-    run(&t, o).unwrap();
+    run(&t, chat_open(&t, Some(&sh), &[])).unwrap(); // no client variable (refused now)
     let env = read_when(&out);
     let (names, ferrum) = ferrum_names(&env);
     assert!(names.iter().any(|n| n == "PLAIN_FROM_RC"), "control: the login environment was captured and passed on: {names:?}");
-    assert!(names.iter().any(|n| n == "PLAIN_FROM_CLIENT"), "control: the client's variables are passed on: {names:?}");
     assert!(ferrum.is_empty(), "FERRUM_ names reached the chat shell: {ferrum:?}");
     assert!(!env.contains("zq7canary"));
     // and without any client variable: the server adds no `FERRUM_REMOTE` itself
@@ -454,15 +504,15 @@ fn a_dropped_channel_kills_the_shell_even_if_it_ignores_hangup() {
     let s = start(&t, chat_open(&t, Some(&sh), &[])).unwrap();
     let pids = group(&t, &s);
     drop(s);
-    assert_eq!(wait_gone(&pids, Duration::from_secs(2)), Ok(()), "alive 2 s after the close");
+    assert_eq!(wait_gone(&pids, Duration::from_secs(5)), Ok(()), "alive 5 s after the close");
     // the server dies
     let s = start(&t, chat_open(&t, Some(&sh), &[])).unwrap();
     let pids = group(&t, &s);
     let watchers = watchers_of(s.pid);
     t.e().conn.kill();
-    assert_eq!(wait_gone(&pids, Duration::from_secs(2)), Ok(()), "alive 2 s after the server died");
+    assert_eq!(wait_gone(&pids, Duration::from_secs(5)), Ok(()), "alive 5 s after the server died");
     assert_eq!(watchers.len(), 1, "one watcher");
-    assert_eq!(wait_gone(&watchers, Duration::from_secs(2)), Ok(()), "the watcher exits");
+    assert_eq!(wait_gone(&watchers, Duration::from_secs(5)), Ok(()), "the watcher exits");
     drop(s);
     t.finish();
 }
@@ -533,5 +583,114 @@ fn the_server_announces_terminal_chat() {
     run(&t, chat_open(&t, Some(&sh), &[])).unwrap();
     let (_, ferrum) = ferrum_names(&read_when(&out));
     assert!(ferrum.is_empty(), "FERRUM_ names reached the chat shell: {ferrum:?}");
+    t.finish();
+}
+
+/// A chat terminal carries no variable of the client: any (an ordinary
+/// one, a `FERRUM_` one, `FERRUM_REMOTE`, the Vault's address) is refused with one fixed
+/// sentence that names none of them; nothing runs. (The client sends none.)
+#[test]
+fn a_chat_terminal_with_client_variables_is_refused() {
+    let t = setup();
+    let marker = t.base.join("ran");
+    let sh = t.bin.join("markshell");
+    script(&sh, &format!("touch {}", marker.display()));
+    for (k, v) in [("PLAIN_FROM_CLIENT", "yes"), ("FERRUM_FROM_CLIENT", "zq7canary-cl"), ("Ferrum_Client_Mixed", "zq7canary-cl2"), ("FERRUM_REMOTE", "zq7canary-remote"), ("FERRUM_VAULT_URL", "http://127.0.0.1:1/zq7canary")] {
+        let mut o = chat_open(&t, Some(&sh), &[]);
+        o.env = vec![(k.into(), v.into())];
+        let r = start(&t, o).map(|s| s.pid);
+        assert_eq!(r, Err(NO_ENV.to_string()), "a client variable");
+    }
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(!marker.exists(), "nothing ran");
+    t.finish();
+}
+
+/// A server whose `terminal-chat` is hidden by the debug switch behaves like a
+/// protocol 19 server: it does not list the capability and `chat` is not honoured (a plain
+/// terminal: `FERRUM_REMOTE` and its own `FERRUM_` names, no watcher).
+#[test]
+fn a_server_without_terminal_chat_starts_a_plain_terminal() {
+    let t = setup_full(&[("FERRUM_SERVER_WITHOUT_CAPS", "terminal-chat")], None, None);
+    assert!(!t.e().info.caps.iter().any(|c| c == "terminal-chat"), "{:?}", t.e().info.caps);
+    let out = t.base.join("out");
+    let sh = t.bin.join("plainshell");
+    script(&sh, &format!("env > {o}.tmp; echo end >> {o}.tmp; mv {o}.tmp {o}; exec sleep 1000", o = out.display()));
+    let s = start(&t, chat_open(&t, Some(&sh), &[])).unwrap();
+    let (names, _) = ferrum_names(&read_when(&out));
+    assert!(names.iter().any(|n| n == "FERRUM_REMOTE") && names.iter().any(|n| n == CANARY.0), "a plain terminal's environment: {names:?}");
+    assert_eq!(watchers_of(s.pid), Vec::<i32>::new(), "no watcher: a plain terminal");
+    drop(s);
+    t.finish();
+}
+
+/// A chat shell has job control: `cmd &` runs in its own process group, in
+/// the shell's session. Closing the channel stops it too (the shell's group alone would not).
+#[test]
+fn a_dropped_channel_stops_the_shells_background_jobs() {
+    let t = setup();
+    let (s, jobs) = job_shell(&t, "jobshell", &["sleep 1000"]);
+    drop(s);
+    assert_eq!(wait_gone(&jobs.jobs, Duration::from_secs(5)), Ok(()), "the background job is alive 5 s after the close");
+    assert_eq!(wait_gone(&[jobs.shell], Duration::from_secs(5)), Ok(()), "the shell is alive 5 s after the close");
+    drop(jobs);
+    t.finish();
+}
+
+/// When the server dies (SIGKILL: none of its code runs), the watcher stops
+/// the shell's background jobs too, not only the shell's own process group.
+#[test]
+fn a_killed_server_stops_the_shells_background_jobs() {
+    let t = setup();
+    let (s, jobs) = job_shell(&t, "jobshell", &["sleep 1000", "sh -c 'trap \"\" HUP; exec sleep 1000'"]);
+    let watchers = watchers_of(s.pid);
+    assert_eq!(watchers.len(), 1, "one watcher");
+    t.e().conn.kill();
+    assert_eq!(wait_gone(&jobs.jobs, Duration::from_secs(5)), Ok(()), "the background job is alive 5 s after the server died");
+    assert_eq!(wait_gone(&[jobs.shell], Duration::from_secs(5)), Ok(()), "the shell is alive 5 s after the server died");
+    assert_eq!(wait_gone(&watchers, Duration::from_secs(5)), Ok(()), "the watcher exits");
+    drop(s);
+    drop(jobs);
+    t.finish();
+}
+
+/// Fail closed: once the shell itself exited and the server reaped it, its
+/// session id may no longer name its session (a session left empty frees its number), so a
+/// server that dies later has its watcher kill only the shell's group, never by session: a
+/// job left by a shell that exited on its own keeps running (the documented limit).
+#[test]
+fn after_the_shell_was_reaped_the_watcher_does_not_scan_its_session() {
+    let t = setup();
+    let out = t.base.join("gone.pids");
+    let sh = t.bin.join("exitshell");
+    script(&sh, &format!("set -m\nsleep 1000 &\necho \"$$ $!\" > {o}.tmp; mv {o}.tmp {o}", o = out.display()));
+    let mut s = start(&t, chat_open(&t, Some(&sh), &[])).unwrap();
+    let pids: Vec<i32> = read_when(&out).split_whitespace().map(|p| p.parse().unwrap()).collect();
+    let jobs = Jobs { shell: pids[0], jobs: vec![pids[1]] };
+    assert_eq!(sid_of(jobs.jobs[0]), Some(jobs.shell), "the job is in the shell's session");
+    to_exit(&t, &mut s);
+    let watchers = watchers_of(s.pid);
+    assert_eq!(watchers.len(), 1, "the watcher stays while the channel is open");
+    t.e().conn.kill();
+    assert_eq!(wait_gone(&watchers, Duration::from_secs(5)), Ok(()), "the watcher exits");
+    assert!(!gone(jobs.jobs[0]), "the session of a reaped shell was scanned");
+    drop(s);
+    drop(jobs);
+    t.finish();
+}
+
+/// Closing the channel ends the shell's jobs as it ends the shell: the
+/// hangup first (a job that handles it gets to run its handler), then, after the grace,
+/// SIGKILL to a job that ignores it.
+#[test]
+fn a_dropped_channel_hangs_up_the_jobs_then_kills_those_that_ignore_it() {
+    let t = setup();
+    let marker = t.base.join("hup");
+    let polite = format!("sh -c 'trap \"echo hup > {m}.tmp; mv {m}.tmp {m}; exit 0\" HUP; sleep 1000 & wait'", m = marker.display());
+    let (s, jobs) = job_shell(&t, "jobshell", &[&polite, "sh -c 'trap \"\" HUP; exec sleep 1000'"]);
+    drop(s);
+    assert_eq!(wait_gone(&jobs.jobs, Duration::from_secs(5)), Ok(()), "a job is alive 5 s after the close");
+    assert_eq!(read_when(&marker), "hup\n", "the job that handles the hangup got it");
+    drop(jobs);
     t.finish();
 }

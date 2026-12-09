@@ -107,7 +107,9 @@
 /// 20 = terminal in chat (additive, behind [`CAP_TERMINAL_CHAT`]): `OpenTerminal.chat`, one
 /// trailing `bool`: the server starts the host user's shell with its own rules (an absolute
 /// `shell` or the login shell, no `FERRUM_` name and no `FERRUM_REMOTE` in its environment,
-/// OSC 52 denied, stopped with the server, no frame while hidden). Nothing branches on this
+/// no client variable, OSC 52 denied, stopped with the server on Linux together with its
+/// background jobs except those left by a shell that exited on its own, no frame while
+/// hidden). Nothing branches on this
 /// number
 /// A protocol 19 server does
 /// not list the capability and would read the record without `chat` (a plain terminal, with
