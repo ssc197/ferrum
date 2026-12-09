@@ -241,3 +241,268 @@ fn the_connect_row_is_listed_only_with_remote_on() {
     assert!(!off.iter().any(|l| l.starts_with("Connect to WSL")), "{off:?}");
     assert!(off.iter().any(|l| l.starts_with("Open folder")), "{off:?}");
 }
+
+// ---- hover: the rows of the page look and act clickable ----
+
+/// `list.hoverBackground` of the default theme (Ferrum Forge): what a hovered list row is painted with
+/// everywhere.
+const LIST_HOVER: &str = "#1D1915FF";
+
+/// The point of a row where a click and the hover are tried: inside the row, off its text.
+fn spot(r: &[f64]) -> (f64, f64) {
+    (r[0] + r[2] - 5.0, r[1] + r[3] * 0.5)
+}
+
+/// The rects of the Start rows, the Recent rows and More as the page lays them out.
+fn layout(e: &Env) -> (Vec<Vec<f64>>, Vec<Vec<f64>>, Vec<f64>) {
+    let st = run_empty(e, "settle");
+    let w = &st["welcome"];
+    let start = w["start"].as_array().unwrap().iter().map(|r| rect(&r["rect"])).collect();
+    let recent = w["recent"].as_array().unwrap().iter().map(|r| rect(&r["rect"])).collect();
+    (start, recent, rect(&w["more"]))
+}
+
+/// Runs `script` (pointer steps) and reads, after it, the state and every filled rect the window paints
+/// as (x, y, w, h, fill).
+fn hovered(e: &Env, script: &str) -> (Value, Vec<(Vec<f64>, String)>) {
+    let painted = e.root.join("painted.json");
+    let _ = std::fs::remove_file(&painted);
+    let st = run_empty(e, &format!("settle\n{script}\nsettle\ndump-painted {}", painted.display()));
+    let p: Value = serde_json::from_str(&std::fs::read_to_string(&painted).unwrap()).unwrap();
+    let items = p.as_array().cloned().or_else(|| p["items"].as_array().cloned()).unwrap_or_else(|| panic!("dump-painted: {p}"));
+    let fills = items.iter().filter(|i| i["kind"] == "rect").map(|i| (rect(&i["rect"]), i["fill"].as_str().unwrap().to_string())).collect();
+    (st, fills)
+}
+
+/// How many rects of exactly `r` are painted in the hover colour.
+fn hover_fills(fills: &[(Vec<f64>, String)], r: &[f64]) -> usize {
+    fills.iter().filter(|(fr, c)| c == LIST_HOVER && fr.iter().zip(r).all(|(a, b)| (a - b).abs() < 0.01)).count()
+}
+
+fn all_hover_fills(fills: &[(Vec<f64>, String)]) -> usize {
+    fills.iter().filter(|(_, c)| c == LIST_HOVER).count()
+}
+
+fn move_to(r: &[f64]) -> String {
+    let (x, y) = spot(r);
+    format!("move {x} {y}")
+}
+
+#[test]
+fn hovering_a_start_row_paints_the_list_hover_background_in_that_row_only() {
+    let e = env(None);
+    let (start, _, _) = layout(&e);
+    let (st, fills) = hovered(&e, &move_to(&start[2]));
+    assert_eq!(st["welcome"]["hover"], "New file", "{}", st["welcome"]);
+    assert_eq!(hover_fills(&fills, &start[2]), 1, "the hovered row is not painted in the hover colour");
+    assert_eq!(all_hover_fills(&fills), 1, "another rect has the hover colour");
+    // Nothing hovered: no row has it.
+    let (st, fills) = hovered(&e, "move 5 5");
+    assert!(st["welcome"]["hover"].is_null(), "{}", st["welcome"]);
+    assert_eq!(all_hover_fills(&fills), 0);
+}
+
+#[test]
+fn moving_to_another_start_row_moves_the_hover_and_leaving_clears_it() {
+    let e = env(None);
+    let (start, _, _) = layout(&e);
+    let (st, fills) = hovered(&e, &format!("{}\n{}", move_to(&start[2]), move_to(&start[1])));
+    assert_eq!(st["welcome"]["hover"], "Switch to Agent Mode", "{}", st["welcome"]);
+    assert_eq!(hover_fills(&fills, &start[1]), 1);
+    assert_eq!(hover_fills(&fills, &start[2]), 0, "the first row kept its hover");
+    // The pointer leaves the window.
+    let (st, fills) = hovered(&e, &format!("{}\nmouseleave", move_to(&start[2])));
+    assert!(st["welcome"]["hover"].is_null(), "{}", st["welcome"]);
+    assert_eq!(all_hover_fills(&fills), 0, "a hover stayed after the pointer left");
+}
+
+#[test]
+fn the_first_start_row_also_shows_the_hover_colour_when_hovered() {
+    let e = env(None);
+    let (start, _, _) = layout(&e);
+    let (_, fills) = hovered(&e, &move_to(&start[0]));
+    assert_eq!(hover_fills(&fills, &start[0]), 1);
+}
+
+#[test]
+fn hovering_a_recent_row_paints_the_list_hover_background_in_that_row_only() {
+    let e = env(None);
+    let (_, recent, _) = layout(&e);
+    let (st, fills) = hovered(&e, &move_to(&recent[1]));
+    assert_eq!(st["welcome"]["hover"], "beta", "{}", st["welcome"]);
+    assert_eq!(hover_fills(&fills, &recent[1]), 1);
+    assert_eq!(all_hover_fills(&fills), 1);
+    let (st, fills) = hovered(&e, &format!("{}\n{}", move_to(&recent[1]), move_to(&recent[3])));
+    assert_eq!(st["welcome"]["hover"], "delta", "{}", st["welcome"]);
+    assert_eq!(hover_fills(&fills, &recent[3]), 1);
+    assert_eq!(hover_fills(&fills, &recent[1]), 0);
+    let (st, fills) = hovered(&e, &format!("{}\nmouseleave", move_to(&recent[1])));
+    assert!(st["welcome"]["hover"].is_null());
+    assert_eq!(all_hover_fills(&fills), 0);
+}
+
+#[test]
+fn hovering_more_underlines_it_in_the_link_hover_colour() {
+    let e = env(None);
+    let (_, _, more) = layout(&e);
+    let painted = |script: &str| -> Vec<Value> {
+        let path = e.root.join("painted.json");
+        let _ = std::fs::remove_file(&path);
+        run_empty(&e, &format!("settle\n{script}\nsettle\ndump-painted {}", path.display()));
+        let p: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        p.as_array().cloned().or_else(|| p["items"].as_array().cloned()).unwrap()
+    };
+    let inside = |i: &Value| {
+        let x = i["x"].as_f64().or_else(|| i["rect"][0].as_f64()).unwrap();
+        let y = i["y"].as_f64().or_else(|| i["rect"][1].as_f64()).unwrap();
+        x >= more[0] && x <= more[0] + more[2] && y >= more[1] - 1.0 && y <= more[1] + more[3]
+    };
+    let still = painted("move 5 5");
+    let on = painted(&move_to(&more));
+    let rects = |v: &[Value]| v.iter().filter(|i| i["kind"] == "rect" && inside(i)).count();
+    assert_eq!(rects(&on), rects(&still) + 1, "More has no underline while hovered");
+    let color = |v: &[Value]| v.iter().find(|i| i["kind"] == "text" && i["text"].as_str().is_some_and(|t| t.starts_with("More"))).map(|i| i["color"].clone());
+    assert!(color(&on).is_some(), "More was not painted");
+    let (st, _) = hovered(&e, &move_to(&more));
+    assert_eq!(st["welcome"]["hover"], "More", "{}", st["welcome"]);
+}
+
+#[test]
+fn the_hover_rectangle_is_the_click_rectangle() {
+    let e = env(None);
+    let (start, _, _) = layout(&e);
+    // The hover is on "New file" at this point; a click at the same point runs that row.
+    let (x, y) = spot(&start[2]);
+    let st = run_empty(&e, &format!("settle\nmove {x} {y}\nsettle\nassert-state /welcome/hover \"New file\"\nmousedown {x} {y}\nmouseup {x} {y}\nsettle"));
+    assert_eq!(st["tabs"].as_array().unwrap().len(), 1, "{st}");
+    assert_eq!(st["tabs"][0]["title"], "Untitled-1", "{}", st["tabs"][0]);
+    // Just outside the row's rectangle: no hover and a click runs nothing.
+    let out_y = start[2][1] + start[2][3] + 2.0;
+    let (x, y) = (x, out_y);
+    let st = run_empty(&e, &format!("settle\nmove {x} {y}\nsettle\nassert-state /welcome/hover null\nmousedown {x} {y}\nmouseup {x} {y}\nsettle"));
+    assert_eq!(st["tabs"].as_array().unwrap().len(), 0, "{st}");
+}
+
+#[test]
+fn a_pointer_moving_inside_one_row_asks_for_no_frame() {
+    let e = env(None);
+    let (start, _, _) = layout(&e);
+    let r = &start[2];
+    let a = e.root.join("a.json");
+    let b = e.root.join("b.json");
+    let st = run_empty(
+        &e,
+        &format!(
+            "settle\nmove {} {}\nsettle\ndump-state {}\nmove {} {}\nmove {} {}\nmove {} {}\nsettle\ndump-state {}",
+            r[0] + 20.0,
+            r[1] + 5.0,
+            a.display(),
+            r[0] + 60.0,
+            r[1] + 12.0,
+            r[0] + r[2] * 0.5,
+            r[1] + r[3] - 6.0,
+            r[0] + r[2] - 8.0,
+            r[1] + 8.0,
+            b.display()
+        ),
+    );
+    let a: Value = serde_json::from_str(&std::fs::read_to_string(&a).unwrap()).unwrap();
+    let b: Value = serde_json::from_str(&std::fs::read_to_string(&b).unwrap()).unwrap();
+    assert_eq!(b["welcome"]["hover"], "New file", "{}", st["welcome"]);
+    assert_eq!(a["redraws"], b["redraws"], "moving inside a row repainted: {} -> {}", a["redraws"], b["redraws"]);
+    assert_eq!(st["timers"], json!([]), "a timer is armed");
+    // Entering the next row is one frame.
+    let c = e.root.join("c.json");
+    let st = run_empty(&e, &format!("settle\n{}\nsettle\ndump-state {}\n{}", move_to(&start[2]), c.display(), move_to(&start[1])));
+    let c: Value = serde_json::from_str(&std::fs::read_to_string(&c).unwrap()).unwrap();
+    assert_eq!(st["redraws"].as_u64().unwrap() - c["redraws"].as_u64().unwrap(), 1, "{} -> {}", c["redraws"], st["redraws"]);
+}
+
+#[test]
+fn no_row_is_hovered_under_an_overlay_and_the_hover_does_not_come_back_stale() {
+    let e = env(None);
+    let (start, _, _) = layout(&e);
+    // The Command Palette opens over the page while the pointer stays on a row.
+    let (st, fills) = hovered(&e, &format!("{}\nkey ctrl+shift+p", move_to(&start[2])));
+    assert!(!st["quickInput"]["mode"].is_null(), "the palette did not open: {}", st["quickInput"]);
+    assert!(st["welcome"]["hover"].is_null(), "a row stayed hovered under the palette: {}", st["welcome"]);
+    assert_eq!(all_hover_fills(&fills), 0, "a row is painted hovered under the palette");
+    // The pointer moves onto another row under the palette: still none; after it closes, none until a move.
+    let (st, fills) = hovered(&e, &format!("{}\nkey ctrl+shift+p\n{}\nkey escape", move_to(&start[2]), move_to(&start[1])));
+    assert!(st["quickInput"]["mode"].is_null(), "{}", st["quickInput"]);
+    assert!(st["welcome"]["hover"].is_null(), "{}", st["welcome"]);
+    assert_eq!(all_hover_fills(&fills), 0);
+    // And a click that opens the picker (More) leaves nothing hovered.
+    let (_, _, more) = layout(&e);
+    let (x, y) = spot(&more);
+    let (st, fills) = hovered(&e, &format!("move {x} {y}\nmousedown {x} {y}\nmouseup {x} {y}"));
+    assert!(!st["quickInput"]["mode"].is_null(), "{st}");
+    assert!(st["welcome"]["hover"].is_null(), "{}", st["welcome"]);
+    assert_eq!(all_hover_fills(&fills), 0);
+}
+
+#[test]
+fn no_hover_is_left_after_a_click_closes_the_page() {
+    let e = env(None);
+    let (start, _, _) = layout(&e);
+    // "New file" opens a tab: the page is gone, so is its hover.
+    let (x, y) = spot(&start[2]);
+    let st = run_empty(&e, &format!("settle\nmove {x} {y}\nmousedown {x} {y}\nmouseup {x} {y}\nsettle"));
+    assert_eq!(st["tabs"].as_array().unwrap().len(), 1, "{st}");
+    assert!(st["welcome"].is_null(), "{}", st["welcome"]);
+    assert_eq!(st["cursor"], "Default", "the hand stayed over an editor");
+}
+
+#[test]
+fn the_pointer_cursor_is_the_hand_over_a_row_and_the_default_elsewhere() {
+    let e = env(None);
+    let (start, recent, more) = layout(&e);
+    let cursor = |script: &str| run_empty(&e, &format!("settle\n{script}\nsettle"))["cursor"].clone();
+    assert_eq!(cursor(&move_to(&start[1])), "Pointer");
+    assert_eq!(cursor(&move_to(&recent[0])), "Pointer");
+    assert_eq!(cursor(&move_to(&more)), "Pointer");
+    assert_eq!(cursor("move 5 5"), "Default");
+    assert_eq!(cursor(&format!("{}\nmouseleave\nmove 5 5", move_to(&start[1]))), "Default");
+    assert_eq!(cursor(&format!("{}\nmove 5 5", move_to(&start[1]))), "Default");
+}
+
+#[test]
+fn the_keyboard_focus_look_stays_apart_from_the_hover() {
+    let e = env(None);
+    let (start, _, _) = layout(&e);
+    // Focus on "New file" by keys, the pointer on another row: the focus ring is on the focused row only,
+    // the hover colour on the hovered row only.
+    let painted = e.root.join("painted.json");
+    let st = run_empty(&e, &format!("settle\nkey tab\nkey down\nkey down\n{}\nsettle\ndump-painted {}", move_to(&start[1]), painted.display()));
+    assert_eq!(st["welcome"]["focused"], "New file", "{}", st["welcome"]);
+    assert_eq!(st["welcome"]["hover"], "Switch to Agent Mode", "{}", st["welcome"]);
+    let p: Value = serde_json::from_str(&std::fs::read_to_string(&painted).unwrap()).unwrap();
+    let items = p.as_array().cloned().or_else(|| p["items"].as_array().cloned()).unwrap();
+    let ringed = |r: &[f64]| items.iter().filter(|i| i["kind"] == "rect" && i["borderWidth"].as_f64().unwrap_or(0.0) > 0.0 && {
+        let q = rect(&i["rect"]);
+        (q[0] - (r[0] - 4.0)).abs() < 0.5 && (q[1] - (r[1] - 4.0)).abs() < 0.5 && (q[2] - (r[2] + 8.0)).abs() < 0.5 && (q[3] - (r[3] + 8.0)).abs() < 0.5
+    }).count();
+    assert_eq!(ringed(&start[2]), 1, "the focused row has no ring");
+    assert_eq!(ringed(&start[1]), 0, "the hovered row has a focus ring");
+    let fills: Vec<(Vec<f64>, String)> = items.iter().filter(|i| i["kind"] == "rect").map(|i| (rect(&i["rect"]), i["fill"].as_str().unwrap().to_string())).collect();
+    assert_eq!(hover_fills(&fills, &start[1]), 1, "the hovered row has no hover colour");
+}
+
+#[test]
+fn the_compact_page_rows_show_the_hover_too() {
+    let e = env(None);
+    let (code, out, st) = run_args(&e, "1440x900", &[&e.ws], "settle", None);
+    assert_eq!(code, 0, "{out}");
+    let rows: Vec<Vec<f64>> = st["welcome"]["rows"].as_array().unwrap().iter().map(rect).collect();
+    let r = &rows[1];
+    let painted = e.root.join("painted.json");
+    let (x, y) = (r[0] + r[2] * 0.5, r[1] + r[3] * 0.5);
+    let (code, out, st) = run_args(&e, "1440x900", &[&e.ws], &format!("settle\nmove {x} {y}\nsettle\ndump-painted {}", painted.display()), None);
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(st["welcome"]["hover"], "Go to File", "{}", st["welcome"]);
+    let p: Value = serde_json::from_str(&std::fs::read_to_string(&painted).unwrap()).unwrap();
+    let items = p.as_array().cloned().or_else(|| p["items"].as_array().cloned()).unwrap();
+    let fills: Vec<(Vec<f64>, String)> = items.iter().filter(|i| i["kind"] == "rect").map(|i| (rect(&i["rect"]), i["fill"].as_str().unwrap().to_string())).collect();
+    assert_eq!(hover_fills(&fills, r), 1);
+    assert_eq!(all_hover_fills(&fills), 1);
+}
