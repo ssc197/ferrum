@@ -514,6 +514,17 @@ pub fn confusable(a: &str, b: &str) -> bool {
     keys(a).iter().any(|k| kb.contains(k))
 }
 
+/// The look-alike keys of `b` ([`confusable`] compares these), for a caller that compares many
+/// names with the same `b` (computed once).
+pub fn look_alike_keys(b: &str) -> Vec<String> {
+    keys(b)
+}
+
+/// [`confusable`] with `b`'s keys computed before ([`look_alike_keys`]).
+pub fn confusable_with_keys(a: &str, kb: &[String]) -> bool {
+    !a.is_empty() && keys(a).iter().any(|k| kb.contains(k))
+}
+
 /// `name` as words: the characters of its [`skeleton`], cut where a word ends: at a space,
 /// punctuation or a symbol, at a lower-case letter followed by a capital ("ClaudeNative"),
 /// before AND after the last capital of a run followed by a lower-case letter ("OpenAIAgent",
@@ -966,6 +977,15 @@ mod tests {
         assert_eq!(reason("Coclex", &[]).as_deref(), Some(NAME_RESERVED_REASON));
         assert_eq!(reason("Other One", &["Other One".into()]).as_deref(), Some(NAME_TAKEN_REASON));
         assert_eq!(reason("Gemini CLI", &[]), None);
+    }
+
+    /// Keys computed once compare as `confusable` does.
+    #[test]
+    fn keys_computed_once_compare_alike() {
+        let kb = look_alike_keys("Codex");
+        for name in ["Codex", "Coclex", "C0dex", "\u{0421}odex", "Codec", "My Codex", "", "Co\u{200b}dex"] {
+            assert_eq!(confusable_with_keys(name, &kb), confusable(name, "Codex"), "{name:?}");
+        }
     }
 
     fn one_reason(v: Value, others: &[String]) -> Option<String> {

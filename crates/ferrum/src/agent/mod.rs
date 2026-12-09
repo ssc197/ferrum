@@ -546,8 +546,15 @@ pub fn install(wb: &mut Workbench) {
 pub(crate) fn skipped_custom_lines(skipped: &[(String, String)]) -> Vec<String> {
     skipped
         .iter()
-        .filter(|(_, why)| why == registry::CUSTOM_RESERVED_REASON)
-        .map(|(id, _)| format!("A custom agent in your settings was skipped: \u{201c}{}\u{201d} uses a built-in agent's name.", ferrum_agent::terminal_agent::quoted_notice(id)))
+        .filter_map(|(id, why)| {
+            // "a built-in agent's name" only for a built-in's name or a look-alike of one
+            let what = match why.as_str() {
+                registry::CUSTOM_RESERVED_REASON => "a built-in agent's name",
+                registry::CUSTOM_RESERVED_OTHER_REASON => "a reserved name",
+                _ => return None,
+            };
+            Some(format!("A custom agent in your settings was skipped: \u{201c}{}\u{201d} uses {what}.", ferrum_agent::terminal_agent::quoted_notice(id)))
+        })
         .collect()
 }
 

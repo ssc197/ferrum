@@ -822,7 +822,9 @@ fn show_terminal_dialog(wb: &mut Workbench, root: PathBuf, id: String, cfg: Arc<
     } else {
         "Ferrum asks again when these files change or the agent's definition changes."
     };
-    let detail = format!("{message}\n\n{}", cfg.summary(40));
+    // the plain statement of what a terminal agent is, between the question and
+    // the files (the gate's dialog shows it); the ACP gate's text is not this one
+    let detail = format!("{message}\n\n{}\n\n{}", super::termchat::form::STATEMENT, cfg.summary(40));
     let (key, bound, complete) = (cfg.key, cfg.searched.clone(), untimed(&cfg));
     let r2 = root.clone();
     // the definition (fingerprint) of the start this question is shown for
@@ -856,6 +858,9 @@ fn show_terminal_dialog(wb: &mut Workbench, root: PathBuf, id: String, cfg: Arc<
         wb.agent.chat_dirty = true;
     });
     if !rows.is_empty() {
+        // a dialog with a list paints the list, not the detail: the statement
+        // is its first row
+        rows.insert(0, DetailRow::para(super::termchat::form::STATEMENT.to_string()));
         let mut s = crate::modal::Summary::new(Vec::new(), footer, rows);
         s.expanded = true;
         m = m.with_summary(s);

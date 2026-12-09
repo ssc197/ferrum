@@ -94,6 +94,17 @@ impl Form {
     }
 }
 
+impl Form {
+    /// Zeroize what the fields hold (their text, undo steps and preedit) and the refusals.
+    fn wipe(&mut self) {
+        for i in &mut self.inputs {
+            i.wipe();
+        }
+        self.errors = Default::default();
+        self.error = None;
+    }
+}
+
 impl Default for Form {
     fn default() -> Self {
         Form::new()
@@ -125,7 +136,10 @@ pub fn open(wb: &mut Workbench, cx: &mut Cx) {
 
 /// Close the form; nothing is written.
 pub fn close(wb: &mut Workbench) {
-    if wb.agent.add_form.take().is_some() {
+    // every way out (Cancel, Escape, Add, the feature off, another page of the
+    // chat): the fields' text and undo steps are zeroized before the form is dropped
+    if let Some(mut f) = wb.agent.add_form.take() {
+        f.wipe();
         wb.agent.chat_dirty = true;
     }
 }
@@ -153,12 +167,19 @@ pub fn manage(wb: &mut Workbench, cx: &mut Cx) {
 pub fn open_user_settings_at(wb: &mut Workbench, cx: &mut Cx, key: &str) {
     let path = wb.settings.user_path().to_path_buf();
     wb.run_command(cx, "workbench.action.openSettingsJson", &Value::Null);
-    let text = std::fs::metadata(&path).ok().filter(|m| m.len() <= 1 << 20).and_then(|_| std::fs::read_to_string(&path).ok()).unwrap_or_default();
+    let text = small_file_text(&path).unwrap_or_default();
     let needle = format!("\"{key}\"");
     if let Some((row, line)) = text.lines().enumerate().find(|(_, l)| l.contains(&needle)) {
         let col = line.find(&needle).map_or(0, |c| line[..c].chars().count());
         wb.open_file(cx, &path, crate::workbench::OpenOptions { goto: Some((row as u32 + 1, col as u32 + 1)), focus: true, ..Default::default() });
     }
+}
+
+/// The text of `path` when it is a regular file of at most 1 MB (a FIFO or a
+/// device at the settings path is never opened, so it cannot block the UI thread).
+fn small_file_text(path: &std::path::Path) -> Option<String> {
+    std::fs::metadata(path).ok().filter(|m| m.is_file() && m.len() <= 1 << 20)?;
+    std::fs::read_to_string(path).ok()
 }
 
 // ------------------------------------------------------------------ what the form holds
@@ -178,7 +199,8 @@ fn preview(f: &Form) -> (Option<String>, Option<String>) {
         return (None, None);
     }
     let line = |args: &[String]| std::iter::once(word(command)).chain(args.iter().map(|a| word(a))).collect::<Vec<_>>().join(" ");
-    let starts = Some(line(&terminal_agent::split_args(f.inputs[2].text()).unwrap_or_default()));
+    // no list while the field does not split (an unclosed quote)
+    let starts = terminal_agent::split_args(f.inputs[2].text()).ok().map(|a| line(&a));
     let resume = f.inputs[3].text();
     let continues = match terminal_agent::split_args(resume) {
         Ok(a) if !a.is_empty() => Some(line(&a)),
@@ -209,14 +231,16 @@ fn worded(reason: &str, name: &str) -> (Option<usize>, String) {
     if reason.starts_with("command") {
         return (Some(1), sentence(reason));
     }
+    // the setting's field names are worded as the form labels the fields
+    let labelled = |r: &str| sentence(&r.split(' ').map(|w| match w { "resumeArgs" => "Arguments to continue", "args" => "Arguments", w => w }).collect::<Vec<_>>().join(" "));
     if reason.starts_with("args and resumeArgs") {
-        return (Some(2), sentence(reason));
+        return (Some(2), labelled(reason));
     }
-    if reason.contains("resumeArgs") {
-        return (Some(3), sentence(reason));
+    if reason.split(' ').any(|w| w == "resumeArgs") {
+        return (Some(3), labelled(reason));
     }
-    if reason.contains("args") {
-        return (Some(2), sentence(reason));
+    if reason.split(' ').any(|w| w == "args") {
+        return (Some(2), labelled(reason));
     }
     (None, reason.into())
 }
@@ -374,7 +398,6 @@ fn layout(f: &Form, cx: &mut Cx, m: &crate::workbench::Metrics, w: f32) -> (Piec
     y += m.px(10.0);
     wrap(cx, &mut out, &mut y, NOTICES, m.ui_small, false);
     y += m.px(10.0);
-    wrap(cx, &mut out, &mut y, KEY_WARNING, m.ui_small, true);
     wrap(cx, &mut out, &mut y, SETTINGS_LINE, m.ui_small, false);
     y += m.px(6.0);
     let bw = |cx: &mut Cx, label: &str| cx.text().shape(label, FontId::UI, m.ui, ferrum_gfx::Color::WHITE).width() + m.px(24.0);
@@ -384,6 +407,9 @@ fn layout(f: &Form, cx: &mut Cx, m: &crate::workbench::Metrics, w: f32) -> (Piec
     // the footer
     let mut foot = Vec::new();
     let mut fy = m.px(10.0);
+    // the key warning is in view whenever Add is: first in the footer, in bold
+    wrap(cx, &mut foot, &mut fy, KEY_WARNING, m.ui_small, true);
+    fy += m.px(8.0);
     if let Some(e) = &f.error {
         let lines = view_kit::wrap_detail(e, inner, |s| cx.text().shape(s, FontId::UI, m.ui_small, ferrum_gfx::Color::WHITE).width());
         for l in lines {
@@ -427,7 +453,9 @@ pub fn paint(wb: &mut Workbench, scene: &mut Scene, cx: &mut Cx, area: Rect, foc
         }
     }
     f.view_h = view_h;
-    let foot_y = (area.y + content_h - f.scroll).min(area.bottom() - foot_h);
+    // (a panel too short for the footer: the footer starts at the top, the warning first, and
+    // what does not fit, Add and Cancel at the end, is cut; the body gets no height)
+    let foot_y = (area.y + content_h - f.scroll).min(area.bottom() - foot_h).max(area.y);
     if content_h > view_h {
         // a divider over a pinned footer
         scene.fill_rect(Rect::new(area.x, foot_y, area.w, 1.0), th.panel_border);
@@ -648,6 +676,44 @@ mod tests {
         f.inputs[1].set_text("ev\u{202e}il");
         f.inputs[2].set_text("");
         assert_eq!(preview(&f).0.as_deref(), Some("ev\\u{202e}il"));
+        // no list while a field does not split
+        f.inputs[2].set_text("--model \"a b");
+        f.inputs[3].set_text("\"--resume");
+        assert_eq!(preview(&f), (None, None));
+    }
+
+    /// Closing wipes the fields: text, undo steps.
+    #[test]
+    fn a_closed_form_wipes_its_fields() {
+        let mut f = Form::new();
+        for (k, i) in f.inputs.iter_mut().enumerate() {
+            i.insert(&format!("zq7canary{k}"));
+        }
+        f.errors[0] = Some("x".into());
+        f.wipe();
+        for i in &mut f.inputs {
+            assert_eq!(i.text(), "");
+            assert!(!i.undo(), "no undo step is left");
+            assert_eq!(i.text(), "");
+        }
+        assert!(f.errors.iter().all(Option::is_none));
+    }
+
+    /// Only a regular file is read; a FIFO is never opened.
+    #[cfg(unix)]
+    #[test]
+    fn only_a_regular_settings_file_is_read() {
+        let d = tempfile::tempdir().unwrap();
+        let file = d.path().join("settings.json");
+        std::fs::write(&file, "{}\n").unwrap();
+        assert_eq!(small_file_text(&file).as_deref(), Some("{}\n"));
+        let fifo = d.path().join("fifo.json");
+        let made = std::process::Command::new("mkfifo").arg(&fifo).status().unwrap();
+        assert!(made.success());
+        // (opening it for reading would block: the check must say no first)
+        assert_eq!(small_file_text(&fifo), None);
+        assert_eq!(small_file_text(d.path()), None, "a folder");
+        assert_eq!(small_file_text(&d.path().join("none")), None);
     }
 
     #[test]
@@ -659,6 +725,10 @@ mod tests {
         assert_eq!(worded("command must be 1 to 1024 bytes without a NUL character.", "x").0, Some(1));
         assert_eq!(worded("Argument 2 of resumeArgs is not a string.", "x").0, Some(3));
         assert_eq!(worded("Argument 2 of args is not a string.", "x").0, Some(2));
-        assert_eq!(worded("args and resumeArgs together hold more than 8192 bytes.", "x").0, Some(2));
+        assert_eq!(worded("args and resumeArgs together hold more than 8192 bytes.", "x"), (Some(2), "Arguments and Arguments to continue together hold more than 8192 bytes.".into()));
+        // the fields as the form labels them
+        assert_eq!(worded("args holds more than 64 arguments.", "x"), (Some(2), "Arguments holds more than 64 arguments.".into()));
+        assert_eq!(worded("resumeArgs holds more than 64 arguments.", "x"), (Some(3), "Arguments to continue holds more than 64 arguments.".into()));
+        assert_eq!(worded("Argument 2 of resumeArgs is not a string.", "x"), (Some(3), "Argument 2 of Arguments to continue is not a string.".into()));
     }
 }

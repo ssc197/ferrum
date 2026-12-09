@@ -817,8 +817,8 @@ fn agents_with_the_same_label_show_their_ids() {
 fn every_agent_id_is_an_agent_and_long_ids_are_handled_alike() {
     let e = plain();
     let ws = e.ws.to_string_lossy().into_owned();
-    let long_ok = "a".repeat(128);
-    let too_long = "b".repeat(129);
+    let long_ok = "a".repeat(64); // the agent-id bound, 64 bytes
+    let too_long = "b".repeat(65);
     write_index(&e, json!([
         entry(&ws, "\u{0}all-agents", Some("Nul"), ZETA_CHAT, "One", 60),
         entry(&ws, &long_ok, Some("Long"), CODEX_CHAT, "Two", 120),

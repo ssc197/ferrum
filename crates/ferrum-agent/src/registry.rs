@@ -384,6 +384,14 @@ pub fn launch_limits_mapping(entry: &AgentEntry) -> Vec<LimitMapping> {
 
 /// Why a custom agent was skipped for its name (the app tells the user about these).
 pub const CUSTOM_RESERVED_REASON: &str = "its name is a built-in agent's name or looks like one, or says it is official, built in or Ferrum's";
+/// Why a custom agent was skipped for a reserved name that is not a built-in
+/// agent's (nor a look-alike of one): it starts with a built-in agent's name, names Ferrum, or
+/// says it is official or built in.
+pub const CUSTOM_RESERVED_OTHER_REASON: &str = "its name is reserved: it starts with a built-in agent's name, names Ferrum, or says it is official or built in";
+
+/// A custom agent's id: at most this many bytes (the longest agent id there is: a terminal agent's
+/// is `term:` and at most `terminal_agent::ID_MAX` bytes, a built-in's is shorter).
+pub const CUSTOM_ID_MAX: usize = 64;
 
 /// A custom agent's name: at most this many characters.
 pub const CUSTOM_NAME_MAX: usize = 200;
@@ -412,7 +420,7 @@ pub fn with_user_agents_noted(mut entries: Vec<AgentEntry>, user_settings: &Valu
     let list = user_settings.get("agent.customAgents").or_else(|| user_settings.get("agent").and_then(|a| a.get("customAgents")));
     let Some(list) = list.and_then(Value::as_array) else { return (entries, skipped) };
     for v in list.iter().take(64) {
-        let Some(id) = v.get("id").and_then(Value::as_str).filter(|s| !s.is_empty() && s.len() <= 64) else { continue };
+        let Some(id) = v.get("id").and_then(Value::as_str).filter(|s| !s.is_empty() && s.len() <= CUSTOM_ID_MAX) else { continue };
         if crate::terminal_agent::is_terminal_id(id) {
             // the two kinds of user-defined agent never share an id
             let why = format!("ids starting with \"{}\" belong to terminal agents", crate::terminal_agent::ID_PREFIX);
@@ -455,7 +463,8 @@ pub fn with_user_agents_noted(mut entries: Vec<AgentEntry>, user_settings: &Valu
         }
         let builtin_names: Vec<String> = entries.iter().filter(|e| e.builtin).map(|e| e.display_name.clone()).collect();
         if !crate::terminal_agent::passes_for_reserved(display_name, &builtin_names, false) {
-            let why = CUSTOM_RESERVED_REASON;
+            // a built-in's name or a look-alike of one, or another reserved name
+            let why = if builtin_names.iter().any(|b| crate::terminal_agent::confusable(display_name, b)) { CUSTOM_RESERVED_REASON } else { CUSTOM_RESERVED_OTHER_REASON };
             log::warn!("{}", skipped_note(id, why));
             skipped.push((id.to_string(), why.to_string()));
             continue;

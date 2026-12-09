@@ -28,6 +28,7 @@ agent.test.cardMode agents
 agent.test.chooseMode agents
 agent.test.endConnection agents
 agent.test.expandCard agents
+agent.test.fillSnapshots agents
 agent.test.history agents
 agent.test.queueAction agents
 agent.test.refuseStarts agents
