@@ -447,3 +447,88 @@ fn the_server_does_not_link_the_vault() {
     assert!(!server.status.success(), "ferrum-server links ferrum-vault: {}", String::from_utf8_lossy(&server.stdout));
     assert!(String::from_utf8_lossy(&server.stderr).contains("did not match any packages"), "{}", String::from_utf8_lossy(&server.stderr));
 }
+
+// ---------------------------------------------------------------- snapshot slots on the host
+
+/// A server that keeps a copy of what the window sent to it, one file per connection
+/// (`<n>.bin` in the returned folder); the server is the wrapper's own process (`exec`).
+fn recorder(e: &Env) -> (std::path::PathBuf, std::path::PathBuf) {
+    use std::os::unix::fs::PermissionsExt;
+    let log = e.root.join("to-server");
+    std::fs::create_dir_all(&log).unwrap();
+    let w = e.root.join("record-server");
+    let (d, fifo) = (log.display(), e.root.join("to-server-fifo").display().to_string());
+    std::fs::write(&w, format!("#!/bin/sh\nn=$(ls '{d}' | wc -l)\nrm -f '{fifo}'$n\nmkfifo '{fifo}'$n\nexec 3<&0\ntee '{d}/'$n.bin <&3 >'{fifo}'$n 3<&- &\nexec 3<&-\nexec '{}' \"$@\" <'{fifo}'$n\n", server_bin().display())).unwrap();
+    std::fs::set_permissions(&w, std::fs::Permissions::from_mode(0o755)).unwrap();
+    (w, log)
+}
+
+/// One recorded `AgentSnapshot`: (slot, compare, forget).
+type Snapshot = (u32, Option<u32>, Vec<u32>);
+
+/// Every `AgentSnapshot` of each recorded connection: (slot, compare, forget). Every byte must
+/// decode (only an incomplete last frame is tolerated).
+fn recorded_snapshots(log: &std::path::Path) -> Vec<Vec<Snapshot>> {
+    use ferrum_remote_proto::Msg;
+    use ferrum_remote_proto::frame::{FrameDecoder, KIND_DATA, Reassembler, find_preamble};
+    let mut files: Vec<(usize, std::path::PathBuf)> =
+        std::fs::read_dir(log).unwrap().flatten().filter_map(|d| Some((d.file_name().to_str()?.strip_suffix(".bin")?.parse().ok()?, d.path()))).collect();
+    files.sort();
+    files
+        .into_iter()
+        .map(|(n, f)| {
+            let bytes = std::fs::read(&f).unwrap();
+            let Some(Ok(start)) = find_preamble(&bytes) else { panic!("connection {n}: no preamble") };
+            let (mut d, mut r, mut out) = (FrameDecoder::default(), Reassembler::default(), Vec::new());
+            d.push(&bytes[start..]);
+            while let Some(f) = d.next_frame().unwrap_or_else(|e| panic!("connection {n}: {e}")) {
+                if f.header.kind != KIND_DATA {
+                    continue;
+                }
+                if let Some(m) = r.push(f.header.chan, f.header.flags, &f.payload).unwrap_or_else(|e| panic!("connection {n}: {e}")) {
+                    match Msg::decode(&m) {
+                        Msg::AgentSnapshot(s) => out.push((s.slot, s.compare, s.forget.clone())),
+                        m @ (Msg::Invalid { .. } | Msg::Unknown { .. }) => panic!("connection {n}: {m:?}"),
+                        _ => {}
+                    }
+                }
+            }
+            out
+        })
+        .collect()
+}
+
+/// The slots of a connection the server still holds after its messages (taken, not forgotten).
+fn live_slots(snaps: &[Snapshot]) -> Vec<u32> {
+    let mut live = std::collections::BTreeSet::new();
+    for (slot, _, forget) in snaps {
+        for f in forget {
+            live.remove(f);
+        }
+        live.insert(*slot);
+    }
+    live.into_iter().collect()
+}
+
+/// Chat turns whose after-snapshots no message uses leave nothing behind on the
+/// host: each is released with the next snapshot message (only the last one is held).
+#[test]
+fn chat_turns_leave_no_snapshot_behind_on_the_host() {
+    let n = 5;
+    let turns: Vec<Value> = (0..n).map(|i| json!([{"text": format!("t{i}")}])).collect();
+    let e = env(true, "claude", json!(turns));
+    let (w, log) = recorder(&e);
+    let mut s = OPEN.to_string();
+    for i in 0..n {
+        // the after-snapshot is taken on its own (the grace period passes, no message waits)
+        s.push_str(&format!("{SUBMIT}{}wait 3800\nsettle\n", turn_done(i)));
+    }
+    let (code, out) = run_remote(&e, &s, &[&p(&e.ws)], &[("FERRUM_TEST_SERVER", w.to_str().unwrap())]);
+    assert_eq!(code, 0, "{out}");
+    let snaps = recorded_snapshots(&log);
+    assert_eq!(snaps.len(), 1);
+    let afters = snaps[0].iter().filter(|x| x.1.is_some()).count();
+    assert_eq!(afters, n, "each turn compared: {:?}", snaps[0]);
+    let live = live_slots(&snaps[0]);
+    assert!(live.len() <= 1, "slots left on the host: {live:?} ({:?})", snaps[0]);
+}

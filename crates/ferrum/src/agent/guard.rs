@@ -293,10 +293,21 @@ pub fn spawn_gate(wb: &Workbench, id: &str) -> Option<Arc<SpawnGate>> {
 /// instruction files reused from `wb.agent.walks`), or by the remote host (which reuses its
 /// own).
 fn scanner(wb: &Workbench) -> Arc<project_config::ScanFn> {
-    match super::hostfs::remote(wb).filter(|_| super::hostfs::folder_is_remote(wb)) {
-        Some(r) => r.scanner(),
-        None => {
-            let walks = wb.agent.walks.clone();
+    scanner_for(super::hostfs::folder_is_remote(wb), super::hostfs::remote(wb).cloned(), &wb.agent.walks)
+}
+
+/// The text of a scan of a remote folder whose host channel is not open.
+const NO_HOST_SCAN: &str = "this folder's agent configuration (the remote host's agent channel is not open)";
+
+/// [`scanner`] from its inputs: a remote folder is scanned by its host only; without the host's
+/// channel (a drop or a reconnect in between) the scan fails closed and nothing is walked on
+/// this machine (as `snapshot_for`).
+fn scanner_for(remote_folder: bool, remote: Option<Arc<super::remote::RemoteAgents>>, walks: &Arc<project_config::WalkCache>) -> Arc<project_config::ScanFn> {
+    match (remote_folder, remote) {
+        (true, Some(r)) => r.scanner(),
+        (true, None) => Arc::new(|_: &Path, _: &LaunchProfile| ProjectConfig { failures: vec![NO_HOST_SCAN.into()], ..Default::default() }),
+        (false, _) => {
+            let walks = walks.clone();
             Arc::new(move |root: &Path, profile: &LaunchProfile| walks.scan(root, profile))
         }
     }
@@ -1349,7 +1360,7 @@ fn local_snapshot(tracker: &std::sync::Mutex<manifest::Tracker>, walks: &project
     let unwatched = t.unwatched();
     drop(t);
     *recent.lock().unwrap_or_else(|e| e.into_inner()) = Some((m.clone(), unwatched));
-    Ok((super::remote::Snap { truncated: m.truncated, local: Some(m), slot: None, missed, approx: false }, d))
+    Ok((super::remote::Snap { truncated: m.truncated, local: Some(m), slot: None, host: 0, missed, approx: false }, d))
 }
 
 /// The user types in the chat: when the next message's snapshot would walk the whole
@@ -1411,7 +1422,7 @@ fn spawn_snapshot(wb: &mut Workbench, job: Job) {
         Job::After(c, t) => wb.agent.scans.before.get(&(c.clone(), *t)).cloned(),
         Job::Before => None,
     };
-    if let Some(rx) = snapshot_for(wb, before) {
+    if let Some(rx) = snapshot_for(wb, before, false) {
         wb.agent.scans.job = Some((job, rx));
     }
 }
@@ -1421,7 +1432,7 @@ fn spawn_snapshot(wb: &mut Workbench, job: Job) {
 /// from it. The caller polls the receiver on the wake the thread sends. Used by the turns'
 /// snapshots ([`spawn_snapshot`]) and by a terminal chat's Review (`termchat::review`); `None`:
 /// no folder, or no thread.
-pub(crate) fn snapshot_for(wb: &mut Workbench, before: Option<super::remote::Snap>) -> Option<Receiver<SnapResult>> {
+pub(crate) fn snapshot_for(wb: &mut Workbench, before: Option<super::remote::Snap>, keep_before: bool) -> Option<Receiver<SnapResult>> {
     let root = super::root(wb)?;
     // the folder is walked where it is: on this machine, or by the server of the remote host
     let remote = super::hostfs::remote(wb).filter(|_| super::hostfs::folder_is_remote(wb)).cloned();
@@ -1442,7 +1453,7 @@ pub(crate) fn snapshot_for(wb: &mut Workbench, before: Option<super::remote::Sna
         .name("ferrum-agent-scan".into())
         .spawn(move || {
             let r: SnapResult = match (remote, local) {
-                (Some(r), _) => r.snapshot(before.as_ref()),
+                (Some(r), _) => r.snapshot(before.as_ref(), keep_before),
                 // the test hook above
                 (None, Some(t)) => local_snapshot(&t, &walks, before, &recent).map(|(mut s, d)| {
                     s.missed |= force_missed;
@@ -1462,7 +1473,7 @@ pub(crate) fn snapshot_for(wb: &mut Workbench, before: Option<super::remote::Sna
 /// (see [`send_prompt`]), and what a terminal chat's start does, so neither waits for a walk of
 /// 22-45 s. `None`: the file system reports changes (a snapshot is cheap) or none was taken.
 pub(crate) fn ready_before_snapshot(wb: &Workbench) -> Option<super::remote::Snap> {
-    unwatched_recent(wb).map(|m| super::remote::Snap { truncated: m.truncated, local: Some(m), slot: None, missed: false, approx: true })
+    unwatched_recent(wb).map(|m| super::remote::Snap { truncated: m.truncated, local: Some(m), slot: None, host: 0, missed: false, approx: true })
 }
 
 /// The last complete snapshot of this machine's folder and whether its file system reports
@@ -1491,7 +1502,9 @@ pub fn send_prompt(wb: &mut Workbench, id: &str, session: &str, text: String, bl
     }
     wb.agent.scans.pending = Some((id.to_string(), session.to_string(), text, blocks));
     wb.agent.scans.rechecked = false;
-    wb.agent.scans.held = None;
+    if let Some(old) = wb.agent.scans.held.take() {
+        release_snap(wb, &old);
+    }
     prompt_check(wb, id);
     if let Some(m) = unwatched_recent(wb) {
         // A folder whose changes the file system does not report (a WSL share, a network
@@ -1506,7 +1519,7 @@ pub fn send_prompt(wb: &mut Workbench, id: &str, session: &str, text: String, bl
         if let Some((Job::After(c, t), _)) = &wb.agent.scans.job {
             wb.agent.scans.approx.insert((c.clone(), *t));
         }
-        wb.agent.scans.ready_before = Some(super::remote::Snap { truncated: m.truncated, local: Some(m), slot: None, missed: false, approx: true });
+        wb.agent.scans.ready_before = Some(super::remote::Snap { truncated: m.truncated, local: Some(m), slot: None, host: 0, missed: false, approx: true });
         (wb.waker)();
     } else if wb.agent.scans.job.is_none() {
         // an after-snapshot still due serves as this prompt's before-snapshot too
@@ -1607,7 +1620,9 @@ pub fn poll_scans(wb: &mut Workbench) -> Option<u64> {
             Err(_) => {
                 // the check did not finish (its thread died): never "no answer = allowed"
                 wb.agent.scans.gate = None;
-                wb.agent.scans.held = None;
+                if let Some(old) = wb.agent.scans.held.take() {
+                    release_snap(wb, &old);
+                }
                 if let Some((id, _, _, _)) = wb.agent.scans.pending.take() {
                     super::push_extra(wb, &id, super::Extra::Error("Ferrum could not check this folder's agent configuration before sending.".into()));
                     super::send::on_agent(wb, &id, super::send::Event::PromptFailed, Some(super::NOT_SENT.into()));
@@ -1619,7 +1634,9 @@ pub fn poll_scans(wb: &mut Workbench) -> Option<u64> {
         && let Some((id, _, text, blocks)) = wb.agent.scans.pending.take()
     {
         // never a prompt that may start a process for a configuration the user did not accept
-        wb.agent.scans.held = None;
+        if let Some(old) = wb.agent.scans.held.take() {
+            release_snap(wb, &old);
+        }
         wb.agent.scans.ready_before = None;
         log::info!("prompt of {id} held back by the configuration gate: {e}");
         if e.contains(project_config::GATE_TIMED_OUT) {
@@ -1661,6 +1678,17 @@ pub fn poll_scans(wb: &mut Workbench) -> Option<u64> {
         && let Ok(m) = rx.try_recv()
     {
         let (job, _) = wb.agent.scans.job.take().expect("job");
+        // the after-snapshot that would serve the waiting message compares with a
+        // "before" of an earlier connection: nothing was sent; the message takes a fresh
+        // "before" as a first turn's does (the old turn is not compared)
+        if fresh_before_instead(&job, m.as_ref().err().map(String::as_str), wb.agent.scans.pending.is_some()) {
+            if let Job::After(c, t) = &job {
+                wb.agent.scans.before.remove(&(c.clone(), *t));
+            }
+            spawn_snapshot(wb, Job::Before);
+            let now = ferrum_agent::util::now_ms();
+            return wb.agent.scans.due.iter().map(|d| d.2.saturating_sub(now)).min();
+        }
         let (snap, diff) = match m {
             Ok(x) => (Some(x.0), x.1),
             Err(e) => {
@@ -1716,7 +1744,12 @@ pub fn poll_scans(wb: &mut Workbench) -> Option<u64> {
             (Some((id, session, text, blocks)), Some(m)) => super::prompt_now(wb, &id, &session, &text, blocks, Some(m)).map_err(|e| (id, e)),
             // never a prompt without the snapshot Review compares against
             (Some((id, ..)), None) => Err((id, "Ferrum could not take the snapshot of this folder that Review compares against (the remote host did not answer), so the message was not sent.".to_string())),
-            (None, _) => Ok(()),
+            // no message uses this snapshot: its slot is released on the host
+            (None, Some(m)) => {
+                release_snap(wb, &m);
+                Ok(())
+            }
+            (None, None) => Ok(()),
         };
         if let Err((id, e)) = sent {
             super::push_extra(wb, &id, super::Extra::Error(e));
@@ -1746,8 +1779,24 @@ pub fn note_before(wb: &mut Workbench, conn: &str, turn: TurnId, m: super::remot
     wb.agent.scans.before.insert((conn.to_string(), turn), m);
     while wb.agent.scans.before.len() > 8 {
         let k = wb.agent.scans.before.keys().next().cloned().expect("key");
-        wb.agent.scans.before.remove(&k);
+        if let Some(old) = wb.agent.scans.before.remove(&k) {
+            release_snap(wb, &old);
+        }
     }
+}
+
+/// A remote snapshot nothing uses any more: its slot is forgotten on its host
+/// with the next snapshot message (`RemoteAgents::release`: only on the host it is on).
+fn release_snap(wb: &Workbench, s: &super::remote::Snap) {
+    if let Some(r) = super::hostfs::remote(wb) {
+        r.release(s);
+    }
+}
+
+/// An after-snapshot that would serve a waiting message failed because its
+/// "before" is another (earlier) agent host's: the message takes a fresh "before" instead.
+fn fresh_before_instead(job: &Job, err: Option<&str>, waiting: bool) -> bool {
+    matches!(job, Job::After(..)) && waiting && err == Some(super::remote::OTHER_HOST)
 }
 
 /// One change of the folder during a turn that is not attributed to the agent.
@@ -1801,6 +1850,37 @@ mod tests {
 
     fn found(file: &str, kind: Kind) -> Finding {
         Finding { file: file.into(), kind, outside: false, lines: vec!["present".into()] }
+    }
+
+    /// Only an after-snapshot refused for another host's "before", with a message
+    /// waiting, takes a fresh "before" (a host that did not answer still refuses the message).
+    #[test]
+    fn a_message_behind_a_snapshot_of_another_host_takes_a_fresh_one() {
+        let after = Job::After("fake".into(), TurnId(1));
+        let other = Some(crate::agent::remote::OTHER_HOST);
+        assert!(fresh_before_instead(&after, other, true));
+        assert!(!fresh_before_instead(&after, other, false), "no message: nothing to take");
+        assert!(!fresh_before_instead(&after, Some("the remote host did not answer"), true));
+        assert!(!fresh_before_instead(&after, None, true));
+        assert!(!fresh_before_instead(&Job::Before, other, true));
+    }
+
+    /// A remote folder without its host's channel is never walked on this
+    /// machine: the scan fails closed (a failure, no key: never passes an empty scan).
+    #[test]
+    fn a_remote_folder_without_its_host_channel_fails_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("CLAUDE.md"), "x\n").unwrap();
+        let walks = project_config::WalkCache::new();
+        let profile = LaunchProfile { tag: "term:a terminal 00".into() };
+        let cfg = scanner_for(true, None, &walks)(dir.path(), &profile);
+        assert_eq!(cfg.failures, vec![NO_HOST_SCAN.to_string()]);
+        assert!(cfg.key.is_none() && cfg.findings.is_empty() && !cfg.is_empty(), "closed, nothing walked");
+        assert_eq!(walks.walks.load(std::sync::atomic::Ordering::Relaxed), 0, "nothing walked here");
+        assert_eq!(project_config::decide(&cfg, None, false), (false, false));
+        // a local folder is walked here
+        let local = scanner_for(false, None, &walks)(dir.path(), &profile);
+        assert!(local.findings.iter().any(|f| f.file.contains("CLAUDE.md")), "{:?}", local.findings);
     }
 
     /// A terminal start that ended forgets its own once-only pass, its

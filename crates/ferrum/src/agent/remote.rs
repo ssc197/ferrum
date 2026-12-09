@@ -171,10 +171,25 @@ enum Job {
     Observe(Vec<PathBuf>),
 }
 
+/// Agent hosts alive in this process (each holds its host channel and its fetch thread); the
+/// dump's `liveAgentHosts` in test mode.
+pub static LIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// The ids of agent hosts ([`RemoteAgents::id`]); 0 is this machine (a snapshot with no slot).
+static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// The refusal of a comparison whose "before" snapshot is another agent host's (a
+/// reconnect, or a channel opened again): its slot number means nothing on this host, or names
+/// another snapshot. Nothing is sent.
+pub const OTHER_HOST: &str = "the snapshot was taken on an earlier connection to the remote host";
+
 /// The agent host of one remote window (one connection generation, one folder, trusted).
 pub struct RemoteAgents {
     pub host: RemoteAgentHost,
     pub generation: u64,
+    /// This agent host's own id: its snapshots' slots are numbered per host channel,
+    /// from 1, so a slot is only this host's when the snapshot carries this id.
+    pub id: u64,
     /// The folder, in the host's spelling.
     pub root: PathBuf,
     pub root_remote: RemotePath,
@@ -193,18 +208,29 @@ pub struct RemoteAgents {
     /// The slot of the snapshot taken when the user started typing (only to start the
     /// server's first walk early): forgotten with the next snapshot.
     warm_slot: Mutex<Option<u32>>,
+    /// Slots of this host to forget with the next snapshot message (a Review comparison's own
+    /// snapshot, a terminal chat's "before" snapshot that was let go:).
+    released: Mutex<Vec<u32>>,
     /// The port the server reported for its Vault relay listener (0: not listening), set by
     /// `vault::endpoint`: the one port [`spawn_env`] lets an agent's address name.
     relay_port: std::sync::atomic::AtomicU32,
+}
+
+impl Drop for RemoteAgents {
+    fn drop(&mut self) {
+        LIVE.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 impl RemoteAgents {
     pub fn new(host: RemoteAgentHost, generation: u64, label: String, home: Option<PathBuf>, waker: Waker) -> Arc<RemoteAgents> {
         let root_remote = host.root().clone();
         let (tx, rx) = crossbeam_channel::unbounded::<Job>();
+        LIVE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let me = Arc::new(RemoteAgents {
             host,
             generation,
+            id: NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             root: from_remote(&root_remote),
             root_remote,
             label,
@@ -215,6 +241,7 @@ impl RemoteAgents {
             wanted: Mutex::new(Default::default()),
             policy: Mutex::new(None),
             warm_slot: Mutex::new(None),
+            released: Mutex::new(Vec::new()),
             relay_port: std::sync::atomic::AtomicU32::new(0),
         });
         // The fetch thread: blocks on its queue (no wakeup when idle), ends when the last
@@ -380,12 +407,33 @@ impl RemoteAgents {
     }
 
     /// Snapshot the folder on the server; with `before`, also the differences from it.
-    /// BLOCKING. `Err`: the server did not answer.
-    pub fn snapshot(&self, before: Option<&Snap>) -> SnapResult {
+    /// `keep_before` (a terminal chat's Review, compared again later): the "before" snapshot
+    /// stays on the server and this comparison's own snapshot is released with the next
+    /// message; otherwise (a turn) the "before" snapshot is forgotten. A `before` of another
+    /// agent host ([`OTHER_HOST`]) sends nothing. BLOCKING. `Err`: the server did not
+    /// answer.
+    pub fn snapshot(&self, before: Option<&Snap>, keep_before: bool) -> SnapResult {
+        if before.is_some_and(|b| b.slot.is_some() && b.host != self.id) {
+            return Err(OTHER_HOST.into());
+        }
         let slot = self.host.new_slot();
         let cmp = before.and_then(|b| b.slot);
-        let forget: Vec<u32> = cmp.into_iter().chain(lock(&self.warm_slot).take()).collect();
-        let d = self.host.snapshot(slot, cmp, &forget)?;
+        let mut forget: Vec<u32> = std::mem::take(&mut *lock(&self.released));
+        forget.extend(lock(&self.warm_slot).take());
+        if !keep_before {
+            forget.extend(cmp);
+        }
+        let d = match self.host.snapshot(slot, cmp, &forget) {
+            Ok(d) => d,
+            Err(e) => {
+                put_back(&self.released, forget, Some(slot));
+                return Err(e);
+            }
+        };
+        if keep_before && cmp.is_some() {
+            // the comparison's own snapshot is not kept: released with the next message
+            lock(&self.released).push(slot);
+        }
         let diff = d.compared.then(|| {
             let v: Vec<Diff> = d
                 .diff
@@ -403,16 +451,27 @@ impl RemoteAgents {
                 .collect();
             (v, d.truncated || d.diff_cut)
         });
-        Ok((Snap { local: None, slot: Some(slot), truncated: d.truncated, missed: false, approx: false }, diff))
+        Ok((Snap { local: None, slot: Some(slot), host: self.id, truncated: d.truncated, missed: false, approx: false }, diff))
     }
 
     /// A snapshot the user's typing started, so the server's first walk of the folder does
     /// not delay the first message (the server's tracker keeps it). BLOCKING.
     pub fn warm(&self) {
         let slot = self.host.new_slot();
-        let forget: Vec<u32> = lock(&self.warm_slot).take().into_iter().collect();
+        let mut forget: Vec<u32> = std::mem::take(&mut *lock(&self.released));
+        forget.extend(lock(&self.warm_slot).take());
         if self.host.snapshot(slot, None, &forget).is_ok() {
             *lock(&self.warm_slot) = Some(slot);
+        } else {
+            put_back(&self.released, forget, Some(slot));
+        }
+    }
+
+    /// `s` is not needed any more: its slot is forgotten with the next snapshot message, when
+    /// it is this host's (a slot of another host is never named here).
+    pub fn release(&self, s: &Snap) {
+        if let Some(slot) = s.slot.filter(|_| s.host == self.id) {
+            lock(&self.released).push(slot);
         }
     }
 
@@ -436,6 +495,8 @@ pub type SnapResult = Result<(Snap, Option<(Vec<Diff>, bool)>), String>;
 pub struct Snap {
     pub local: Option<Arc<ferrum_agent::manifest::Manifest>>,
     pub slot: Option<u32>,
+    /// The agent host the slot is on ([`RemoteAgents::id`]; 0: this machine's snapshot).
+    pub host: u64,
     pub truncated: bool,
     /// This machine's snapshot listed a nested instruction file or `.claude/` folder the
     /// configuration check's cached search had not found (its search was forgotten).
@@ -837,9 +898,24 @@ impl FileView for RemoteView {
     }
 }
 
+/// A snapshot message that failed (not sent, or not answered in time on a live
+/// connection): the slots it was to forget, and its own (the server may have taken it after
+/// all), go with the next message on this host (`released` is this host's own list).
+fn put_back(released: &Mutex<Vec<u32>>, forget: Vec<u32>, slot: Option<u32>) {
+    lock(released).extend(forget.into_iter().chain(slot));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What a failed message was to release is released with the next one.
+    #[test]
+    fn slots_a_failed_message_was_to_release_are_kept_for_the_next() {
+        let r = Mutex::new(vec![9]);
+        put_back(&r, vec![2, 3], Some(4));
+        assert_eq!(*lock(&r), vec![9, 2, 3, 4]);
+    }
 
     #[test]
     fn the_inspector_finds_the_paths_the_policy_will_check() {

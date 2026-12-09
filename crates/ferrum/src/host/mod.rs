@@ -362,6 +362,22 @@ impl RemoteHost {
         ferrum_remote::path::remote_key_for(&self.key_prefix(), p)
     }
 
+    /// Connected: the authority names the distribution it connected to, so a
+    /// reconnect stays on it and never follows a changed default distribution silently
+    /// (`--remote wsl` and Connect to WSL start with the default one).
+    fn pin_distribution(&mut self) {
+        self.authority = self.reopen_authority();
+    }
+
+    /// The distribution named by the server's environment reply, when the bootstrap
+    /// did not name one: kept, and pinned at once (not only at the next connect).
+    fn learn_distribution(&mut self, d: &str) {
+        if self.distro.is_empty() && !d.is_empty() {
+            self.distro = d.to_string();
+            self.pin_distribution();
+        }
+    }
+
     /// The authority to open another folder of this host with (the distro resolved).
     pub fn reopen_authority(&self) -> Authority {
         match &self.authority {
@@ -582,6 +598,7 @@ fn connected(wb: &mut Workbench, _cx: &mut Cx, info: ServerInfo) {
     let Some(r) = wb.host.remote_mut() else { return };
     let Some(conn) = r.conn.clone() else { return };
     let was_reconnect = r.generation > 0;
+    r.pin_distribution();
     r.phase = Phase::Connected;
     r.generation += 1;
     r.connected_at = Some(Instant::now());
@@ -677,9 +694,7 @@ fn reply(wb: &mut Workbench, cx: &mut Cx, id: u64, m: Msg) {
                 if e.login_env { "captured".to_string() } else { format!("not captured: {}", e.login_env_error.clone().unwrap_or_default()) }
             );
             if let Some(r) = wb.host.remote_mut() {
-                if r.distro.is_empty() && !e.distro.is_empty() {
-                    r.distro = e.distro.clone();
-                }
+                r.learn_distribution(&e.distro);
                 r.env = Some(e);
             }
             maybe_open_folder(wb, cx);
@@ -875,6 +890,45 @@ pub fn shutdown(host: &mut Host) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// a WSL window opened on the default distribution names it once connected; a reconnect
+    /// starts on that one (its bootstrap gets `Some`), whatever the default is then. The labels and
+    /// keys are the same as before (they were the distribution's already).
+    #[test]
+    fn a_connected_wsl_window_stays_on_its_distribution() {
+        let mut r = RemoteHost::new(Authority::Wsl(None), None);
+        // not resolved yet (the bootstrap failed before it named one): nothing to pin
+        r.pin_distribution();
+        assert_eq!(r.authority, Authority::Wsl(None));
+        r.distro = "Ubuntu".into(); // `Boot::Distro`
+        let (label, key) = (r.label(), r.key_prefix());
+        r.pin_distribution();
+        assert_eq!(r.authority, Authority::Wsl(Some("Ubuntu".into())));
+        assert_eq!((r.label(), r.key_prefix()), (label, key));
+        assert_eq!(r.reopen_authority(), Authority::Wsl(Some("Ubuntu".into())));
+        // another host's authority is unchanged
+        let mut s = RemoteHost::new(Authority::Ssh("box".into()), None);
+        s.pin_distribution();
+        assert_eq!(s.authority, Authority::Ssh("box".into()));
+        let mut t = RemoteHost::new(Authority::Test("Ubuntu".into()), None);
+        t.pin_distribution();
+        assert_eq!(t.authority, Authority::Test("Ubuntu".into()));
+    }
+
+    /// The distribution learned from the environment reply (the bootstrap named none) is
+    /// pinned at once; one the bootstrap named is not replaced.
+    #[test]
+    fn a_distribution_learned_from_the_environment_is_pinned_at_once() {
+        let mut r = RemoteHost::new(Authority::Wsl(None), None);
+        r.learn_distribution("Debian");
+        assert_eq!(r.authority, Authority::Wsl(Some("Debian".into())));
+        let mut n = RemoteHost::new(Authority::Wsl(Some("Ubuntu".into())), None);
+        n.learn_distribution("Debian");
+        assert_eq!((n.distro.as_str(), n.authority.clone()), ("Ubuntu", Authority::Wsl(Some("Ubuntu".into()))));
+        let mut x = RemoteHost::new(Authority::Wsl(None), None);
+        x.learn_distribution("");
+        assert_eq!(x.authority, Authority::Wsl(None));
+    }
 
     #[test]
     fn wsl_override_is_ignored_with_a_manifest_entry() {

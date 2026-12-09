@@ -23,6 +23,8 @@ use std::time::Duration;
 use term_env::*;
 
 const TITLE: &str = "Start Fake CLI (terminal agent) in this folder?";
+/// Why a start was withdrawn (`termchat::WITHDRAWN_TEXT`).
+const WITHDRAWN: &str = "Not started: the folder or the agents of this window changed.";
 const RECONNECT: &str = "Reconnect to update the Ferrum server to use terminal agents here.";
 const GATE_START: &str = "wait-for 20000 /modal/message contains \"Ferrum does not know which files\"\nsettle\nadvance 500\nclick-at /modal/rects/0\nsettle\n";
 const READY: &str = "raw\nprint fake-ready\\n\n";
@@ -50,35 +52,63 @@ fn trust_on(e: &Env, name: &str, dir: &Path) {
     ferrum::trust::record_key_to(&e.cfg.join("workspace-trust.json"), &key, ferrum::trust::identity_full(dir), true, None).unwrap();
 }
 
-/// A wrapper that is the server and keeps a copy of everything the window sent to it.
-/// Returns (the wrapper, the copy).
+/// A wrapper that is the server and keeps a copy of everything the window sent to it: one file
+/// per connection (`<n>.bin` in the returned folder; a reconnect starts the wrapper again).
+/// Returns (the wrapper, the copies' folder). changed (a file per connection)
 fn recorder(e: &Env) -> (PathBuf, PathBuf) {
     use std::os::unix::fs::PermissionsExt;
-    let log = e.dir.path().join("to-server.bin");
+    let log = e.dir.path().join("to-server");
+    std::fs::create_dir_all(&log).unwrap();
     let w = e.dir.path().join("record-server");
-    std::fs::write(&w, format!("#!/bin/sh\ntee -a '{}' | '{}' \"$@\"\n", log.display(), server_bin().display())).unwrap();
+    let (d, fifo) = (log.display(), e.dir.path().join("to-server-fifo").display().to_string());
+    // the server is the wrapper's own process (`exec`): `workbench.test.remote.kill` kills it
+    std::fs::write(&w, format!("#!/bin/sh\nn=$(ls '{d}' | wc -l)\nrm -f '{fifo}'$n\nmkfifo '{fifo}'$n\nexec 3<&0\ntee '{d}/'$n.bin <&3 >'{fifo}'$n 3<&- &\nexec 3<&-\nexec '{}' \"$@\" <'{fifo}'$n\n", server_bin().display())).unwrap();
     std::fs::set_permissions(&w, std::fs::Permissions::from_mode(0o755)).unwrap();
     (w, log)
 }
 
-/// The messages of the recorded stream, in order.
+/// The messages of each recorded connection, in order, with the channel each came on. Every
+/// byte must decode: a stream without the preamble, a bad frame, a bad
+/// message or an unknown one fails the test; only an incomplete last frame (the copy was cut
+/// when the window ended) is tolerated.
+fn recorded_sessions(log: &Path) -> Vec<Vec<(u32, Msg)>> {
+    let mut files: Vec<(usize, PathBuf)> = std::fs::read_dir(log)
+        .unwrap()
+        .flatten()
+        .filter_map(|d| Some((d.file_name().to_str()?.strip_suffix(".bin")?.parse().ok()?, d.path())))
+        .collect();
+    files.sort();
+    files
+        .into_iter()
+        .map(|(n, f)| {
+            let bytes = std::fs::read(&f).unwrap();
+            let start = match find_preamble(&bytes) {
+                Some(Ok(o)) => o,
+                other => panic!("connection {n}: no preamble ({other:?}, {} bytes)", bytes.len()),
+            };
+            let (mut d, mut r, mut out) = (FrameDecoder::default(), Reassembler::default(), Vec::new());
+            d.push(&bytes[start..]);
+            // (Ok(None): the end, or an incomplete last frame)
+            while let Some(f) = d.next_frame().unwrap_or_else(|e| panic!("connection {n}: a frame does not decode: {e}")) {
+                if f.header.kind != KIND_DATA {
+                    continue;
+                }
+                if let Some(m) = r.push(f.header.chan, f.header.flags, &f.payload).unwrap_or_else(|e| panic!("connection {n}: {e}")) {
+                    let m = Msg::decode(&m);
+                    assert!(!matches!(m, Msg::Invalid { .. } | Msg::Unknown { .. }), "connection {n}: a message does not decode: {m:?}");
+                    out.push((f.header.chan, m));
+                }
+            }
+            out
+        })
+        .collect()
+}
+
+/// The messages of every recorded connection, in order. changed
 fn recorded(log: &Path) -> Vec<Msg> {
-    let bytes = std::fs::read(log).unwrap_or_default();
-    let start = match find_preamble(&bytes) {
-        Some(Ok(o)) => o,
-        _ => 0,
-    };
-    let (mut d, mut r, mut out) = (FrameDecoder::default(), Reassembler::default(), Vec::new());
-    d.push(&bytes[start..]);
-    while let Ok(Some(f)) = d.next_frame() {
-        if f.header.kind != KIND_DATA {
-            continue;
-        }
-        if let Ok(Some(m)) = r.push(f.header.chan, f.header.flags, &f.payload) {
-            out.push(Msg::decode(&m));
-        }
-    }
-    out
+    let s = recorded_sessions(log);
+    assert!(!s.is_empty(), "nothing was recorded");
+    s.into_iter().flatten().map(|(_, m)| m).collect()
 }
 
 /// What of a terminal agent reached the server: (OpenTerminal with an agent field,
@@ -378,7 +408,9 @@ fn a_server_without_the_capability_says_reconnect_and_starts_nothing() {
     assert_eq!(chat(&st, 0)["error"], RECONNECT, "{}", chat(&st, 0));
     assert_eq!(t["counts"]["spawns"], 0);
     assert!(!mark.exists(), "no process");
-    let (opens, resolves, vis, _) = agent_traffic(&recorded(&log));
+    let msgs = recorded(&log);
+    assert!(msgs.iter().any(|m| matches!(m, Msg::Hello(_))), "the stream was recorded");
+    let (opens, resolves, vis, _) = agent_traffic(&msgs);
     assert_eq!((opens, resolves, vis), (0, 0, 0), "nothing of a terminal agent was sent");
 }
 
@@ -508,20 +540,133 @@ fn a_stopped_remote_chat_tells_its_program_nothing() {
     let e = env();
     let (pid, got) = (e.dir.path().join("pid"), e.dir.path().join("got"));
     set_script(&e, &format!("{READY}ignore-hup\npid-to {}\nread-key\nprint \\e[?1004h\nprint focus-events-on\\n\nwait-hup\nread-bytes 3 {}\nread-key\n", pid.display(), got.display()));
+    let (w, log) = recorder(&e);
     let (st, _) = run_remote(
         &e,
         &format!(
             "{}{WAIT_READY}type x\nwait-for 20000 /chat/terminal/screen contains \"focus-events-on\"\nsettle\n\
-             cmd workbench.action.chat.terminal.stop\nwait-for 20000 /agent/terminal/chats/0/state == \"exited\"\nsettle\nadvance 500\nkey tab\nsettle\nresize 900 640\nsettle\nchat-term-send abc\nsettle\n",
+             cmd workbench.action.chat.terminal.stop\nwait-for 20000 /agent/terminal/chats/0/state == \"exited\"\nsettle\nadvance 500\nkey tab\nsettle\nresize 900 640\nsettle\nchat-term-send abc\nsettle\nblur\nsettle\ncmd workbench.action.chat.newChat\nsettle\n",
             start_until("running")
         ),
-        &[],
+        &[("FERRUM_TEST_SERVER", w.to_str().unwrap())],
     );
     assert_eq!(chat(&st, 0)["state"], "exited");
     let p: u32 = wait_file(&pid).unwrap().trim().parse().unwrap();
     assert!(pid_gone(p, DEADLINE), "the program ended");
     let bytes = std::fs::read_to_string(&got).unwrap_or_default();
     assert!(bytes.is_empty(), "the stopped program was told something: {bytes:?}");
+    // nothing for the program went to the server on its channel after
+    // its Close (the typing, the focus, the size, the paste and the hiding after the stop)
+    no_term_message_after_close(&recorded_sessions(&log));
+}
+
+/// The terminal agent's channel (its `OpenTerminal` has `agent_host`) was closed, and after its
+/// `Close` nothing for the program was sent on it; and before it, something was (the check sees
+/// that channel's traffic).
+fn no_term_message_after_close(sessions: &[Vec<(u32, Msg)>]) {
+    let msgs = &sessions[0];
+    assert!(msgs.iter().any(|(_, m)| matches!(m, Msg::Hello(_))), "the stream was recorded");
+    let chan = msgs.iter().find_map(|(c, m)| matches!(m, Msg::OpenTerminal(o) if o.agent_host != 0).then_some(*c)).expect("the agent's OpenTerminal");
+    let on: Vec<&Msg> = msgs.iter().filter(|(c, _)| *c == chan).map(|(_, m)| m).collect();
+    let close = on.iter().position(|m| matches!(m, Msg::Close(_))).expect("the channel was closed");
+    let to_program = |m: &Msg| matches!(m, Msg::TermInput(_) | Msg::TermResize(_) | Msg::TermFocus(_) | Msg::TermPaste(_) | Msg::TermMouse(_) | Msg::TermVisibility(_));
+    assert!(on[..close].iter().any(|m| to_program(m)), "the program was told something while it ran: {on:?}");
+    let after: Vec<_> = on[close + 1..].iter().filter(|m| to_program(m)).collect();
+    assert!(after.is_empty(), "sent after the Close: {after:?}");
+}
+
+// ---------------------------------------------------------------- a reconnect in between
+
+/// The start was approved and its gate is answered after a reconnect: the agent host
+/// channel of the start is not the window's any more; the start is withdrawn and no terminal
+/// agent is opened on the new connection.
+#[test]
+fn a_gate_answered_after_a_reconnect_starts_nothing() {
+    let e = env();
+    let mark = e.dir.path().join("mark");
+    set_script(&e, &format!("pid-to {}\nread-key\n", mark.display()));
+    let (w, log) = recorder(&e);
+    let (st, _) = run_remote(
+        &e,
+        &format!(
+            "{}{}wait-for 20000 /modal/message contains \"Ferrum does not know which files\"\nsettle\n\
+             cmd workbench.test.remote.kill\nwait-for 10000 /remote/state == \"disconnected\"\nsettle\n\
+             cmd ferrum.remote.reconnect\nwait-for 30000 /remote/state == \"connected\"\nassert-state /remote/generation 2\nsettle\n\
+             wait-for 20000 /modal/message contains \"Ferrum does not know which files\"\nadvance 500\nclick-at /modal/rects/0\nsettle\n\
+             wait-for 30000 /agent/terminal/chats/0/state == \"ended\"\nsettle\n",
+            open_dialog(),
+            read_and_start()
+        ),
+        &[("FERRUM_TEST_SERVER", w.to_str().unwrap())],
+    );
+    let c = chat(&st, 0);
+    assert_eq!(c["error"], WITHDRAWN, "{c}");
+    assert_eq!(st["agent"]["terminal"]["counts"]["spawns"], 0);
+    assert!(!mark.exists(), "no process");
+    let s = recorded_sessions(&log);
+    assert_eq!(s.len(), 2, "two connections");
+    assert!(s[1].iter().any(|(_, m)| matches!(m, Msg::Hello(_))), "the second stream was recorded");
+    let opens: Vec<_> = s[1].iter().filter(|(_, m)| matches!(m, Msg::OpenTerminal(o) if o.agent_host != 0)).collect();
+    assert!(opens.is_empty(), "a terminal agent was opened after the reconnect: {opens:?}");
+}
+
+/// The start's last resolution (after its gate passed: the step right before the spawn) was
+/// answered by the host before a reconnect and is taken after it
+/// (the window's agent host is another one now, opened by Check Installed Agents; the old
+/// channel's number is the new one's): the start is withdrawn at its spawn (`remote_terminal`'s
+/// same-channel check) and no terminal agent is opened on the new connection.
+#[test]
+fn a_resolution_that_comes_back_after_a_reconnect_starts_nothing() {
+    let e = env();
+    let mark = e.dir.path().join("mark");
+    // approved and the folder's gate answered (an earlier run)
+    let (first, _) = run_remote(&e, &start_until("running"), &[]);
+    assert_eq!(chat(&first, 0)["state"], "running");
+    set_script(&e, &format!("pid-to {}\nread-key\n", mark.display()));
+    let (w, log) = recorder(&e);
+    let (st, _) = run_remote(
+        &e,
+        &format!(
+            "cmd workbench.action.chat.open\n{}{}wait-for 20000 /agent/terminal/counts/startResolves == 2\nsettle\n\
+             cmd workbench.test.remote.kill\nwait-for 10000 /remote/state == \"disconnected\"\nsettle\n\
+             cmd ferrum.remote.reconnect\nwait-for 30000 /remote/state == \"connected\"\nassert-state /remote/generation 2\nsettle\n\
+             cmd agent.refreshAgents\nwait 6000\nsettle\n",
+            resolved(),
+            pick()
+        ),
+        &[("FERRUM_TEST_SERVER", w.to_str().unwrap()), ("FERRUM_TEST_TERMINAL_RESOLVE_MS", "4000")],
+    );
+    let t = &st["agent"]["terminal"];
+    assert!(t["chats"].as_array().unwrap().iter().any(|c| c["error"] == WITHDRAWN), "{}", t["chats"]);
+    assert_eq!(t["counts"]["spawns"], 0, "{}", t["counts"]);
+    assert!(!mark.exists(), "no process");
+    let s = recorded_sessions(&log);
+    assert_eq!(s.len(), 2, "two connections");
+    assert!(s[1].iter().any(|(_, m)| matches!(m, Msg::Hello(_))), "the second stream was recorded");
+    let opens: Vec<_> = s.iter().flatten().filter(|(_, m)| matches!(m, Msg::OpenTerminal(o) if o.agent_host != 0)).collect();
+    assert!(opens.is_empty(), "a terminal agent was opened: {opens:?}");
+}
+
+/// A remote chat that started lets the agent host of its start go: after it ended and the
+/// window reconnected, only the new connection's agent host is alive.
+#[test]
+fn a_finished_remote_chat_lets_its_host_channel_go() {
+    let e = env();
+    set_script(&e, &format!("{READY}read-key\nexit 0\n"));
+    let (st, _) = run_remote(
+        &e,
+        &format!(
+            "{}{WAIT_READY}assert-state /agent/terminal/liveAgentHosts 1\nchat-term-send x\nwait-for 20000 /agent/terminal/chats/0/state == \"exited\"\nsettle\n\
+             cmd workbench.test.remote.kill\nwait-for 10000 /remote/state == \"disconnected\"\nsettle\n\
+             cmd ferrum.remote.reconnect\nwait-for 30000 /remote/state == \"connected\"\nassert-state /remote/generation 2\nsettle\n\
+             cmd workbench.action.chat.newChat\nsettle\n{}wait-for 30000 /agent/terminal/resolving == false\nsettle\n",
+            start_until("running"),
+            resolved(),
+        ),
+        &[],
+    );
+    assert_eq!(st["remote"]["generation"], 2);
+    assert_eq!(st["agent"]["terminal"]["liveAgentHosts"], 1, "only the new connection's agent host: {}", st["agent"]["terminal"]);
 }
 
 // ---------------------------------------------------------------- the feature switch
@@ -553,4 +698,199 @@ fn with_the_feature_off_nothing_is_sent_to_the_server() {
     assert!(msgs.iter().any(|m| matches!(m, Msg::Hello(_))), "the stream was recorded");
     let (opens, resolves, vis, _) = agent_traffic(&msgs);
     assert_eq!((opens, resolves, vis), (0, 0, 0), "nothing of a terminal agent was sent");
+}
+
+// ---------------------------------------------------------------- Review on a host
+
+/// The Review pane's terminal section (as painted).
+fn pane(st: &Value) -> &Value {
+    let v = st["auxViews"].as_array().expect("auxViews").iter().find(|v| v["id"] == "workbench.view.agentReview").expect("the Review view");
+    &v["state"]["terminal"]
+}
+
+/// `termchat::review::DROPPED_TEXT`.
+const DROPPED: &str = "The snapshot for this chat was dropped to save memory. This list is the last comparison; it cannot be refreshed.";
+/// The same, before any comparison.
+const DROPPED_EARLY: &str = "The snapshot for this chat was dropped to save memory before the folder was compared, so it cannot be compared now.";
+/// The chat's snapshot is an earlier connection's.
+const STALE: &str = "The connection to the remote host was replaced, so this folder can no longer be compared with the snapshot taken when this chat started. This list is the last comparison; it cannot be refreshed.";
+const STALE_EARLY: &str = "The connection to the remote host was replaced before this chat's folder was compared, so it cannot be compared now.";
+/// 16 snapshots on the host that nobody keeps: the server's bound drops its oldest.
+const FILL: &str = "cmd agent.test.fillSnapshots {\"n\": 16}\nwait 3000\nsettle\n";
+
+/// The host dropped a compared chat's "before" snapshot (its slot bound): the
+/// next comparison comes back not compared; the last list stays, the pane says the snapshot was
+/// dropped, no Refresh (never "not compared yet").
+#[test]
+fn a_snapshot_the_host_dropped_keeps_the_last_list() {
+    let e = env();
+    set_script(&e, &format!("{READY}read-key\nexit 0\n"));
+    let (st, _) = run_remote(
+        &e,
+        &format!(
+            "{}{WAIT_READY}write-file {ws}/x.txt hi\nchat-term-send x\nwait-for 20000 /agent/terminal/chats/0/state == \"exited\"\nwait-for 20000 /agent/terminal/counts/snapshots == 2\nsettle\n\
+             {FILL}write-file {ws}/y.txt hi\ncmd agent.reviewLastTurn\nwait-for 20000 /agent/terminal/counts/snapshots == 3\nsettle\n",
+            start_until("running"),
+            ws = e.ws.display()
+        ),
+        &[],
+    );
+    assert_eq!(review_paths(&st, 0), vec!["x.txt".to_string()], "the last list stays: {}", chat(&st, 0)["review"]);
+    assert_eq!(chat(&st, 0)["reviewSnapshot"], false, "{}", chat(&st, 0));
+    assert_eq!(pane(&st)["status"], DROPPED, "{}", pane(&st));
+    assert_eq!(pane(&st)["refresh"], Value::Null, "{}", pane(&st));
+}
+
+/// The feature Terminal agents off (Agents stays on, the host channel stays): the
+/// chats' snapshots are released on the host with its next snapshot message.
+#[test]
+fn terminal_agents_off_releases_the_chats_snapshots() {
+    let e = env();
+    set_script(&e, &format!("{READY}read-key\nexit 0\n"));
+    let (w, log) = recorder(&e);
+    let (_st, _) = run_remote(
+        &e,
+        &format!(
+            "{}{WAIT_READY}chat-term-send x\nwait-for 20000 /agent/terminal/chats/0/state == \"exited\"\nwait-for 20000 /agent/terminal/counts/snapshots == 2\nsettle\n\
+             cmd ferrum.features.disable {{\"id\": \"terminalAgents\"}}\nsettle\ncmd agent.test.fillSnapshots {{\"n\": 1}}\nwait 2000\nsettle\n",
+            start_until("running"),
+        ),
+        &[("FERRUM_TEST_SERVER", w.to_str().unwrap())],
+    );
+    let snaps = snapshots_on(&recorded_sessions(&log), 0);
+    assert_eq!(snaps.len(), 3, "before, the comparison, the next message: {snaps:?}");
+    let (before, cmp, next) = (&snaps[0], &snaps[1], &snaps[2]);
+    assert!(next.2.contains(&before.0) && next.2.contains(&cmp.0), "the chat's snapshots were not released: {snaps:?}");
+}
+
+/// Dropped before the first comparison (the program's end): the pane says so.
+#[test]
+fn a_snapshot_the_host_dropped_before_any_comparison_is_said_so() {
+    let e = env();
+    set_script(&e, &format!("{READY}read-key\nread-key\n"));
+    let (st, _) = run_remote(
+        &e,
+        &format!(
+            "{}{WAIT_READY}{FILL}cmd workbench.action.chat.terminal.stop\nwait-for 20000 /agent/terminal/chats/0/state == \"exited\"\nwait-for 20000 /agent/terminal/counts/snapshots == 2\nsettle\ncmd agent.reviewLastTurn\nsettle\nwait 500\nsettle\n",
+            start_until("running"),
+        ),
+        &[],
+    );
+    assert_eq!(chat(&st, 0)["review"], Value::Null, "{}", chat(&st, 0));
+    assert_eq!(chat(&st, 0)["reviewSnapshot"], false, "{}", chat(&st, 0));
+    assert_eq!(pane(&st)["status"], DROPPED_EARLY, "{}", pane(&st));
+    assert_eq!(pane(&st)["refresh"], Value::Null, "{}", pane(&st));
+}
+
+/// a chat that was running when the connection dropped (never compared): after
+/// the reconnect its pane says why it cannot be compared (not a bare heading that reads as
+/// "nothing changed").
+#[test]
+fn a_chat_cut_off_by_a_reconnect_says_why() {
+    let e = env();
+    set_script(&e, &format!("{READY}read-key\n"));
+    let (st, _) = run_remote(
+        &e,
+        &format!(
+            "{}{WAIT_READY}cmd workbench.test.remote.kill\nwait-for 30000 /agent/terminal/chats/0/state == \"lost\"\nsettle\n\
+             cmd ferrum.remote.reconnect\nwait-for 30000 /remote/state == \"connected\"\nassert-state /remote/generation 2\nsettle\n\
+             cmd agent.reviewLastTurn\nsettle\nwait 500\nsettle\n",
+            start_until("running"),
+        ),
+        &[],
+    );
+    assert_eq!(chat(&st, 0)["review"], Value::Null, "{}", chat(&st, 0));
+    assert_eq!(chat(&st, 0)["reviewStale"], true, "{}", chat(&st, 0));
+    assert_eq!(pane(&st)["status"], STALE_EARLY, "{}", pane(&st));
+    assert_eq!(pane(&st)["refresh"], Value::Null, "{}", pane(&st));
+}
+
+/// Every `AgentSnapshot` of connection `n`: (slot, compare, forget).
+fn snapshots_on(sessions: &[Vec<(u32, Msg)>], n: usize) -> Vec<(u32, Option<u32>, Vec<u32>)> {
+    sessions[n].iter().filter_map(|(_, m)| if let Msg::AgentSnapshot(s) = m { Some((s.slot, s.compare, s.forget.clone())) } else { None }).collect()
+}
+
+fn review_paths(st: &Value, i: usize) -> Vec<String> {
+    chat(st, i)["review"]["rows"].as_array().map(|a| a.iter().filter_map(|r| r["path"].as_str().map(|p| p.rsplit('/').next().unwrap_or(p).to_string())).collect()).unwrap_or_default()
+}
+
+/// A remote chat's Review can be refreshed again: the "before" snapshot stays on the host for
+/// every comparison (it is never forgotten by one), and each comparison's own snapshot is
+/// released with the next message.
+#[test]
+fn a_remote_chats_review_can_be_refreshed_again() {
+    let e = env();
+    set_script(&e, &format!("{READY}read-key\nexit 0\n"));
+    let (w, log) = recorder(&e);
+    let (st, _) = run_remote(
+        &e,
+        &format!(
+            "{}{WAIT_READY}write-file {ws}/x.txt hi\nchat-term-send x\nwait-for 20000 /agent/terminal/chats/0/state == \"exited\"\nwait-for 20000 /agent/terminal/counts/snapshots == 2\nsettle\n\
+             write-file {ws}/y.txt hi\ncmd agent.reviewLastTurn\nwait-for 20000 /agent/terminal/counts/snapshots == 3\nsettle\n\
+             cmd agent.reviewLastTurn\nwait-for 20000 /agent/terminal/counts/snapshots == 4\nsettle\n",
+            start_until("running"),
+            ws = e.ws.display()
+        ),
+        &[("FERRUM_TEST_SERVER", w.to_str().unwrap())],
+    );
+    let p = review_paths(&st, 0);
+    assert!(p.contains(&"x.txt".to_string()) && p.contains(&"y.txt".to_string()), "the second and third comparisons list both: {}", chat(&st, 0)["review"]);
+    let s = recorded_sessions(&log);
+    let snaps = snapshots_on(&s, 0);
+    let before = snaps[0].0;
+    for (slot, compare, forget) in &snaps[1..] {
+        assert_eq!(*compare, Some(before), "{snaps:?}");
+        assert!(!forget.contains(&before), "the before snapshot was forgotten: {snaps:?}");
+        assert_ne!(*slot, before);
+    }
+    // each comparison's own slot is released by the next message
+    for k in 2..snaps.len() {
+        assert!(snaps[k].2.contains(&snaps[k - 1].0), "slot {} not released: {snaps:?}", snaps[k - 1].0);
+    }
+}
+
+/// a chat that started before a reconnect is not compared on the new connection: its
+/// "before" snapshot's slot is the old server's, and the same number names another chat's
+/// snapshot there. Refresh sends nothing for it (no compare, no release of an old slot), its last
+/// list stays, it is marked not refreshable; the new chat's snapshot is never touched.
+#[test]
+fn a_review_comparison_never_crosses_a_reconnect() {
+    let e = env();
+    set_script(&e, &format!("{READY}read-key\nexit 0\n"));
+    let (w, log) = recorder(&e);
+    let (st, _) = run_remote(
+        &e,
+        &format!(
+            "{}{WAIT_READY}write-file {ws}/x.txt hi\nchat-term-send x\nwait-for 20000 /agent/terminal/chats/0/state == \"exited\"\nwait-for 20000 /agent/terminal/counts/snapshots == 2\nsettle\n\
+             cmd workbench.test.remote.kill\nwait-for 10000 /remote/state == \"disconnected\"\nsettle\n\
+             cmd ferrum.remote.reconnect\nwait-for 30000 /remote/state == \"connected\"\nassert-state /remote/generation 2\nsettle\n\
+             cmd workbench.action.chat.newChat\nsettle\n{}wait-for 60000 /agent/terminal/chats/1/state == \"running\"\nwait-for 20000 /agent/terminal/counts/snapshots == 3\nsettle\n\
+             write-file {ws}/y.txt hi\n\
+             cmd agent.test.history {{\"do\": \"open\", \"agent\": \"term:fake\", \"of\": \"firstTerminal\"}}\nsettle\nwait-for 20000 /agent/terminal/chats/0/shown == true\n\
+             cmd agent.reviewLastTurn\nsettle\nwait 1500\nsettle\n",
+            start_until("running"),
+            pick(),
+            ws = e.ws.display()
+        ),
+        &[("FERRUM_TEST_SERVER", w.to_str().unwrap())],
+    );
+    // the old chat: its last list stays, it is not refreshable; the new chat keeps its snapshot
+    assert_eq!(review_paths(&st, 0), vec!["x.txt".to_string()], "{}", chat(&st, 0)["review"]);
+    assert_eq!(chat(&st, 0)["reviewStale"], true, "{}", chat(&st, 0));
+    // a stale snapshot is not one to compare with
+    assert_eq!(chat(&st, 0)["reviewSnapshot"], false, "{}", chat(&st, 0));
+    // the pane says why, over the last list; no Refresh
+    assert_eq!(pane(&st)["status"], STALE, "{}", pane(&st));
+    assert_eq!(pane(&st)["refresh"], Value::Null, "{}", pane(&st));
+    assert_eq!(chat(&st, 1)["reviewSnapshot"], true, "{}", chat(&st, 1));
+    assert_eq!(chat(&st, 1)["reviewStale"], false, "{}", chat(&st, 1));
+    let s = recorded_sessions(&log);
+    assert_eq!(s.len(), 2, "two connections");
+    let snaps = snapshots_on(&s, 1);
+    assert!(!snaps.is_empty(), "the new chat's snapshot was taken on the new connection");
+    let new_slots: Vec<u32> = snaps.iter().map(|x| x.0).collect();
+    for (_, compare, forget) in &snaps {
+        assert_eq!(*compare, None, "a comparison crossed the reconnect: {snaps:?}");
+        assert!(forget.iter().all(|f| new_slots.contains(f) && *f != new_slots[0]), "an old slot (or the new chat's) was released: {snaps:?}");
+    }
 }

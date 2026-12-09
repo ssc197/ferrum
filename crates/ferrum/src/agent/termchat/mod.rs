@@ -715,6 +715,8 @@ pub fn dump(wb: &Workbench) -> Value {
             "stateText": state_text(wb, &c.id),
             // the chat has a "before" snapshot to compare with
             "reviewSnapshot": review::has_snapshot(wb, &c.id),
+            // its snapshot is another agent host's: the last list stays, no Refresh
+            "reviewStale": review::stale(wb, &c.id),
             // what was approved: never a value of the definition
             "approved": c.approved.as_ref().map(|a| json!({"fingerprint": ferrum_agent::sha256::hex(&a.fingerprint), "host": a.host, "resume": a.resume, "program": a.program.exec.to_string_lossy()})),
         })).collect::<Vec<_>>(),
@@ -724,6 +726,8 @@ pub fn dump(wb: &Workbench) -> Value {
         "current": t.current,
         "confirm": confirm::dump(wb),
         "resolving": t.resolve_rx.is_some(),
+        // (test mode only) remote agent hosts alive in this process
+        "liveAgentHosts": wb.start.test_mode.then(|| super::remote::LIVE.load(std::sync::atomic::Ordering::Relaxed)),
         // the chat whose folder snapshot is being taken
         "snapshotFor": review::job_chat(wb),
         "queued": t.queued,
@@ -914,23 +918,29 @@ pub fn start(wb: &mut Workbench, cx: &mut Cx, chat: &str, resume: bool) {
     let waker = wb.waker.clone();
     let command = def.command.clone();
     // tests (a debug build's scripted run only; a release binary holds no such name): the
-    // resolution takes this long (a slow `PATH` folder), so Stop can be tried while it runs
+    // resolution takes this long (a slow `PATH` folder), so Stop can be tried while it runs; on a
+    // host, the wait is after the host's answer (a reconnect while the
+    // answer is on its way)
     #[cfg(debug_assertions)]
     let slow = wb.start.test_mode.then(|| std::env::var("FERRUM_TEST_TERMINAL_RESOLVE_MS").ok().and_then(|v| v.parse::<u64>().ok())).flatten();
     #[cfg(not(debug_assertions))]
     let slow: Option<u64> = None;
     let spawned = std::thread::Builder::new().name("ferrum-agent-term-start".into()).spawn(move || {
-        if let Some(ms) = slow {
-            std::thread::sleep(std::time::Duration::from_millis(ms));
-        }
+        let wait = || {
+            if let Some(ms) = slow {
+                std::thread::sleep(std::time::Duration::from_millis(ms));
+            }
+        };
         let sent = match &host_agents {
             // the host's server resolves it (its own policy and login PATH; the child's
             // PATH is the server's to give)
             Some(a) => {
                 let (program, remote) = resolve_on_host(a, &command);
+                wait();
                 (program, None, remote)
             }
             None => {
+                wait();
                 let program = registry::launch_terminal(&command, &roots, &registry::resolve_terminal);
                 // the child's PATH (here: `sanitize_path` looks at the file system): an ACP agent's rule,
                 // without relative, empty or in-folder entries; `None` (nothing left)
@@ -1152,6 +1162,11 @@ pub(crate) fn spawn(wb: &mut Workbench, cx: &mut Cx, chat: &str, pass: GatePass)
             };
             if !review::holds(wb, chat) {
                 return fail(wb, chat, review::NO_SNAPSHOT_TEXT);
+            }
+            // the start's agent host is let go: the open message carries
+            // its channel; nothing later uses it (a Start Again resolves anew, on the host of then)
+            if let Some(c) = chat_mut(wb, chat) {
+                c.remote = None;
             }
             Ok(term())
         }
@@ -1497,7 +1512,7 @@ fn surfaces_on_wake(wb: &mut Workbench) -> bool {
                 }
                 ev @ (HostTermEvent::Title(_) | HostTermEvent::Bell | HostTermEvent::Notify { .. } | HostTermEvent::Progress(_)) => signalled.push((c.id.clone(), ev)),
                 HostTermEvent::Failed(why) if matches!(c.state, State::Starting | State::Running) => {
-                    c.state = State::Lost(ferrum_agent::policy::reveal(&why));
+                    c.state = State::Lost(lost_text(&why));
                     s.exited = true;
                     ended.push(c.id.clone());
                 }
@@ -2046,6 +2061,17 @@ pub fn forget(wb: &mut Workbench, chat: &str) {
     wb.agent.chat_dirty = true;
 }
 
+/// The reason a start failed or a chat was lost, as the banner shows it: revealed, then at most
+/// `NOTICE_MAX` characters (a program's notification's cap) and an ellipsis
+fn lost_text(why: &str) -> String {
+    let max = ferrum_agent::terminal_agent::NOTICE_MAX;
+    let r = ferrum_agent::policy::reveal(why);
+    match r.char_indices().nth(max) {
+        Some((cut, _)) => format!("{}\u{2026}", &r[..cut]),
+        None => r,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2119,6 +2145,21 @@ mod tests {
         assert_eq!(windows_env_refusal(true, names(&["PATH", "Ferrum_Log"])), Some(WINDOWS_ENV_TEXT));
         assert_eq!(windows_env_refusal(true, names(&["PATH", "FERRUMX"])), None);
         assert_eq!(windows_env_refusal(false, names(&["FERRUM_LOG"])), None);
+    }
+
+    /// The banner's reason (a remote server's refusal text, whatever its
+    /// length) is revealed and cut to `NOTICE_MAX` characters with an ellipsis.
+    #[test]
+    fn a_long_refusal_is_cut_with_an_ellipsis() {
+        let max = ferrum_agent::terminal_agent::NOTICE_MAX;
+        let hostile = format!("refused: {}\u{202e}{}", "zq7canary ".repeat(500), "\u{e9}".repeat(500));
+        let t = lost_text(&hostile);
+        assert!(t.chars().count() <= max + 1, "{}", t.chars().count());
+        assert!(t.ends_with('\u{2026}'));
+        assert!(t.starts_with("refused: zq7canary"));
+        assert!(!t.contains('\u{202e}'));
+        let short = "refused: nothing was started";
+        assert_eq!(lost_text(short), short, "a short reason is unchanged");
     }
 
     /// A remote folder's start is refused for the remote host, never for

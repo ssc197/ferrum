@@ -651,6 +651,93 @@ fn oversized_arguments_or_environment_are_refused_by_the_server() {
     t.finish();
 }
 
+/// Every byte-counted limit counts BYTES: a text of two-byte characters
+/// one byte over the limit (and under it in characters) is refused.
+#[test]
+fn multi_byte_text_is_counted_in_bytes() {
+    const TOO_LARGE: &str = "refused: the terminal agent's arguments or environment are larger than a definition allows";
+    let t = setup();
+    let marker = t.base.join("ran");
+    script(&t.bin.join("sizeagent"), &format!("echo ran >> {}", marker.display()));
+    let h = host(&t, true);
+    let good = agent_open(&t, &h, "sizeagent", &[]);
+    // `n` bytes, mostly two-byte characters (`n` odd: one ASCII letter at the end)
+    let wide = |n: usize| -> String { format!("{}{}", "\u{e9}".repeat(n / 2), "a".repeat(n % 2)) };
+    type Case = (&'static str, Vec<String>, Vec<(String, String)>);
+    let cases: Vec<Case> = vec![
+        ("the length of an argument", vec![wide(1025)], vec![]),
+        ("the arguments together", (0..8).map(|_| wide(1024)).chain([wide(1)]).collect(), vec![]),
+        ("the length of a name", vec![], vec![(format!("A{}", wide(64)), "1".into())]),
+        ("the length of a value", vec![], vec![("ZQ".into(), wide(1025))]),
+    ];
+    for (what, args, env) in cases {
+        let mut o = good.clone();
+        o.args = args;
+        o.env = env;
+        let r = start(&t, o).map(|s| s.pid);
+        assert_eq!(r.err().as_deref(), Some(TOO_LARGE), "{what}: one byte over, in two-byte characters");
+    }
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(!marker.exists(), "nothing ran");
+    drop(h);
+    t.finish();
+}
+
+/// The program's name (`shell`, the definition's `command`) is bounded
+/// by the definition's own `COMMAND_MAX` (1024 bytes), also in two-byte characters; at the
+/// limit it starts. (`cwd` is bounded on the wire by `RemotePath`'s `MAX_PATH_BYTES` and must
+/// be the channel's own folder: rule 3.)
+#[test]
+fn an_oversized_command_is_refused_by_the_server() {
+    const TOO_LARGE: &str = "refused: the terminal agent's arguments or environment are larger than a definition allows";
+    let t = setup();
+    let marker = t.base.join("ran");
+    script(&t.bin.join("sizeagent"), &format!("echo ran >> {}", marker.display()));
+    let h = host(&t, true);
+    // an absolute path of exactly `n` bytes to the same program (`/.` steps)
+    let tail = format!("{}/sizeagent", t.bin.display());
+    let at = |n: usize| -> String {
+        let pad = n - tail.len();
+        format!("{}{}{tail}", "/.".repeat(pad / 2), "/".repeat(pad % 2))
+    };
+    let r = run(&t, agent_open(&t, &h, &at(1024), &[]));
+    assert!(r.is_ok(), "a command of 1024 bytes starts: {r:?}");
+    for command in [at(1025), format!("/{}", "\u{e9}".repeat(512))] {
+        let mut o = agent_open(&t, &h, &at(1024), &[]);
+        o.shell = Some(command);
+        assert_eq!(start(&t, o).map(|s| s.pid).err().as_deref(), Some(TOO_LARGE), "one byte over");
+    }
+    assert_eq!(read_when(&marker).lines().count(), 1, "only the start at the limit ran");
+    drop(h);
+    t.finish();
+}
+
+/// The gate of a terminal agent must be a terminal agent's launch profile
+/// ("term:<id> terminal …"): with another tag the server's scan would leave out the files only a
+/// terminal agent's scan lists (`.env`, `.gemini/`, …) and pass an empty scan. Refused with the
+/// gate's sentence; nothing runs.
+#[test]
+fn a_gate_tag_that_is_not_a_terminal_profile_is_refused() {
+    let t = setup();
+    std::fs::write(t.ws.join(".env"), "TOKEN=zq7canary\n").unwrap();
+    let marker = t.base.join("ran");
+    script(&t.bin.join("tagagent"), &format!("touch {}", marker.display()));
+    let h = host(&t, true);
+    for tag in ["acp", "term:fake acp", "fake terminal", "term: terminal", "claude-code claude-adapter"] {
+        let mut o = agent_open(&t, &h, "tagagent", &[]);
+        o.gate = Some(AgentGateW { tag: tag.into(), accepted: None, once: false, decision: 0 });
+        let r = start(&t, o).map(|s| s.pid);
+        assert!(r.as_ref().is_err_and(|e| e.contains(project_config::GATE_CHANGED)), "{tag}: {r:?}");
+    }
+    // the terminal profile itself scans `.env` (and asks): refused without the accepted key too
+    let r = start(&t, agent_open(&t, &h, "tagagent", &[])).map(|s| s.pid);
+    assert!(r.as_ref().is_err_and(|e| e.contains(project_config::GATE_CHANGED)), "{r:?}");
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(!marker.exists(), "nothing ran");
+    drop(h);
+    t.finish();
+}
+
 /// The server's resolution must be exactly what the user was shown: `expect` (the program)
 /// and `expect_launch` (exec, its arguments, the script), item by item, byte for byte; an
 /// empty `expect_launch` or no `expect` is refused. The refusal is one fixed sentence (no
