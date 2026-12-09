@@ -313,7 +313,7 @@ fn the_projects_page_lists_orders_pins_removes_and_starts_chats() {
     let remove = json!({"do": "remove", "key": "WSL: Ubuntu:/home/u/proj"});
     let s = format!(
         "settle\ncmd ferrum.agentMode.showProjects\nsettle\n{}cmd ferrum.agentMode.projectAction {pin}\nsettle\n{}cmd ferrum.agentMode.projectAction {remove}\ncmd ferrum.agentMode.groupBy {{\"by\": \"project\"}}\nsettle\n{}\
-         key down\nkey enter\nsettle\n{}cmd ferrum.agentMode.showProjects\ncmd ferrum.agentMode.projectAction {{\"do\": \"openFolder\"}}\nsettle\n{}\
+         wait-for 30000 /agent/availKind/claude-code == \"ready\"\nkey down\nkey enter\nsettle\nkey enter\nsettle\n{}cmd ferrum.agentMode.showProjects\ncmd ferrum.agentMode.projectAction {{\"do\": \"openFolder\"}}\nsettle\n{}\
          dialog pick {}\nwait-for 15000 /agentMode/project/root == \"{}\"\ncmd ferrum.agentMode.showProjects\nsettle\n{}",
         dump(&e, "page.json"),
         dump(&e, "pinned.json"),
@@ -346,7 +346,8 @@ fn the_projects_page_lists_orders_pins_removes_and_starts_chats() {
     // the chats stay in the index
     let ix = std::fs::read_to_string(e.root.join("state/chat-history.json")).unwrap();
     assert!(ix.contains("55555555-5555-4555-8555-555555555555") && ix.contains("hiddenProjects"), "{ix}");
-    // Down + Enter: a new chat in the second row's project ({ws}), back on the chat page
+    // Down + Enter: the agent menu opens at the second row's +; it does not start the chat by
+    // itself); the second Enter picks the highlighted agent: a new chat in that project ({ws}), back on the chat page
     let nc = state(&e, "newchat.json");
     assert_eq!(nc["agentMode"]["page"], "chat");
     assert_eq!(nc["agentMode"]["project"]["root"], p(&e.ws), "{}", nc["agentMode"]["project"]);

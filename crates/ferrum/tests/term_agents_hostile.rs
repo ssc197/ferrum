@@ -832,7 +832,7 @@ fn marks_are_ferrums(v: &Value, at: &str, seen: &mut usize) {
 }
 
 /// Wherever Ferrum prints a terminal agent's name it carries "(terminal" or sits
-/// beside the terminal mark. One run produces the chat's empty page, the Select Agent Quick Pick, the
+/// beside the terminal mark. One run produces the chat's empty page, the agent menu (Select Agent...), the
 /// first-run dialog, the gate's dialog (with its list: the statement is its first row), the chat
 /// header and the strip, three toasts (waiting, a notification, the exit), the status item, the
 /// History tab with its tooltips and its filter, the delete dialog, the banner; a second run in
@@ -890,7 +890,12 @@ fn every_printed_name_says_terminal() {
     // each surface was there when its dump was taken
     let at = |i: usize| &dumps[i];
     // Select Agent... is the agent menu, a dropdown at the + button, not the Quick Pick
-    assert!(at(1)["dropdown"]["rows"].as_array().is_some_and(|i| i.len() >= 3), "the menu: {}", at(1)["dropdown"]);
+    // Not just "three rows" any more: the rows of the three old definitions
+    // are in the menu and each label carries "(terminal"
+    let menu_labels: Vec<String> = at(1)["dropdown"]["rows"].as_array().map(|r| r.iter().filter_map(|x| x["label"].as_str().map(str::to_string)).collect()).unwrap_or_default();
+    for name in ["Fake CLI", "Codex CLI", "Claude (work)"] {
+        assert!(menu_labels.iter().any(|l| l.contains(name) && l.contains("(terminal")), "the menu has no \"{name} (terminal...\" row: {menu_labels:?}");
+    }
     assert_eq!(at(2)["modal"]["message"], TITLE);
     assert!(at(3)["modal"]["message"].as_str().unwrap().contains("Ferrum does not know which files"), "{}", at(3)["modal"]);
     assert!(at(3)["modal"]["summary"]["details"][0]["text"].as_str().is_some_and(|s| s.starts_with("A terminal agent runs")), "the statement is the gate list's first row: {}", at(3)["modal"]["summary"]);

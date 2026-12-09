@@ -281,6 +281,18 @@ fn hit(wb: &Workbench, pos: Point) -> Option<(usize, Hit)> {
     None
 }
 
+/// Where the + of the row of project `key` is (its row when the + is not painted); `None`: the Projects
+/// page is not what is on screen.
+pub(crate) fn new_chat_rect(wb: &Workbench, key: &str) -> Option<Rect> {
+    if super::pages::page(wb) != super::pages::AgentPage::Projects {
+        return None;
+    }
+    let pg = &wb.am.pages.projects;
+    let i = pg.rows.iter().position(|p| p.key == key)?;
+    let (row, plus, _) = pg.lines.get(i)?;
+    Some(if plus.w > 0.0 { *plus } else { *row }).filter(|r| r.w > 0.0)
+}
+
 /// The tooltip of a project row's "+" and "..." buttons under `pos`.
 pub fn tooltip_at(wb: &Workbench, pos: Point) -> Option<(Rect, String)> {
     if super::pages::page(wb) != super::pages::AgentPage::Projects {
@@ -323,7 +335,7 @@ pub fn pointer(wb: &mut Workbench, ev: &Event, cx: &mut Cx) -> bool {
                 }
                 Some((i, Hit::NewChat | Hit::Row)) => {
                     wb.am.pages.projects.focus = Some(i);
-                    activate(wb, cx, i);
+                    activate(wb, cx, i, false);
                     true
                 }
                 None => false,
@@ -358,7 +370,7 @@ pub fn key(wb: &mut Workbench, ev: &Event, cx: &mut Cx) -> bool {
         Key::End if n > 0 => pg.focus = Some(n - 1),
         Key::Tab => pg.focus = if pg.focus.is_none() && n > 0 { Some(0) } else { None },
         Key::Enter | Key::Space => match pg.focus {
-            Some(i) => activate(wb, cx, i),
+            Some(i) => activate(wb, cx, i, true),
             None => {
                 let a = wb.am.pages.projects.add;
                 add_menu(wb, Point::new(a.x, a.bottom()));
@@ -404,8 +416,18 @@ fn row_menu(wb: &mut Workbench, pos: Point, i: usize) {
 }
 
 /// Enter / a click: a new chat in the project, back on the chat page.
-fn activate(wb: &mut Workbench, cx: &mut Cx, i: usize) {
+///
+/// For the project this window is in, the agent menu opens at the row's + and nothing starts until a
+/// row is picked (the page closes with the pick).
+fn activate(wb: &mut Workbench, cx: &mut Cx, i: usize, keyboard: bool) {
     let Some(p) = wb.am.pages.projects.rows.get(i).cloned() else { return };
+    if super::nav::menu_here(wb, &p.key) {
+        let at = new_chat_rect(wb, &p.key).map(|r| (crate::agent::menu::Control::ProjectsRow(p.key.clone()), r));
+        if at.is_some() {
+            crate::agent::menu::open_agent_menu(wb, cx, at, keyboard);
+            return;
+        }
+    }
     action(wb, cx, &json!({"do": "newChat", "key": p.key}));
 }
 
@@ -416,7 +438,7 @@ pub fn action(wb: &mut Workbench, cx: &mut Cx, a: &Value) {
     match s("do").as_str() {
         "newChat" => {
             super::pages::close(wb, cx);
-            super::nav::new_chat_in(wb, cx, &key);
+            super::nav::new_chat_in(wb, cx, &key, None, true);
         }
         "openInEditor" => {
             let here = crate::agent::history::folder(wb).map(|(k, _)| k);
@@ -425,7 +447,7 @@ pub fn action(wb: &mut Workbench, cx: &mut Cx, a: &Value) {
                 super::open_in_editor(wb, cx, None);
             } else {
                 // the project opens (light, a new chat), then the editor
-                super::nav::new_chat_in(wb, cx, &key);
+                super::nav::new_chat_in(wb, cx, &key, None, true);
                 let now = crate::agent::history::folder(wb).map(|(k, _)| k);
                 if now.as_deref() == Some(key.as_str()) {
                     super::open_in_editor(wb, cx, None);

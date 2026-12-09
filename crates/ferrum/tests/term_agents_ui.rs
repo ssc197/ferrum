@@ -1979,9 +1979,11 @@ fn screenshots() {
 
     // 5. Agent Mode: a second chat is on screen, the first one rang its bell and waits
     let e = env();
+    // Agent Mode's New chat opens the menu now; what hides the first chat is an ACP chat started by name
+    with_acp(&e);
     set_script(&e, "raw\nread-key\nbell\nread-key\n");
     let s = format!(
-        "{}wait-for 20000 /agent/terminal/chats/0/state == \"running\"\nsettle\ncmd ferrum.agentMode.newChat\nsettle\nchat-term-send x\nwait-for 20000 /agent/terminal/chats/0/attention == \"waiting\"\nsettle\n{}",
+        "{}wait-for 20000 /agent/terminal/chats/0/state == \"running\"\nsettle\nwait-for 60000 /agent/availKind/acp == \"ready\"\ncmd workbench.action.chat.newChat {{\"agent\": \"acp\"}}\nsettle\nchat-term-send x\nwait-for 20000 /agent/terminal/chats/0/attention == \"waiting\"\nsettle\n{}",
         open_start_only(),
         shot("term-agents-agent-mode-waiting")
     );

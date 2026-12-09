@@ -1076,7 +1076,7 @@ impl Workbench {
                     }
                     Some(Hit::TitleNewChat) => {
                         self.tooltip_hide(cx, true);
-                        self.run_command(cx, crate::agent_mode::nav::NEW_CHAT, &Value::Null);
+                        crate::agent_mode::nav::title_new_chat(self, cx);
                         cx.request_redraw();
                         return;
                     }

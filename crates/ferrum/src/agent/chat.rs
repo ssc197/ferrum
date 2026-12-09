@@ -2824,7 +2824,7 @@ impl ChatView {
             // highlighted; Enter on the focused button: the agent used last is)
             Act::NewChat => {
                 super::termchat::form::close(wb);
-                super::menu::open_agent_menu(wb, cx, Some(self.painted.new_chat), !clicked)
+                super::menu::open_agent_menu(wb, cx, Some((super::menu::Control::ChatPlus, self.painted.new_chat)), !clicked)
             }
             Act::More if centre::is_agent(wb) => centre::header_menu(wb, self.painted.more, !clicked),
             Act::TitleRename => centre::rename(wb, cx),

@@ -648,6 +648,22 @@ pub(crate) fn new_chat_rect(wb: &Workbench) -> Option<Rect> {
     (wb.am.nav.visible && wb.layout.sidebar.w > 0.0).then_some(wb.am.nav.geo.new_chat).filter(|r| r.w > 0.0)
 }
 
+/// The + of a project section's header `rr`, painted (on hover) and read again by the agent menu.
+fn header_plus(m: &crate::workbench::Metrics, rr: Rect) -> Rect {
+    Rect::new(rr.right() - m.px(8.0) - m.px(20.0), rr.y + ((rr.h - m.px(20.0)) * 0.5).round(), m.px(20.0), m.px(20.0))
+}
+
+/// Where the + of the header of project `key` is (the section is on screen, the nav shown); `None`:
+/// it is not.
+pub(crate) fn header_plus_rect(wb: &Workbench, key: &str) -> Option<Rect> {
+    if !wb.am.nav.visible || wb.layout.sidebar.w <= 0.0 {
+        return None;
+    }
+    let si = wb.am.nav.sections.iter().position(|s| s.folder.as_deref() == Some(key))?;
+    let (_, rr, _) = wb.am.nav.geo.lines.iter().find(|(it, _, _)| *it == Item::Header(si))?;
+    Some(header_plus(&wb.m, *rr))
+}
+
 /// The nav's rects inside the panel `r`.
 fn geometry(wb: &Workbench, r: Rect) -> Geo {
     let m = wb.m;
@@ -862,7 +878,7 @@ fn paint_list(wb: &mut Workbench, scene: &mut Scene, cx: &mut Cx, th: &UiTheme, 
                     scene.fill_rounded(tr, m.px(4.0), bg);
                     scene.draw_text_line(&tg, Point::new(tr.x + m.px(6.0), tr.y), tr.h);
                 }
-                let plus = Rect::new(rr.right() - m.px(8.0) - m.px(20.0), rr.y + ((h - m.px(20.0)) * 0.5).round(), m.px(20.0), m.px(20.0));
+                let plus = header_plus(&m, rr);
                 let show_plus = s.folder.as_deref().is_some_and(|f| !f.is_empty()) && matches!(hover, Some(Hover::Header(x) | Hover::HeaderPlus(x)) if x == si);
                 if show_plus {
                     crate::view_kit::icon_button(scene, th, plus, hover == Some(Hover::HeaderPlus(si)), |sc, r, c| icons::draw(sc, Icon::Add, r, c));
@@ -1064,7 +1080,8 @@ pub fn pointer(wb: &mut Workbench, ev: &Event, cx: &mut Cx) -> bool {
                 (Some(Hover::Header(si)), MouseButton::Left) => toggle_section(wb, si, None),
                 (Some(Hover::HeaderPlus(si)), MouseButton::Left) => {
                     if let Some(f) = wb.am.nav.sections.get(si).and_then(|s| s.folder.clone()) {
-                        new_chat_in(wb, cx, &f);
+                        let at = header_plus_rect(wb, &f).map(|r| (crate::agent::menu::Control::SectionPlus(f.clone()), r));
+                        new_chat_in(wb, cx, &f, at, false);
                     }
                 }
                 (Some(Hover::Row(si, ri)), MouseButton::Left) => {
@@ -1316,7 +1333,7 @@ fn activate(wb: &mut Workbench, cx: &mut Cx, p: Part, keyboard: bool) {
         // flows after a switch and without a project call `agent::new_chat`, the cards show)
         Part::NewChat if wb.workspace.is_some() && !wb.trust.scratch => {
             let at = wb.am.nav.geo.new_chat;
-            crate::agent::menu::open_agent_menu(wb, cx, Some(at), keyboard);
+            crate::agent::menu::open_agent_menu(wb, cx, Some((crate::agent::menu::Control::NavNewChat, at)), keyboard);
         }
         Part::NewChat => {
             wb.run_command(cx, NEW_CHAT, &Value::Null);
@@ -1362,7 +1379,7 @@ pub(crate) fn projects_pick(wb: &mut Workbench) {
         }
         id => {
             if let Some(k) = id.strip_prefix("project:") {
-                new_chat_in(wb, cx, k);
+                new_chat_in(wb, cx, k, None, true);
             }
         }
     });
@@ -1426,11 +1443,26 @@ pub(crate) fn open_row(wb: &mut Workbench, cx: &mut Cx, r: Row) {
     guarded_switch(wb, cx, Target::Folder(path), Then::Open(r));
 }
 
-/// A new chat in project `key` (the section's plus, the Projects page).
-pub(crate) fn new_chat_in(wb: &mut Workbench, cx: &mut Cx, key: &str) {
+/// Whether a new chat in project `key` is this window's project, in a project (not a scratch chat):
+/// the New chat controls of that project open the agent menu and start nothing.
+pub(crate) fn menu_here(wb: &Workbench, key: &str) -> bool {
+    wb.workspace.is_some() && !wb.trust.scratch && crate::agent::history::folder(wb).is_some_and(|(k, _)| k == key)
+}
+
+/// A new chat in project `key` (the section's plus, the Projects page). In the project this window is
+/// in, the agent menu opens at `at` (the control and where it is; `keyboard`: the agent used last is
+/// highlighted) and nothing starts until a row is picked; `at: None` (no control: the command by a
+/// script or the palette): the menu where Ctrl+N opens it. Another project: the switch, then the
+/// chat as before.
+pub(crate) fn new_chat_in(wb: &mut Workbench, cx: &mut Cx, key: &str, at: Option<(crate::agent::menu::Control, Rect)>, keyboard: bool) {
     let here = crate::agent::history::folder(wb).map(|(k, _)| k);
     if here.as_deref() == Some(key) {
-        wb.run_command(cx, NEW_CHAT, &Value::Null);
+        match at.filter(|_| menu_here(wb, key)) {
+            Some(at) => crate::agent::menu::open_agent_menu(wb, cx, Some(at), keyboard),
+            None => {
+                wb.run_command(cx, NEW_CHAT, &Value::Null);
+            }
+        }
         return;
     }
     if local_path(key).is_none() {
@@ -1589,7 +1621,27 @@ fn new_chat(wb: &mut Workbench, cx: &mut Cx) {
         new_chat_no_project(wb, cx);
         return;
     }
+    // in a project the key opens the agent menu (at the nav's New chat, else the title-bar +, else
+    // the Quick Pick), the agent used last highlighted; nothing starts until a row is picked. With no
+    // folder yet (a first run) the chat starts as before.
+    if wb.workspace.is_some() {
+        crate::agent::open_menu_by_command(wb, cx);
+        return;
+    }
     crate::agent::new_chat(wb, cx);
+}
+
+/// The title-bar + (nav hidden): in a project the agent menu opens at the button and starts nothing;
+/// else the command as before.
+pub(crate) fn title_new_chat(wb: &mut Workbench, cx: &mut Cx) {
+    if wb.workspace.is_some() && !wb.trust.scratch {
+        let at = crate::agent_mode::layout::left_buttons(wb).1.map(|r| (crate::agent::menu::Control::TitleNewChat, r));
+        if at.is_some() {
+            crate::agent::menu::open_agent_menu(wb, cx, at, false);
+            return;
+        }
+    }
+    wb.run_command(cx, NEW_CHAT, &Value::Null);
 }
 
 fn new_chat_no_project(wb: &mut Workbench, cx: &mut Cx) {
@@ -1726,6 +1778,8 @@ pub fn dump(wb: &mut Workbench) -> Value {
                 "folder": s.folder,
                 "collapsed": s.collapsed,
                 "rect": rect_of(Item::Header(si)).map(|(r, _)| rect_json(r)),
+                // the header's + (painted while the pointer is on the header)
+                "plus": s.folder.as_deref().filter(|f| !f.is_empty()).and(rect_of(Item::Header(si))).map(|(r, _)| rect_json(header_plus(&m, r))),
                 "rows": s.rows.iter().enumerate().map(|(ri, r)| {
                     let rr = rect_of(Item::Row(si, ri));
                     json!({

@@ -13,6 +13,40 @@ use crate::quick_input::QuickItem;
 use crate::workbench::Workbench;
 use ferrum_gfx::{Cx, Rect};
 
+/// The control an agent menu belongs to: each frame the menu reads that control's rect again (a resize
+/// moves it) and closes, starting nothing, when the control is gone (the chat hidden, the nav hidden,
+/// another page). No timer: `dropdown::sync` runs on frames that happen anyway.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Control {
+    /// The + button of the chat header.
+    ChatPlus,
+    /// Agent Mode's nav "New chat".
+    NavNewChat,
+    /// Agent Mode's title-bar + (shown while the nav is hidden).
+    TitleNewChat,
+    /// The + of a project section of the nav (the project's folder key).
+    SectionPlus(String),
+    /// The + (else the row) of a project on the Projects page (the project's key).
+    ProjectsRow(String),
+}
+
+/// Where `c` is on screen now (`None`: it is not).
+pub fn control_rect(wb: &mut Workbench, c: &Control) -> Option<Rect> {
+    let agent = wb.mode == crate::agent_mode::WindowMode::Agent;
+    match c {
+        Control::ChatPlus => {
+            if !super::chat_visible(wb) {
+                return None;
+            }
+            crate::workbench::views::with_aux_of::<super::chat::ChatView, _>(wb, super::VIEW_ID, |v, _| v.new_chat_rect()).flatten()
+        }
+        Control::NavNewChat => agent.then(|| crate::agent_mode::nav::new_chat_rect(wb)).flatten(),
+        Control::TitleNewChat => agent.then(|| crate::agent_mode::layout::left_buttons(wb).1).flatten(),
+        Control::SectionPlus(key) => agent.then(|| crate::agent_mode::nav::header_plus_rect(wb, key)).flatten(),
+        Control::ProjectsRow(key) => agent.then(|| crate::agent_mode::projects::new_chat_rect(wb, key)).flatten(),
+    }
+}
+
 /// The last row, always.
 pub const ADD_MORE_LABEL: &str = "+ Add more agents";
 /// The heading above the agents.
@@ -75,38 +109,63 @@ fn rows(wb: &Workbench) -> Rows {
 }
 
 /// The row to highlight when the menu is opened with the keyboard: the agent used last
-/// (`last_choice`, else the agent selected), when it has a row.
+/// (`last_choice`, else the agent selected), when it has a row; with neither, the first AI agent row
+/// (Enter then does something predictable). Never Terminal.
 fn used_last(wb: &Workbench, items: &[QuickItem]) -> Option<usize> {
-    [wb.agent.last_choice.as_deref(), Some(wb.agent.selected.as_str())].into_iter().flatten().find_map(|id| items.iter().position(|it| it.id == id && !super::termchat::is_terminal(&it.id)))
+    [wb.agent.last_choice.as_deref(), Some(wb.agent.selected.as_str())]
+        .into_iter()
+        .flatten()
+        .find_map(|id| items.iter().position(|it| it.id == id && !super::termchat::is_terminal(&it.id)))
+        .or_else(|| items.iter().position(|it| !super::termchat::is_shell(&it.id) && it.id != ADD_MORE_ID))
 }
 
-/// Open the menu at `anchor` (the control that was clicked; `None`: no control on screen, the Quick
-/// Pick shows the rows). `keyboard`: highlight the agent used last.
-pub fn open_agent_menu(wb: &mut Workbench, _cx: &mut Cx, anchor: Option<Rect>, keyboard: bool) {
+/// Open the menu at `at` (the control that was clicked and where it is; `None`: no control on screen,
+/// the Quick Pick shows the rows). `keyboard`: highlight the agent used last.
+pub fn open_agent_menu(wb: &mut Workbench, _cx: &mut Cx, at: Option<(Control, Rect)>, keyboard: bool) {
     super::ensure_detect(wb, false);
     let Rows { items, marks, breaks } = rows(wb);
     let highlight = keyboard.then(|| used_last(wb, &items)).flatten();
-    let pick = move |wb: &mut Workbench, cx: &mut Cx, it: &QuickItem| picked(wb, cx, it, anchor, keyboard);
-    match anchor {
-        Some(a) => crate::dropdown::open_menu(wb, a, None, items, marks, breaks, highlight, Box::new(pick)),
+    let pick = {
+        let at = at.clone();
+        move |wb: &mut Workbench, cx: &mut Cx, it: &QuickItem| picked(wb, cx, it, at, keyboard)
+    };
+    match at {
+        Some((control, a)) => {
+            crate::dropdown::open_menu(wb, a, None, items, marks, breaks, highlight, Box::new(pick));
+            if let Some(d) = wb.dropdown.as_mut() {
+                d.control = Some(control);
+            }
+        }
         None => {
             // no separators in the Quick Pick: the group label marks the agents
             let mut items = items;
             if let Some(i) = breaks.iter().position(|b| matches!(b, Break::Heading(_))) {
                 items[i].group = Some(AI_AGENTS_HEADING.into());
             }
+            // no default: the row preselected is the agent used last, else the first agent; Terminal
+            // only when it is the one row that starts anything
+            let pre = used_last(wb, &items).unwrap_or(0);
             crate::quick_input::open_pick(wb, "Start a chat with", items, pick);
+            if let Some(q) = wb.quick.as_mut() {
+                q.selected = pre.min(q.items.len().saturating_sub(1));
+                q.move_selection(0);
+            }
         }
     }
 }
 
 /// A row was picked: Terminal starts the shell, an agent its chat (no cards after it: the choice is
 /// made), "+ Add more agents" the add list at the same control.
-fn picked(wb: &mut Workbench, cx: &mut Cx, it: &QuickItem, anchor: Option<Rect>, keyboard: bool) {
+fn picked(wb: &mut Workbench, cx: &mut Cx, it: &QuickItem, at: Option<(Control, Rect)>, keyboard: bool) {
     if it.id == ADD_MORE_ID {
-        super::added::show_add_at(wb, anchor, keyboard);
+        super::added::show_add_at(wb, at, keyboard);
         return;
     }
+    // a pick on the Projects page starts the chat on the chat page
+    if matches!(at, Some((Control::ProjectsRow(_), _))) {
+        crate::agent_mode::pages::close(wb, cx);
+    }
+    let anchor = at.map(|(_, r)| r);
     if super::termchat::is_shell(&it.id) {
         // the entry's start, at this control; the selected ACP agent is never a terminal id
         super::history_tab::close(wb);
@@ -118,6 +177,9 @@ fn picked(wb: &mut Workbench, cx: &mut Cx, it: &QuickItem, anchor: Option<Rect>,
         super::new_chat_with(wb, cx, &it.id);
         return;
     }
-    wb.agent.last_choice = Some(it.id.clone());
+    // the agent used last is remembered when it can start (a not-ready one shows its own step)
+    if super::welcome::row_state(wb, &it.id) == super::welcome::RowState::Ready {
+        wb.agent.last_choice = Some(it.id.clone());
+    }
     super::start_chat_with(wb, cx, &it.id, false);
 }

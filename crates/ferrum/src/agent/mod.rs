@@ -1426,16 +1426,20 @@ pub(crate) fn start_chat_with(wb: &mut Workbench, cx: &mut Cx, id: &str, cards: 
     new_chat_for_selected(wb, cx);
 }
 
-/// The control the agent menu opens at: the + button of the chat header (IDE) or the nav's "New
-/// chat" (Agent Mode), whichever is on screen; `None`: no control is painted.
+/// The control the agent menu opens at, and where it is: the + button of the chat header (IDE), or in
+/// Agent Mode the nav's "New chat", else the title-bar + (shown while the nav is hidden); `None`:
+/// no control is painted.
+pub(crate) fn menu_control(wb: &mut Workbench) -> Option<(menu::Control, ferrum_gfx::Rect)> {
+    let candidates: &[menu::Control] = match wb.mode == crate::agent_mode::WindowMode::Agent {
+        true => &[menu::Control::NavNewChat, menu::Control::TitleNewChat],
+        false => &[menu::Control::ChatPlus],
+    };
+    candidates.iter().find_map(|c| menu::control_rect(wb, c).map(|r| (c.clone(), r)))
+}
+
+/// [`menu_control`]'s rect.
 pub(crate) fn menu_anchor(wb: &mut Workbench) -> Option<ferrum_gfx::Rect> {
-    if wb.mode == crate::agent_mode::WindowMode::Agent {
-        return crate::agent_mode::nav::new_chat_rect(wb);
-    }
-    if !chat_visible(wb) {
-        return None;
-    }
-    crate::workbench::views::with_aux_of::<chat::ChatView, _>(wb, VIEW_ID, |v, _| v.new_chat_rect()).flatten()
+    menu_control(wb).map(|(_, r)| r)
 }
 
 /// The one route of every user-facing start of the Terminal entry: the agent menu's pick, the
@@ -1451,8 +1455,8 @@ pub(crate) fn pick_terminal(wb: &mut Workbench, cx: &mut Cx, anchor: Option<ferr
 /// New Chat with no argument (the key, the palette) and Select Agent...: the agent menu at the
 /// + button, the agent used last highlighted. Nothing starts until a row is picked.
 pub fn open_menu_by_command(wb: &mut Workbench, cx: &mut Cx) {
-    let anchor = menu_anchor(wb);
-    menu::open_agent_menu(wb, cx, anchor, true);
+    let at = menu_control(wb);
+    menu::open_agent_menu(wb, cx, at, true);
 }
 
 /// What the inline agent choice is for.

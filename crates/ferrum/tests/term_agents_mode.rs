@@ -481,11 +481,16 @@ fn the_row_menu_stops_a_running_terminal_chat() {
 fn a_hidden_chats_bell_marks_its_row_and_takes_no_focus() {
     let e = env();
     std::fs::write(&e.fake_script, "raw\nread-key\nbell\nread-key\n").unwrap();
+    // What hides the chat is an ACP chat started by name, so one ACP agent is configured
+    let acp_script = e.dir.path().join("acp.json");
+    std::fs::write(&acp_script, json!({"profile": "generic", "turns": []}).to_string()).unwrap();
+    let acp = json!([{"id": "acp", "name": "Fake ACP", "command": env!("CARGO_BIN_EXE_ferrum-fake-acp-agent"), "args": [acp_script.to_string_lossy()], "preferredMode": "default", "usesClientFs": false, "usesClientTerminal": false}]);
+    std::fs::write(&e.user, json!({"ferrum.agent.terminalAgents": [fake_agent(&e.fake_script)], "ferrum.agent.defaultAgent": "acp", "ferrum.agent.customAgents": acp}).to_string()).unwrap();
     let before = e.dir.path().join("before.json");
     let st = run_agent_mode(
         &e,
         &format!(
-            "{}wait-for 20000 /agent/terminal/chats/0/state == \"running\"\nsettle\ncmd ferrum.agentMode.newChat\nsettle\ndump-state {}\nchat-term-send x\nwait-for 20000 /agent/terminal/chats/0/attention == \"waiting\"\nsettle\n",
+            "{}wait-for 20000 /agent/terminal/chats/0/state == \"running\"\nsettle\nwait-for 60000 /agent/availKind/acp == \"ready\"\ncmd workbench.action.chat.newChat {{\"agent\": \"acp\"}}\nsettle\ndump-state {}\nchat-term-send x\nwait-for 20000 /agent/terminal/chats/0/attention == \"waiting\"\nsettle\n",
             first_start(1),
             before.display()
         ),
@@ -950,7 +955,7 @@ fn the_switch_question_names_an_acp_turn_and_the_terminal_chats() {
         let st = run_agent_mode(
             &e,
             &format!(
-                "{}cmd ferrum.agentMode.newChat\nsettle\nwait-for 60000 /agent/availKind/acp == \"ready\"\ncmd workbench.action.chat.submit {{\"text\": \"go\"}}\nwait-for 20000 /agent/conns/0/turns/0/running == true\nsettle\n{open_other}wait-for 5000 /modal != null\nsettle\ndump-state {}\nadvance 1000\n{keys}settle\n{}settle\n",
+                "{}wait-for 60000 /agent/availKind/acp == \"ready\"\ncmd workbench.action.chat.newChat {{\"agent\": \"acp\"}}\nsettle\ncmd workbench.action.chat.submit {{\"text\": \"go\"}}\nwait-for 20000 /agent/conns/0/turns/0/running == true\nsettle\n{open_other}wait-for 5000 /modal != null\nsettle\ndump-state {}\nadvance 1000\n{keys}settle\n{}settle\n",
                 first_start(1),
                 asked.display(),
                 mark_after_wait(&marker)

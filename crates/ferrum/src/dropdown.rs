@@ -47,6 +47,9 @@ pub struct Owner {
 
 pub struct Dropdown {
     pub owner: Option<Owner>,
+    /// The agent menu's control (Agent Mode's New chat, the title-bar +, a project's +, the chat's +):
+    /// each frame the dropdown follows its rect and closes when the control is not on screen.
+    pub control: Option<crate::agent::menu::Control>,
     /// Rows shown by the last paint, and whether the next paint scrolls the selection into view
     /// (after a key or a filter change, never after the wheel).
     visible: usize,
@@ -470,6 +473,7 @@ impl Dropdown {
         let menu = breaks.is_some();
         let mut d = Dropdown {
             owner,
+            control: None,
             visible: MAX_ROWS,
             reveal_pending: true,
             input: TextInput::new().with_placeholder("Select an option\u{2026}"),
@@ -684,6 +688,17 @@ pub fn sync(wb: &mut Workbench) {
                 if let Some(d) = wb.dropdown.as_mut() {
                     d.anchor = button;
                     d.bounds = Some(panel);
+                }
+            }
+            None => wb.dropdown = None,
+        }
+        return;
+    }
+    if let Some(c) = d.control.clone() {
+        match crate::agent::menu::control_rect(wb, &c) {
+            Some(r) => {
+                if let Some(d) = wb.dropdown.as_mut() {
+                    d.anchor = r;
                 }
             }
             None => wb.dropdown = None,

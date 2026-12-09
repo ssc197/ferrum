@@ -1144,6 +1144,30 @@ fn a_click_on_a_break_picks_nothing_and_arrows_skip_it() {
     let a = state(&e, "arrows.json");
     assert_eq!(a["dropdown"]["selected"], 1, "{}", a["dropdown"]);
     assert_eq!(menu_labels(&a)[1], "Fake Agent");
+    // The clicks on a break itself. The heading sits between
+    // the rows of Terminal and Fake Agent, the separator between Fake B and "+ Add more agents".
+    let s = format!("{}{TWO_READY}{}{PLUS}{}", started(), dump(&e, "before.json"), dump(&e, "open.json"));
+    plain_run(&e, &s);
+    let (before, open) = (state(&e, "before.json"), state(&e, "open.json"));
+    let rows = open["dropdown"]["rows"].as_array().unwrap();
+    let mid = |a: &Value, b: &Value| {
+        let (a, b) = (rect(&a["rect"]), rect(&b["rect"]));
+        (a[0] + a[2] * 0.5, (a[1] + a[3] + b[1]) * 0.5)
+    };
+    let (heading, separator) = (mid(&rows[0], &rows[1]), mid(&rows[2], &rows[3]));
+    for (what, (x, y)) in [("heading", heading), ("separator", separator)] {
+        let s = format!("{}{TWO_READY}{PLUS}click {x} {y}\nsettle\n{}", started(), dump(&e, "click.json"));
+        plain_run(&e, &s);
+        let c = state(&e, "click.json");
+        // the click is inside the menu: it stays open, picks nothing, starts nothing
+        assert!(c["dropdown"].is_object(), "a click on the {what} leaves the menu open: {}", c["dropdown"]);
+        assert_eq!(c["quickInput"], Value::Null, "{what}");
+        assert_eq!(session_of(&c), session_of(&before), "a click on the {what} starts no chat");
+        assert_eq!(c["chat"]["agent"], before["chat"]["agent"], "{what}");
+        assert_eq!(c["agent"]["selected"], before["agent"]["selected"], "{what}");
+        assert_eq!(c["chat"]["choosing"], Value::Null, "{what}");
+        no_terminal_chat(&c);
+    }
 }
 
 #[test]
@@ -1217,6 +1241,112 @@ fn the_new_chat_command_without_a_control_on_screen_uses_the_quick_pick_with_the
     let labels: Vec<&str> = q["quickInput"]["items"].as_array().unwrap_or_else(|| panic!("{}", q["quickInput"])).iter().map(|i| i.as_str().unwrap()).collect();
     assert_eq!(labels, ["Terminal", "Fake Agent", "Fake B", "+ Add more agents"]);
     no_terminal_chat(&q);
+}
+
+// ---- terminal-simple 3b fixes
+
+/// The menu belongs to its control: a resize moves it with the + button.
+#[test]
+fn the_menu_follows_the_plus_button_when_the_window_is_resized() {
+    let e = env_two();
+    let s = format!("{}{TWO_READY}{PLUS}{}resize 900 520\nsettle\nwait 200\nsettle\n{}", started(), dump(&e, "a.json"), dump(&e, "b.json"));
+    plain_run(&e, &s);
+    let (a, b) = (state(&e, "a.json"), state(&e, "b.json"));
+    assert!(b["dropdown"].is_object(), "still open: {}", b["dropdown"]);
+    assert_ne!(a["chat"]["header"]["newChat"], b["chat"]["header"]["newChat"], "the resize moved the button");
+    assert_eq!(b["dropdown"]["anchor"], b["chat"]["header"]["newChat"], "at the button's new place: {}", b["dropdown"]);
+    no_terminal_chat(&b);
+}
+
+/// The menu closes, starting nothing, when its control is gone (the chat hidden).
+#[test]
+fn hiding_the_chat_closes_the_menu_and_starts_nothing() {
+    let e = env_two();
+    let s = format!("{}{TWO_READY}{}{PLUS}cmd workbench.action.chat.close\nsettle\n{}", started(), dump(&e, "a.json"), dump(&e, "b.json"));
+    plain_run(&e, &s);
+    let (a, b) = (state(&e, "a.json"), state(&e, "b.json"));
+    assert_eq!(b["dropdown"], Value::Null, "{}", b["dropdown"]);
+    assert_eq!(b["quickInput"], Value::Null);
+    assert_eq!(session_of(&b), session_of(&a), "no chat was made");
+    assert_eq!(b["agent"]["selected"], a["agent"]["selected"]);
+    no_terminal_chat(&b);
+}
+
+/// "+ Add more agents" opens at the same control and belongs to it too.
+#[test]
+fn the_add_list_follows_the_plus_button_and_closes_with_the_chat() {
+    let e = env_two();
+    let add = "click-at /dropdown/rows/3/rect\nsettle\n";
+    let s = format!("{}{TWO_READY}{PLUS}{add}resize 900 520\nsettle\nwait 200\nsettle\n{}cmd workbench.action.chat.close\nsettle\n{}", started(), dump(&e, "b.json"), dump(&e, "c.json"));
+    plain_run(&e, &s);
+    let (b, c) = (state(&e, "b.json"), state(&e, "c.json"));
+    let labels = menu_labels(&b);
+    assert!(labels.iter().any(|l| l == "Claude Code"), "the add list: {labels:?}");
+    assert_eq!(b["dropdown"]["anchor"], b["chat"]["header"]["newChat"], "{}", b["dropdown"]);
+    assert_eq!(c["dropdown"], Value::Null, "{}", c["dropdown"]);
+    no_terminal_chat(&c);
+}
+
+fn quick_selected(st: &Value) -> (usize, Vec<String>) {
+    let q = &st["quickInput"];
+    let items = q["items"].as_array().unwrap_or_else(|| panic!("no Quick Pick: {q}")).iter().map(|i| i.as_str().unwrap().to_string()).collect();
+    (q["selected"].as_u64().unwrap_or_else(|| panic!("{q}")) as usize, items)
+}
+
+/// No default: the Quick Pick of the palette preselects the agent used last, never Terminal.
+#[test]
+fn the_quick_pick_fallback_preselects_the_agent_used_last_not_terminal() {
+    let e = env_two();
+    // the agent in use (Fake Agent) is the row to preselect: the second row
+    let s = format!("{OPEN}{TWO_READY}cmd workbench.action.chat.close\nsettle\n{NEW_CHAT_KEY}{}", dump(&e, "q.json"));
+    plain_run(&e, &s);
+    let (sel, items) = quick_selected(&state(&e, "q.json"));
+    assert_eq!(items[0], "Terminal");
+    assert_eq!(items[sel], "Fake Agent", "{items:?}");
+    // Fake B picked from the menu is the one used last
+    let s = format!("{}{TWO_READY}{PLUS}click-at /dropdown/rows/2/rect\nsettle\ncmd workbench.action.chat.close\nsettle\n{NEW_CHAT_KEY}{}", started(), dump(&e, "q2.json"));
+    plain_run(&e, &s);
+    let q = state(&e, "q2.json");
+    let (sel, items) = quick_selected(&q);
+    assert_eq!(items[sel], "Fake B", "{items:?}");
+    // Enter starts that agent's chat, not a terminal
+    let s = format!("{}{TWO_READY}{PLUS}click-at /dropdown/rows/2/rect\nsettle\ncmd workbench.action.chat.close\nsettle\n{NEW_CHAT_KEY}key enter\nsettle\n{}", started(), dump(&e, "q3.json"));
+    plain_run(&e, &s);
+    let r = state(&e, "q3.json");
+    assert_eq!(r["agent"]["selected"], "fakeb", "{}", r["agent"]["selected"]);
+    no_terminal_chat(&r);
+}
+
+/// Keyboard-open with no last-used agent and the selected agent has no row: the first AI agent row is
+/// highlighted (Enter does something predictable), never Terminal.
+#[test]
+fn opened_with_the_key_and_no_agent_used_the_first_ai_agent_row_is_highlighted() {
+    // the default agent is one that is not added, so no row is the agent in use
+    let e = env_two_with(json!({"ferrum.agent.defaultAgent": "nope"}));
+    let s = format!("{OPEN}{TWO_READY}{NEW_CHAT_KEY}{}", dump(&e, "open.json"));
+    plain_run(&e, &s);
+    let open = state(&e, "open.json");
+    let labels = menu_labels(&open);
+    assert!(open["dropdown"].is_object(), "{open}");
+    assert!(!open["dropdown"]["rows"].as_array().unwrap().iter().any(|r| r["id"] == open["agent"]["selected"]), "the agent in use has a row: {} {labels:?}", open["agent"]["selected"]);
+    let sel = open["dropdown"]["selected"].as_u64().unwrap_or_else(|| panic!("nothing highlighted: {}", open["dropdown"])) as usize;
+    assert_eq!(sel, 1, "the first AI agent row, not Terminal: {labels:?}");
+}
+
+/// A not-ready agent picked from the menu is not remembered as the agent used last.
+#[test]
+fn a_not_ready_agent_picked_is_not_remembered_as_the_agent_used_last() {
+    let e = env_two_with(json!({"ferrum.agent.addedAgents": ["codex"]}));
+    // Codex is added but not installed here: its row shows its step. The agent used last stays Fake B.
+    plain_run(&e, &format!("{}{TWO_READY}{PLUS}{}", started(), dump(&e, "m.json")));
+    let labels = menu_labels(&state(&e, "m.json"));
+    let codex = labels.iter().position(|l| l == "Codex").unwrap_or_else(|| panic!("{labels:?}"));
+    let fakeb = labels.iter().position(|l| l == "Fake B").unwrap();
+    let s = format!("{}{TWO_READY}{PLUS}click-at /dropdown/rows/{fakeb}/rect\nsettle\n{PLUS}click-at /dropdown/rows/{codex}/rect\nsettle\ncmd workbench.action.chat.newChat\nsettle\n{}", started(), dump(&e, "k.json"));
+    plain_run(&e, &s);
+    let k = state(&e, "k.json");
+    let sel = k["dropdown"]["selected"].as_u64().unwrap_or_else(|| panic!("{}", k["dropdown"])) as usize;
+    assert_eq!(menu_labels(&k)[sel], "Fake B", "the agent used last is the one that started, not the one that was not ready");
 }
 
 #[test]

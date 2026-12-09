@@ -337,7 +337,7 @@ fn search_filters_titles_projects_and_agents_highlights_and_escape() {
 fn new_chat_keeps_the_project_and_without_a_project_does_not() {
     let e = env_claude();
     let s = format!(
-        "wait-for 15000 /agent/history/restored/id == \"{A}\"\n{SETTLE}cmd ferrum.agentMode.newChat\n{SETTLE}{}cmd ferrum.agentMode.newChatNoProject\n{SETTLE}{}",
+        "wait-for 15000 /agent/history/restored/id == \"{A}\"\nwait-for 15000 /agent/availKind/claude-code == \"ready\"\n{SETTLE}cmd workbench.action.chat.newChat {{\"agent\": \"claude-code\"}}\n{SETTLE}{}cmd ferrum.agentMode.newChatNoProject\n{SETTLE}{}", // The command now opens the menu, so the chat is started by name
         dump(&e, "keep.json"),
         dump(&e, "none.json")
     );
@@ -380,17 +380,208 @@ fn agent_modes_new_chat_in_a_project_opens_the_menu_at_its_button() {
     assert_eq!(closed["agent"]["terminal"]["chats"].as_array().map(Vec::len), Some(0));
 }
 
-/// Agent Mode's own New chat command (the key, and what the flows after a project switch call through
-/// `agent::new_chat`) still starts an empty chat by itself and opens no menu (terminal-simple 3b).
+/// Agent Mode's own New chat command (the key Ctrl+N, a script, the palette) opens the agent menu at the
+/// nav's New chat and starts nothing; the agent used last is highlighted (terminal-simple 3b fixes).
+/// It used to start an empty chat by itself and open no menu.
 #[test]
-fn agent_modes_new_chat_command_still_starts_an_empty_chat_and_opens_no_menu() {
+fn agent_modes_new_chat_command_opens_the_menu_and_starts_nothing() {
     let e = env_claude();
-    let s = format!("wait-for 15000 /agent/history/restored/id == \"{A}\"\n{SETTLE}cmd ferrum.agentMode.newChat\n{SETTLE}{}", dump(&e, "n.json"));
+    let s = format!(
+        "wait-for 15000 /agent/history/restored/id == \"{A}\"\nwait-for 15000 /agent/availKind/claude-code == \"ready\"\n{SETTLE}{}cmd ferrum.agentMode.newChat\n{SETTLE}{}key escape\n{SETTLE}{}",
+        dump(&e, "before.json"),
+        dump(&e, "n.json"),
+        dump(&e, "closed.json")
+    );
     ok(&e, &s, &[&p(&e.ws)]);
-    let n = state(&e, "n.json");
-    assert_eq!(n["dropdown"], Value::Null, "{}", n["dropdown"]);
+    let (before, n, closed) = (state(&e, "before.json"), state(&e, "n.json"), state(&e, "closed.json"));
+    assert!(n["dropdown"].is_object(), "{}", n["dropdown"]);
     assert_eq!(n["quickInput"], Value::Null);
-    assert_eq!(n["agent"]["history"]["restored"], Value::Null, "an empty chat was started: {}", n["agent"]["history"]["restored"]);
+    assert_eq!(n["dropdown"]["anchor"], nav(&before)["newChat"], "at the nav's New chat: {}", n["dropdown"]);
+    assert_eq!(menu_selected_label(&n), Some("Claude Code".to_string()), "the key highlights the agent used last: {}", n["dropdown"]);
+    assert_eq!(n["agent"]["history"]["restored"]["id"], A, "nothing started: {}", n["agent"]["history"]["restored"]);
+    assert_eq!(closed["dropdown"], Value::Null);
+    assert_eq!(closed["agent"]["history"]["restored"]["id"], A, "Escape starts nothing");
+    assert_eq!(closed["agent"]["terminal"]["chats"].as_array().map(Vec::len), Some(0));
+}
+
+fn menu_selected_label(st: &Value) -> Option<String> {
+    let i = st["dropdown"]["selected"].as_u64()? as usize;
+    st["dropdown"]["rows"][i]["label"].as_str().map(str::to_string)
+}
+
+const READY: &str = "wait-for 15000 /agent/history/restored/id == \"{A}\"\nwait-for 15000 /agent/availKind/claude-code == \"ready\"\n";
+
+fn ready() -> String {
+    READY.replace("{A}", A)
+}
+
+/// The key reaches the same menu as the command: Ctrl+N, nothing started, Escape closes it.
+#[test]
+fn ctrl_n_opens_the_menu_at_the_navs_new_chat_and_a_pick_starts_the_chat_in_the_project() {
+    let e = env_claude();
+    let s = format!(
+        "{}{SETTLE}{}key ctrl+n\n{SETTLE}{}key escape\n{SETTLE}{}key ctrl+n\n{SETTLE}key enter\n{SETTLE}{}",
+        ready(),
+        dump(&e, "before.json"),
+        dump(&e, "key.json"),
+        dump(&e, "esc.json"),
+        dump(&e, "picked.json")
+    );
+    ok(&e, &s, &[&p(&e.ws)]);
+    let (before, key, esc, picked) = (state(&e, "before.json"), state(&e, "key.json"), state(&e, "esc.json"), state(&e, "picked.json"));
+    assert_eq!(key["dropdown"]["anchor"], nav(&before)["newChat"], "{}", key["dropdown"]);
+    assert_eq!(menu_selected_label(&key), Some("Claude Code".to_string()), "{}", key["dropdown"]);
+    assert_eq!(key["agent"]["history"]["restored"]["id"], A, "nothing started");
+    assert_eq!(esc["dropdown"], Value::Null);
+    assert_eq!(esc["agent"]["history"]["restored"]["id"], A, "Escape starts nothing");
+    // Enter takes the highlighted agent: an empty chat in this project
+    assert_eq!(picked["dropdown"], Value::Null);
+    assert_eq!(picked["agent"]["history"]["restored"], Value::Null, "an empty chat: {}", picked["agent"]["history"]["restored"]);
+    assert_eq!(picked["agentMode"]["project"]["root"], p(&e.ws));
+    assert_eq!(picked["agent"]["selected"], "claude-code");
+}
+
+/// With the nav hidden Ctrl+N opens the menu at the title bar's +; the + itself, clicked, opens it there
+/// with no row highlighted and starts nothing.
+#[test]
+fn the_title_bars_plus_and_ctrl_n_with_the_nav_hidden_open_the_menu_at_the_plus() {
+    let e = env_claude();
+    let hide = "click-at /agentMode/titleBar/navToggle\n";
+    let s = format!(
+        "{}{SETTLE}{hide}{SETTLE}{}key ctrl+n\n{SETTLE}{}key escape\n{SETTLE}click-at /agentMode/titleBar/newChat\n{SETTLE}{}key escape\n{SETTLE}{}click-at /agentMode/titleBar/newChat\n{SETTLE}click-at /dropdown/rows/1/rect\n{SETTLE}{}",
+        ready(),
+        dump(&e, "hidden.json"),
+        dump(&e, "key.json"),
+        dump(&e, "click.json"),
+        dump(&e, "esc.json"),
+        dump(&e, "picked.json")
+    );
+    ok(&e, &s, &[&p(&e.ws)]);
+    let (hidden, key, click, esc, picked) = (state(&e, "hidden.json"), state(&e, "key.json"), state(&e, "click.json"), state(&e, "esc.json"), state(&e, "picked.json"));
+    let plus = &hidden["agentMode"]["titleBar"]["newChat"];
+    assert!(plus.is_array(), "the nav is hidden: {}", hidden["agentMode"]["titleBar"]);
+    assert_eq!(key["dropdown"]["anchor"], *plus, "Ctrl+N: at the title bar's +: {}", key["dropdown"]);
+    assert_eq!(menu_selected_label(&key), Some("Claude Code".to_string()), "the key highlights the agent used last");
+    assert_eq!(click["dropdown"]["anchor"], *plus, "{}", click["dropdown"]);
+    assert_eq!(click["dropdown"]["selected"], Value::Null, "a click highlights no row: {}", click["dropdown"]);
+    assert_eq!(click["agent"]["history"]["restored"]["id"], A, "the click starts nothing by itself: {}", click["agent"]["history"]["restored"]);
+    assert_eq!(esc["dropdown"], Value::Null);
+    assert_eq!(esc["agent"]["history"]["restored"]["id"], A, "Escape starts nothing");
+    assert_eq!(picked["dropdown"], Value::Null);
+    assert_eq!(picked["agent"]["history"]["restored"], Value::Null, "the pick starts an empty chat: {}", picked["agent"]["history"]["restored"]);
+    assert_eq!(picked["agentMode"]["project"]["root"], p(&e.ws));
+}
+
+/// A project section's + (the project this window is in) opens the menu at the +, starts nothing; a
+/// pick starts the chat in that project. Another project's + still switches and starts as before.
+#[test]
+fn a_project_sections_plus_opens_the_menu_at_the_plus_for_the_current_project() {
+    let e = env_claude();
+    let by_project = "cmd ferrum.agentMode.groupBy {\"by\": \"project\"}\n";
+    let s = format!("{}{by_project}{SETTLE}{}", ready(), dump(&e, "sections.json"));
+    ok(&e, &s, &[&p(&e.ws)]);
+    let sections = state(&e, "sections.json");
+    let si = nav(&sections)["sections"].as_array().unwrap().iter().position(|s| s["folder"] == p(&e.ws)).unwrap_or_else(|| panic!("{}", nav(&sections)));
+    let hover = format!("move-to /agentMode/nav/sections/{si}/rect\nwait 100\nsettle\n");
+    let plus = format!("click-at /agentMode/nav/sections/{si}/plus\n{SETTLE}");
+    let s = format!(
+        "{}{by_project}{SETTLE}{hover}{}{plus}{}key escape\n{SETTLE}{}{hover}{plus}click-at /dropdown/rows/1/rect\n{SETTLE}{}",
+        ready(),
+        dump(&e, "before.json"),
+        dump(&e, "menu.json"),
+        dump(&e, "esc.json"),
+        dump(&e, "picked.json")
+    );
+    ok(&e, &s, &[&p(&e.ws)]);
+    let (before, menu, esc, picked) = (state(&e, "before.json"), state(&e, "menu.json"), state(&e, "esc.json"), state(&e, "picked.json"));
+    let want = &nav(&before)["sections"][si]["plus"];
+    assert!(want.is_array(), "{}", nav(&before)["sections"][si]);
+    assert_eq!(menu["dropdown"]["anchor"], *want, "at the + that was clicked: {}", menu["dropdown"]);
+    assert_eq!(menu["dropdown"]["selected"], Value::Null, "a click highlights no row");
+    assert_eq!(menu["agent"]["history"]["restored"]["id"], A, "nothing started");
+    assert_eq!(esc["dropdown"], Value::Null);
+    assert_eq!(esc["agent"]["history"]["restored"]["id"], A, "Escape starts nothing");
+    assert_eq!(picked["agent"]["history"]["restored"], Value::Null, "the pick starts an empty chat: {}", picked["agent"]["history"]["restored"]);
+    assert_eq!(picked["agentMode"]["project"]["root"], p(&e.ws));
+}
+
+/// The Projects page's + for the current project: the menu at the +, nothing started; a pick starts the
+/// chat in that project and the page gives way to it.
+#[test]
+fn the_projects_pages_plus_for_the_current_project_opens_the_menu_at_the_plus() {
+    let e = env_claude();
+    let page = "cmd ferrum.agentMode.showProjects\nsettle\n";
+    let s = format!("{}{page}{}", ready(), dump(&e, "page.json"));
+    ok(&e, &s, &[&p(&e.ws)]);
+    let pg = state(&e, "page.json");
+    let i = pg["agentMode"]["projects"]["rows"].as_array().unwrap().iter().position(|r| r["key"] == p(&e.ws)).unwrap_or_else(|| panic!("{}", pg["agentMode"]["projects"]));
+    let hover = format!("move 700 500\nwait 50\nmove-to /agentMode/projects/rows/{i}/rect\nwait 100\nsettle\n");
+    let plus = format!("click-at /agentMode/projects/rows/{i}/newChat\n{SETTLE}");
+    let s = format!(
+        "{}{page}{hover}{}{plus}{}key escape\n{SETTLE}{}{hover}{plus}click-at /dropdown/rows/1/rect\n{SETTLE}{}",
+        ready(),
+        dump(&e, "before.json"),
+        dump(&e, "menu.json"),
+        dump(&e, "esc.json"),
+        dump(&e, "picked.json")
+    );
+    ok(&e, &s, &[&p(&e.ws)]);
+    let (before, menu, esc, picked) = (state(&e, "before.json"), state(&e, "menu.json"), state(&e, "esc.json"), state(&e, "picked.json"));
+    let want = &before["agentMode"]["projects"]["rows"][i]["newChat"];
+    assert!(want.is_array(), "{}", before["agentMode"]["projects"]["rows"][i]);
+    assert_eq!(menu["dropdown"]["anchor"], *want, "at the + that was clicked: {}", menu["dropdown"]);
+    assert_eq!(menu["dropdown"]["selected"], Value::Null);
+    assert_eq!(menu["agent"]["history"]["restored"]["id"], A, "nothing started");
+    assert_eq!(esc["dropdown"], Value::Null);
+    assert_eq!(esc["agent"]["history"]["restored"]["id"], A, "Escape starts nothing");
+    assert_eq!(picked["agent"]["history"]["restored"], Value::Null, "an empty chat: {}", picked["agent"]["history"]["restored"]);
+    assert_eq!(picked["agentMode"]["project"]["root"], p(&e.ws));
+    assert_ne!(picked["agentMode"]["page"], "projects", "the chat is on screen: {}", picked["agentMode"]["page"]);
+}
+
+/// The menu belongs to its control: a resize moves it with the New chat button; hiding the nav closes it
+/// and starts nothing.
+#[test]
+fn the_menu_follows_the_navs_new_chat_on_a_resize_and_closes_when_the_nav_is_hidden() {
+    let e = env_claude();
+    let s = format!(
+        "{}{SETTLE}click-at /agentMode/nav/newChat\n{SETTLE}{}resize 900 520\n{SETTLE}{}cmd workbench.action.toggleSidebarVisibility\n{SETTLE}{}",
+        ready(),
+        dump(&e, "a.json"),
+        dump(&e, "b.json"),
+        dump(&e, "c.json")
+    );
+    ok(&e, &s, &[&p(&e.ws)]);
+    let (a, b, c) = (state(&e, "a.json"), state(&e, "b.json"), state(&e, "c.json"));
+    assert!(b["dropdown"].is_object(), "{}", b["dropdown"]);
+    assert_eq!(b["dropdown"]["anchor"], nav(&b)["newChat"], "the menu follows the button: {}", b["dropdown"]);
+    // (the nav's button does not move in a resize: the menu following a moving control is the chat's + test)
+    assert_eq!(a["dropdown"]["anchor"], b["dropdown"]["anchor"]);
+    assert_eq!(c["dropdown"], Value::Null, "the nav is hidden: the control is gone: {}", c["dropdown"]);
+    assert_eq!(c["agent"]["history"]["restored"]["id"], A, "nothing started");
+}
+
+/// The + of ANOTHER project is unchanged: the window switches to it and an empty chat starts, no menu.
+/// (The brief also asked for the agent cards after the switch; they cannot be asserted: the switch restarts
+/// the detection, `available` is empty when `agent::new_chat` runs, so no cards are made and none appear
+/// when detection ends. That code is untouched by this task.)
+#[test]
+fn another_projects_plus_switches_and_starts_an_empty_chat_without_a_menu() {
+    let e = env_claude();
+    let s = format!(
+        "{}wait-for 30000 /agent/availKind/fake == \"ready\"\n{SETTLE}cmd ferrum.agentMode.projectAction {{\"do\": \"newChat\", \"key\": \"{}\"}}\nwait-for 15000 /agentMode/project/root == \"{}\"\nwait-for 30000 /agent/detecting == false\n{SETTLE}{}",
+        ready(),
+        p(&other(&e)),
+        p(&other(&e)),
+        dump(&e, "after.json")
+    );
+    ok(&e, &s, &[&p(&e.ws)]);
+    let c = state(&e, "after.json");
+    assert_eq!(c["dropdown"], Value::Null, "no menu: the + of another project switches and starts as before");
+    assert_eq!(c["quickInput"], Value::Null);
+    assert_eq!(c["agentMode"]["project"]["root"], p(&other(&e)));
+    assert_eq!(c["agent"]["history"]["restored"], Value::Null, "an empty chat started: {}", c["agent"]["history"]["restored"]);
+    assert_eq!(c["chat"]["agentHeader"]["title"], "New chat");
 }
 
 #[test]
