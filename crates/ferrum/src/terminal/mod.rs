@@ -28,6 +28,7 @@ mod cmds;
 mod grid;
 pub(crate) mod input;
 mod powerline;
+pub mod shell;
 pub mod surface;
 
 pub use input::open_uri as open_external;
