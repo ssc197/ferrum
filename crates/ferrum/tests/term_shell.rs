@@ -537,7 +537,7 @@ fn the_snapshot_does_not_hold_the_start() {
     let mark = e.dir.path().join("ran");
     set_script(&e, &format!("mark {}\nread-key\n", mark.display()));
     let (mid, picked) = (e.dir.path().join("mid.json"), e.dir.path().join("picked.json"));
-    let st = run_args(&e, &format!("{OPEN_CHAT}{PICK}{}{START_FAKE}{}{}", dump(&picked), dump(&mid), wait_snapshots(1)), &[], &[("FERRUM_TEST_UNWATCHED_WALK_MS", "3000")]);
+    let st = run_args(&e, &format!("{OPEN_CHAT}{PICK}{}{START_FAKE}{}{}", dump(&picked), dump(&mid), wait_snapshots(1)), &[], &[("FERRUM_TEST_UNWATCHED_WALK_MS", "6000")]);
     let (p, m) = (read_json(&picked), read_json(&mid));
     assert_eq!(spawns(&m), 1, "{}", m["agent"]["terminal"]);
     assert_eq!(chats(&m)[0]["state"], "running");
@@ -709,4 +709,104 @@ fn a_release_like_run_offers_no_definition_and_no_form() {
     assert_eq!(spawns(&st), 1);
     assert_eq!(st["agent"]["terminal"]["agents"], json!([]));
     no_modal(&st, "in a release-like run");
+}
+
+// ---------------------------------------------------------------- Review of a snapshot that came late
+
+/// Review's sentence when the shell ended before the snapshot came (`ENDED_FIRST_TEXT`).
+const ENDED_FIRST: &str = "This chat ended before Ferrum finished its snapshot of this folder, so its changes cannot be listed.";
+/// Under the ahead row, an empty list (`AHEAD_NONE_TEXT`).
+const AHEAD_NONE: &str = "No changes found since Ferrum's snapshot of this folder.";
+/// A list with nothing in it, of a run that did not start ahead (`NO_CHANGES_TEXT`).
+const NO_CHANGES: &str = "No changes in this folder since the chat started.";
+/// Review while the snapshot is on its way (`TAKING_TEXT`).
+const TAKING: &str = "Ferrum is taking its snapshot of this folder\u{2026}";
+
+#[test]
+fn a_shell_that_ended_before_its_snapshot_is_never_compared_with_a_late_one() {
+    // the shell writes a file and ends in 200 ms; the folder's walk takes 2.5 s
+    let e = shell_env_with(sh("echo hi > \"$0\"; sleep 0.2"));
+    let made = e.ws.join("made.txt");
+    // (`sh -c <command> <file>`: the file is `$0`)
+    let mut s: Value = serde_json::from_str(&std::fs::read_to_string(&e.user).unwrap()).unwrap();
+    s["terminal.integrated.shellArgs.linux"] = json!(["-c", "echo hi > \"$0\"; sleep 0.2", made.to_string_lossy()]);
+    std::fs::write(&e.user, s.to_string()).unwrap();
+    let ended = e.dir.path().join("ended.json");
+    let st = run_args(
+        &e,
+        &format!("{OPEN_CHAT}{PICK}wait-for 30000 /agent/terminal/chats/0/state == \"exited\"\nsettle\n{}{}{OPEN_REVIEW}", dump(&ended), wait_snapshots(1)),
+        &[],
+        &[("FERRUM_TEST_UNWATCHED_WALK_MS", "2500")],
+    );
+    assert!(made.exists(), "the chat made a file");
+    let a = read_json(&ended);
+    assert_eq!(snapshots(&a), 0, "the shell ended before the snapshot came: {}", a["agent"]["terminal"]);
+    // the snapshot came after the end: nothing is compared, and Review says why
+    assert_eq!(snapshots(&st), 1);
+    assert_eq!(review_view(&st)["status"], ENDED_FIRST, "{}", review_view(&st));
+    assert_eq!(chats(&st)[0]["reviewEndedFirst"], true, "{}", chats(&st)[0]);
+    assert_eq!(chats(&st)[0]["reviewAhead"], false, "{}", chats(&st)[0]);
+    assert_eq!(chats(&st)[0]["review"], Value::Null, "no comparison: {}", chats(&st)[0]["review"]);
+    assert_eq!(review_view(&st)["rows"], json!([]), "{}", review_view(&st));
+    assert_eq!(review_view(&st)["empty"], json!([]), "{}", review_view(&st));
+    let all = st.to_string();
+    assert!(!all.contains(NO_CHANGES) && !all.contains(AHEAD_NONE) && !all.contains(AHEAD), "a false sentence is shown");
+}
+
+#[test]
+fn start_again_clears_the_ended_first_note() {
+    let e = shell_env();
+    let mut s: Value = serde_json::from_str(&std::fs::read_to_string(&e.user).unwrap()).unwrap();
+    s["terminal.integrated.shell.linux"] = sh("")["terminal.integrated.shell.linux"].clone();
+    s["terminal.integrated.shellArgs.linux"] = json!(["-c", "sleep 1"]);
+    std::fs::write(&e.user, s.to_string()).unwrap();
+    let (first, again) = (e.dir.path().join("first.json"), e.dir.path().join("again.json"));
+    let st = run_args(
+        &e,
+        &format!(
+            "{OPEN_CHAT}{PICK}wait-for 30000 /agent/terminal/chats/0/state == \"exited\"\n{}{OPEN_REVIEW}{}cmd workbench.action.chat.terminal.startAgain\nwait-for 60000 /agent/terminal/counts/spawns == 2\nsettle\n{}",
+            wait_snapshots(1),
+            dump(&first),
+            dump(&again)
+        ),
+        &[],
+        &[("FERRUM_TEST_UNWATCHED_WALK_MS", "2500"), ("FERRUM_TEST_TERMINAL_FRESH_BEFORE", "1")],
+    );
+    let (a, b) = (read_json(&first), read_json(&again));
+    assert_eq!(chats(&a)[0]["reviewEndedFirst"], true, "{}", chats(&a)[0]);
+    assert_eq!(chats(&b)[0]["reviewEndedFirst"], false, "the new run starts clean: {}", chats(&b)[0]);
+    assert_eq!(spawns(&st), 2);
+}
+
+#[test]
+fn an_empty_list_of_a_run_ahead_of_its_snapshot_never_says_no_changes() {
+    let e = shell_env();
+    set_script(&e, "read-key\n");
+    let st = run_args(&e, &format!("{OPEN_CHAT}{}{OPEN_REVIEW}{}{OPEN_REVIEW}{}", open_terminal(), wait_snapshots(1), wait_snapshots(2)), &[], &[("FERRUM_TEST_UNWATCHED_WALK_MS", "2000")]);
+    assert_eq!(chats(&st)[0]["reviewAhead"], true, "{}", chats(&st)[0]);
+    assert_eq!(chats(&st)[0]["review"]["rows"], json!([]), "{}", chats(&st)[0]["review"]);
+    let v = review_view(&st);
+    assert_eq!(v["empty"], json!([AHEAD_NONE]), "{v}");
+    assert_eq!(review_rows(&st).first().map(String::as_str), Some(AHEAD), "{v}");
+    assert!(!st.to_string().contains(NO_CHANGES), "{v}");
+    // a run that did not start ahead keeps its own sentence
+    let e = shell_env();
+    set_script(&e, "read-key\n");
+    let st = run_args(&e, &format!("{OPEN_CHAT}{}{OPEN_REVIEW}{}", open_terminal(), wait_snapshots(2)), &[], &[("FERRUM_TEST_TERMINAL_RESOLVE_MS", "2000")]);
+    assert_eq!(chats(&st)[0]["reviewAhead"], false, "{}", chats(&st)[0]);
+    assert_eq!(review_view(&st)["empty"], json!([NO_CHANGES]), "{}", review_view(&st));
+}
+
+#[test]
+fn review_says_the_snapshot_is_on_its_way_not_that_none_was_taken() {
+    let e = shell_env();
+    set_script(&e, "read-key\n");
+    let early = e.dir.path().join("early.json");
+    let st = run_args(&e, &format!("{OPEN_CHAT}{}{OPEN_REVIEW}{}{}{OPEN_REVIEW}", open_terminal(), dump(&early), wait_snapshots(1)), &[], &[("FERRUM_TEST_UNWATCHED_WALK_MS", "2000")]);
+    let a = read_json(&early);
+    assert_eq!(snapshots(&a), 0, "{}", a["agent"]["terminal"]);
+    assert_eq!(review_view(&a)["status"], TAKING, "{}", review_view(&a));
+    assert!(review_rows(&a).iter().any(|r| r == AHEAD), "the ahead row stays under it: {}", review_view(&a));
+    assert!(!a.to_string().contains(NO_SNAPSHOT_YET), "wrong for now");
+    assert_ne!(review_view(&st)["status"], TAKING, "{}", review_view(&st));
 }

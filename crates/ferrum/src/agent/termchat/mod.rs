@@ -810,6 +810,7 @@ pub fn dump(wb: &Workbench) -> Value {
             "reviewStale": review::stale(wb, &c.id),
             // the shell started before its snapshot was complete: Review says so
             "reviewAhead": review::ahead(wb, &c.id),
+            "reviewEndedFirst": review::ended_first(wb, &c.id),
             // what was approved: never a value of the definition
             "approved": c.approved.as_ref().map(|a| json!({"fingerprint": ferrum_agent::sha256::hex(&a.fingerprint), "host": a.host, "resume": a.resume, "program": a.program.exec.to_string_lossy()})),
             // what the first-run dialog asks about: approves nothing

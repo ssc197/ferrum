@@ -695,7 +695,14 @@ mod tests {
         let spec = unix_spec(inside.clone(), Vec::new());
         // no user setting named it, so none is named
         assert_eq!(exec_path(&f, &spec), Err(SHELL_INSIDE_FOLDER.to_string()));
-        // Windows: the chat's folder is a forbidden root of the lookup
+    }
+
+    /// Windows: the chat's folder is a forbidden root of the lookup (platform-neutral: no path of
+    /// this machine is touched).
+    #[test]
+    fn the_chats_own_folder_is_a_forbidden_root_of_the_lookup() {
+        let w = world(serde_json::json!({}), serde_json::json!({}));
+        let mut f = Facts::from_settings(&w.settings, None, true, Os::Windows, None, SYSTEM32.into());
         f.cwd = Some(PathBuf::from(r"C:\scratch\one"));
         assert_eq!(forbidden_roots(&f), [PathBuf::from(r"C:\scratch\one")]);
     }
