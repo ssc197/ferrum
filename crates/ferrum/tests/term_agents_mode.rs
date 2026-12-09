@@ -997,3 +997,18 @@ fn cancel_then_start_again_in_a_scratch_folder_asks_the_first_run_dialog_again()
     assert_eq!(st["agent"]["terminal"]["counts"]["spawns"], 0);
     assert_eq!(st["agentMode"]["project"]["scratch"], true, "{}", st["agentMode"]["project"]);
 }
+
+// ------------------------------------------------------------------ icon tooltips
+
+/// A terminal chat's row in the nav: its icon-only `···` button names itself on hover ("More
+/// actions"), as every chat row's does (main's rule: every icon-only button has a tooltip).
+#[test]
+fn a_terminal_chat_rows_more_button_says_more_actions() {
+    let setup = format!("{}wait-for 20000 /agentMode/nav/totalRows == 1\nsettle\n", first_start(1));
+    // each run a fresh world: the first start asks the same questions in both
+    let st = run_agent_mode(&env(), &setup);
+    let row = row_ptr(&st, "idle");
+    let st = run_agent_mode(&env(), &format!("{setup}move 640 400\nwait 50\nmove-to {row}/rect\nsettle\nmove-to {row}/more\nwait 700\n"));
+    assert_eq!(st["tooltip"]["shown"], "More actions", "{}", st["tooltip"]);
+    assert_eq!(st["tooltip"]["armed"], false);
+}
