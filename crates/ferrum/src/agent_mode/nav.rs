@@ -602,12 +602,29 @@ fn row_state(wb: &Workbench, cur: &Option<(String, String, String)>, r: &Row) ->
 }
 
 /// This window's agent works: a turn runs, a message is held or queued, a card waits
+/// or a terminal chat's program runs (the switch stops it).
 pub fn busy(wb: &Workbench) -> bool {
+    acp_busy(wb) || crate::agent::termchat::running(wb) > 0
+}
+
+/// [`busy`] for the window's ACP agent only.
+fn acp_busy(wb: &Workbench) -> bool {
     wb.agent.any_running()
         || wb.agent.send.phase().holds_message()
         || !wb.agent.send.queued.is_empty()
         || wb.agent.cards.values().any(|c| c.answer.is_none())
         || wb.agent.conns.values().any(|c| c.queued.is_some())
+}
+
+/// The agent the project-switch question names: the window's ACP agent while it works, else the
+/// first running terminal chat's agent ("<name> (terminal agent)").
+fn busy_agent_name(wb: &Workbench) -> String {
+    use crate::agent::termchat::State;
+    let term = wb.agent.term.chats.iter().find(|c| matches!(c.state, State::Starting | State::Running)).map(|c| c.name.clone());
+    match term {
+        Some(name) if !acp_busy(wb) => name,
+        _ => crate::agent::history::agent_name(wb, &wb.agent.selected.clone()),
+    }
 }
 
 /// The agent colour of a chat (the chat header's agent square); it lives with the
@@ -1088,13 +1105,17 @@ fn toggle_section(wb: &mut Workbench, si: usize, want: Option<bool>) {
 
 fn row_menu(wb: &mut Workbench, pos: Point, r: &Row) {
     let a = |what: &str| json!({"do": what, "folder": r.folder, "agent": r.agent, "id": r.id, "title": r.title});
-    let entries = vec![
+    let mut entries = vec![
         MenuEntry::with_args(if r.pinned { "Unpin" } else { "Pin" }, CHAT_ACTION, a(if r.pinned { "unpin" } else { "pin" })),
         MenuEntry::with_args("Rename...", CHAT_ACTION, a("rename")),
         MenuEntry::with_args("Open in New Window", CHAT_ACTION, a("newWindow")),
         MenuEntry::with_args("Open in Editor", CHAT_ACTION, a("openInEditor")),
         MenuEntry::with_args("Delete...", CHAT_ACTION, a("delete")),
     ];
+    // a terminal chat whose program runs in this window: stop exactly it
+    if crate::agent::termchat::is_terminal(&r.agent) && crate::agent::termchat::is_running(wb, &r.id) {
+        entries.push(MenuEntry::with_args("Stop Terminal Agent", "workbench.action.chat.terminal.stop", json!({"chat": r.id})));
+    }
     wb.open_context_menu(pos, entries);
 }
 
@@ -1449,7 +1470,7 @@ fn guarded_switch(wb: &mut Workbench, cx: &mut Cx, target: Target, then: Then) {
         switch_now(wb, cx, target, then);
         return;
     }
-    let agent = crate::agent::history::agent_name(wb, &wb.agent.selected.clone());
+    let agent = busy_agent_name(wb);
     let project = if wb.trust.scratch { "a chat without a project".to_string() } else { super::layout::project_name(wb) };
     let detail = match &target {
         Target::Folder(p) => format!("Switching to {} stops it. Open the chat in a new window to keep both.", p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()),
@@ -1715,6 +1736,8 @@ pub fn dump(wb: &mut Workbench) -> Value {
         "focus": focused.then(|| nav.focus.name()),
         "focusRow": nav.focus_item.and_then(|i| nav.items.get(i)).and_then(|it| row_of(&nav.sections, *it)).filter(|_| focused && nav.focus == Part::List).map(|r| json!({"title": r.title, "folder": r.folder})),
         "sections": sections,
+        // what the pointer is over (`null`: nothing of the nav)
+        "hover": nav.hover.map(|h| format!("{h:?}")),
         "totalRows": nav.sections.iter().map(|s| s.rows.len()).sum::<usize>(),
         "paintedRows": nav.painted_rows,
         "empty": nav.items.is_empty().then(|| if nav.search.text().trim().is_empty() { "No chats yet. Start one with New chat." } else { "No chats match." }),

@@ -258,6 +258,19 @@ pub fn open_in_editor(wb: &mut Workbench, cx: &mut Cx, file: Option<PathBuf>) {
     cx.request_redraw();
 }
 
+/// Open in Editor on the file at `path` exactly (its bytes: a name that is not UTF-8 is
+/// never handed on as a lossy string, which could name another file), opened through the folder's
+/// host as the IDE opens a Review row's file (`hostfs::open_in_editor`). Not in Agent Mode: only
+/// the file opens.
+pub fn open_path_in_editor(wb: &mut Workbench, cx: &mut Cx, path: &std::path::Path, opts: crate::workbench::OpenOptions) {
+    if wb.mode == WindowMode::Agent {
+        open_in_editor(wb, cx, None);
+    }
+    if wb.mode == WindowMode::Ide {
+        crate::agent::hostfs::open_in_editor(wb, cx, path, opts);
+    }
+}
+
 /// The chat stays on screen across a switch: the Secondary Side Bar shows it.
 fn keep_chat_shown(wb: &mut Workbench) {
     if let Some(i) = wb.aux.index_of(crate::agent::VIEW_ID)

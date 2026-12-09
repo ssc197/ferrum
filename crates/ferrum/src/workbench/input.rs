@@ -978,6 +978,10 @@ impl Workbench {
                 }
                 if l.sidebar_content.contains(pos) || l.panel_content.contains(pos) || l.aux.contains(pos) {
                     self.route_to_views(ev, pos, cx);
+                } else if self.mode == crate::agent_mode::WindowMode::Agent {
+                    // Agent Mode's nav gets the move also where no view takes it (the
+                    // title bar, the status bar): a row's hover ends there
+                    crate::agent_mode::nav::pointer(self, ev, cx);
                 }
                 self.pane_pointer_event(ev, Some(pos), cx);
                 cx.set_cursor(cursor);
@@ -989,6 +993,10 @@ impl Workbench {
                 }
                 self.hover = None;
                 self.status.hover = None;
+                // the pointer left the window: Agent Mode's nav row is not hovered any more
+                if self.mode == crate::agent_mode::WindowMode::Agent {
+                    crate::agent_mode::nav::pointer(self, ev, cx);
+                }
                 for g in &mut self.groups {
                     g.hover = None;
                     if let Some(v) = g.active_view_mut() {

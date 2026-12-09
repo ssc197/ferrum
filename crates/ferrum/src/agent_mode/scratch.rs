@@ -323,6 +323,34 @@ pub fn before_send(wb: &mut Workbench, cx: &mut Cx, text: &str) -> Result<bool, 
     }
 }
 
+/// A terminal chat without a project starts
+/// (`termchat::new_chat`, before the first step of its start and before the chat exists: opening
+/// the folder ends every chat of the window's old one): its scratch folder is made now, as the
+/// first message of a chat makes it ([`before_send`]: two `mkdir` on the UI thread, then the
+/// light open), and becomes the window's folder. `Ok(())` with nothing made when the window's chat
+/// is not a chat without a project still waiting for its folder. A terminal agent is resolved and
+/// started on this machine, so the folder is made here; a setting that names a remote host for
+/// chats without a project, or a window connected to a remote host, makes nothing and refuses
+/// (`Err(refused)`, the caller's sentence). `Err` of a folder that could not be made: why.
+pub fn before_terminal_start(wb: &mut Workbench, cx: &mut Cx, refused: &str) -> Result<(), String> {
+    if !wb.agent.scratch.pending || wb.workspace.is_some() {
+        return Ok(());
+    }
+    if wb.agent.scratch.remote.is_some() {
+        return Err("The scratch folder of this chat is still being made.".into());
+    }
+    let remote_ok = wb.features.on(crate::features::Feature::Remote);
+    let setting = host_setting(wb)?.filter(|h| remote_ok || matches!(h, ScratchHost::Local));
+    if matches!(setting, Some(ScratchHost::Remote(_))) || wb.host.is_remote() {
+        return Err(refused.to_string());
+    }
+    wb.agent.scratch.why = match setting {
+        Some(_) => "setting".into(),
+        None => "terminal agent".into(),
+    };
+    create_and_open_local(wb, cx)
+}
+
 /// The local scratch folder, opened as the window's folder.
 fn create_and_open_local(wb: &mut Workbench, cx: &mut Cx) -> Result<(), String> {
     wb.agent.scratch.host = ScratchHost::Local;

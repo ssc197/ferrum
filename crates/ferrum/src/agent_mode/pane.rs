@@ -175,6 +175,11 @@ pub fn sheet_content(wb: &Workbench, sheet: Rect) -> Rect {
 /// The pane on the review of `turn` (`None`: the last turn that changed files), with `file`
 /// scrolled to and expanded. `focus`: opened by the keyboard (the pane takes it).
 pub fn open_review(wb: &mut Workbench, cx: &mut Cx, turn: Option<ferrum_agent::activity::TurnId>, file: Option<PathBuf>, focus: bool) {
+    // A terminal chat on screen: opening its
+    // Changes compares the folder with the chat's snapshot, as opening the Review view does
+    if let Some(id) = crate::agent::termchat::shown(wb).map(|c| c.id.clone()) {
+        crate::agent::termchat::review::refresh(wb, &id);
+    }
     wb.agent.review.selected_turn = turn;
     wb.agent.review.external = None;
     wb.agent.review.invalidate();
@@ -245,7 +250,8 @@ fn activate(wb: &mut Workbench, cx: &mut Cx, b: Btn) {
         Btn::Back | Btn::Close => close(wb, cx),
         Btn::OpenInEditor => {
             if let Some(Kind::Review { file: Some(f) }) = wb.am.pane.kind.clone() {
-                wb.run_command(cx, super::OPEN_IN_EDITOR, &json!({"file": f.to_string_lossy()}));
+                // the path as it is, never a lossy spelling of it
+                super::open_path_in_editor(wb, cx, &f, Default::default());
             }
         }
         Btn::Continue => {
@@ -253,7 +259,7 @@ fn activate(wb: &mut Workbench, cx: &mut Cx, b: Btn) {
         }
         Btn::Edit => {
             if let Some(Kind::Doc(Doc { handoff: Some(p), .. })) = wb.am.pane.kind.clone() {
-                wb.run_command(cx, super::OPEN_IN_EDITOR, &json!({"file": p.to_string_lossy()}));
+                super::open_path_in_editor(wb, cx, &p, Default::default());
             }
         }
         Btn::Save => {
@@ -618,6 +624,8 @@ pub fn dump(wb: &Workbench) -> Value {
         "close": btn(Btn::Close),
         "openInEditor": btn(Btn::OpenInEditor),
         "buttons": p.btns.iter().filter(|(_, b)| matches!(b, Btn::Continue | Btn::Edit | Btn::Save | Btn::Discard)).map(|(r, b)| json!({"label": b.label(), "rect": rect_json(*r)})).collect::<Vec<_>>(),
+        // a terminal chat's section of the Review list as painted in the pane
+        "terminal": p.review.term_dump(),
         "hunks": p.review.painted_hunks,
         "highlighted": p.review.painted_highlighted,
         "pendingHighlight": p.review.painted_pending,

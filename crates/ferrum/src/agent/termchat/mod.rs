@@ -757,6 +757,10 @@ pub fn running(wb: &Workbench) -> usize {
 
 /// A new terminal chat with `agent_id` (`term:<id>`), started at once (the dialog, the gate).
 pub fn new_chat(wb: &mut Workbench, cx: &mut Cx, agent_id: &str) {
+    // a chat without a project: its scratch folder first, once, before the chat exists
+    // (opening it as the window's folder ends every chat of the old one); never for a start that
+    // is refused anyway
+    let scratch = scratch_first(wb, cx, agent_id);
     let name = agent(wb, agent_id).map(TerminalAgent::printed);
     let id = new_chat_id();
     wb.agent.term.chats.push(TermChat {
@@ -788,7 +792,27 @@ pub fn new_chat(wb: &mut Workbench, cx: &mut Cx, agent_id: &str) {
     set_shown(wb, &id);
     super::history_tab::close(wb);
     wb.agent.chat_dirty = true;
-    start(wb, cx, &id, false);
+    match scratch {
+        Ok(()) => start(wb, cx, &id, false),
+        Err(why) => fail(wb, &id, &why),
+    }
+}
+
+/// Agent Mode's chat without a project gets its scratch folder when a
+/// terminal chat starts (`scratch::before_terminal_start`: made on this machine, the window's
+/// folder from then on; untrusted with agents allowed, so the first-run dialog and the folder's
+/// question run there unchanged). Nothing is made when the start would be refused before its
+/// folder matters: the feature (or Agents) off, Restricted Mode, no scratch root, an agent that
+/// is not configured, the limit, the Windows environment; `start` then says why.
+fn scratch_first(wb: &mut Workbench, cx: &mut Cx, agent_id: &str) -> Result<(), String> {
+    if wb.workspace.is_some() || !wb.agent.scratch.pending {
+        return Ok(());
+    }
+    let refused = !on(wb) || super::unavailable_reason(wb).is_some() || agent(wb, agent_id).is_none() || running(wb) >= MAX_RUNNING || local_or_remote_refusal(None, || windows_env_refusal(cfg!(windows), std::env::vars_os().map(|(k, _)| k))).is_some();
+    if refused {
+        return Ok(());
+    }
+    crate::agent_mode::scratch::before_terminal_start(wb, cx, NO_FOLDER_TEXT)
 }
 
 /// Why a terminal agent cannot start in this window now (step 1), if it cannot.

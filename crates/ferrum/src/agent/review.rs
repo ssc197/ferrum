@@ -1196,6 +1196,11 @@ impl SidebarView for ReviewView {
 }
 
 impl ReviewView {
+    /// The terminal chat's section as last painted (dump-state; Agent Mode's pane).
+    pub(crate) fn term_dump(&self) -> Option<&Value> {
+        self.term_dump.as_ref()
+    }
+
     /// The list of a terminal chat: what differs in the folder
     /// between the chat's start and the last comparison, not attributed to anything; control files
     /// first (the snapshot's order). A row opens the file and, in a repository, its changes. No
@@ -1425,8 +1430,10 @@ impl ReviewView {
                 self.expanded.insert(p, !cur.unwrap_or(first));
             }
             // Agent Mode: Open in Editor on that file
-            Act::OpenFile(p, _) if crate::agent_mode::is_agent(wb) => {
-                wb.run_command(cx, crate::agent_mode::OPEN_IN_EDITOR, &json!({"file": p.to_string_lossy()}));
+            // the path as it is (a name that is not UTF-8 is never spelt another way, which
+            // could name another file), through the folder's host as the IDE's own open below
+            Act::OpenFile(p, line) if crate::agent_mode::is_agent(wb) => {
+                crate::agent_mode::open_path_in_editor(wb, cx, &p, crate::workbench::OpenOptions { preview: true, goto: Some((line, 1)), ..Default::default() });
             }
             Act::OpenFile(p, line) => {
                 super::hostfs::open_in_editor(wb, cx, &p, crate::workbench::OpenOptions { preview: true, goto: Some((line, 1)), ..Default::default() });
