@@ -1249,6 +1249,8 @@ impl ReviewView {
         let mut lines: Vec<Value> = Vec::new();
         // the line that stands for the list or above it (dump-state `status`)
         let mut status: Option<&str> = None;
+        // the sentences painted for an empty list (dump-state `empty`)
+        let mut empty: Vec<&str> = Vec::new();
         match tr::changes(wb, chat) {
             None => {
                 let t = if stale {
@@ -1261,6 +1263,12 @@ impl ReviewView {
                 } else if dropped {
                     // There is no list to call the last comparison
                     tr::DROPPED_EARLY_TEXT
+                } else if tr::ended_first(wb, chat) {
+                    // (Terminal in chat) the shell ended before its snapshot came
+                    tr::ENDED_FIRST_TEXT
+                } else if tr::taking(wb, chat) {
+                    // (Terminal in chat) the snapshot beside the start is still on its way
+                    tr::TAKING_TEXT
                 } else {
                     tr::NO_SNAPSHOT_YET_TEXT
                 };
@@ -1293,8 +1301,14 @@ impl ReviewView {
                     para(cx, scene, &mut y, tr::PARTIAL_TEXT, th.warning_icon, false);
                     lines.push(json!({"text": tr::PARTIAL_TEXT, "partial": true}));
                 }
-                if c.rows.is_empty() && !c.partial {
+                // (Terminal in chat) a run that started ahead of its snapshot never says "no changes"
+                if c.rows.is_empty() && !c.partial && !c.ahead {
                     para(cx, scene, &mut y, tr::NO_CHANGES_TEXT, th.desc_fg, false);
+                    empty.push(tr::NO_CHANGES_TEXT);
+                }
+                if c.rows.is_empty() && !c.partial && c.ahead {
+                    para(cx, scene, &mut y, tr::AHEAD_NONE_TEXT, th.desc_fg, false);
+                    empty.push(tr::AHEAD_NONE_TEXT);
                 }
                 let rows = c.rows.clone();
                 let dirs = c.dirs.clone();
@@ -1324,7 +1338,7 @@ impl ReviewView {
             }
         }
         self.content_h = y + self.scroll - rect.y;
-        self.term_dump = Some(json!({"heading": tr::HEADING, "note": tr::NOTE, "approx": approx, "refresh": refresh, "status": status, "buttons": buttons, "rows": lines}));
+        self.term_dump = Some(json!({"heading": tr::HEADING, "note": tr::NOTE, "approx": approx, "refresh": refresh, "status": status, "empty": empty, "buttons": buttons, "rows": lines}));
     }
 
     /// A button of a terminal chat's list, recorded for dump-state (its label and rectangle).

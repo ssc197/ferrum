@@ -70,9 +70,11 @@ pub const CHANGED_OUTSIDE: &str = "agent.terminal.changedOutside";
 pub const CHANGED_OUTSIDE_TEXT: &str = "Terminal agents in your settings changed outside Ferrum.";
 /// What a remote window whose server lacks the capability `terminal-agents` says
 pub const TOO_OLD_TEXT: &str = ferrum_remote::term::NO_CAPABILITY;
-///  The Terminal entry in a remote window, until the remote start of
-/// the shell exists.
-pub const REMOTE_SHELL_TEXT: &str = "Reconnect to update the Ferrum server to use Terminal here.";
+/// (Terminal in chat) The Terminal entry in a remote window whose server lacks the
+/// capability `terminal-chat` (the sentence of `ferrum_remote::term`, which refuses to send it).
+pub const REMOTE_SHELL_TEXT: &str = ferrum_remote::term::NO_CHAT_CAPABILITY;
+/// The Terminal entry in a remote window that is not connected.
+pub const REMOTE_SHELL_OFFLINE_TEXT: &str = "Terminal needs the connection to the remote host.";
 /// The shell could not be started (the error's own text is not shown: it could name a path).
 pub const SHELL_START_FAILED_TEXT: &str = "Ferrum could not start the shell.";
 /// The thread that looks for the shell could not run or gave no answer.
@@ -92,6 +94,8 @@ pub const CANCELLED_TEXT: &str = "Not started: you chose Cancel.";
 pub const GONE_TEXT: &str = "This terminal agent is no longer in your settings.";
 /// A start needs the window's folder.
 pub const NO_FOLDER_TEXT: &str = "Open a folder to start a terminal agent.";
+/// The Terminal entry's sentence for the same refusal.
+pub const NO_FOLDER_SHELL_TEXT: &str = "Open a folder to start a terminal.";
 /// Another chat's first-run dialog is up (one at a time).
 pub const BUSY_TEXT: &str = "Another terminal agent is waiting for your answer. Answer it first, then start this one again.";
 /// The folder's gate waits for another agent's scan or question (one at a time).
@@ -103,15 +107,17 @@ pub const STOPPED_TEXT: &str = "Stopped.";
 /// The chat's state line while its start resolves the program on the resolution thread with no
 /// dialog of it up (before or after the folder's gate): Stop ends the start.
 pub const RESOLVING_TEXT: &str = "Checking the program before the start\u{2026}";
+/// (Terminal in chat) The same line for the Terminal entry: its shell is being looked for.
+pub const SHELL_RESOLVING_TEXT: &str = "Starting the shell\u{2026}";
 /// Why every chat ended when the feature was turned off.
-pub const TURNED_OFF_TEXT: &str = "Terminal agents was turned off.";
+pub const TURNED_OFF_TEXT: &str = "Terminal in chat was turned off.";
 /// This system cannot make sure the program stops when Ferrum stops (`die_with_parent`: Linux
 /// before 5.3, no `/proc`, a sandbox that refuses `pidfd_open`): the same sentence as the
 /// server's `NO_WATCHER`, never the raw error.
-pub const NO_WATCHER_TEXT: &str = "This system cannot make sure a terminal agent stops when Ferrum stops (Linux 5.3 or later is needed), so terminal agents are not started.";
+pub const NO_WATCHER_TEXT: &str = "This system cannot make sure the shell stops when Ferrum stops (Linux 5.3 or later is needed), so it was not started. Use the terminal panel.";
 /// Windows: Ferrum's own environment holds a `FERRUM_` name, which a terminal agent must not
 /// get, and the Windows start cannot leave an inherited name out yet: nothing starts
-pub const WINDOWS_ENV_TEXT: &str = "Ferrum was started with settings in its environment whose names start with FERRUM_. A terminal agent must not get them, and on Windows Ferrum cannot leave them out yet, so it was not started. Start Ferrum without them to use terminal agents.";
+pub const WINDOWS_ENV_TEXT: &str = "Ferrum was started with settings in its environment whose names start with FERRUM_. A terminal in a chat must not get them, and on Windows Ferrum cannot leave them out yet, so it was not started. Start Ferrum without them, or use the terminal panel.";
 /// Nothing of Ferrum's `PATH` can be given to the child: the ACP
 /// agents' sentence.
 pub const NO_PATH_TEXT: &str = ferrum_agent::transport::NO_PATH_TEXT;
@@ -180,6 +186,9 @@ pub struct TermChat {
     pub approved: Option<Approved>,
     /// (Terminal in chat) The shell the Terminal entry's chat started last (its `<where>`).
     pub shell: Option<shell::Spec>,
+    /// (Terminal in chat) The Windows shell the user picked for this start ("PowerShell" or
+    /// "Command Prompt", asked each time and never remembered); `None` where nothing is asked.
+    shell_choice: Option<&'static str>,
     /// What the first-run dialog of this start asks about (`None`: no dialog
     /// asks): it approves nothing; only the dialog's Start moves it to [`Self::approved`].
     pub asking: Option<Approved>,
@@ -793,6 +802,7 @@ pub fn dump(wb: &Workbench) -> Value {
             "cols": c.surface.as_ref().map(|s| s.dims.0),
             "rows": c.surface.as_ref().map(|s| s.dims.1),
             "resolving": c.job.is_some() || c.shell_job.is_some(),
+            "shellChoice": c.shell_choice,
             // A past chat's page (nothing runs)
             "past": c.past.is_some(),
             // The program's signals, every text through `title_text` / `notice_text`
@@ -810,6 +820,7 @@ pub fn dump(wb: &Workbench) -> Value {
             "reviewStale": review::stale(wb, &c.id),
             // the shell started before its snapshot was complete: Review says so
             "reviewAhead": review::ahead(wb, &c.id),
+            "reviewEndedFirst": review::ended_first(wb, &c.id),
             // what was approved: never a value of the definition
             "approved": c.approved.as_ref().map(|a| json!({"fingerprint": ferrum_agent::sha256::hex(&a.fingerprint), "host": a.host, "resume": a.resume, "program": a.program.exec.to_string_lossy()})),
             // what the first-run dialog asks about: approves nothing
@@ -852,7 +863,27 @@ pub fn running(wb: &Workbench) -> usize {
 }
 
 /// A new terminal chat with `agent_id` (`term:<id>`), started at once (the dialog, the gate).
+/// The Terminal entry in a Windows local folder asks first, PowerShell or Command Prompt
+/// ([`ask_shell`]): at the Quick Pick here, as no control is known; [`new_chat_at`] knows one.
+/// No control known: the question opens at the Quick Pick; callers that have a control use
+/// new_chat_at.
 pub fn new_chat(wb: &mut Workbench, cx: &mut Cx, agent_id: &str) {
+    new_chat_at(wb, cx, agent_id, None, false);
+}
+
+/// [`new_chat`] from the control that was clicked (`anchor`) or the keyboard (`keyboard`): where
+/// the Windows question opens. No chat is made until it is answered; a start that would be
+/// refused anyway asks nothing (the chat is made and says why).
+pub fn new_chat_at(wb: &mut Workbench, cx: &mut Cx, agent_id: &str, anchor: Option<ferrum_gfx::Rect>, keyboard: bool) {
+    if is_shell(agent_id) && asks_here(wb) && question_refusal(wb).is_none() {
+        let then: ShellThen = Box::new(|wb, cx, name| make_chat(wb, cx, SHELL_ID, Some(name)));
+        return ask_shell(wb, anchor, keyboard, then);
+    }
+    make_chat(wb, cx, agent_id, None);
+}
+
+/// [`new_chat`] after the question: the chat is made with the answer (`choice`) and started.
+fn make_chat(wb: &mut Workbench, cx: &mut Cx, agent_id: &str, choice: Option<&'static str>) {
     // a chat without a project: its scratch folder first, once, before the chat exists
     // (opening it as the window's folder ends every chat of the old one); never for a start that
     // is refused anyway
@@ -871,6 +902,7 @@ pub fn new_chat(wb: &mut Workbench, cx: &mut Cx, agent_id: &str) {
         resumed: false,
         approved: None,
         shell: None,
+        shell_choice: choice,
         asking: None,
         surface: None,
         title: None,
@@ -934,7 +966,7 @@ fn scratch_first(wb: &mut Workbench, cx: &mut Cx, agent_id: &str) -> Result<Opti
         return Err(why);
     }
     if entry {
-        return crate::agent_mode::scratch::before_terminal_start(wb, cx, NO_FOLDER_TEXT);
+        return crate::agent_mode::scratch::before_terminal_start(wb, cx, NO_FOLDER_SHELL_TEXT);
     }
     match wb.agent.term.avail.get(agent_id) {
         Some(TermAvail::NotFound { hint }) => return Err(hint.clone()),
@@ -1456,8 +1488,10 @@ fn now_running(wb: &mut Workbench, chat: &str, term: HostTerminal) {
     surface.last_resize = std::time::Instant::now().checked_sub(std::time::Duration::from_millis(500)).unwrap_or_else(std::time::Instant::now);
     // not shown yet: output wakes nothing (the chat view's paint or the next wake shows it); the exit still does
     surface.set_visibility(ferrum_term::Visibility::Hidden);
-    // its titles wake the window only while a list showing its row is on screen
-    surface.term.set_title_wakes(wb.agent.term.lists);
+    // its titles wake the window only while a list showing its row is on screen; the entry's
+    // never (the title a shell sets is not used)
+    let entry = wb.agent.term.chats.iter().any(|c| c.id == chat && is_shell(&c.agent));
+    surface.term.set_title_wakes(wb.agent.term.lists && !entry);
     let now = ferrum_agent::util::now_ms() as i64;
     // a process runs in the window's folder: no chat's scratch folder of it is removed
     let open = super::root(wb);
@@ -1487,12 +1521,105 @@ fn now_running(wb: &mut Workbench, chat: &str, term: HostTerminal) {
 
 /// (Terminal in chat) Why the Terminal entry cannot
 /// start here now, if it cannot: [`refusal`] (the feature, Agents, Restricted Mode, the folder,
-/// the Windows environment), and a remote window until the remote start of the shell exists.
+/// the Windows environment); in a remote window [`remote_shell_refusal`] instead of the terminal
+/// agents' host checks.
 fn shell_refusal(wb: &Workbench) -> Option<String> {
     if super::hostfs::folder_is_remote(wb) && on(wb) && super::unavailable_reason(wb).is_none() {
-        return Some(REMOTE_SHELL_TEXT.into());
+        return remote_shell_refusal(wb);
     }
-    refusal(wb)
+    // the entry's own sentence for a window with no folder
+    refusal(wb).map(|why| if why == NO_FOLDER_TEXT { NO_FOLDER_SHELL_TEXT.to_string() } else { why })
+}
+
+/// (Terminal in chat, Windows) What is asked when the Terminal entry starts in a local folder:
+/// the PowerShell / Command Prompt question. Answers its pick.
+type ShellThen = Box<dyn FnOnce(&mut Workbench, &mut Cx, &'static str)>;
+
+/// The start cannot ask: nothing chose between the two shells (a start that reached the shell
+/// without the question: never by a button, always refused).
+const CHOOSE_SHELL_TEXT: &str = "Choose PowerShell or Command Prompt to start Terminal.";
+
+/// A debug build's scripted run only (`FERRUM_TEST_TERMINAL_ASK_SHELL`): the value that makes a
+/// Linux window ask the Windows question (`1`; `missing`: the pick is answered "not found";
+/// `env`: the Windows environment refusal applies). A release build has no such name.
+#[cfg(debug_assertions)]
+fn ask_forced(wb: &Workbench) -> Option<String> {
+    wb.start.test_mode.then(|| std::env::var("FERRUM_TEST_TERMINAL_ASK_SHELL").ok().filter(|v| !v.is_empty())).flatten()
+}
+#[cfg(not(debug_assertions))]
+fn ask_forced(_wb: &Workbench) -> Option<String> {
+    None
+}
+
+/// May a start with no pick go on (the thread's last guard, the opposite of `shell::needs_choice`
+/// where the distribution's folder is known)? Never on Windows, local, outside a distribution.
+fn may_start_unasked(windows: bool, remote: bool, wsl_folder: bool) -> bool {
+    !shell::needs_choice(windows, remote, wsl_folder)
+}
+
+/// Does the Terminal entry ask now (`shell::needs_choice`)? On the UI thread, so by the words of
+/// the folder's path only: a `\\wsl$\<distro>\...` folder never asks (the distribution's shell
+/// starts). A drive letter mapped into a distribution is not known here and asks; the pick then
+/// starts that Windows shell in the folder.
+fn asks_here(wb: &Workbench) -> bool {
+    let windows = cfg!(windows) || ask_forced(wb).is_some();
+    let root = wb.workspace.as_ref().and_then(|w| w.root.as_local()).map(|r| r.to_string_lossy().into_owned());
+    shell::needs_choice(windows, super::hostfs::folder_is_remote(wb), root.is_some_and(|r| shell::in_distribution_words(&r)))
+}
+
+/// Why the question is not asked: the start would be refused ([`shell_refusal`]: the feature,
+/// Restricted Mode, the folder, a remote window, the Windows environment), or the limit is
+/// reached. A chat without a project has no folder yet (its scratch folder is made after the
+/// answer): its folder is not asked about.
+fn question_refusal(wb: &Workbench) -> Option<String> {
+    let scratch = wb.workspace.is_none() && wb.agent.scratch.pending;
+    let why = match scratch {
+        false => shell_refusal(wb),
+        true => (!on(wb)).then(|| crate::features::terminal_agents_off_text(wb).to_string()).or_else(|| super::unavailable_reason(wb)),
+    };
+    let forced = ask_forced(wb).is_some_and(|v| v == "env");
+    why.or_else(|| windows_env_refusal(cfg!(windows) || forced, std::env::vars_os().map(|(k, _)| k)).map(str::to_string))
+        .or_else(|| (running(wb) >= MAX_RUNNING).then(|| LIMIT_TEXT.to_string()))
+}
+
+/// The Windows question: PowerShell or Command Prompt, each time, no default, nothing remembered
+/// (nothing is written to settings or state). A menu at `anchor` (the control that was clicked);
+/// with none, the Quick Pick (no control on screen). `keyboard` highlights the first row, a click
+/// none. A pick runs `then` with the fixed name; Escape runs nothing.
+fn ask_shell(wb: &mut Workbench, anchor: Option<ferrum_gfx::Rect>, keyboard: bool, then: ShellThen) {
+    let items: Vec<crate::quick_input::QuickItem> = [shell::POWERSHELL, shell::COMMAND_PROMPT]
+        .into_iter()
+        .map(|n| crate::quick_input::QuickItem { label: n.into(), id: n.into(), ..Default::default() })
+        .collect();
+    let pick = move |wb: &mut Workbench, cx: &mut Cx, it: &crate::quick_input::QuickItem| {
+        // only the two fixed names ever leave here
+        let name = match it.id.as_str() {
+            shell::POWERSHELL => shell::POWERSHELL,
+            shell::COMMAND_PROMPT => shell::COMMAND_PROMPT,
+            _ => return,
+        };
+        then(wb, cx, name);
+    };
+    match anchor {
+        Some(at) => crate::dropdown::open_menu(wb, at, None, items, vec![None, None], vec![crate::dropdown::Break::None, crate::dropdown::Break::None], keyboard.then_some(0), Box::new(pick)),
+        None => crate::quick_input::open_pick(wb, "Start Terminal with", items, pick),
+    }
+    wb.agent.chat_dirty = true;
+}
+
+/// Why a remote window cannot start the host's shell now: no folder, no connection, or
+/// a server without `terminal-chat` (and `terminal-agents`, which the chat's `notify` needs):
+/// nothing is sent to it. Asked on every start (Start Again, after a reconnect too).
+fn remote_shell_refusal(wb: &Workbench) -> Option<String> {
+    if super::hostfs::root_display(wb).is_none() {
+        return Some(NO_FOLDER_SHELL_TEXT.into());
+    }
+    match wb.host.conn() {
+        Some(c) if !c.is_connected() => Some(REMOTE_SHELL_OFFLINE_TEXT.into()),
+        Some(c) if !c.server_has(ferrum_remote::version::CAP_TERMINAL_CHAT) || !c.server_has(ferrum_remote::version::CAP_TERMINAL_AGENTS) => Some(REMOTE_SHELL_TEXT.into()),
+        Some(_) => None,
+        None => Some(REMOTE_SHELL_OFFLINE_TEXT.into()),
+    }
 }
 
 /// The start of the Terminal entry's chat `chat`, at once: no definition, no first-run dialog,
@@ -1512,6 +1639,10 @@ fn start_shell(wb: &mut Workbench, chat: &str) {
         wb.agent.term.counts.refused_limit += 1;
         return fail(wb, chat, LIMIT_TEXT);
     }
+    // a remote window: the host's shell, at once (nothing to look for on this machine)
+    if super::hostfs::folder_is_remote(wb) {
+        return start_remote_shell(wb, chat);
+    }
     // what the shell is chosen from (no file IO here): the USER layer only; the chat's own
     // folder (a scratch folder, a worktree) is forbidden as the window's is
     let mut facts = shell::Facts::of(wb);
@@ -1522,10 +1653,23 @@ fn start_shell(wb: &mut Workbench, chat: &str) {
     let slow = wb.start.test_mode.then(|| std::env::var("FERRUM_TEST_TERMINAL_RESOLVE_MS").ok().and_then(|v| v.parse::<u64>().ok())).flatten();
     #[cfg(not(debug_assertions))]
     let slow: Option<u64> = None;
+    // (Windows local folder) the shell the user picked; asked for before the start, never here
+    let choice = chat_mut(wb, chat).and_then(|c| c.shell_choice);
+    if choice.is_none() && asks_here(wb) {
+        return fail(wb, chat, &question_refusal(wb).unwrap_or_else(|| CHOOSE_SHELL_TEXT.into()));
+    }
+    let missing = ask_forced(wb).is_some_and(|v| v == "missing");
     let (tx, rx) = unbounded();
     let waker = wb.waker.clone();
     let spawned = std::thread::Builder::new().name("ferrum-agent-term-start".into()).spawn(move || {
-        let found = shell::local(&facts).and_then(|s| shell::exec_path(&facts, &s).map(|exec| (s, exec)));
+        let looked = match (choice, missing) {
+            (Some(name), true) => Err(format!("{name} was not found on this computer.")),
+            (Some(name), false) => shell::chosen(&facts, name),
+            // fail closed: no pick on Windows outside a distribution's folder is never a silent start
+            (None, _) if !may_start_unasked(facts.os == shell::Os::Windows, false, shell::wsl_folder_in(&facts).is_some()) => Err(CHOOSE_SHELL_TEXT.to_string()),
+            (None, _) => shell::local(&facts),
+        };
+        let found = looked.and_then(|s| shell::exec_path(&facts, &s).map(|exec| (s, exec)));
         if let Some(ms) = slow {
             std::thread::sleep(std::time::Duration::from_millis(ms));
         }
@@ -1567,7 +1711,7 @@ fn spawn_shell(wb: &mut Workbench, chat: &str, r: Result<ShellFound, String>) {
         wb.agent.term.counts.refused_limit += 1;
         return fail(wb, chat, LIMIT_TEXT);
     }
-    let Some(cwd) = super::hostfs::root_display(wb) else { return fail(wb, chat, NO_FOLDER_TEXT) };
+    let Some(cwd) = super::hostfs::root_display(wb) else { return fail(wb, chat, NO_FOLDER_SHELL_TEXT) };
     let scrollback = crate::terminal::read_settings(wb).scrollback;
     let cfg = shell_config(&spec, exec.as_deref(), cwd, scrollback);
     match HostTerminal::spawn_local(cfg, wb.waker.clone()) {
@@ -1580,6 +1724,55 @@ fn spawn_shell(wb: &mut Workbench, chat: &str, r: Result<ShellFound, String>) {
         Err(e) => fail(wb, chat, shell_spawn_error(&e)),
     }
     wb.agent.chat_dirty = true;
+}
+
+/// (Terminal in chat) The start of the Terminal entry's chat `chat` in a remote window,
+/// after [`start_shell`]'s checks: the host's shell through the server, at once
+/// ([`remote_shell_config`]; the user-layer setting, else the host user's login shell, which the
+/// server chooses). No file IO: the path is the host's. The capability is asked again by
+/// `RemoteTerminal::open` (nothing is sent to a server without `terminal-chat`).
+fn start_remote_shell(wb: &mut Workbench, chat: &str) {
+    let spec = match shell::chat_remote(wb) {
+        Ok(s) => s,
+        Err(why) => return fail(wb, chat, &why),
+    };
+    let args = spec.as_ref().map(|s| s.args.clone()).unwrap_or_else(|| shell::chat_args(wb));
+    let Some(cwd) = wb.workspace.as_ref().and_then(|w| w.root.as_remote().cloned()) else { return fail(wb, chat, NO_FOLDER_SHELL_TEXT) };
+    let Some(conn) = wb.host.conn().cloned() else { return fail(wb, chat, REMOTE_SHELL_OFFLINE_TEXT) };
+    // the start itself needs no agent host channel, but Review's snapshot of a remote folder does
+    // (`guard::snapshot_for`): opened before the snapshot of the start begins
+    let _ = super::ensure_remote(wb);
+    // Review's "before" snapshot, beside the start as for a local folder: taken by the host's
+    // server; without its channel it fails closed (the remote folder is never walked here)
+    review::begin_beside(wb, chat);
+    let scrollback = crate::terminal::read_settings(wb).scrollback;
+    let cfg = remote_shell_config(spec.as_ref(), args, cwd, scrollback);
+    let term = HostTerminal::spawn_remote(&conn, cfg, wb.waker.clone());
+    if let Some(c) = chat_mut(wb, chat) {
+        c.shell = spec;
+        c.resumed = false;
+    }
+    now_running(wb, chat, term);
+    wb.agent.chat_dirty = true;
+}
+
+/// The terminal of the Terminal entry on a host: a terminal in a chat (`chat`), the
+/// user's program when set (else none: the server's login shell) with the user's arguments, in
+/// the window's folder on the host, no variable of the client (the server refuses one),
+/// notifications on, OSC 52 refused, no terminal agent field.
+pub(crate) fn remote_shell_config(spec: Option<&shell::Spec>, args: Vec<String>, cwd: ferrum_remote::RemotePath, scrollback: usize) -> ferrum_remote::RemoteTerminalConfig {
+    ferrum_remote::RemoteTerminalConfig {
+        shell: spec.map(|s| s.program.clone()),
+        args,
+        cwd: Some(cwd),
+        env: Vec::new(),
+        notify: true,
+        chat: true,
+        agent: None,
+        scrollback_lines: scrollback,
+        osc52: ferrum_term::Osc52Policy::Deny,
+        ..Default::default()
+    }
 }
 
 /// The terminal of the Terminal entry: the shell by the path that was checked (`exec`: links
@@ -1702,6 +1895,7 @@ fn remote_terminal(wb: &Workbench, a: &Approved, r: &RemoteStart, pass: &GatePas
                 gate: None,
                 notify: cfg.notify,
                 expect_launch: ferrum_remote::msg_types::LaunchW(ag.expect_launch),
+                chat: false,
             };
             return Ok(Box::new(move || HostTerminal::Remote { t: ferrum_remote::RemoteTerminal::open(&conn, open, waker), frames: 0, started: false }));
         }
@@ -2087,8 +2281,10 @@ pub fn sync_lists(wb: &mut Workbench, window_shown: bool) {
 pub fn lists_shown(wb: &mut Workbench, shown: bool) {
     wb.agent.term.lists = shown;
     for c in wb.agent.term.chats.iter_mut() {
+        // (Terminal in chat) the entry never uses a title the shell sets: its
+        // titles wake nothing, a list shown or not
         if let Some(s) = c.surface.as_mut() {
-            s.term.set_title_wakes(shown);
+            s.term.set_title_wakes(shown && !is_shell(&c.agent));
         }
     }
 }
@@ -2137,7 +2333,10 @@ pub fn start_line(wb: &Workbench, chat: &str) -> Option<&'static str> {
     if review::waiting_for_before(wb, chat) {
         Some(review::WAIT_TEXT)
     } else if resolving(wb, chat) {
-        Some(RESOLVING_TEXT)
+        match wb.agent.term.chats.iter().any(|c| c.id == chat && is_shell(&c.agent)) {
+            true => Some(SHELL_RESOLVING_TEXT),
+            false => Some(RESOLVING_TEXT),
+        }
     } else {
         None
     }
@@ -2165,9 +2364,47 @@ pub(crate) fn show_chat(wb: &mut Workbench, cx: &mut Cx, args: &Value) {
     cx.request_redraw();
 }
 
+/// The section "Terminal in chat" of the About page (`agent/chat.rs`): its title and its text
+/// (used exactly).
+pub const ABOUT_TITLE: &str = "Terminal in chat";
+pub const ABOUT_TEXT: &str = "Terminal runs your own shell inside the chat, like the terminal panel: your rights, your environment (without Ferrum's own settings), no permission cards, modes, attachments, edit attribution or Vault. Ferrum stops it when the chat closes and lists the files that changed in Review.";
+
+/// What the "Learn more" page says about the Terminal entry (Terminal in chat): what it is, which
+/// shell it starts, the settings that choose it, Review, what closing the chat does and what the
+/// shell is never given. Plain words; no mention of anything that was removed.
+pub fn learn_more_shell_text() -> String {
+    let mut t = String::new();
+    t.push_str("About Terminal in chat\n======================\n\n");
+    t.push_str("Terminal is your own shell as the body of a chat. Type in the terminal: your keys go to the shell. It runs with your rights, as the terminal panel does.\n\n");
+    t.push_str("Which shell\n-----------\n\n");
+    t.push_str("- A WSL window: the default shell of the distribution.\n");
+    t.push_str("- Linux: your login shell, bash when there is none.\n");
+    t.push_str("- macOS: zsh.\n");
+    t.push_str("- A Windows folder: Ferrum asks PowerShell or Command Prompt each time you start Terminal.\n\n");
+    t.push_str("Choosing the shell yourself\n---------------------------\n\n");
+    t.push_str("Only your user settings count; a folder cannot choose the shell. On Linux, macOS and in a WSL, SSH or container window, terminal.integrated.shell.linux names the shell (an absolute path) and terminal.integrated.shellArgs.linux gives it arguments. On Windows the two choices are fixed.\n\n");
+    t.push_str("What Ferrum does\n----------------\n\n");
+    t.push_str("- Review lists the files that changed in the folder since the chat started.\n");
+    t.push_str("- Closing the chat stops the shell and its background jobs.\n");
+    t.push_str("- Nothing of Vault, and no setting of Ferrum itself, is given to the shell.\n\n");
+    t.push_str("What Ferrum does not do\n-----------------------\n\n");
+    t.push_str("Ferrum does not see or control what runs in the shell: there are no permission cards, modes, attachments or edit attribution. What the shell changes in the folder is found by Review from a snapshot of the folder.\n");
+    t
+}
+
 /// "Learn more" in the strip under a terminal chat: what Ferrum does and does not do for a terminal
 /// agent, as a read-only page in the editor.
 pub fn learn_more(wb: &mut Workbench, cx: &mut Cx) {
+    if shown(wb).is_some_and(|c| is_shell(&c.agent)) {
+        let text = learn_more_shell_text();
+        let id = wb.docs.open_virtual("agent-about-terminal", "About Terminal in chat", "Read-only");
+        let _ = wb.replace_text(id, &ferrum_text::Rope::from(text.as_str()), crate::docs::bus::EditOrigin::Virtual);
+        wb.docs.mark_clean(id);
+        wb.open_doc(cx, id, crate::workbench::OpenOptions { preview: false, focus: true, ..Default::default() });
+        wb.agent.learn_more_opened += 1;
+        cx.request_redraw();
+        return;
+    }
     let name = shown(wb).map_or_else(|| "A terminal agent".to_string(), |c| ferrum_agent::policy::reveal(&c.name));
     let mut text = String::new();
     text.push_str("About terminal agents in Ferrum\n===============================\n\n");
@@ -2198,6 +2435,12 @@ fn chat_arg(wb: &Workbench, args: &Value) -> Option<String> {
 /// true}`: with `resumeArgs`): the program resolved anew, the first-run dialog unless that
 /// definition is approved, the folder's gate. Nothing while it runs or waits for an answer.
 pub(crate) fn start_again(wb: &mut Workbench, cx: &mut Cx, args: &Value) {
+    start_again_at(wb, cx, args, None, false);
+}
+
+/// [`start_again`] from the button that was pressed (`anchor`) or the keyboard: the Terminal
+/// entry in a Windows local folder asks again, there.
+pub(crate) fn start_again_at(wb: &mut Workbench, cx: &mut Cx, args: &Value, anchor: Option<ferrum_gfx::Rect>, keyboard: bool) {
     let Some(chat) = chat_arg(wb, args) else { return };
     let resume = args.get("continue").and_then(Value::as_bool).unwrap_or(false);
     let Some(c) = chat_mut(wb, &chat) else { return };
@@ -2209,6 +2452,18 @@ pub(crate) fn start_again(wb: &mut Workbench, cx: &mut Cx, args: &Value) {
     if let Some(a) = c.approved.as_mut() {
         a.resume = resume;
     }
+    if is_shell(&c.agent) {
+        c.shell_choice = None;
+        if asks_here(wb) && question_refusal(wb).is_none() {
+            let then: ShellThen = Box::new(move |wb, cx, name| {
+                if let Some(c) = chat_mut(wb, &chat) {
+                    c.shell_choice = Some(name);
+                }
+                start(wb, cx, &chat, resume);
+            });
+            return ask_shell(wb, anchor, keyboard, then);
+        }
+    }
     start(wb, cx, &chat, resume);
 }
 
@@ -2218,7 +2473,7 @@ pub fn register(wb: &mut Workbench) {
     use crate::commands::Command;
     let c = &mut wb.commands;
     c.register(
-        Command::new("workbench.action.chat.terminal.stop", "Stop Terminal Agent", |wb, _cx, a| {
+        Command::new("workbench.action.chat.terminal.stop", "Stop Terminal", |wb, _cx, a| {
             if let Some(chat) = chat_arg(wb, a) {
                 stop(wb, &chat, STOPPED_TEXT);
             }
@@ -2236,8 +2491,8 @@ pub fn register(wb: &mut Workbench) {
         })
         .category("Chat"),
     );
-    c.register(Command::new("workbench.action.chat.terminal.startAgain", "Start Terminal Agent Again", start_again).category("Chat"));
-    c.register(Command::new(signals::SHOW_COMMAND, "Show Terminal Agent Chat", show_chat).category("Chat"));
+    c.register(Command::new("workbench.action.chat.terminal.startAgain", "Start Terminal Again", start_again).category("Chat"));
+    c.register(Command::new(signals::SHOW_COMMAND, "Show Terminal Chat", show_chat).category("Chat"));
 }
 
 /// The fingerprint in the gate's launch profile of `agent_id`: the approved definition of the
@@ -2393,7 +2648,22 @@ pub fn index_touch(wb: &mut Workbench, chat: &str) {
 /// distribution, the host, the container, else the shell's name), bare "Terminal" when none is
 /// known.
 pub fn shell_title(wb: &Workbench, spec: Option<&shell::Spec>) -> String {
-    let at = ferrum_agent::policy::reveal(&shell::where_name(wb, spec));
+    shell_title_at(&shell::where_name(wb, spec))
+}
+
+/// The longest `<where>` a title shows, in characters.
+const WHERE_MAX: usize = 64;
+
+/// [`shell_title`] for the name `at` (an SSH host, a container, a distribution the host or the
+/// server gave, a shell's file name: untrusted text): revealed (control, bidi and zero-width
+/// characters shown as escapes), then cut to [`WHERE_MAX`] characters with an ellipsis, never in
+/// the middle of a character. The same string goes to the history index.
+pub fn shell_title_at(at: &str) -> String {
+    let at = ferrum_agent::policy::reveal(at);
+    let at = match at.char_indices().nth(WHERE_MAX) {
+        Some((i, _)) => format!("{}\u{2026}", &at[..i]),
+        None => at,
+    };
     match at.trim().is_empty() {
         true => SHELL_NAME.to_string(),
         false => format!("{at} \u{2014} {SHELL_NAME}"),
@@ -2438,6 +2708,7 @@ fn past_chat(wb: &mut Workbench, agent_id: &str, id: &str) -> Option<TermChat> {
         resumed: false,
         approved: None,
         shell: None,
+        shell_choice: None,
         asking: None,
         surface: None,
         title: None,
@@ -2542,6 +2813,15 @@ fn lost_text(why: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Fail closed: a start with no pick never reaches a Windows shell unasked.
+    #[test]
+    fn a_windows_start_without_a_pick_is_not_made_silently() {
+        assert!(!may_start_unasked(true, false, false), "Windows, local, no distribution folder: asks");
+        assert!(may_start_unasked(true, false, true), "a distribution's folder starts its shell");
+        assert!(may_start_unasked(true, true, false), "a remote window never asks");
+        assert!(may_start_unasked(false, false, false), "elsewhere there is nothing to ask");
+    }
 
     /// The answer of a thread that ran for an older list is not used while a newer
     /// one waits for its own.
@@ -2669,6 +2949,25 @@ mod tests {
         assert_eq!((windows.shell.as_deref(), windows.argv0), (Some("/bin/sh"), None));
     }
 
+    /// The Terminal entry's terminal on a host: exactly a terminal in a
+    /// chat: the user's program or none, the user's arguments, the folder on the host, no
+    /// variable, notifications, OSC 52 refused, no terminal agent field.
+    #[test]
+    fn the_remote_shell_is_a_chat_terminal_and_nothing_else() {
+        let cwd = ferrum_remote::RemotePath::parse("/home/u/p").unwrap();
+        let spec = shell::Spec { program: "/bin/zsh".into(), args: vec!["-i".into()], name: "zsh".into(), wsl_folder: false };
+        for (s, want) in [(Some(&spec), Some("/bin/zsh")), (None, None)] {
+            let c = remote_shell_config(s, vec!["-i".into()], cwd.clone(), 500);
+            assert_eq!(c.shell.as_deref(), want);
+            assert_eq!(c.args, ["-i"]);
+            assert_eq!(c.cwd.as_ref(), Some(&cwd));
+            assert!(c.env.is_empty() && c.agent.is_none());
+            assert!(c.notify && c.chat);
+            assert_eq!(c.osc52, ferrum_term::Osc52Policy::Deny);
+            assert_eq!(c.scrollback_lines, 500);
+        }
+    }
+
     /// A shell's failed start is a fixed sentence: no path of the error's.
     #[test]
     fn a_failed_shell_start_is_a_fixed_sentence() {
@@ -2683,5 +2982,42 @@ mod tests {
         assert_eq!(spawn_error("Gem CLI (terminal agent)", &e), NO_WATCHER_TEXT);
         let other = spawn_error("Gem CLI (terminal agent)", &anyhow::anyhow!("No such file or directory (os error 2)"));
         assert!(other.starts_with("Ferrum could not start Gem CLI (terminal agent): "), "{other}");
+    }
+    /// The title names where, as text: a long name is cut at 64 characters with an
+    /// ellipsis (never in the middle of a character), control, bidi and zero-width characters
+    /// are shown as escapes first. Planted through `where_in` (the host's facts).
+    #[test]
+    fn the_title_cuts_a_long_name_and_reveals_a_hidden_one() {
+        use crate::host::{Authority, RemoteHost};
+        let title = |a: Authority| shell_title_at(&shell::where_in(Some(&RemoteHost::new(a, None)), None));
+        // 300 characters: 64 and an ellipsis
+        assert_eq!(title(Authority::Ssh("a".repeat(300))), format!("{}\u{2026} \u{2014} Terminal", "a".repeat(64)));
+        // multi-byte characters are never split
+        assert_eq!(title(Authority::Ssh("\u{e9}".repeat(300))), format!("{}\u{2026} \u{2014} Terminal", "\u{e9}".repeat(64)));
+        assert_eq!(title(Authority::Ssh("\u{1f600}".repeat(65))), format!("{}\u{2026} \u{2014} Terminal", "\u{1f600}".repeat(64)));
+        // exactly 64: not cut
+        assert_eq!(title(Authority::Ssh("b".repeat(64))), format!("{} \u{2014} Terminal", "b".repeat(64)));
+        // bidi, control and zero-width characters are revealed, not passed on
+        let t = title(Authority::Container { name: "web\u{202e}evil\n\u{200b}x\u{7}".into(), user: None });
+        assert!(t.ends_with(" \u{2014} Terminal") && t.starts_with("web"), "{t:?}");
+        assert!(!t.chars().any(|c| c.is_control() || matches!(c, '\u{202e}' | '\u{200b}')), "{t:?}");
+        assert!(t.contains("evil"), "{t:?}");
+        // nothing known: the bare name
+        assert_eq!(shell_title_at(""), "Terminal");
+        assert_eq!(shell_title_at("  "), "Terminal");
+    }
+    /// The Learn more page of the Terminal entry names the real settings and says nothing
+    /// of the removed definitions.
+    #[test]
+    fn the_learn_more_page_describes_the_terminal_entry() {
+        let t = learn_more_shell_text();
+        for must in ["terminal.integrated.shell.linux", "terminal.integrated.shellArgs.linux", "PowerShell or Command Prompt", "Review lists", "background jobs", "Vault", "bash when there is none", "zsh", "distribution"] {
+            assert!(t.contains(must), "{must}: {t}");
+        }
+        let lower = t.to_lowercase();
+        for never in ["terminal agent", "terminalagents", "add a terminal"] {
+            assert!(!lower.contains(never), "{never}: {t}");
+        }
+        assert!(ABOUT_TEXT.starts_with("Terminal runs your own shell"));
     }
 }

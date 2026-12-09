@@ -208,6 +208,17 @@ impl WakeGate {
     }
 }
 
+/// Debug builds only (a test switch: it can only take something away): when this process's
+/// `FERRUM_TERM_TEST_FAIL_WRITE` is set and non-empty, a pty write of input that contains its
+/// value fails as an I/O error would, so the pty thread leaves through its write-error path
+/// (the reap on that path tells the watcher too). Read once.
+#[cfg(debug_assertions)]
+fn write_fails_for_test(input: &[u8]) -> bool {
+    static MARK: std::sync::OnceLock<Option<Vec<u8>>> = std::sync::OnceLock::new();
+    let mark = MARK.get_or_init(|| std::env::var_os("FERRUM_TERM_TEST_FAIL_WRITE").map(|v| v.into_encoded_bytes()).filter(|v| !v.is_empty()));
+    mark.as_ref().is_some_and(|m| input.windows(m.len()).any(|w| w == m.as_slice()))
+}
+
 pub(crate) struct PtyLoop<T: EventedPty + OnResize + Send + 'static, U: EventListener + Send + 'static> {
     poll: Arc<Poller>,
     pty: T,
@@ -415,6 +426,10 @@ where
     fn pty_write(&mut self, state: &mut State) -> io::Result<()> {
         state.ensure_next(&self.queue);
         'many: while let Some(mut cur) = state.writing.take() {
+            #[cfg(debug_assertions)]
+            if write_fails_for_test(&cur.source[cur.written..]) {
+                return Err(io::Error::other("a pty write failed (test switch)"));
+            }
             loop {
                 match self.pty.writer().write(&cur.source[cur.written..]) {
                     Ok(0) => {
@@ -450,6 +465,13 @@ where
                 // Child is reaped when `self.pty` drops just below; flag first so a
                 // dropping `Terminal` knows the loop is done.
                 let shared = self.shared.clone();
+                // the drop reaps the child (alacritty's `Pty::drop`:
+                // SIGHUP, then a blocking wait): the watcher is told BEFORE, while the child's
+                // pid is still held, also when the loop left on an error with the terminal
+                // still open (a failed read, write, poll or reregistration)
+                if let Some(c) = shared.child.get() {
+                    c.note_reaped();
+                }
                 drop(self);
                 shared.exited.store(true, Ordering::Release);
             })
@@ -521,7 +543,16 @@ where
             for event in events.iter() {
                 match event.key {
                     PTY_CHILD_EVENT_TOKEN => {
+                        // `next_child_event` reaps (`try_wait`): an exit is
+                        // told to the watcher first, while the child is a zombie (pid held)
+                        if let Some(c) = self.shared.child.get() {
+                            c.note_if_exited();
+                        }
                         if let Some(tty::ChildEvent::Exited(status)) = self.pty.next_child_event() {
+                            // and after the reap (the child exited between the two calls)
+                            if let Some(c) = self.shared.child.get() {
+                                c.note_reaped();
+                            }
                             // Drain whatever the child wrote before dying.
                             self.drain_on_exit(&mut state, &mut buf, !pty_closed);
                             self.term.lock().exit();

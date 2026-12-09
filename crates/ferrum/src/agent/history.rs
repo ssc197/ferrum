@@ -1108,7 +1108,12 @@ pub(crate) fn delete(wb: &mut Workbench, s: Summary) {
     // knows)
     if super::termchat::is_terminal(&s.agent) && super::termchat::is_running(wb, &s.id) {
         let detail = format!("{} is removed from Ferrum's chat list and its program is stopped.", quoted_title(&s.title));
-        let m = crate::modal::Modal::new(&format!("{name} is still running in this chat. Stop it and delete the chat?"), &detail, &["Stop and Delete", "Cancel"], 1, move |wb, _cx, c| {
+        // (Terminal in chat) the entry's own sentence
+        let message = match super::termchat::is_shell(&s.agent) {
+            true => "A program is still running in this terminal. Stop it and delete the chat?".to_string(),
+            false => format!("{name} is still running in this chat. Stop it and delete the chat?"),
+        };
+        let m = crate::modal::Modal::new(&message, &detail, &["Stop and Delete", "Cancel"], 1, move |wb, _cx, c| {
             if c == 0 {
                 delete_now(wb, &s, false);
             }

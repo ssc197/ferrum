@@ -104,7 +104,19 @@
 /// whichever merges second renumbers here, in this one constant.) A protocol 18 server (git
 /// problem, no terminal agents) does not list the capability: the client sends none of these
 /// fields and a terminal agent cannot start in that window (reconnect to update).
-pub const PROTOCOL_VERSION: u16 = 19;
+/// 20 = terminal in chat (additive, behind [`CAP_TERMINAL_CHAT`]): `OpenTerminal.chat`, one
+/// trailing `bool`: the server starts the host user's shell with its own rules (an absolute
+/// `shell` or the login shell, no `FERRUM_` name and no `FERRUM_REMOTE` in its environment,
+/// no client variable, OSC 52 denied, stopped with the server on Linux together with its
+/// background jobs except those left by a shell that exited on its own, no frame while
+/// hidden). Nothing branches on this
+/// number
+/// A protocol 19 server does
+/// not list the capability and would read the record without `chat` (a plain terminal, with
+/// `FERRUM_REMOTE` and its own `FERRUM_` names): the client sends no `chat` to it and a
+/// terminal in a chat does not start in that window (reconnect to update). A protocol 19
+/// client never sends the field: its terminals are as before.
+pub const PROTOCOL_VERSION: u16 = 20;
 pub const MIN_COMPATIBLE: u16 = 1;
 
 /// What a server of this version implements (sent in `Welcome.caps`; the client hides
@@ -143,6 +155,7 @@ pub const CAPABILITIES: &[&str] = &[
     CAP_AGENT_SCRATCH,
     CAP_VAULT_RELAY,
     CAP_TERMINAL_AGENTS,
+    CAP_TERMINAL_CHAT,
     CAP_GIT_PROBLEM,
     CAP_GIT_WORKTREES,
 ];
@@ -163,6 +176,12 @@ pub const CAP_VAULT_RELAY: &str = "vault-relay";
 /// agents is off treats the capability as absent and sends none of these fields; the server has
 /// no feature switches.
 pub const CAP_TERMINAL_AGENTS: &str = "terminal-agents";
+
+/// Terminal in chat (protocol 20, see [`PROTOCOL_VERSION`]): the server starts an
+/// `OpenTerminal` with `chat` by its own rules (`ferrum-server`'s `TermSvc::open_chat`;
+/// announced only together with them): a client sends no `chat` to a server that does not
+/// list it.
+pub const CAP_TERMINAL_CHAT: &str = "terminal-chat";
 
 /// The git channel runs worktree requests (`GitWorktrees`, protocol 16).
 pub const CAP_GIT_WORKTREES: &str = "git-worktrees";

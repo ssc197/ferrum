@@ -85,9 +85,18 @@ fn bell_means(wb: &Workbench, c: &TermChat) -> BellMeans {
 pub fn apply(wb: &mut Workbench, chat: &str, ev: HostTermEvent) {
     let Some(c) = chat_ref(wb, chat) else { return };
     let running = matches!(c.state, State::Starting | State::Running);
+    // (Terminal in chat) the fixed entry: a title the shell sets is not used, and a
+    // bell marks only a chat that is not looked at
+    let entry = super::is_shell(&c.agent);
     match ev {
         HostTermEvent::Exit(code) => exited(wb, chat, code),
         _ if !running => {}
+        HostTermEvent::Title(_) if entry => {}
+        HostTermEvent::Bell if entry => {
+            if !looked_at(wb, chat) {
+                mark_waiting(wb, chat);
+            }
+        }
         HostTermEvent::Title(raw) => {
             // only through `title_text`; a title of nothing visible is ignored (the default stays)
             if let Some(t) = terminal_agent::title_text(&raw)
@@ -146,6 +155,17 @@ pub fn message(name: &str, kind: Attention, text: Option<&str>) -> String {
         (_, Some(t)) => format!("{name} says: \"{}\"", terminal_agent::quoted_notice(t)),
         (_, None) => format!("{name} is waiting for you"),
     }
+}
+
+/// (Terminal in chat) A shell's bell in a chat that is not looked at: the row's waiting dot and the
+/// title bar's count, no notice and never a toast (a hidden shell rings when a command it runs
+/// wants attention; shells ring on every failed completion).
+fn mark_waiting(wb: &mut Workbench, chat: &str) {
+    let key = toast_key(chat);
+    let Some(c) = super::chat_mut(wb, chat) else { return };
+    c.attention = Some(Attention::Waiting);
+    wb.agent.chat_dirty = true;
+    super::super::note_attention(wb, &key, None);
 }
 
 /// A bell, a notification or progress state 4: the row and the notice, and a toast unless one of
@@ -271,6 +291,8 @@ pub fn state_text(c: &TermChat) -> Option<&'static str> {
             Some(Attention::Waiting) => "waiting for you",
             Some(Attention::Working) => "working",
             Some(Attention::Done) => "finished",
+            // a shell has no status to send: it just runs
+            None if super::is_shell(&c.agent) => "running",
             None => SILENT_TEXT,
         }),
         State::Exited(_) | State::Lost(_) | State::Ended => Some("ended"),

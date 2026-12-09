@@ -34,7 +34,7 @@ fn listed() -> impl Iterator<Item = Feature> {
 pub(crate) fn description(f: Feature) -> &'static str {
     match f {
         Feature::Agents => "Chat, Agent Mode, routines, review and MCP.",
-        Feature::TerminalAgents => "Run other command-line agents in a chat.",
+        Feature::TerminalAgents => "Run your shell in a chat.",
         Feature::Collaboration => "Share a folder with others in real time.",
         Feature::Vault => "Saved connections with their API keys and tokens, in a view of their own.",
         Feature::Remote => "Open folders in WSL, over SSH and in containers.",

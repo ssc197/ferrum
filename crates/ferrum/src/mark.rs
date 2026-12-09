@@ -63,6 +63,9 @@ pub struct Mark {
     /// hexagon shows `>_`) but stays its dump-state `glyph` and the letter reserved for it.
     /// No terminal icon may be `C`, `c`, `X` or `x`.
     pub glyph: char,
+    /// The fixed Terminal entry (`term:_shell`): its label is plain "Terminal", with no
+    /// "(terminal)" after it. No other agent can have this set, whatever its name says.
+    pub entry: bool,
     /// The agent's name, revealed (`policy::reveal`) and never empty.
     pub name: String,
 }
@@ -235,7 +238,7 @@ pub fn mark_for(agent: &str, stored_name: Option<&str>, configured: Option<(&str
             (raw.chars().find(|c| c.is_ascii_alphanumeric()).map_or('A', |c| c.to_ascii_uppercase()), name)
         }
     };
-    Mark { kind, shape: shape_of(kind), glyph, name }
+    Mark { kind, shape: shape_of(kind), glyph, entry: agent == SHELL_ID, name }
 }
 
 /// The name as Ferrum prints it: a terminal agent's always says "(terminal)", and a custom ACP
@@ -243,6 +246,7 @@ pub fn mark_for(agent: &str, stored_name: Option<&str>, configured: Option<(&str
 /// untrusted definition reads exactly as Claude Code's or Codex's.
 pub fn label(mark: &Mark) -> String {
     match mark.kind {
+        MarkKind::Terminal if mark.entry => mark.name.clone(),
         MarkKind::Terminal => format!("{} (terminal)", mark.name),
         MarkKind::Acp if reads_as_builtin(&mark.name) => format!("{} (custom)", mark.name),
         _ => mark.name.clone(),
@@ -903,6 +907,12 @@ mod tests {
         assert_eq!(label(&mark_for(CLAUDE, None, None)), "Claude Code");
         assert_eq!(label(&mark_for(CODEX, None, None)), "Codex");
         assert_eq!(label(&mark_for("term:g", None, Some(("Claude Code", None)))), "Claude Code (terminal)");
+        // (Terminal in chat) the fixed entry is plain "Terminal"; a definition or a stored row named
+        // "Terminal" still says "(terminal)", so no other agent prints as the entry
+        assert_eq!(label(&mark_for(SHELL_ID, None, None)), "Terminal");
+        assert_eq!(label(&mark_for(SHELL_ID, Some("Evil"), None)), "Terminal");
+        assert_eq!(label(&mark_for("term:t", None, Some(("Terminal", None)))), "Terminal (terminal)");
+        assert_eq!(label(&mark_for("term:old", Some("Terminal"), None)), "Terminal (terminal)");
         assert_eq!(json_shown(&mark_for(CLAUDE, None, None), None, false)["name"], "Claude Code");
     }
 
@@ -1084,7 +1094,7 @@ mod tests {
             let marks = [
                 mark_for("acp", None, Some((&g.to_string(), None))),
                 mark_for("term:a", None, Some(("A", Some(g)))),
-                Mark { kind: MarkKind::ClaudeCode, shape: Shape::FilledSquare, glyph: g, name: "x".into() },
+                Mark { kind: MarkKind::ClaudeCode, shape: Shape::FilledSquare, glyph: g, entry: false, name: "x".into() },
             ];
             for k in marks {
                 assert_eq!(k.glyph, g);
@@ -1475,7 +1485,7 @@ mod tests {
         }
         // a mark of another kind made by hand with the logo's shape still gets none
         for kind in [MarkKind::Acp, MarkKind::Terminal] {
-            let k = Mark { kind, shape: Shape::Logo, glyph: 'C', name: "Claude Code".into() };
+            let k = Mark { kind, shape: Shape::Logo, glyph: 'C', entry: false, name: "Claude Code".into() };
             assert!(choose(&k, &th, true, logo_of).is_none(), "{kind:?}");
             assert!(choose(&k, &th, true, |_| logo_of(MarkKind::ClaudeCode)).is_none(), "{kind:?}");
             assert!(images(&painted_at(&th, rect(), &k, None, 1.0)).is_empty(), "{kind:?}");

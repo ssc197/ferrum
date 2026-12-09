@@ -58,6 +58,14 @@ pub const NO_CHANGES_TEXT: &str = "No changes in this folder since the chat star
 /// (Terminal in chat) The first row of the list of a
 /// Terminal entry's chat whose shell started before its "before" snapshot was complete.
 pub const AHEAD_TEXT: &str = "This chat started before Ferrum finished its snapshot of this folder: changes from its first moments may be missing.";
+/// (Terminal in chat) The shell ended before the snapshot beside its start was complete: that
+/// snapshot would be taken after the end, so nothing is compared with it ([`beside_arrived`]).
+pub const ENDED_FIRST_TEXT: &str = "This chat ended before Ferrum finished its snapshot of this folder, so its changes cannot be listed.";
+/// (Terminal in chat) The list under [`AHEAD_TEXT`] is empty: only what Ferrum's snapshot did not
+/// already hold is compared, so it never says "no changes".
+pub const AHEAD_NONE_TEXT: &str = "No changes found since Ferrum's snapshot of this folder.";
+/// (Terminal in chat) The snapshot beside the start is still on its way.
+pub const TAKING_TEXT: &str = "Ferrum is taking its snapshot of this folder\u{2026}";
 
 /// The chat's state line while its start waits for the folder's "before" snapshot
 /// Stop ends the wait.
@@ -131,6 +139,8 @@ struct Beside {
     root: PathBuf,
     /// The start the snapshot is for.
     start: u64,
+    /// The connection it was asked on (`Host::generation`, as [`Job::generation`]).
+    generation: u64,
     /// The shell ended meanwhile ([`Review::seq`]): compared as soon as the snapshot comes.
     ended: Option<u64>,
 }
@@ -153,6 +163,9 @@ pub struct Review {
     held: BTreeMap<String, Held>,
     /// The Terminal entry's chats that run ahead of their "before" snapshot.
     beside: BTreeMap<String, Beside>,
+    /// (Terminal in chat) The Terminal entry's chats whose last run ended before its snapshot came
+    /// ([`ENDED_FIRST_TEXT`]); per run: every start clears it.
+    ended_first: BTreeSet<String>,
     job: Option<Job>,
     queue: VecDeque<(String, Kind, u64)>,
     /// Remote "before" snapshots let go: their slots are released on the host they are on
@@ -244,6 +257,7 @@ pub(super) fn begin_beside(wb: &mut Workbench, chat: &str) {
     let s = t.held.remove(chat).map(|h| h.before);
     drop_snap(t, s);
     t.beside.remove(chat);
+    t.ended_first.remove(chat);
     t.queue.retain(|(c, k, _)| !(c == chat && *k == Kind::Beside));
     if t.job.as_ref().is_some_and(|j| j.chat == chat && j.kind == Kind::Beside) {
         // (its thread finishes and its send fails: nothing of it is used)
@@ -276,6 +290,17 @@ fn beside_start(t: &Review, chat: &str) -> Option<u64> {
 pub fn ahead(wb: &Workbench, chat: &str) -> bool {
     let t = &wb.agent.term.review;
     t.beside.contains_key(chat) || t.entries.get(chat).is_some_and(|e| e.ahead)
+}
+
+/// (Terminal in chat) Did `chat`'s last run end before its snapshot came, so nothing was compared
+/// ([`ENDED_FIRST_TEXT`])?
+pub fn ended_first(wb: &Workbench, chat: &str) -> bool {
+    wb.agent.term.review.ended_first.contains(chat)
+}
+
+/// (Terminal in chat) Is the snapshot beside `chat`'s start still on its way ([`TAKING_TEXT`])?
+pub fn taking(wb: &Workbench, chat: &str) -> bool {
+    beside_start(&wb.agent.term.review, chat).is_some()
 }
 
 /// Does the start of `chat` hold its "before" snapshot of this folder (the spawn's last check)?
@@ -351,7 +376,9 @@ fn cap(wb: &mut Workbench) {
 pub fn started(wb: &mut Workbench, chat: &str) {
     let root = crate::agent::root(wb);
     let shell = super::chat_is_shell(wb, chat);
+    let now = wb.host.generation();
     let t = &mut wb.agent.term.review;
+    t.ended_first.remove(chat);
     if let Some(h) = t.held.remove(chat) {
         let (approx, truncated) = (h.before.approx, h.before.truncated);
         let old = t.entries.insert(chat.to_string(), Entry { root: h.root, start: h.start, running: true, ended: 0, again: false, before: Some(h.before), approx, truncated, ahead: false, changes: None });
@@ -364,7 +391,8 @@ pub fn started(wb: &mut Workbench, chat: &str) {
         let old = t.entries.remove(chat);
         free(t, old);
         if let Some(root) = root {
-            t.beside.insert(chat.to_string(), Beside { root, start, ended: None });
+            let asked = t.job.as_ref().filter(|j| j.chat == chat && j.kind == Kind::Beside).map_or(now, |j| j.generation);
+            t.beside.insert(chat.to_string(), Beside { root, start, generation: asked, ended: None });
         }
         flush_released(wb);
     } else if shell {
@@ -384,6 +412,7 @@ pub(super) fn start_over(wb: &mut Workbench, chat: &str) {
     drop_snap(t, s);
     t.queue.retain(|(c, k, _)| !(c == chat && matches!(k, Kind::Before | Kind::Beside)));
     t.beside.remove(chat);
+    t.ended_first.remove(chat);
     flush_released(wb);
     let t = &mut wb.agent.term.review;
     if t.job.as_ref().is_some_and(|j| j.chat == chat && matches!(j.kind, Kind::Before | Kind::Beside)) {
@@ -565,6 +594,7 @@ fn before_arrived(wb: &mut Workbench, cx: &mut Cx, chat: &str, start: u64, gener
 /// (or ended) shell's run gets it, marked ahead; a chat that went, or another start's, drops it.
 fn beside_arrived(wb: &mut Workbench, chat: &str, start: u64, generation: u64, result: SnapResult) {
     let root = crate::agent::root(wb);
+    let now = wb.host.generation();
     let starting = wb.agent.term.chats.iter().any(|c| c.id == chat && c.state == super::State::Confirming);
     match result {
         Ok((snap, _)) => {
@@ -573,14 +603,26 @@ fn beside_arrived(wb: &mut Workbench, chat: &str, start: u64, generation: u64, r
             match t.beside.get(chat).map(|b| (b.start == start, Some(&b.root) == root.as_ref())) {
                 Some((true, true)) => {
                     let Some(b) = t.beside.remove(chat) else { return };
+                    // a reconnect happened since the run began (or the job asked): that slot is
+                    // another connection's, nothing is compared with it (Review: no snapshot)
+                    if !beside_same_connection(b.generation, generation, now) {
+                        drop_snap(t, Some(snap));
+                        wb.agent.chat_dirty = true;
+                        return;
+                    }
+                    // (Terminal in chat) the shell ended already: this snapshot is of a folder
+                    // the chat has finished with, so comparing it would call its work "before"
+                    // and miss it. Nothing is compared; Review says so.
+                    if b.ended.is_some() {
+                        t.ended_first.insert(chat.to_string());
+                        drop_snap(t, Some(snap));
+                        return;
+                    }
                     let (approx, truncated) = (snap.approx, snap.truncated);
-                    let entry = Entry { root: b.root, start, running: b.ended.is_none(), ended: b.ended.unwrap_or(0), again: false, before: Some(snap), approx, truncated, ahead: true, changes: None };
+                    let entry = Entry { root: b.root, start, running: true, ended: 0, again: false, before: Some(snap), approx, truncated, ahead: true, changes: None };
                     let old = t.entries.insert(chat.to_string(), entry);
                     free(t, old);
                     cap(wb);
-                    if b.ended.is_some() {
-                        refresh(wb, chat);
-                    }
                 }
                 // the folder was switched since: nothing of it is compared in another folder
                 Some((true, false)) => {
@@ -604,6 +646,13 @@ fn beside_arrived(wb: &mut Workbench, chat: &str, start: u64, generation: u64, r
             beside_failed(wb, chat, start);
         }
     }
+}
+
+/// Is a snapshot taken beside a start still the run's: the connection the run recorded
+/// (`recorded`), the one the job asked on (`asked`) and the one of now are the same? A remote
+/// snapshot is a slot of ONE connection's server (see [`stale_entry`]).
+fn beside_same_connection(recorded: u64, asked: u64, now: u64) -> bool {
+    recorded == asked && asked == now
 }
 
 /// The snapshot beside the start of `chat` (`start`) could not be taken: its run has
@@ -687,6 +736,7 @@ pub fn forget(wb: &mut Workbench, chat: &str) {
     drop_snap(t, s);
     t.queue.retain(|(c, _, _)| c != chat);
     t.beside.remove(chat);
+    t.ended_first.remove(chat);
     free(t, old);
     flush_released(wb);
     let t = &mut wb.agent.term.review;
@@ -705,6 +755,7 @@ pub fn forget_all(wb: &mut Workbench) {
     let old: Vec<Entry> = std::mem::take(&mut t.entries).into_values().collect();
     let held: Vec<Held> = std::mem::take(&mut t.held).into_values().collect();
     t.beside.clear();
+    t.ended_first.clear();
     t.queue.clear();
     t.job = None;
     // released on the host they are on: the feature Terminal agents off keeps the
@@ -734,4 +785,18 @@ pub fn dump(wb: &Workbench, chat: &str) -> Value {
         "ahead": c.ahead,
         "at": c.at_ms,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::beside_same_connection;
+
+    #[test]
+    fn a_snapshot_beside_the_start_is_the_runs_only_on_its_own_connection() {
+        assert!(beside_same_connection(0, 0, 0), "a local window");
+        assert!(beside_same_connection(2, 2, 2));
+        assert!(!beside_same_connection(1, 1, 2), "a reconnect since the job asked");
+        assert!(!beside_same_connection(1, 2, 2), "the run began on another connection");
+        assert!(!beside_same_connection(2, 1, 2), "the job asked on another one");
+    }
 }

@@ -66,7 +66,7 @@ impl Feature {
     pub fn title(self) -> &'static str {
         match self {
             Feature::Agents => "Agents",
-            Feature::TerminalAgents => "Terminal agents",
+            Feature::TerminalAgents => "Terminal in chat",
             Feature::Collaboration => "Collaboration",
             Feature::Vault => "Vault",
             Feature::Remote => "Remote development",
@@ -90,7 +90,7 @@ impl Feature {
     pub fn off_text(self) -> &'static str {
         match self {
             Feature::Agents => "Agents is turned off. Turn it on in the Extensions view, Built-in section.",
-            Feature::TerminalAgents => "Terminal agents is turned off. Turn it on in the Extensions view, Built-in section.",
+            Feature::TerminalAgents => "Terminal in chat is turned off. Turn it on in the Extensions view, Built-in section.",
             Feature::Collaboration => "Collaboration is turned off. Turn it on in the Extensions view, Built-in section.",
             Feature::Vault => "Vault is turned off. Turn it on in the Extensions view, Built-in section.",
             Feature::Remote => "Remote development is turned off. Turn it on in the Extensions view, Built-in section.",
@@ -114,7 +114,7 @@ impl Feature {
 
 /// Why Terminal agents cannot be turned on while Agents is off (the Extensions row, the enable
 /// command, the first-run box).
-pub const TERMINAL_AGENTS_NEED_AGENTS: &str = "Terminal agents needs Agents. Turn on Agents first.";
+pub const TERMINAL_AGENTS_NEED_AGENTS: &str = "Terminal in chat needs Agents. Turn on Agents first.";
 
 /// The one question every terminal-agent path asks: Terminal agents and Agents are both in effect.
 /// (Asked first on every listing, resolving and start path, and again right before the
@@ -621,7 +621,7 @@ fn ends(wb: &Workbench, f: Feature) -> Vec<(&'static str, &'static str)> {
         }
         Feature::Collaboration if wb.collab.host.is_some() || wb.collab.guest.is_some() => out.push(SESSION),
         Feature::Agents if turn_running(wb) => out.push(TURN),
-        Feature::TerminalAgents if crate::agent::termchat::running(wb) > 0 => out.push(("The running terminal agents stop.", "The running terminal agents were stopped.")),
+        Feature::TerminalAgents if crate::agent::termchat::running(wb) > 0 => out.push(("The running terminals stop.", "The running terminals were stopped.")),
         Feature::Remote if remote_window(wb) => {
             out.push(("The remote folder is closed.", "The remote folder was closed."));
             // Closing the folder also ends what this window hosts and runs.
@@ -687,8 +687,8 @@ pub fn in_use(wb: &Workbench, f: Feature) -> Vec<Ask> {
         Feature::TerminalAgents => {
             let n = crate::agent::termchat::running(wb);
             if n > 0 {
-                let message = if n == 1 { "Stop the running terminal agent?" } else { "Stop the running terminal agents?" };
-                out.push(Ask { message: message.into(), detail: "Terminal agents is being turned off.".into(), button: "Stop and turn off" });
+                let message = if n == 1 { "Stop the running terminal?" } else { "Stop the running terminals?" };
+                out.push(Ask { message: message.into(), detail: "Terminal in chat is being turned off.".into(), button: "Stop and turn off" });
             }
         }
         Feature::Vault => out.extend(vault_ask(wb, "Vault is being turned off.")),
@@ -1401,8 +1401,8 @@ mod tests {
         assert_eq!(ids.len(), 6, "ids are unique");
         assert_eq!(Feature::from_id("terminalAgents"), Some(Feature::TerminalAgents));
         let t = Feature::TerminalAgents;
-        assert_eq!((t.setting(), t.title(), t.context_key()), ("ferrum.features.terminalAgents", "Terminal agents", "ferrum.feature.terminalAgents"));
-        assert_eq!(t.off_text(), "Terminal agents is turned off. Turn it on in the Extensions view, Built-in section.");
+        assert_eq!((t.setting(), t.title(), t.context_key()), ("ferrum.features.terminalAgents", "Terminal in chat", "ferrum.feature.terminalAgents"));
+        assert_eq!(t.off_text(), "Terminal in chat is turned off. Turn it on in the Extensions view, Built-in section.");
         assert_eq!(Features::all(), Features::none().with(Feature::Agents, true).with(t, true).with(Feature::Collaboration, true).with(Feature::Vault, true).with(Feature::Remote, true).with(Feature::LanguageServers, true));
     }
 
@@ -1411,7 +1411,7 @@ mod tests {
         for f in Feature::ALL {
             assert_eq!(f.needs(), (f == Feature::TerminalAgents).then_some(Feature::Agents), "{f:?}");
         }
-        assert_eq!(TERMINAL_AGENTS_NEED_AGENTS, "Terminal agents needs Agents. Turn on Agents first.");
+        assert_eq!(TERMINAL_AGENTS_NEED_AGENTS, "Terminal in chat needs Agents. Turn on Agents first.");
     }
 
     #[test]

@@ -39,6 +39,8 @@ pub const TIMER_RESIZE: u64 = TIMER_USER_BASE + 0x7E20;
 
 /// What the strip under the terminal says, the whole of it.
 pub const STRIP_TEXT: &str = "Terminal agent \u{b7} type in the terminal above \u{b7} Ferrum does not see or control what it does. Learn more";
+/// (Terminal in chat) What the strip says under the Terminal entry's chat, the whole of it.
+pub const SHELL_STRIP_TEXT: &str = "Terminal \u{b7} your own shell, with your rights. Ferrum does not see or control what runs here. Learn more";
 /// The link at its end.
 pub const LEARN_MORE: &str = "Learn more";
 /// The banner's buttons.
@@ -81,7 +83,11 @@ pub fn layout(wb: &Workbench, body: Rect) -> Layout {
 /// The banner's sentence while `c` is not running: the name and "exited." or
 /// "exited with code N.", the reason a session was lost, or why a start did not happen.
 pub fn banner_text(c: &TermChat) -> Option<String> {
-    let name = ferrum_agent::policy::reveal(&c.name);
+    // (Terminal in chat) the entry's shell: "The shell exited." (never its name: it is always "Terminal")
+    let name = match super::is_shell(&c.agent) {
+        true => "The shell".to_string(),
+        false => ferrum_agent::policy::reveal(&c.name),
+    };
     match &c.state {
         State::Exited(Some(code)) if *code != 0 => Some(format!("{name} exited with code {code}.")),
         State::Exited(_) => Some(format!("{name} exited.")),
@@ -195,6 +201,8 @@ pub struct Ui {
     learn_more: Rect,
     start_again: Rect,
     cont: Rect,
+    /// The strip's whole text as last painted (the entry's differs from a definition's).
+    strip_text: &'static str,
     /// The strip's text was cut: its tooltip says all of it.
     strip_cut: bool,
     ring: bool,
@@ -224,6 +232,7 @@ impl Ui {
             learn_more: Rect::ZERO,
             start_again: Rect::ZERO,
             cont: Rect::ZERO,
+            strip_text: STRIP_TEXT,
             strip_cut: false,
             ring: false,
             dump: Value::Null,
@@ -473,13 +482,19 @@ impl Ui {
         let fs = m.ui_small;
         let learn = cx.text().shape(LEARN_MORE, FontId::UI, fs, th.link_fg);
         let learn_r = Rect::new(sr.right() - learn.width(), sr.y, learn.width(), sr.h);
-        let name_l = cx.text().shape(&name, FontId::UI_SEMIBOLD, fs, th.fg);
-        scene.draw_text_line(&name_l, Point::new(x, sr.y), sr.h);
-        x += name_l.width() + m.px(8.0);
-        let body_text = STRIP_TEXT.strip_suffix(LEARN_MORE).unwrap_or(STRIP_TEXT).trim_end();
+        // the entry's strip starts with its own name ("Terminal · ..."): no second name before it
+        let entry = super::is_shell(&agent_id);
+        let strip_text = if entry { SHELL_STRIP_TEXT } else { STRIP_TEXT };
+        if !entry {
+            let name_l = cx.text().shape(&name, FontId::UI_SEMIBOLD, fs, th.fg);
+            scene.draw_text_line(&name_l, Point::new(x, sr.y), sr.h);
+            x += name_l.width() + m.px(8.0);
+        }
+        let body_text = strip_text.strip_suffix(LEARN_MORE).unwrap_or(strip_text).trim_end();
         let room = (learn_r.x - m.px(8.0) - x).max(0.0);
         let full = cx.text().shape(body_text, FontId::UI, fs, th.desc_fg);
         self.strip_cut = full.width() > room;
+        self.strip_text = strip_text;
         if room > m.px(24.0) {
             let l = crate::view_kit::ellipsize(cx, body_text, FontId::UI, fs, room, th.desc_fg);
             scene.draw_text_line(&l, Point::new(x, sr.y), sr.h);
@@ -496,7 +511,7 @@ impl Ui {
             "focused": term_focus,
             "ring": self.ring,
             "strip": {
-                "text": STRIP_TEXT,
+                "text": strip_text,
                 "name": name,
                 "learnMore": crate::script::rect_json(learn_r),
                 "mark": crate::mark::json(&mark, Some(mark_r), &th),
@@ -596,7 +611,7 @@ impl Ui {
                 if let Some(p) = self.pressed.take() {
                     // the release of a press on a banner button: on the same button, it presses it
                     if *button == MouseButton::Left && guard_passed && self.hit(*pos, banner, has_continue) == Some(p) {
-                        self.press(wb, cx, &id, if p == Hit::Continue { 1 } else { 0 });
+                        self.press(wb, cx, &id, if p == Hit::Continue { 1 } else { 0 }, false);
                     }
                     return Out::Handled;
                 }
@@ -672,7 +687,7 @@ impl Ui {
             (Focus::Banner(i), Key::Enter | Key::Space) => {
                 // only after a focus move made since the banner appeared
                 if self.armed {
-                    self.press(wb, cx, id, i);
+                    self.press(wb, cx, id, i, true);
                 }
             }
             (Focus::Banner(_), Key::Escape) => {
@@ -685,10 +700,12 @@ impl Ui {
     }
 
     /// A banner button is pressed: Start Again (0) or Continue (1).
-    fn press(&mut self, wb: &mut Workbench, cx: &mut Cx, id: &str, which: usize) {
+    fn press(&mut self, wb: &mut Workbench, cx: &mut Cx, id: &str, which: usize, keyboard: bool) {
         self.focus = Focus::Terminal;
         self.armed = false;
-        super::start_again(wb, cx, &json!({"chat": id, "continue": which == 1}));
+        // (Terminal in chat, Windows) the question opens at the button that was pressed
+        let at = if which == 1 { self.cont } else { self.start_again };
+        super::start_again_at(wb, cx, &json!({"chat": id, "continue": which == 1}), Some(at).filter(|r| r.w > 0.0), keyboard);
         cx.request_redraw();
     }
 
@@ -739,7 +756,7 @@ impl Ui {
     pub fn tooltip_at(&self, pos: Point) -> Option<crate::tooltip::Target> {
         let strip = self.layout?.strip;
         if self.strip_cut && strip.contains(pos) && !self.learn_more.contains(pos) {
-            return Some(crate::tooltip::Target::new(strip, STRIP_TEXT, crate::tooltip::Place::Above));
+            return Some(crate::tooltip::Target::new(strip, self.strip_text, crate::tooltip::Place::Above));
         }
         None
     }
@@ -814,6 +831,7 @@ mod tests {
             resumed: false,
             approved: None,
             shell: None, // the Terminal entry's shell
+            shell_choice: None,
             asking: None, // the new field
             surface: None,
             title: None,
@@ -847,6 +865,15 @@ mod tests {
         assert_eq!(banner_text(&chat(State::Lost("[The terminal process is gone: x]".into()), None)).as_deref(), Some("[The terminal process is gone: x]"));
         assert_eq!(banner_text(&chat(State::Ended, Some("Not started: you chose Cancel."))).as_deref(), Some("Not started: you chose Cancel."));
         assert_eq!(banner_text(&chat(State::Running, None)), None);
+        // (Terminal in chat) the entry's shell
+        let mut entry = chat(State::Exited(Some(3)), None);
+        entry.agent = ferrum_agent::terminal_agent::SHELL_ID.into();
+        entry.name = "Terminal".into();
+        assert_eq!(banner_text(&entry).as_deref(), Some("The shell exited with code 3."));
+        entry.state = State::Exited(Some(0));
+        assert_eq!(banner_text(&entry).as_deref(), Some("The shell exited."));
+        entry.state = State::Exited(None);
+        assert_eq!(banner_text(&entry).as_deref(), Some("The shell exited."));
         assert_eq!(banner_text(&chat(State::Confirming, None)), None);
     }
 
@@ -855,5 +882,7 @@ mod tests {
     fn the_strip_ends_with_its_link() {
         assert!(STRIP_TEXT.ends_with(LEARN_MORE));
         assert_eq!(STRIP_TEXT, "Terminal agent \u{b7} type in the terminal above \u{b7} Ferrum does not see or control what it does. Learn more");
+        assert!(SHELL_STRIP_TEXT.ends_with(LEARN_MORE));
+        assert_eq!(SHELL_STRIP_TEXT, "Terminal \u{b7} your own shell, with your rights. Ferrum does not see or control what runs here. Learn more");
     }
 }
