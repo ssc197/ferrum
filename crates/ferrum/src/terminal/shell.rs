@@ -918,7 +918,8 @@ mod tests {
         f.root = Some(PathBuf::from("/"));
         let spec = local(&f).unwrap();
         assert_eq!(spec.program, fallback(Os::Linux, &|p| Path::new(p).exists()), "the setting inside / is not used");
-        assert_eq!(exec_path(&f, &spec), Err(INSIDE_FOLDER.to_string()), "and the fallback is refused right before the start");
+        // the fallback did not come from the setting: it is not named
+        assert_eq!(exec_path(&f, &spec), Err(SHELL_INSIDE_FOLDER.to_string()), "and the fallback is refused right before the start");
     }
 
     /// A non-string element of `shellArgs` drops only itself.
