@@ -975,3 +975,25 @@ fn the_switch_question_names_an_acp_turn_and_the_terminal_chats() {
         }
     }
 }
+
+// ------------------------------------------------------------------ in a scratch folder
+
+/// Agent Mode, a chat without a project: Cancel in the first-run dialog, then Start Again: the
+/// dialog again in its scratch folder; nothing runs.
+#[test]
+fn cancel_then_start_again_in_a_scratch_folder_asks_the_first_run_dialog_again() {
+    let e = scratch_env();
+    let st = run_agent_mode(
+        &e,
+        &format!(
+            "settle\n{NO_PROJECT}cmd workbench.action.chat.open\n{}{PICK}wait-for 20000 /modal/message == \"{TITLE}\"\nsettle\nadvance 500\nclick-at /modal/rects/1\nsettle\nwait-for 20000 /agent/terminal/chats/0/state == \"ended\"\nsettle\ncmd workbench.action.chat.terminal.startAgain\nsettle\nwait-for 20000 /modal/message != null\nsettle\n",
+            resolved()
+        ),
+    );
+    assert_eq!(st["modal"]["message"], TITLE, "the first-run dialog again: {}", st["modal"]["message"]);
+    assert_eq!(st["agent"]["terminal"]["confirm"]["shown"], 2);
+    assert_eq!(st["agent"]["terminal"]["confirm"]["confirmed"], json!({}), "nothing approved");
+    assert_eq!(st["agent"]["gate"]["dialogs"], 0);
+    assert_eq!(st["agent"]["terminal"]["counts"]["spawns"], 0);
+    assert_eq!(st["agentMode"]["project"]["scratch"], true, "{}", st["agentMode"]["project"]);
+}

@@ -264,7 +264,7 @@ fn the_dialog_shows_the_hosts_real_program_and_names_the_host() {
     }
     assert!(!r.iter().any(|x| x == &here.to_string_lossy() || x == "This computer"), "{r:?}");
     assert_eq!(st["agent"]["terminal"]["agents"][0]["program"], json!(there.to_string_lossy()));
-    assert_eq!(chat(&st, 0)["approved"]["host"], "test+Ubuntu");
+    assert_eq!(chat(&st, 0)["asking"]["host"], "test+Ubuntu"); // what the open dialog asks about is `asking`; nothing is approved before its Start
 }
 
 // ---------------------------------------------------------------- the approval per host
@@ -288,7 +288,7 @@ fn an_approval_on_this_machine_does_not_cover_a_remote_host() {
     let (st, _) = run_remote(&e, &open_dialog(), &[]);
     assert!(asked(&st), "the remote host asks: {}", st["agent"]["terminal"]["confirm"]);
     // a record under this machine of the HOST's own fingerprint does not count there either
-    let remote_fp = chat(&st, 0)["approved"]["fingerprint"].as_str().unwrap().to_string();
+    let remote_fp = chat(&st, 0)["asking"]["fingerprint"].as_str().unwrap().to_string(); // the open dialog's definition is `asking`
     let local_fp = chat(&local, 0)["approved"]["fingerprint"].as_str().unwrap().to_string();
     assert_ne!(remote_fp, local_fp, "the host is part of the definition's fingerprint");
     forge(&e, "local", &remote_fp);
@@ -914,4 +914,28 @@ fn the_last_signals_before_a_lost_link_in_the_same_wake_are_kept() {
     assert_eq!(c["state"], "lost", "{c}");
     assert_eq!(c["notice"], "last words", "{c}");
     assert_eq!(c["title"], "Last words title", "{c}");
+}
+
+// ---------------------------------------------------------------- in a scratch folder on a host
+
+/// Cancel in the first-run dialog of a remote window, then Start Again: the dialog again (the
+/// host's start goes through the same rule); nothing was opened on the server.
+#[test]
+fn cancel_then_start_again_on_a_host_asks_the_first_run_dialog_again() {
+    let e = env();
+    let (w, log) = recorder(&e);
+    let (st, _) = run_remote(
+        &e,
+        &format!(
+            "{}advance 500\nclick-at /modal/rects/1\nsettle\nwait-for 20000 /agent/terminal/chats/0/state == \"ended\"\nsettle\ncmd workbench.action.chat.terminal.startAgain\nsettle\nwait-for 30000 /modal/message != null\nsettle\n",
+            open_dialog()
+        ),
+        &[("FERRUM_TEST_SERVER", w.to_str().unwrap())],
+    );
+    assert_eq!(st["modal"]["message"], TITLE, "the first-run dialog again: {}", st["modal"]["message"]);
+    assert_eq!(st["agent"]["terminal"]["confirm"]["shown"], 2);
+    assert_eq!(st["agent"]["terminal"]["confirm"]["confirmed"], json!({}), "nothing approved");
+    assert_eq!(st["agent"]["terminal"]["counts"]["spawns"], 0);
+    let (opens, _, _, _) = agent_traffic(&recorded(&log));
+    assert_eq!(opens, 0, "nothing was opened on the host");
 }

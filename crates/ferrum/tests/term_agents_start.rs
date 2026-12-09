@@ -637,3 +637,127 @@ fn an_acp_message_waiting_behind_the_terminal_question_goes_on_after_either_answ
         assert_eq!(spawns(&st), if button == 0 { 1 } else { 0 });
     }
 }
+
+// ---------------------------------------------------------------- approved only by the answer or the store
+
+/// `workbench.action.chat.terminal.startAgain` on the shown chat, then the next dialog (any).
+const START_AGAIN: &str = "cmd workbench.action.chat.terminal.startAgain\nsettle\nwait-for 20000 /modal/message != null\nsettle\n";
+/// Continue (`resumeArgs`) on the shown chat, then the next dialog (any).
+const CONTINUE: &str = "cmd workbench.action.chat.terminal.startAgain {\"continue\": true}\nsettle\nwait-for 20000 /modal/message != null\nsettle\n";
+/// Cancel in the dialog that is up, after its guard; the chat ended.
+const CANCEL: &str = "advance 500\nclick-at /modal/rects/1\nsettle\nwait-for 20000 /agent/terminal/chats/0/state == \"ended\"\nsettle\n";
+/// Escape in the dialog that is up; the chat ended.
+const ESCAPE: &str = "advance 500\nkey escape\nsettle\nwait-for 20000 /agent/terminal/chats/0/state == \"ended\"\nsettle\n";
+/// What the stored approval and the spawn say after the run.
+const WITHDRAWN: &str = "Not started: the folder or the agents of this window changed.";
+
+/// The first-run dialog is up again (a second time), and nothing ran or was approved.
+fn asked_again_and_nothing_ran(st: &Value) {
+    assert_eq!(st["modal"]["message"], TITLE, "the first-run dialog again, not the folder's question: {}", st["modal"]["message"]);
+    assert_eq!(st["agent"]["terminal"]["confirm"]["shown"], 2);
+    assert_eq!(st["agent"]["terminal"]["confirm"]["confirmed"], json!({}), "nothing approved");
+    assert_eq!(st["agent"]["gate"]["dialogs"], 0, "the folder's question was never reached");
+    nothing_started(st);
+}
+
+/// Cancel, then Start Again: the first-run dialog again; nothing runs.
+#[test]
+fn cancel_then_start_again_asks_the_first_run_dialog_again() {
+    let e = env();
+    let st = run(&e, &format!("{}{CANCEL}{START_AGAIN}", open_dialog()));
+    asked_again_and_nothing_ran(&st);
+}
+
+/// Cancel, then Continue: the same.
+#[test]
+fn cancel_then_continue_asks_the_first_run_dialog_again() {
+    let e = env();
+    let mut def = fake_agent(&e.fake_script);
+    def["resumeArgs"] = json!([e.fake_script.to_string_lossy(), "--resume"]);
+    write_settings(&e, json!([def]));
+    let st = run(&e, &format!("{}{CANCEL}{CONTINUE}", open_dialog()));
+    asked_again_and_nothing_ran(&st);
+    assert_eq!(chats(&st)[0]["resumed"], true, "the Continue start asks");
+}
+
+/// Escape, then Start Again: the same.
+#[test]
+fn escape_then_start_again_asks_the_first_run_dialog_again() {
+    let e = env();
+    let st = run(&e, &format!("{}{ESCAPE}{START_AGAIN}", open_dialog()));
+    asked_again_and_nothing_ran(&st);
+}
+
+/// A's dialog up, B refused as busy, A cancelled, Start Again on B: B's own dialog (with its
+/// flagged HTTPS_PROXY row); nothing runs.
+#[test]
+fn a_start_refused_as_busy_asks_its_own_dialog_on_start_again() {
+    let e = env();
+    let mut two = fake_agent(&e.fake_script);
+    two["id"] = json!("fake2");
+    two["name"] = json!("Fake CLI two");
+    two["env"] = json!({"HTTPS_PROXY": "http://proxy.invalid:3128"});
+    write_settings(&e, json!([fake_agent(&e.fake_script), two]));
+    let busy = e.dir.path().join("busy.json");
+    let st = run(
+        &e,
+        &format!(
+            "{}{}{}wait-for 20000 /agent/terminal/chats/1/state == \"ended\"\nsettle\ndump-state {}\n{CANCEL}cmd workbench.action.chat.terminal.startAgain\nsettle\nwait-for 20000 /modal/message != null\nsettle\n",
+            open_dialog(),
+            resolved(1),
+            pick("term:fake2"),
+            busy.display()
+        ),
+    );
+    let b: Value = serde_json::from_str(&std::fs::read_to_string(&busy).unwrap()).unwrap();
+    assert_eq!(chats(&b)[1]["error"], "Another terminal agent is waiting for your answer. Answer it first, then start this one again.", "{}", chats(&b)[1]);
+    assert_eq!(st["modal"]["message"], "Start Fake CLI two (terminal agent) in this folder?", "B's own dialog: {}", st["modal"]["message"]);
+    assert!(rows(&st).iter().any(|r| r == "HTTPS_PROXY = http://proxy.invalid:3128"), "{:?}", rows(&st));
+    assert_eq!(st["agent"]["terminal"]["confirm"]["confirmed"], json!({}), "nothing approved");
+    assert_eq!(st["agent"]["gate"]["dialogs"], 0);
+    nothing_started(&st);
+}
+
+/// Start in the first-run dialog, Cancel in the folder's question, then Start Again: the folder's
+/// question again. The first-run dialog is not shown again: "The decision
+/// is remembered for exactly this fingerprint, per host and agent id, in the user state file
+/// `terminal-agents.json` (owner-only)."
+#[test]
+fn a_cancelled_gate_is_asked_again_on_start_again() {
+    let e = env();
+    let st = run(
+        &e,
+        &format!(
+            "{}{}{GATE_UP}advance 500\nclick-at /modal/rects/1\nsettle\nwait-for 20000 /agent/terminal/chats/0/state == \"ended\"\nsettle\n{START_AGAIN}",
+            open_dialog(),
+            read_and_start(3)
+        ),
+    );
+    assert!(st["modal"]["message"].as_str().is_some_and(|m| m.contains("Ferrum does not know which files")), "the folder's question again: {}", st["modal"]["message"]);
+    assert_eq!(st["agent"]["gate"]["dialogs"], 2, "asked again");
+    assert_eq!(st["agent"]["terminal"]["confirm"]["shown"], 1, "the recorded approval stands");
+    nothing_started(&st);
+}
+
+/// The approval taken out of the store between the first-run dialog and the spawn (the store
+/// read again right before the spawn: a debug build's test hook): nothing starts, the chat says
+/// the start was withdrawn.
+#[test]
+fn an_approval_removed_before_the_spawn_starts_nothing() {
+    let e = env();
+    let store = e.state.join("terminal-agents.json");
+    let st = run_args(
+        &e,
+        &format!(
+            "{}{}{GATE_UP}wait 500\nwrite-file {} {{\"confirmed\": {{}}}}\nadvance 500\nclick-at /modal/rects/0\nsettle\nwait-for 20000 /agent/terminal/chats/0/state == \"ended\"\nsettle\n",
+            open_dialog(),
+            read_and_start(3),
+            store.display()
+        ),
+        &[],
+        &[("FERRUM_TEST_TERMINAL_REREAD_APPROVALS", "1")],
+    );
+    assert_eq!(chats(&st)[0]["error"], WITHDRAWN, "{}", chats(&st)[0]);
+    assert_eq!(st["agent"]["terminal"]["confirm"]["confirmed"], json!({}), "{}", st["agent"]["terminal"]["confirm"]);
+    nothing_started(&st);
+}

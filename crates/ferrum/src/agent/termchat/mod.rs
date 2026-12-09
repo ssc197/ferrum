@@ -166,7 +166,13 @@ pub struct TermChat {
     pub name: String,
     pub state: State,
     pub resumed: bool,
+    /// What the user answered Start to in the first-run dialog of this start, or what the approval
+    /// store held when this start resolved the program: never set by a dialog
+    /// that is only shown, cancelled or withdrawn. Cleared by [`fail`] and when a start ends.
     pub approved: Option<Approved>,
+    /// What the first-run dialog of this start asks about (`None`: no dialog
+    /// asks): it approves nothing; only the dialog's Start moves it to [`Self::approved`].
+    pub asking: Option<Approved>,
     pub surface: Option<crate::terminal::surface::Surface>,
     /// The program's title (OSC 0 / 2) through `terminal_agent::title_text` only; `None`: the
     /// default title.
@@ -700,7 +706,7 @@ pub fn dump(wb: &Workbench) -> Value {
             // (a stopped chat keeps its screen, not its process: no pid)
             "pid": c.surface.as_ref().filter(|s| !s.term.is_ended()).map(|s| s.term.pid()),
             "remote": c.surface.as_ref().is_some_and(|s| s.term.is_remote()),
-            "host": c.approved.as_ref().map(|a| a.host.clone()),
+            "host": c.approved.as_ref().or(c.asking.as_ref()).map(|a| a.host.clone()), // also while the dialog asks
             "resumed": c.resumed,
             "stopped": c.stopped,
             "error": c.error,
@@ -727,6 +733,8 @@ pub fn dump(wb: &Workbench) -> Value {
             "reviewStale": review::stale(wb, &c.id),
             // what was approved: never a value of the definition
             "approved": c.approved.as_ref().map(|a| json!({"fingerprint": ferrum_agent::sha256::hex(&a.fingerprint), "host": a.host, "resume": a.resume, "program": a.program.exec.to_string_lossy()})),
+            // what the first-run dialog asks about: approves nothing
+            "asking": c.asking.as_ref().map(|a| json!({"fingerprint": ferrum_agent::sha256::hex(&a.fingerprint), "host": a.host, "resume": a.resume, "program": a.program.exec.to_string_lossy()})),
         })).collect::<Vec<_>>(),
         "dialog": t.dialog,
         "gating": t.gating,
@@ -780,6 +788,7 @@ pub fn new_chat(wb: &mut Workbench, cx: &mut Cx, agent_id: &str) {
         state: State::Confirming,
         resumed: false,
         approved: None,
+        asking: None,
         surface: None,
         title: None,
         folder_key: None,
@@ -942,6 +951,9 @@ pub(crate) fn fail(wb: &mut Workbench, chat: &str, why: &str) {
         c.error = Some(why.to_string());
         c.job = None;
         c.remote = None;
+        // an ended start leaves no approval and no question on the chat
+        c.approved = None;
+        c.asking = None;
         agent_id = Some(c.agent.clone());
     }
     if dialog {
@@ -1142,7 +1154,14 @@ fn resolved(wb: &mut Workbench, cx: &mut Cx, chat: &str, r: Result<Program, Reso
         confirm::ensure_loaded(wb);
         let known = confirm::approved(wb, &a.host, &agent_id, &fingerprint);
         if let Some(c) = chat_mut(wb, chat) {
-            c.approved = Some(a.clone());
+            // approved only by the store here; what the dialog asks
+            // about approves nothing until its Start ([`confirm::show`])
+            if known {
+                c.approved = Some(a.clone());
+                c.asking = None;
+            } else {
+                c.asking = Some(a.clone());
+            }
             c.state = if known { State::Gating } else { State::Confirming };
         }
         if !known {
@@ -1248,6 +1267,17 @@ pub(crate) fn spawn(wb: &mut Workbench, cx: &mut Cx, chat: &str, pass: GatePass)
         return fail(wb, chat, WITHDRAWN_TEXT);
     }
     let (remote, child_path) = (c.remote.clone(), c.child_path.clone());
+    // the approval store is asked again right before the process: it holds
+    // exactly this host, agent id and fingerprint (the dialog's Start records it in memory before
+    // the start goes on), or nothing starts
+    #[cfg(debug_assertions)]
+    if wb.start.test_mode && std::env::var_os("FERRUM_TEST_TERMINAL_REREAD_APPROVALS").is_some_and(|v| v == "1") {
+        confirm::reload_for_tests(wb);
+    }
+    confirm::ensure_loaded(wb);
+    if !confirm::approved(wb, &a.host, &a.agent.agent_id(), &a.fingerprint) {
+        return fail(wb, chat, WITHDRAWN_TEXT);
+    }
     if running(wb) >= MAX_RUNNING {
         wb.agent.term.counts.refused_limit += 1;
         return fail(wb, chat, LIMIT_TEXT);
@@ -1919,6 +1949,7 @@ pub(crate) fn start_again(wb: &mut Workbench, cx: &mut Cx, args: &Value) {
         return;
     }
     // the dialog showed both argument lists: which one runs is not a change of what was approved
+    // (an approval kept from the last start is asked of the store again before the spawn)
     if let Some(a) = c.approved.as_mut() {
         a.resume = resume;
     }
@@ -2005,6 +2036,9 @@ pub fn withdraw_all(wb: &mut Workbench, resume: bool) {
             c.error = Some(WITHDRAWN_TEXT.into());
             c.job = None;
             c.remote = None;
+            // a withdrawn start leaves no approval and no question
+            c.approved = None;
+            c.asking = None;
             any = true;
             over.push(c.id.clone());
         }
@@ -2117,6 +2151,7 @@ fn past_chat(wb: &mut Workbench, agent_id: &str, id: &str) -> Option<TermChat> {
         state: State::Ended,
         resumed: false,
         approved: None,
+        asking: None,
         surface: None,
         title: None,
         folder_key: Some(key),

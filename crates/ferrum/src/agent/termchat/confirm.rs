@@ -80,6 +80,14 @@ pub(crate) fn ensure_loaded(wb: &mut Workbench) {
     s.loaded = true;
 }
 
+/// Tests only (a debug build's scripted run): the store read from its file
+/// again, so a test can take a record away between the dialog and the spawn.
+#[cfg(debug_assertions)]
+pub(crate) fn reload_for_tests(wb: &mut Workbench) {
+    wb.agent.term.confirm.loaded = false;
+    ensure_loaded(wb);
+}
+
 /// The user approved exactly this definition (`fp`) of `agent_id` on `host`.
 pub fn approved(wb: &Workbench, host: &str, agent_id: &str, fp: &[u8; 32]) -> bool {
     wb.agent.term.confirm.confirmed.get(host).and_then(|m| m.get(agent_id)).is_some_and(|h| *h == ferrum_agent::sha256::hex(fp))
@@ -144,13 +152,17 @@ pub fn show(wb: &mut Workbench, chat: &str, a: &Approved) {
             wb.agent.term.dialog = None;
         }
         // the answer is for this chat's start of exactly what was shown, nothing else
-        let current = wb.agent.term.chats.iter().find(|c| c.id == chat_id).is_some_and(|c| c.state == State::Confirming && c.approved.as_ref().is_some_and(|x| x.fingerprint == fp));
+        // what this dialog asks about (`asking`), never an approval
+        let current = wb.agent.term.chats.iter().find(|c| c.id == chat_id).is_some_and(|c| c.state == State::Confirming && c.asking.as_ref().is_some_and(|x| x.fingerprint == fp && x.host == host && x.agent.agent_id() == agent_id));
         if !current {
             return;
         }
         if choice == 0 {
+            // recorded before the start goes on: the spawn asks the store again
             remember(wb, &host, &agent_id, fp);
             if let Some(c) = wb.agent.term.chats.iter_mut().find(|c| c.id == chat_id) {
+                // the user's Start, for exactly what was shown, approves it
+                c.approved = c.asking.take();
                 c.state = State::Gating;
             }
             let resume = wb.agent.term.chats.iter().find(|c| c.id == chat_id).is_some_and(|c| c.resumed);
