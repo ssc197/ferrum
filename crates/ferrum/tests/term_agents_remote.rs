@@ -1233,3 +1233,16 @@ fn review_lists_changes_when_terminal_starts_again_after_a_reconnect() {
     assert_eq!(s.len(), 2, "two connections");
     assert!(!snapshots_on(&s, 1).is_empty(), "the new connection's host took the snapshot");
 }
+
+/// As `output_that_arrives_while_idle_asks_for_a_frame` (term_agents_ui), for the shell on a host:
+/// a frame of the host's terminal arrives while idle and a frame of the window is asked for.
+#[test]
+fn output_from_the_hosts_shell_while_idle_asks_for_a_frame() {
+    let e = shell_env();
+    set_script(&e, "print AAA\\n\nsleep 1500\nprint BBB\\n\nread-key\n");
+    let (a, b) = (e.dir.path().join("a.json"), e.dir.path().join("b.json"));
+    let _ = run_remote(&e, &format!("{PICK_SHELL}{START_FAKE}wait-for 30000 /chat/terminal/screen contains \"AAA\"\nsettle\ndump-state {}\nwait-for 20000 /chat/terminal/screen contains \"BBB\"\ndump-state {}\n", a.display(), b.display()), &[]);
+    let (a, b): (Value, Value) = (serde_json::from_str(&std::fs::read_to_string(&a).unwrap()).unwrap(), serde_json::from_str(&std::fs::read_to_string(&b).unwrap()).unwrap());
+    let (ra, rb) = (a["redraws"].as_u64().unwrap(), b["redraws"].as_u64().unwrap());
+    assert!(rb > ra, "the output of the program came with no frame asked: redraws {ra} -> {rb}");
+}

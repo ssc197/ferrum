@@ -2039,3 +2039,17 @@ fn an_old_definitions_terminal_is_framed() {
     assert_eq!(term(&st)["ring"], true);
     assert_eq!(frames_around(&painted, &term(&st)["rect"]), 1, "{}", term(&st)["rect"]);
 }
+
+/// Terminal in chat: output that arrives while nothing else happens is painted at once (the
+/// window is asked for a frame). Bug: the chat asked for none, so what a command printed showed
+/// only when the next key was pressed ("Enter twice").
+#[test]
+fn output_that_arrives_while_idle_asks_for_a_frame() {
+    let e = shell_env();
+    set_script(&e, "print AAA\\n\nsleep 1500\nprint BBB\\n\nread-key\n");
+    let (a, b) = (e.dir.path().join("a.json"), e.dir.path().join("b.json"));
+    let _ = run(&e, &format!("cmd workbench.action.chat.open\nsettle\n{}wait-for 20000 /chat/terminal/screen contains \"AAA\"\nsettle\ndump-state {}\nwait-for 20000 /chat/terminal/screen contains \"BBB\"\ndump-state {}\n", open_terminal(), a.display(), b.display()));
+    let (a, b): (Value, Value) = (serde_json::from_str(&std::fs::read_to_string(&a).unwrap()).unwrap(), serde_json::from_str(&std::fs::read_to_string(&b).unwrap()).unwrap());
+    let (ra, rb) = (a["redraws"].as_u64().unwrap(), b["redraws"].as_u64().unwrap());
+    assert!(rb > ra, "the output of the program came with no frame asked: redraws {ra} -> {rb}");
+}

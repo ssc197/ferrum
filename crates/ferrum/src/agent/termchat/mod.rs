@@ -2094,8 +2094,19 @@ fn surfaces_on_wake(wb: &mut Workbench) -> bool {
     let mut ended: Vec<String> = Vec::new();
     let mut blocked: Vec<String> = Vec::new();
     let mut signalled: Vec<(String, HostTermEvent)> = Vec::new();
+    // the chat whose terminal is on screen: its output asks for a frame (as the panel's active
+    // tab does); a chat that is not looked at is `Hidden` and its output wakes nothing
+    let looked_at = super::chat_visible(wb).then(|| shown_id(wb).map(str::to_string)).flatten();
+    let mut painted = false;
     for c in wb.agent.term.chats.iter_mut() {
         let Some(s) = c.surface.as_mut() else { continue };
+        // output arrived (local: pty wakes; remote: frames applied): without this the window is
+        // not asked to paint it and it shows only when the next key is pressed
+        let wc = s.term.wake_count();
+        if wc != s.wakes_seen {
+            s.wakes_seen = wc;
+            painted |= looked_at.as_deref() == Some(c.id.as_str());
+        }
         for ev in s.poll() {
             match ev {
                 HostTermEvent::Exit(code) if matches!(c.state, State::Starting | State::Running) && !s.exited => {
@@ -2161,7 +2172,7 @@ fn surfaces_on_wake(wb: &mut Workbench) -> bool {
             c.osc52_told = told;
         }
     }
-    !ended.is_empty()
+    !ended.is_empty() || painted
 }
 
 // ---------------------------------------------------------------- the chat's body
