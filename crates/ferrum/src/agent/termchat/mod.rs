@@ -1735,6 +1735,9 @@ fn start_remote_shell(wb: &mut Workbench, chat: &str) {
     // the start itself needs no agent host channel, but Review's snapshot of a remote folder does
     // (`guard::snapshot_for`): opened before the snapshot of the start begins
     let _ = super::ensure_remote(wb);
+    // Review's "before" snapshot, beside the start as for a local folder: taken by the host's
+    // server; without its channel it fails closed (the remote folder is never walked here)
+    review::begin_beside(wb, chat);
     let scrollback = crate::terminal::read_settings(wb).scrollback;
     let cfg = remote_shell_config(spec.as_ref(), args, cwd, scrollback);
     let term = HostTerminal::spawn_remote(&conn, cfg, wb.waker.clone());

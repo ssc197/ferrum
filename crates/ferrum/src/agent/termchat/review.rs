@@ -139,6 +139,8 @@ struct Beside {
     root: PathBuf,
     /// The start the snapshot is for.
     start: u64,
+    /// The connection it was asked on (`Host::generation`, as [`Job::generation`]).
+    generation: u64,
     /// The shell ended meanwhile ([`Review::seq`]): compared as soon as the snapshot comes.
     ended: Option<u64>,
 }
@@ -374,6 +376,7 @@ fn cap(wb: &mut Workbench) {
 pub fn started(wb: &mut Workbench, chat: &str) {
     let root = crate::agent::root(wb);
     let shell = super::chat_is_shell(wb, chat);
+    let now = wb.host.generation();
     let t = &mut wb.agent.term.review;
     t.ended_first.remove(chat);
     if let Some(h) = t.held.remove(chat) {
@@ -388,7 +391,8 @@ pub fn started(wb: &mut Workbench, chat: &str) {
         let old = t.entries.remove(chat);
         free(t, old);
         if let Some(root) = root {
-            t.beside.insert(chat.to_string(), Beside { root, start, ended: None });
+            let asked = t.job.as_ref().filter(|j| j.chat == chat && j.kind == Kind::Beside).map_or(now, |j| j.generation);
+            t.beside.insert(chat.to_string(), Beside { root, start, generation: asked, ended: None });
         }
         flush_released(wb);
     } else if shell {
@@ -590,6 +594,7 @@ fn before_arrived(wb: &mut Workbench, cx: &mut Cx, chat: &str, start: u64, gener
 /// (or ended) shell's run gets it, marked ahead; a chat that went, or another start's, drops it.
 fn beside_arrived(wb: &mut Workbench, chat: &str, start: u64, generation: u64, result: SnapResult) {
     let root = crate::agent::root(wb);
+    let now = wb.host.generation();
     let starting = wb.agent.term.chats.iter().any(|c| c.id == chat && c.state == super::State::Confirming);
     match result {
         Ok((snap, _)) => {
@@ -598,6 +603,13 @@ fn beside_arrived(wb: &mut Workbench, chat: &str, start: u64, generation: u64, r
             match t.beside.get(chat).map(|b| (b.start == start, Some(&b.root) == root.as_ref())) {
                 Some((true, true)) => {
                     let Some(b) = t.beside.remove(chat) else { return };
+                    // a reconnect happened since the run began (or the job asked): that slot is
+                    // another connection's, nothing is compared with it (Review: no snapshot)
+                    if !beside_same_connection(b.generation, generation, now) {
+                        drop_snap(t, Some(snap));
+                        wb.agent.chat_dirty = true;
+                        return;
+                    }
                     // (Terminal in chat) the shell ended already: this snapshot is of a folder
                     // the chat has finished with, so comparing it would call its work "before"
                     // and miss it. Nothing is compared; Review says so.
@@ -634,6 +646,13 @@ fn beside_arrived(wb: &mut Workbench, chat: &str, start: u64, generation: u64, r
             beside_failed(wb, chat, start);
         }
     }
+}
+
+/// Is a snapshot taken beside a start still the run's: the connection the run recorded
+/// (`recorded`), the one the job asked on (`asked`) and the one of now are the same? A remote
+/// snapshot is a slot of ONE connection's server (see [`stale_entry`]).
+fn beside_same_connection(recorded: u64, asked: u64, now: u64) -> bool {
+    recorded == asked && asked == now
 }
 
 /// The snapshot beside the start of `chat` (`start`) could not be taken: its run has
@@ -766,4 +785,18 @@ pub fn dump(wb: &Workbench, chat: &str) -> Value {
         "ahead": c.ahead,
         "at": c.at_ms,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::beside_same_connection;
+
+    #[test]
+    fn a_snapshot_beside_the_start_is_the_runs_only_on_its_own_connection() {
+        assert!(beside_same_connection(0, 0, 0), "a local window");
+        assert!(beside_same_connection(2, 2, 2));
+        assert!(!beside_same_connection(1, 1, 2), "a reconnect since the job asked");
+        assert!(!beside_same_connection(1, 2, 2), "the run began on another connection");
+        assert!(!beside_same_connection(2, 1, 2), "the job asked on another one");
+    }
 }

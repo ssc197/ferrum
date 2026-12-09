@@ -1179,3 +1179,57 @@ fn start_again_after_a_reconnect_to_an_older_server_sends_nothing() {
     assert!(s[1].iter().any(|(_, m)| matches!(m, Msg::Hello(_))), "the second stream was recorded");
     assert!(opens_of(s[1].iter().map(|(_, m)| m)).is_empty(), "a terminal was opened on the older server");
 }
+
+// ---------------------------------------------------------------- Review for a host's Terminal
+
+/// A fresh remote window, no AI chat before: the Terminal entry is the window's first chat. Its
+/// "before" snapshot is taken on the host (beside the start), so Review lists what the shell made.
+#[test]
+fn review_lists_changes_when_terminal_is_the_first_chat_of_a_remote_window() {
+    let e = shell_env();
+    set_script(&e, &format!("{READY}read-key\n"));
+    let (w, log) = recorder(&e);
+    let (st, _) = run_remote(
+        &e,
+        &format!(
+            "{PICK_SHELL}{START_FAKE}{WAIT_READY}wait-for 30000 /agent/terminal/counts/snapshots == 1\nsettle\n\
+             write-file {ws}/made.txt hi\ncmd agent.reviewLastTurn\nwait-for 30000 /agent/terminal/counts/snapshots == 2\nsettle\n",
+            ws = e.ws.display()
+        ),
+        &[("FERRUM_TEST_SERVER", w.to_str().unwrap())],
+    );
+    assert_eq!(chat(&st, 0)["state"], "running", "{}", chat(&st, 0));
+    let p = review_paths(&st, 0);
+    assert!(p.contains(&"made.txt".to_string()), "the file the shell made is listed: {}", chat(&st, 0)["review"]);
+    assert_ne!(pane(&st)["status"], "No snapshot of the folder was taken for this chat.", "{}", pane(&st));
+    // the folder was walked by the host's server, never on this machine
+    let s = recorded_sessions(&log);
+    assert!(!snapshots_on(&s, 0).is_empty(), "the host took the snapshot");
+}
+
+/// Start Again after a reconnect: the window's agent host channel went with the old connection and
+/// nothing reopened it, so the start opens it before the snapshot of the new run is asked for.
+#[test]
+fn review_lists_changes_when_terminal_starts_again_after_a_reconnect() {
+    let e = shell_env();
+    set_script(&e, &format!("{READY}read-key\n"));
+    let (w, log) = recorder(&e);
+    let (st, _) = run_remote(
+        &e,
+        &format!(
+            "{PICK_SHELL}{START_FAKE}{WAIT_READY}cmd workbench.test.remote.kill\nwait-for 30000 /agent/terminal/chats/0/state == \"lost\"\nsettle\n\
+             cmd ferrum.remote.reconnect\nwait-for 30000 /remote/state == \"connected\"\nassert-state /remote/generation 2\nsettle\n\
+             cmd workbench.action.chat.terminal.startAgain\nwait-for 60000 /agent/terminal/counts/spawns == 2\nwait-for 30000 /agent/terminal/chats/0/state == \"running\"\n{WAIT_READY}\
+             wait-for 30000 /agent/terminal/chats/0/reviewSnapshot == true\nsettle\n\
+             write-file {ws}/again.txt hi\ncmd agent.reviewLastTurn\nwait-for 30000 /agent/terminal/chats/0/review/rows/0/path contains \"again.txt\"\nsettle\n",
+            ws = e.ws.display()
+        ),
+        &[("FERRUM_TEST_SERVER", w.to_str().unwrap())],
+    );
+    assert_eq!(chat(&st, 0)["state"], "running", "{}", chat(&st, 0));
+    assert!(review_paths(&st, 0).contains(&"again.txt".to_string()), "the file the second run made is listed: {}", chat(&st, 0)["review"]);
+    // the snapshot of the second run was taken on the second connection
+    let s = recorded_sessions(&log);
+    assert_eq!(s.len(), 2, "two connections");
+    assert!(!snapshots_on(&s, 1).is_empty(), "the new connection's host took the snapshot");
+}
