@@ -490,7 +490,7 @@ fn an_installed_agent_is_offered_only_once_it_is_added() {
     std::os::unix::fs::symlink(FAKE_CODEX, bin.join("codex")).unwrap();
     std::fs::write(bin.join("codex.json"), json!({"turns": [[{"text": "Codex here"}]]}).to_string()).unwrap();
     let s = format!(
-        "{OPEN_CLAUDE}wait-for 15000 /agent/availKind/codex == \"ready\"\ncmd workbench.action.chat.newChat\nsettle\n{}cmd workbench.action.chat.selectAgent\nwait-for 5000 /quickInput != null\n{}key escape\n\
+        "{OPEN_CLAUDE}wait-for 15000 /agent/availKind/codex == \"ready\"\ncmd workbench.action.chat.newChat {{\"agent\": \"claude-code\"}}\nsettle\n{}cmd workbench.action.chat.selectAgent\nwait-for 5000 /quickInput != null\n{}key escape\n\
          cmd workbench.action.chat.addAgent\nwait-for 5000 /quickInput != null\n{}type Codex\nwait 200\nkey enter\nsettle\n{}",
         dump(&e, "before.json"),
         dump(&e, "select.json"),

@@ -23,7 +23,7 @@ use serde_json::{Value, json};
 
 const NAME: &str = "stage-azure";
 const SUBMIT: &str = "cmd workbench.action.chat.submit {\"text\": \"use stage-azure\"}\n";
-const NEW_CHAT: &str = "cmd workbench.action.chat.newChat\n";
+const NEW_CHAT: &str = "cmd workbench.action.chat.newChat {\"agent\": \"claude-code\"}\n"; // Names the agent it gets
 
 fn submit(text: &str) -> String {
     format!("cmd workbench.action.chat.submit {{\"text\": \"{text}\"}}\n")
@@ -2279,6 +2279,7 @@ fn a_local_card_ends_when_its_door_closes() {
 // shared by its chats; a request belongs to the one chat whose turn runs.
 
 const FAKE_CODEX: &str = env!("CARGO_BIN_EXE_ferrum-fake-codex");
+const NEW_CHAT_CODEX: &str = "cmd workbench.action.chat.newChat {\"agent\": \"codex\"}\n"; // The Codex tests name Codex
 const OPEN_CODEX: &str = "cmd workbench.action.chat.open\nwait-for 15000 /agent/availKind/codex == \"ready\"\n";
 
 /// A trusted workspace whose default agent is Codex (the fake on PATH playing `turns`, each chat
@@ -2438,7 +2439,7 @@ fn a_codex_card_says_ferrum_cannot_tell_the_chat_after_a_second_chat() {
     let t1 = json!([post("/stage-azure/items", "{\"a\":1}"), {"text": "b"}]);
     let e = codex_setup(json!([t0, t1]), &srv.origin(), true);
     let s = format!(
-        "{}{OPEN_CODEX}{}{}{NEW_CHAT}{}wait-for 20000 /vault/hub/waiting == 1\nwait-for 20000 /agent/cards >= 1\nsettle\n{}{PAST_GUARD}{}{}{}",
+        "{}{OPEN_CODEX}{}{}{NEW_CHAT_CODEX}{}wait-for 20000 /vault/hub/waiting == 1\nwait-for 20000 /agent/cards >= 1\nsettle\n{}{PAST_GUARD}{}{}{}",
         unlock_lines(),
         submit("one"),
         turn_done(0),
@@ -2470,7 +2471,7 @@ fn a_closed_codex_chat_still_counts_for_the_which_chat_line() {
     let t1 = json!([post("/stage-azure/items", "{\"a\":1}"), {"text": "b"}]);
     let e = codex_setup(json!([t0, t1]), &srv.origin(), true);
     let s = format!(
-        "{}{OPEN_CODEX}{}{}{NEW_CHAT}{}wait-for 20000 /vault/hub/waiting == 1\nwait-for 20000 /agent/cards >= 1\nsettle\n{}{PAST_GUARD}{}{}",
+        "{}{OPEN_CODEX}{}{}{NEW_CHAT_CODEX}{}wait-for 20000 /vault/hub/waiting == 1\nwait-for 20000 /agent/cards >= 1\nsettle\n{}{PAST_GUARD}{}{}",
         unlock_lines(),
         submit("one"),
         turn_done(0),
@@ -2499,7 +2500,7 @@ fn two_running_codex_chats_are_refused() {
     let t1 = json!([{"serve_ms": 2000}, quiet("GET", "/stage-azure/echo?n=3"), {"text": "b"}]);
     let e = codex_setup(json!([t0, t1]), &srv.origin(), true);
     let s = format!(
-        "{}{OPEN_CODEX}{}wait-for 20000 /vault/endpoint/answered == 1\n{NEW_CHAT}{}{}wait-for 120000 /agent/conns/0/turns/1/running == false\nsettle\ndump-painted {}\n{}",
+        "{}{OPEN_CODEX}{}wait-for 20000 /vault/endpoint/answered == 1\n{NEW_CHAT_CODEX}{}{}wait-for 120000 /agent/conns/0/turns/1/running == false\nsettle\ndump-painted {}\n{}",
         unlock_lines(),
         submit("one"),
         submit("two"),
@@ -2604,7 +2605,7 @@ fn a_codex_chat_s_end_ends_its_held_request_and_leaves_the_connection_s_address(
     let t1 = json!([quiet("GET", "/stage-azure/echo"), {"text": "b"}]);
     let e = codex_setup(json!([t0, t1]), &srv.origin(), true);
     let s = format!(
-        "{}{OPEN_CODEX}{}wait-for 20000 /vault/hub/waiting == 1\nwait-for 20000 /agent/cards >= 1\nsettle\n{NEW_CHAT}wait-for 20000 /vault/endpoint/calls == 0\n{}{}{}wait-for 120000 /agent/conns/0/turns/1/running == false\nsettle\n{}",
+        "{}{OPEN_CODEX}{}wait-for 20000 /vault/hub/waiting == 1\nwait-for 20000 /agent/cards >= 1\nsettle\n{NEW_CHAT_CODEX}wait-for 20000 /vault/endpoint/calls == 0\n{}{}{}wait-for 120000 /agent/conns/0/turns/1/running == false\nsettle\n{}",
         unlock_lines(),
         submit("one"),
         dump(&e, "b.json"),
@@ -2631,7 +2632,7 @@ fn a_codex_chat_s_end_ends_its_held_request_and_leaves_the_connection_s_address(
     let srv = server();
     let e = codex_setup(json!([[{"serve_ms": 2000}, quiet("GET", "/stage-azure/echo"), {"text": "a"}]]), &srv.origin(), true);
     let s = format!(
-        "{}{OPEN_CODEX}{SUBMIT}wait-for 20000 /agent/conns/0/session != null\ncmd agent.pause\nwait-for 20000 /agent/conns/0/runState == \"Paused\"\nwait-for 20000 /vault/endpoint/calls == 1\n{NEW_CHAT}wait-for 20000 /vault/endpoint/calls == 0\ncmd agent.resume\n{}settle\n{}",
+        "{}{OPEN_CODEX}{SUBMIT}wait-for 20000 /agent/conns/0/session != null\ncmd agent.pause\nwait-for 20000 /agent/conns/0/runState == \"Paused\"\nwait-for 20000 /vault/endpoint/calls == 1\n{NEW_CHAT_CODEX}wait-for 20000 /vault/endpoint/calls == 0\ncmd agent.resume\n{}settle\n{}",
         unlock_lines(),
         turn_done(0),
         dump(&e, "a.json")

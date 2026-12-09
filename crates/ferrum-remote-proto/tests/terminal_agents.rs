@@ -4,7 +4,7 @@
 //! checks the capability, the server the fields.
 
 use ferrum_remote_proto::msg::{self, Msg};
-use ferrum_remote_proto::version::{self, CAP_TERMINAL_AGENTS, MIN_COMPATIBLE, PROTOCOL_VERSION};
+use ferrum_remote_proto::version::{self, CAP_TERMINAL_AGENTS, CAP_TERMINAL_CHAT, CAPABILITIES, MIN_COMPATIBLE, PROTOCOL_VERSION};
 use ferrum_remote_proto::wire::{self, Bytes};
 use ferrum_remote_proto::{RemotePath, record};
 
@@ -32,6 +32,7 @@ fn plain() -> msg::OpenTerminal {
         gate: None,
         notify: false,
         expect_launch: msg::LaunchW::default(),
+        chat: false,
     }
 }
 
@@ -142,7 +143,9 @@ fn the_old_bytes_are_unchanged_and_the_new_fields_trail() {
     let (new, old) = (wire::to_vec(&o), wire::to_vec(&old_of(&o)));
     assert!(body(&new).starts_with(body(&old)));
     // agent_host u32 0, expect None, gate None, notify false, expect_launch: no items
-    assert_eq!(&body(&new)[body(&old).len()..], &[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    // (`expect_launch` added, four more zero bytes; protocol 20: `chat` false,
+    // one more)
+    assert_eq!(&body(&new)[body(&old).len()..], &[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
     let e = msg::TermEventW { kind: 0, text: "t".into(), code: Some(3), bytes: 1, path: None, title: String::new() };
     let (new, old) = (wire::to_vec(&e), wire::to_vec(&OldTermEventW { kind: 0, text: "t".into(), code: Some(3), bytes: 1, path: None }));
     assert!(body(&new).starts_with(body(&old)));
@@ -185,6 +188,9 @@ fn adjacent_versions_are_compatible() {
     assert!(version::check((PROTOCOL_VERSION, MIN_COMPATIBLE), (PROTOCOL_VERSION - 1, MIN_COMPATIBLE)).is_ok());
     assert!(version::check((PROTOCOL_VERSION - 1, MIN_COMPATIBLE), (PROTOCOL_VERSION, MIN_COMPATIBLE)).is_ok());
     assert_eq!(CAP_TERMINAL_AGENTS, "terminal-agents");
+    // terminal in chat (`OpenTerminal.chat`): its own capability, listed beside terminal agents
+    assert_eq!(CAP_TERMINAL_CHAT, "terminal-chat");
+    assert!(CAPABILITIES.contains(&CAP_TERMINAL_CHAT) && CAPABILITIES.contains(&CAP_TERMINAL_AGENTS), "{CAPABILITIES:?}");
 }
 
 /// A malformed new field (a bad `bool`, a cut `Option` tag) makes the message `Invalid`:
@@ -192,8 +198,9 @@ fn adjacent_versions_are_compatible() {
 #[test]
 fn a_malformed_new_field_is_invalid_not_half_read() {
     let mut b = Msg::OpenTerminal(agent()).encode();
-    // `notify` is the byte before `expect_launch`
-    let n = b.len() - wire::to_vec(&agent().expect_launch).len();
+    // `notify` is the byte before `expect_launch` (`expect_launch` now trails;
+    // protocol 20: `chat`, one byte, after it)
+    let n = b.len() - wire::to_vec(&agent().expect_launch).len() - 1;
     b[n - 1] = 7;
     assert!(matches!(Msg::decode(&b), Msg::Invalid { .. }), "{:?}", Msg::decode(&b));
     // a gate tag that claims more bytes than there are
@@ -228,12 +235,13 @@ record! {
 
 /// `expect_launch` (the launch prefix the user was shown: interpreter, its arguments, the
 /// script) is the last field of the record, so a decoder that does not know it skips it, and
-/// it round-trips exactly.
+/// it round-trips exactly. (Protocol 20: only `chat`, one byte, follows it.)
 #[test]
 fn expect_launch_is_the_last_field_and_an_older_decoder_skips_it() {
     let o = agent();
     let enc = wire::to_vec(&o);
-    assert!(enc.ends_with(&wire::to_vec(&o.expect_launch)), "strictly trailing");
+    assert_eq!(enc.last(), Some(&0), "`chat` false, the one byte after it");
+    assert!(enc[..enc.len() - 1].ends_with(&wire::to_vec(&o.expect_launch)), "strictly trailing, before `chat`");
     let back: msg::OpenTerminal = wire::from_slice(&enc).unwrap();
     assert_eq!(back.expect_launch, o.expect_launch);
     let older: OpenTerminalNoLaunch = wire::from_slice(&enc).unwrap();
@@ -270,4 +278,99 @@ fn an_oversized_or_malformed_launch_is_invalid() {
     let n = b.len();
     b[n - 4..].copy_from_slice(&u32::MAX.to_le_bytes());
     assert!(bad(&b));
+}
+
+// `OpenTerminal` of protocol 19 (every terminal-agent field, no `chat`): a test-only copy of the
+// record a server before terminal in chat decodes.
+record! {
+    struct OpenTerminal19 {
+        shell: Option<String>,
+        args: Vec<String>,
+        cwd: Option<RemotePath>,
+        env: Vec<(String, String)>,
+        cols: u16,
+        rows: u16,
+        scrollback: u32,
+        osc52: u8,
+        visibility: u8,
+    }
+    ext {
+        agent_host: u32 = 0,
+        expect: Option<RemotePath> = None,
+        gate: Option<msg::AgentGateW> = None,
+        notify: bool = false,
+        expect_launch: msg::LaunchW = msg::LaunchW::default(),
+    }
+}
+
+fn v19_of(o: &msg::OpenTerminal) -> OpenTerminal19 {
+    OpenTerminal19 {
+        shell: o.shell.clone(),
+        args: o.args.clone(),
+        cwd: o.cwd.clone(),
+        env: o.env.clone(),
+        cols: o.cols,
+        rows: o.rows,
+        scrollback: o.scrollback,
+        osc52: o.osc52,
+        visibility: o.visibility,
+        agent_host: o.agent_host,
+        expect: o.expect.clone(),
+        gate: o.gate.clone(),
+        notify: o.notify,
+        expect_launch: o.expect_launch.clone(),
+    }
+}
+
+/// A terminal in a chat (`chat`, capability `terminal-chat`): the shell with `notify`, as the
+/// client sends it. The field round-trips, through the message layer too, and so does a
+/// confused client's `chat` beside the agent fields (the server refuses that, not the wire).
+fn chat() -> msg::OpenTerminal {
+    msg::OpenTerminal { shell: None, args: vec![], env: vec![], notify: true, chat: true, ..plain() }
+}
+
+#[test]
+fn open_terminal_chat_round_trips() {
+    for o in [chat(), msg::OpenTerminal { chat: true, ..agent() }, plain()] {
+        let m = Msg::OpenTerminal(o.clone());
+        assert_eq!(Msg::decode(&m.encode()), m);
+        let back: msg::OpenTerminal = wire::from_slice(&wire::to_vec(&o)).unwrap();
+        assert_eq!(back, o);
+    }
+    // a `chat` byte that is not a bool makes the whole message invalid, never half-read
+    let mut b = Msg::OpenTerminal(chat()).encode();
+    let n = b.len();
+    assert_eq!(b[n - 1], 1);
+    b[n - 1] = 2;
+    assert!(matches!(Msg::decode(&b), Msg::Invalid { .. }), "{:?}", Msg::decode(&b));
+}
+
+/// A protocol 19 peer reads a new `OpenTerminal` without `chat` (every other field as sent; the
+/// client must therefore never send `chat` to a server without `terminal-chat`: such a server
+/// would start the plain terminal), and its own encoding decodes here with `chat` false.
+#[test]
+fn an_older_decoder_skips_chat() {
+    for o in [chat(), msg::OpenTerminal { chat: true, ..agent() }] {
+        let old: OpenTerminal19 = wire::from_slice(&wire::to_vec(&o)).unwrap();
+        assert_eq!(old, v19_of(&o));
+        let back: msg::OpenTerminal = wire::from_slice(&wire::to_vec(&old)).unwrap();
+        assert_eq!(back, msg::OpenTerminal { chat: false, ..o });
+    }
+    // through the message layer: a protocol 19 client's message is never a chat terminal
+    let mut enc = Vec::new();
+    wire::Wire::put(&0x0109u16, &mut enc);
+    wire::Wire::put(&v19_of(&chat()), &mut enc);
+    assert_eq!(Msg::decode(&enc), Msg::OpenTerminal(msg::OpenTerminal { chat: false, ..chat() }));
+}
+
+/// The protocol 19 bytes are unchanged: a new encoding is the old one with `chat` (one byte)
+/// appended inside the record (only the record's length prefix grows, by one).
+#[test]
+fn the_old_bytes_are_unchanged_and_chat_trails() {
+    for (o, byte) in [(chat(), 1u8), (msg::OpenTerminal { chat: true, ..agent() }, 1), (plain(), 0), (agent(), 0)] {
+        let (new, old) = (wire::to_vec(&o), wire::to_vec(&v19_of(&o)));
+        assert_eq!(&new[4..], [&old[4..], &[byte][..]].concat());
+        let len = |b: &[u8]| u32::from_le_bytes(b[..4].try_into().unwrap());
+        assert_eq!(len(&new), len(&old) + 1);
+    }
 }

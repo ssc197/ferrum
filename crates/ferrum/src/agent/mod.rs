@@ -1382,6 +1382,37 @@ pub fn new_chat(wb: &mut Workbench, cx: &mut Cx) {
     new_chat_for_selected(wb, cx);
 }
 
+/// A new chat with the agent `id` (the id of the Terminal entry: a terminal chat). The chat is that
+/// agent's; with two or more agents available the empty chat still shows the choice with it
+/// preselected, as `new_chat` does. An agent that is not ready shows only the step `added::show_add`
+/// shows for it (sign-in, install, why not usable): no new chat, the selection stays; an id Ferrum
+/// does not know changes nothing.
+pub fn new_chat_with(wb: &mut Workbench, cx: &mut Cx, id: &str) {
+    if termchat::is_terminal(id) {
+        history_tab::close(wb);
+        wb.agent.choice = None;
+        termchat::new_chat(wb, cx, id);
+        return;
+    }
+    if wb.agent.entry(id).is_none() {
+        return;
+    }
+    history_tab::close(wb);
+    if welcome::row_state(wb, id) != welcome::RowState::Ready {
+        // its own step (sign-in, install, why not usable), exactly as `added::show_add` shows it: the
+        // selection and the chat on screen are not touched
+        wb.agent.welcome.forced = true;
+        welcome::pick(wb, cx, id);
+        open_chat(wb, cx);
+        wb.agent.chat_dirty = true;
+        return;
+    }
+    let avail = available_agents(wb);
+    wb.agent.selected = id.to_string();
+    wb.agent.choice = (avail.len() > 1 && avail.iter().any(|a| a == id)).then_some(ChoicePurpose::NewChat);
+    new_chat_for_selected(wb, cx);
+}
+
 /// What the inline agent choice is for.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ChoicePurpose {
@@ -2704,7 +2735,14 @@ fn register_commands(wb: &mut Workbench) {
     // when the chat is what it shows.
     c.register(Command::new("workbench.action.chat.toggle", "Toggle Chat", |wb, cx, _| toggle_chat(wb, cx)).category("Chat"));
     c.register(Command::new("workbench.action.chat.close", "Hide Chat", |wb, cx, _| hide_chat(wb, cx)).category("Chat"));
-    c.register(Command::new("workbench.action.chat.newChat", "New Chat", |wb, cx, _| new_chat(wb, cx)).category("Chat"));
+    // with {"agent": "<id>"}: a new chat with that agent; with no argument: the same as `new_chat`
+    c.register(
+        Command::new("workbench.action.chat.newChat", "New Chat", |wb, cx, a| match a.get("agent").and_then(Value::as_str) {
+            Some(id) => new_chat_with(wb, cx, id),
+            None => new_chat(wb, cx),
+        })
+        .category("Chat"),
+    );
     c.register(Command::new("workbench.action.chat.history", "Show Chats...", |wb, cx, _| chat::show_history(wb, cx)).category("Chat"));
     c.register(Command::new("workbench.action.chat.filterHistoryByAgent", "Filter History by Agent...", |wb, cx, _| history::filter_by_agent(wb, cx)).category("Chat"));
     c.register(Command::new("workbench.action.chat.attachFile", "Attach File...", |wb, cx, _| chat::attach_file(wb, cx)).category("Chat"));

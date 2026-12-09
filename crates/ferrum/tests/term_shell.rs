@@ -810,3 +810,241 @@ fn review_says_the_snapshot_is_on_its_way_not_that_none_was_taken() {
     assert!(!a.to_string().contains(NO_SNAPSHOT_YET), "wrong for now");
     assert_ne!(review_view(&st)["status"], TAKING, "{}", review_view(&st));
 }
+
+// ---------------------------------------------------------------- the Windows question
+//
+// A Windows window on a local folder asks "PowerShell" or "Command Prompt" each time. These tests
+// run on Linux: the debug-only `FERRUM_TEST_TERMINAL_ASK_SHELL` makes the window ask (`1`; the
+// pick is recorded and the start uses the Unix resolver), `missing` answers every pick "not
+// found", `env` applies the Windows environment refusal. The shell of every test is the test's own.
+
+const ASK: &[(&str, &str)] = &[("FERRUM_TEST_TERMINAL_ASK_SHELL", "1")];
+/// The question from a route with no control (the Quick Pick), answered with its first row.
+const ASK_AND_PICK_FIRST: &str = "cmd agent.test.welcome {\"do\": \"pick\", \"agent\": \"term:_shell\"}\nwait-for 20000 /quickInput != null\nsettle\nkey enter\n";
+/// Stop chat 0 and click its Start Again button (the question opens at it).
+const STOP_AND_START_AGAIN: &str = "cmd workbench.action.chat.terminal.stop\nwait-for 20000 /agent/terminal/chats/0/state == \"exited\"\nsettle\nadvance 500\nclick-at /chat/terminal/banner/startAgain\nwait-for 20000 /dropdown != null\nsettle\n";
+
+fn rect_of(v: &Value) -> [f64; 4] {
+    let a = v.as_array().unwrap_or_else(|| panic!("a rect: {v}"));
+    [a[0].as_f64().unwrap(), a[1].as_f64().unwrap(), a[2].as_f64().unwrap(), a[3].as_f64().unwrap()]
+}
+
+#[test]
+fn terminal_asks_powershell_or_command_prompt_at_the_same_control() {
+    let e = shell_env();
+    set_script(&e, "read-key\n");
+    let (a, b) = (e.dir.path().join("a.json"), e.dir.path().join("b.json"));
+    let st = run_args(
+        &e,
+        &format!("{OPEN_CHAT}{ASK_AND_PICK_FIRST}{START_FAKE}{}{STOP_AND_START_AGAIN}{}click-at /dropdown/rows/1/rect\nwait-for 60000 /agent/terminal/counts/spawns == 2\nsettle\n", dump(&a), dump(&b)),
+        &[],
+        ASK,
+    );
+    // the first pick was the first row
+    let a = read_json(&a);
+    assert_eq!(chats(&a)[0]["shellChoice"], "PowerShell", "{}", chats(&a)[0]);
+    // the menu: exactly the two rows, no filter field, nothing highlighted for a click, at the button
+    let b = read_json(&b);
+    let d = &b["dropdown"];
+    let labels: Vec<_> = d["rows"].as_array().unwrap().iter().map(|r| r["label"].as_str().unwrap().to_string()).collect();
+    assert_eq!(labels, ["PowerShell", "Command Prompt"], "{d}");
+    assert_eq!(d["filter"], false, "{d}");
+    assert!(d["selected"].is_null(), "a click highlights no row: {d}");
+    assert_eq!(d["anchor"], b["chat"]["terminal"]["banner"]["startAgain"], "the menu is anchored at the button that was clicked: {d}");
+    let (anchor, rect) = (rect_of(&d["anchor"]), rect_of(&d["rect"]));
+    let (touches_above, touches_below) = ((rect[1] + rect[3] - anchor[1]).abs() <= 8.0, (rect[1] - (anchor[1] + anchor[3])).abs() <= 8.0);
+    let overlaps = rect[0] < anchor[0] + anchor[2] && anchor[0] < rect[0] + rect[2];
+    assert!((touches_above || touches_below) && overlaps, "the menu is right beside its button: {rect:?} {anchor:?}");
+    assert!(b["quickInput"].is_null(), "not the Quick Pick: {}", b["quickInput"]);
+    assert_eq!(chats(&b)[0]["state"], "exited", "nothing starts before the answer");
+    assert_eq!(spawns(&b), 1);
+    // the second pick: Command Prompt
+    assert_eq!(chats(&st)[0]["shellChoice"], "Command Prompt", "{}", chats(&st)[0]);
+    assert_eq!(chats(&st)[0]["state"], "running");
+    assert_eq!(chats(&st).len(), 1, "the same chat");
+    no_modal(&st, "after the answers");
+}
+
+#[test]
+fn escape_at_the_question_makes_no_chat() {
+    let e = shell_env();
+    set_script(&e, "read-key\n");
+    let (a, b) = (e.dir.path().join("a.json"), e.dir.path().join("b.json"));
+    let st = run_args(
+        &e,
+        &format!("{OPEN_CHAT}cmd agent.test.welcome {{\"do\": \"pick\", \"agent\": \"term:_shell\"}}\nwait-for 20000 /quickInput != null\nsettle\n{}key escape\nsettle\nwait 300\nsettle\n{}", dump(&a), dump(&b)),
+        &[],
+        ASK,
+    );
+    assert!(!read_json(&a)["quickInput"].is_null(), "the question was open");
+    let b = read_json(&b);
+    assert!(b["quickInput"].is_null());
+    assert!(chats(&b).is_empty(), "no chat: {}", b["agent"]["terminal"]["chats"]);
+    nothing_started(&st);
+}
+
+#[test]
+fn escape_at_the_question_of_start_again_changes_nothing() {
+    let e = shell_env();
+    set_script(&e, "read-key\n");
+    let st = run_args(&e, &format!("{OPEN_CHAT}{ASK_AND_PICK_FIRST}{START_FAKE}{STOP_AND_START_AGAIN}key escape\nsettle\nwait 300\nsettle\n"), &[], ASK);
+    assert!(st["dropdown"].is_null());
+    assert_eq!(chats(&st).len(), 1);
+    assert_eq!(chats(&st)[0]["state"], "exited");
+    assert_eq!(spawns(&st), 1, "nothing was started");
+}
+
+#[test]
+fn start_again_asks_again() {
+    let e = shell_env();
+    set_script(&e, "read-key\n");
+    let st = run_args(
+        &e,
+        &format!(
+            "{OPEN_CHAT}{ASK_AND_PICK_FIRST}{START_FAKE}{STOP_AND_START_AGAIN}click-at /dropdown/rows/0/rect\nwait-for 60000 /agent/terminal/counts/spawns == 2\nwait-for 20000 /agent/terminal/chats/0/state == \"running\"\n{STOP_AND_START_AGAIN}click-at /dropdown/rows/1/rect\nwait-for 60000 /agent/terminal/counts/spawns == 3\nsettle\n"
+        ),
+        &[],
+        ASK,
+    );
+    assert_eq!(spawns(&st), 3, "every start was asked for");
+    assert_eq!(chats(&st)[0]["shellChoice"], "Command Prompt", "the last answer, not the first");
+}
+
+#[test]
+fn the_answer_is_not_remembered() {
+    let e = shell_env();
+    set_script(&e, "read-key\n");
+    let settings_before = std::fs::read(&e.user).unwrap();
+    let st = run_args(&e, &format!("{OPEN_CHAT}{ASK_AND_PICK_FIRST}{START_FAKE}"), &[], ASK);
+    assert_eq!(chats(&st)[0]["shellChoice"], "PowerShell");
+    assert_eq!(std::fs::read(&e.user).unwrap(), settings_before, "the settings are byte-identical");
+    // nothing of the answer is in any file of the config or state folder
+    let mut seen = 0;
+    let mut stack = vec![e.cfg.clone(), e.state.clone()];
+    while let Some(d) = stack.pop() {
+        for f in std::fs::read_dir(&d).into_iter().flatten().flatten() {
+            let p = f.path();
+            if p.is_dir() {
+                stack.push(p);
+            } else if let Ok(text) = std::fs::read_to_string(&p) {
+                seen += 1;
+                assert!(!text.contains("PowerShell") && !text.contains("Command Prompt") && !text.contains("shellChoice"), "an answer was written: {}", p.display());
+            }
+        }
+    }
+    assert!(seen > 0, "the folders were read");
+    // a new process asks again
+    let again = run_args(&e, &format!("{OPEN_CHAT}cmd agent.test.welcome {{\"do\": \"pick\", \"agent\": \"term:_shell\"}}\nwait-for 20000 /quickInput != null\nsettle\n"), &[], ASK);
+    assert!(!again["quickInput"].is_null(), "the question comes again");
+    nothing_started(&again);
+}
+
+#[test]
+fn a_shell_that_is_not_installed_says_so_and_can_be_started_again() {
+    let e = shell_env();
+    set_script(&e, "read-key\n");
+    let st = run_args(
+        &e,
+        &format!("{OPEN_CHAT}{ASK_AND_PICK_FIRST}wait-for 20000 /agent/terminal/chats/0/error != null\nsettle\nadvance 500\nclick-at /chat/terminal/banner/startAgain\nwait-for 20000 /dropdown != null\nsettle\nclick-at /dropdown/rows/1/rect\nwait-for 20000 /agent/terminal/chats/0/error == \"Command Prompt was not found on this computer.\"\nsettle\n"),
+        &[],
+        &[("FERRUM_TEST_TERMINAL_ASK_SHELL", "missing")],
+    );
+    assert_eq!(chats(&st)[0]["error"], "Command Prompt was not found on this computer.");
+    assert_eq!(chats(&st)[0]["shellChoice"], "Command Prompt");
+    assert_eq!(spawns(&st), 0, "nothing ran");
+    assert_eq!(chats(&st).len(), 1);
+}
+
+#[test]
+fn a_start_that_would_be_refused_asks_nothing() {
+    // the feature off, Agents off, Restricted Mode, the Windows environment: no question, the refusal
+    for (name, e, env) in [
+        ("feature", shell_env_with(json!({"ferrum.features.terminalAgents": false})), ASK[0].1),
+        ("agents", shell_env_with(json!({"ferrum.features.agents": false})), ASK[0].1),
+        ("restricted", shell_env(), ASK[0].1),
+        ("environment", shell_env(), "env"),
+    ] {
+        if name == "restricted" {
+            ferrum::trust::record_to(&e.cfg.join("workspace-trust.json"), &e.ws, false).unwrap();
+        }
+        set_script(&e, "read-key\n");
+        let dump_file = e.dir.path().join("q.json");
+        let script = e.dir.path().join("route.txt");
+        std::fs::write(&script, format!("{PICK}settle\nwait 500\nsettle\n{}", dump(&dump_file))).unwrap();
+        let (code, out) = run_raw(&e, &script, &[], &[("FERRUM_TEST_TERMINAL_ASK_SHELL", env)]);
+        if code != 0 {
+            // a route that does not exist while the switch is off
+            assert!(out.contains("unknown command"), "{name}: {code}: {out}");
+            continue;
+        }
+        let st = read_json(&dump_file);
+        assert!(st["quickInput"].is_null() && st["dropdown"].is_null(), "{name}: a question was asked: {}", st["quickInput"]);
+        nothing_started(&st);
+        if name == "environment" {
+            assert!(chats(&st)[0]["error"].as_str().is_some_and(|t| t.contains("FERRUM_")), "the refusal says why: {}", chats(&st)[0]);
+        }
+    }
+}
+
+#[test]
+fn the_limit_is_refused_before_the_question() {
+    let e = shell_env();
+    set_script(&e, "read-key\n");
+    let mut s = String::from(OPEN_CHAT);
+    for i in 0..8 {
+        s.push_str(&format!("{ASK_AND_PICK_FIRST}wait-for 60000 /agent/terminal/chats/{i}/state == \"running\"\n"));
+    }
+    s.push_str(&format!("{PICK}settle\nwait-for 20000 /agent/terminal/chats/8/state == \"ended\"\nsettle\n"));
+    let st = run_args(&e, &s, &[], ASK);
+    assert_eq!(chats(&st)[8]["error"], LIMIT_TEXT, "{}", chats(&st)[8]);
+    assert!(st["quickInput"].is_null() && st["dropdown"].is_null(), "no question for the ninth");
+}
+
+#[test]
+fn escape_at_the_question_of_a_chat_without_a_project_leaves_nothing_on_disk() {
+    use std::os::unix::fs::PermissionsExt;
+    let e = shell_env();
+    std::fs::set_permissions(&e.scratch, std::fs::Permissions::from_mode(0o700)).unwrap();
+    set_script(&e, "read-key\n");
+    let (a, b) = (e.dir.path().join("a.json"), e.dir.path().join("b.json"));
+    let st = run_args(
+        &e,
+        &format!("settle\ncmd ferrum.agentMode.newChatNoProject\nsettle\ncmd workbench.action.chat.open\nsettle\n{PICK}wait-for 20000 /quickInput != null\nsettle\n{}key escape\nsettle\nwait 300\nsettle\n{}", dump(&a), dump(&b)),
+        &["--agent"],
+        ASK,
+    );
+    let a = read_json(&a);
+    assert!(!a["quickInput"].is_null(), "the question was asked first");
+    assert!(chats(&a).is_empty(), "no chat before the answer");
+    assert_eq!(a["agentMode"]["scratch"]["created"], 0, "no scratch folder before the answer: {}", a["agentMode"]);
+    let b = read_json(&b);
+    assert!(b["quickInput"].is_null());
+    assert!(chats(&b).is_empty(), "no chat: {}", b["agent"]["terminal"]["chats"]);
+    assert_eq!(b["agentMode"]["scratch"]["created"], 0, "{}", b["agentMode"]);
+    let left: Vec<_> = std::fs::read_dir(&e.scratch).unwrap().flatten().map(|d| d.path()).collect();
+    assert!(left.is_empty(), "nothing in the scratch root: {left:?}");
+    nothing_started(&st);
+}
+
+#[test]
+fn start_again_with_a_refusal_asks_nothing_and_says_why() {
+    // Restricted Mode refuses every start: the chat ends with the sentence; Start Again opens no menu
+    let e = shell_env();
+    ferrum::trust::record_to(&e.cfg.join("workspace-trust.json"), &e.ws, false).unwrap();
+    set_script(&e, "read-key\n");
+    let (a, b) = (e.dir.path().join("a.json"), e.dir.path().join("b.json"));
+    let st = run_args(
+        &e,
+        &format!("{OPEN_CHAT}{PICK}wait-for 20000 /agent/terminal/chats/0/error != null\nsettle\n{}advance 500\nclick-at /chat/terminal/banner/startAgain\nsettle\nwait 300\nsettle\n{}", dump(&a), dump(&b)),
+        &[],
+        ASK,
+    );
+    let a = read_json(&a);
+    let sentence = chats(&a)[0]["error"].as_str().expect("the refusal's sentence").to_string();
+    assert!(!sentence.is_empty());
+    let b = read_json(&b);
+    assert!(b["dropdown"].is_null() && b["quickInput"].is_null(), "a menu was opened: {} {}", b["dropdown"], b["quickInput"]);
+    assert_eq!(chats(&b)[0]["error"], sentence.as_str(), "{}", chats(&b)[0]);
+    assert_eq!(chats(&b).len(), 1);
+    nothing_started(&st);
+}

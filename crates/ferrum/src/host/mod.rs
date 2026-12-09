@@ -116,9 +116,10 @@ pub fn valid_key_prefix(auth: &str) -> bool {
     }
 }
 
-/// Distribution names as `wsl.exe` accepts them (letters, digits, `.`, `_`, `-`).
+/// Distribution names as `wsl.exe` accepts them (letters, digits, `.`, `_`, `-`; the first a
+/// letter or digit, so a name is never an option of `wsl.exe`).
 pub fn valid_distro_name(d: &str) -> bool {
-    !d.is_empty() && d.len() <= 64 && d.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+    d.chars().next().is_some_and(|c| c.is_ascii_alphanumeric()) && d.len() <= 64 && d.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
 }
 
 /// Where the connection is.

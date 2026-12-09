@@ -19,7 +19,7 @@ use ferrum::vault::propose as p;
 use ferrum_vault::propose::Refused;
 use serde_json::{Value, json};
 
-const NEW_CHAT: &str = "cmd workbench.action.chat.newChat\n";
+const NEW_CHAT: &str = "cmd workbench.action.chat.newChat {\"agent\": \"claude-code\"}\n"; // Names the agent it gets
 const SUBMIT: &str = "cmd workbench.action.chat.submit {\"text\": \"set up a key for the stage API\"}\n";
 const ORIGIN: &str = "https://api.example.com";
 /// A window wide and tall enough that a waiting row is never scrolled.

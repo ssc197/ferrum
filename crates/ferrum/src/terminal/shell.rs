@@ -151,7 +151,7 @@ fn user_program(v: Option<&Value>) -> Result<Option<String>, String> {
 /// The user's arguments: an array of strings, else none.
 fn user_args(v: Option<&Value>) -> Vec<String> {
     match v {
-        Some(Value::Array(a)) => a.iter().map(|x| x.as_str().map(str::to_string)).collect::<Option<Vec<_>>>().unwrap_or_default(),
+        Some(Value::Array(a)) => a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect(),
         _ => Vec::new(),
     }
 }
@@ -314,12 +314,53 @@ pub fn windows_named_in(f: &Facts, name: &str, select: &Select<'_>) -> Result<Sp
     }
     let s = WinSettings { legacy_shell: None, legacy_args: Vec::new(), default_profile: Some(name.to_string()), profiles: Vec::new() };
     let forbidden = forbidden_roots(f);
-    let c = select(&s, &forbidden).map_err(|_| not_found())?;
+    // a folder at a drive root holds every program of that drive: say so, not "not found"
+    let refused = || match forbidden.iter().any(|r| drive_root(&r.to_string_lossy())) {
+        true => format!("{name} is inside the open folder, so Terminal in chat does not use it."),
+        false => not_found(),
+    };
+    let c = select(&s, &forbidden).map_err(|_| refused())?;
     let in_folder = forbidden.iter().any(|r| winpath::starts_with(&c.program, &r.to_string_lossy()));
-    if !winpath::parse(&c.program).is_absolute() || in_folder {
-        return Err(not_found());
+    if !winpath::parse(&c.program).is_absolute() || in_folder || not_a_plain_file_path(&c.program) {
+        return Err(refused());
     }
     Ok(Spec { program: c.program, args: c.args, name: name.to_string(), wsl_folder: false })
+}
+
+/// Is `p` a drive's root (`C:\`)?
+fn drive_root(p: &str) -> bool {
+    let t = p.trim_end_matches(['\\', '/']);
+    t.len() == 2 && t.as_bytes()[0].is_ascii_alphabetic() && t.as_bytes()[1] == b':'
+}
+
+/// A path Windows would not read as the file it names: a stream, a device, a reserved name
+/// (`winpath::io_refusal`), a component with a trailing dot or space.
+fn not_a_plain_file_path(p: &str) -> bool {
+    winpath::io_refusal(p).is_some() || p.split(['\\', '/']).any(|c| c.ends_with('.') || c.ends_with(' '))
+}
+
+/// Does a Windows folder path say, by its words alone, that it is inside a distribution
+/// (`\\wsl$\<distro>\...`, `\\wsl.localhost\...`, every spelling `wsl_location` reads)? No file IO,
+/// so the UI thread can ask. A drive letter mapped to a distribution is not known here (that
+/// needs the network drive's target: [`wsl_folder`], on a worker thread, resolves it).
+pub fn in_distribution_words(root: &str) -> bool {
+    let Some(distro) = ferrum_remote::path::wsl_unc_distro(root) else { return false };
+    crate::host::valid_distro_name(&distro) && ferrum_remote::path::windows_to_wsl(root, &distro, "/mnt/").is_some()
+}
+
+/// Does starting Terminal ask "PowerShell or Command Prompt"? Only for Windows, a local folder
+/// that is not inside a distribution (the distribution's shell starts there, no question).
+pub fn needs_choice(windows: bool, remote: bool, wsl_folder: bool) -> bool {
+    windows && !remote && !wsl_folder
+}
+
+/// The shell the user picked (`POWERSHELL` or `COMMAND_PROMPT`): on Windows by [`windows_named`]'s
+/// rules; elsewhere (a debug test only) the usual shell. Reads the file system: a worker thread.
+pub fn chosen(f: &Facts, name: &'static str) -> Result<Spec, String> {
+    match f.os {
+        Os::Windows => windows_named_in(f, name, &ferrum_platform::shell::select_here),
+        _ => local(f),
+    }
 }
 
 /// A Windows window's folder inside a distribution: `wsl.exe -d <distro> --cd <path>` from
@@ -782,5 +823,110 @@ mod tests {
         assert_eq!(fallback(Os::Linux, &|p| p == "/bin/sh"), "/bin/sh");
         assert_eq!(fallback(Os::Mac, &|p| p == "/bin/sh"), "/bin/sh");
         assert_eq!(fallback(Os::Linux, &|_| false), "/bin/bash", "nothing exists: the start fails with a sentence");
+    }
+
+    /// Only a Windows window on a local folder outside a distribution asks.
+    #[test]
+    fn only_a_windows_local_folder_asks() {
+        for windows in [false, true] {
+            for remote in [false, true] {
+                for wsl in [false, true] {
+                    assert_eq!(needs_choice(windows, remote, wsl), windows && !remote && !wsl, "windows {windows}, remote {remote}, wsl {wsl}");
+                }
+            }
+        }
+    }
+
+    /// The words of the path alone say "inside a distribution" (no file IO: the UI
+    /// thread asks this); a mapped drive letter is never one by its words.
+    #[test]
+    fn a_folder_in_a_distribution_is_known_by_its_words() {
+        for p in [r"\\wsl$\Ubuntu\home\me", r"\\wsl.localhost\Debian\a", "//wsl$/Ubuntu/x", r"\\WSL$\ubuntu\x", r"\\?\UNC\wsl$\Ubuntu\x"] {
+            assert!(in_distribution_words(p), "{p}");
+        }
+        for p in [r"C:\Users\me", r"Z:\proj", r"\\server\share\x", r"\\wsl$\-bad\x", r"\\wsl$\\x", ""] {
+            assert!(!in_distribution_words(p), "{p}");
+        }
+    }
+
+    /// A distribution name must start with a letter or digit: `-x` would be an
+    /// option of `wsl.exe`.
+    #[test]
+    fn a_distro_name_starting_with_a_dash_is_not_a_wsl_folder() {
+        let w = world(serde_json::json!({}), serde_json::json!({}));
+        for bad in [r"\\wsl$\-d\home\me", r"\\wsl$\.x\home\me", r"\\wsl$\_x\home\me"] {
+            assert_eq!(wsl_folder_in(&windows_facts(&w, bad)), None, "{bad}");
+            assert!(crate::host::launch::wsl_location(bad).is_none(), "{bad}");
+        }
+        assert!(wsl_folder_in(&windows_facts(&w, r"\\wsl$\Ubuntu-22.04\home\me")).is_some());
+    }
+
+    /// What the selection hands back is checked once more: a stream, a trailing
+    /// dot or space, a device name are refused with the fixed sentence.
+    #[test]
+    fn a_windows_result_with_a_stream_or_trailing_dot_is_refused() {
+        let w = world(serde_json::json!({}), serde_json::json!({}));
+        let f = windows_facts(&w, r"C:\Users\me\proj");
+        for bad in [r"C:\Windows\System32\cmd.exe:evil", r"C:\Windows\System32\cmd.exe::$DATA", r"C:\Windows\System32\cmd.exe.", r"C:\Windows\System32\cmd.exe ", r"C:\Windows\System32.\cmd.exe", r"C:\Windows\NUL\cmd.exe"] {
+            let leaky = |_: &WinSettings, _: &[PathBuf]| Ok(ShellChoice { program: bad.into(), args: Vec::new(), name: "x".into() });
+            assert_eq!(windows_named_in(&f, COMMAND_PROMPT, &leaky), Err("Command Prompt was not found on this computer.".to_string()), "{bad}");
+        }
+        let fine = |_: &WinSettings, _: &[PathBuf]| Ok(ShellChoice { program: CMD.into(), args: Vec::new(), name: "x".into() });
+        assert_eq!(windows_named_in(&f, COMMAND_PROMPT, &fine).unwrap().program, CMD);
+    }
+
+    /// A program through a relative entry is never used.
+    #[test]
+    fn a_powershell_through_a_relative_path_entry_is_never_used() {
+        let w = world(serde_json::json!({}), serde_json::json!({}));
+        let f = windows_facts(&w, r"C:\Users\me\proj");
+        for rel in [r"bin\pwsh.exe", r".\pwsh.exe", r"..\pwsh.exe", "pwsh.exe", r"\pwsh.exe"] {
+            let leaky = |_: &WinSettings, _: &[PathBuf]| Ok(ShellChoice { program: rel.into(), args: Vec::new(), name: "pwsh".into() });
+            assert_eq!(windows_named_in(&f, POWERSHELL, &leaky), Err("PowerShell was not found on this computer.".to_string()), "{rel}");
+        }
+        // and a relative entry of PATH reaches the selection as its own resolver's business: the
+        // fake finds the program only through the relative directory, and the result is refused
+        let sel = |s: &WinSettings, forbidden: &[PathBuf]| select(s, &env(), &fake(vec![r"bin\pwsh.exe".into()], vec!["bin".into()], forbidden));
+        assert!(windows_named_in(&f, POWERSHELL, &sel).is_err());
+    }
+
+    /// A folder at a drive root holds every program of the drive: the sentence
+    /// says so, not "was not found".
+    #[test]
+    fn a_folder_at_a_drive_root_says_inside_not_missing() {
+        let w = world(serde_json::json!({}), serde_json::json!({}));
+        let f = windows_facts(&w, r"C:\");
+        let sel = |s: &WinSettings, forbidden: &[PathBuf]| select(s, &env(), &fake(vec![PS7.into(), CMD.into()], vec![SYSTEM32.into()], forbidden));
+        let why = windows_named_in(&f, POWERSHELL, &sel).unwrap_err();
+        assert_eq!(why, "PowerShell is inside the open folder, so Terminal in chat does not use it.");
+        let leaky = |_: &WinSettings, _: &[PathBuf]| Ok(ShellChoice { program: PS7.into(), args: Vec::new(), name: "pwsh".into() });
+        assert_eq!(windows_named_in(&f, POWERSHELL, &leaky).unwrap_err(), why);
+        // a folder that is not a root keeps the plain sentence
+        let g = windows_facts(&w, r"C:\Users\me\proj");
+        let none = |s: &WinSettings, forbidden: &[PathBuf]| select(s, &env(), &fake(Vec::new(), Vec::new(), forbidden));
+        assert_eq!(windows_named_in(&g, POWERSHELL, &none), Err("PowerShell was not found on this computer.".to_string()));
+    }
+
+    /// The folder at the root of the file system: the user's settings file is
+    /// inside it, so no user value is used; the fallback is checked right before the start.
+    #[cfg(unix)]
+    #[test]
+    fn the_folder_at_the_root_refuses_the_setting_and_falls_back() {
+        let w = world(serde_json::json!({"terminal.integrated.shell.linux": installed("root-sh")}), serde_json::json!({}));
+        let mut f = facts(&w, Os::Linux, None);
+        f.root = Some(PathBuf::from("/"));
+        let spec = local(&f).unwrap();
+        assert_eq!(spec.program, fallback(Os::Linux, &|p| Path::new(p).exists()), "the setting inside / is not used");
+        assert_eq!(exec_path(&f, &spec), Err(INSIDE_FOLDER.to_string()), "and the fallback is refused right before the start");
+    }
+
+    /// A non-string element of `shellArgs` drops only itself.
+    #[test]
+    fn a_non_string_shell_arg_drops_only_itself() {
+        let w = world(serde_json::json!({"terminal.integrated.shellArgs.linux": ["-c", 1, null, "echo"]}), serde_json::json!({}));
+        let spec = local(&facts(&w, Os::Linux, None)).unwrap();
+        assert_eq!(spec.args, ["-c", "echo"]);
+        let w = world(serde_json::json!({"terminal.integrated.shellArgs.linux": "not-a-list"}), serde_json::json!({}));
+        assert!(local(&facts(&w, Os::Linux, None)).unwrap().args.is_empty());
     }
 }

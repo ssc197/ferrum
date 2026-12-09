@@ -596,7 +596,7 @@ impl Ui {
                 if let Some(p) = self.pressed.take() {
                     // the release of a press on a banner button: on the same button, it presses it
                     if *button == MouseButton::Left && guard_passed && self.hit(*pos, banner, has_continue) == Some(p) {
-                        self.press(wb, cx, &id, if p == Hit::Continue { 1 } else { 0 });
+                        self.press(wb, cx, &id, if p == Hit::Continue { 1 } else { 0 }, false);
                     }
                     return Out::Handled;
                 }
@@ -672,7 +672,7 @@ impl Ui {
             (Focus::Banner(i), Key::Enter | Key::Space) => {
                 // only after a focus move made since the banner appeared
                 if self.armed {
-                    self.press(wb, cx, id, i);
+                    self.press(wb, cx, id, i, true);
                 }
             }
             (Focus::Banner(_), Key::Escape) => {
@@ -685,10 +685,12 @@ impl Ui {
     }
 
     /// A banner button is pressed: Start Again (0) or Continue (1).
-    fn press(&mut self, wb: &mut Workbench, cx: &mut Cx, id: &str, which: usize) {
+    fn press(&mut self, wb: &mut Workbench, cx: &mut Cx, id: &str, which: usize, keyboard: bool) {
         self.focus = Focus::Terminal;
         self.armed = false;
-        super::start_again(wb, cx, &json!({"chat": id, "continue": which == 1}));
+        // (Terminal in chat, Windows) the question opens at the button that was pressed
+        let at = if which == 1 { self.cont } else { self.start_again };
+        super::start_again_at(wb, cx, &json!({"chat": id, "continue": which == 1}), Some(at).filter(|r| r.w > 0.0), keyboard);
         cx.request_redraw();
     }
 
@@ -814,6 +816,7 @@ mod tests {
             resumed: false,
             approved: None,
             shell: None, // the Terminal entry's shell
+            shell_choice: None,
             asking: None, // the new field
             surface: None,
             title: None,

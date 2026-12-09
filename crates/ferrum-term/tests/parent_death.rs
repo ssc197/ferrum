@@ -667,3 +667,48 @@ fn ppid_or_none(pid: i32) -> Option<i32> {
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     stat[stat.rfind(')')? + 2..].split_whitespace().nth(1)?.parse().ok()
 }
+
+/// A Stop (`Terminal::end`, the drop path) after the child exited on its
+/// own does not search the child's session: once the child is reaped its session id may name
+/// another session. The job a job-control shell left behind (its own group, the shell's
+/// session) stays alive (the documented limit); the test kills it through its pidfd.
+#[test]
+fn after_the_child_exited_a_stop_does_not_scan_its_session() {
+    let mut t = Terminal::spawn(
+        TerminalConfig {
+            shell: Some("/bin/sh".into()),
+            args: vec!["-c".into(), "set -m; sleep 1000 & echo READY $!; read x".into()],
+            die_with_parent: true,
+            ..Default::default()
+        },
+        Arc::new(|| {}),
+    )
+    .unwrap();
+    let leader = t.pid() as i32;
+    let w = watcher(leader);
+    let mut buf = RenderBuf::new();
+    let end = Instant::now() + DEADLINE;
+    let job_pid = loop {
+        t.snapshot(&mut buf);
+        if let Some(p) = (0..buf.rows).find_map(|r| buf.row_text(r).trim_end().strip_prefix("READY ").and_then(|p| p.trim().parse::<i32>().ok())) {
+            break p;
+        }
+        assert!(Instant::now() < end, "the script never printed READY");
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    let job = KillOnDrop(pidfd(job_pid, leader));
+    let stat = std::fs::read_to_string(format!("/proc/{job_pid}/stat")).unwrap();
+    let f: Vec<&str> = stat[stat.rfind(')').unwrap() + 2..].split_whitespace().collect();
+    assert_eq!((f[2], f[3]), (job_pid.to_string().as_str(), leader.to_string().as_str()), "the job leads its own group in the shell's session");
+    t.write(b"\n");
+    let end = Instant::now() + DEADLINE;
+    while !t.is_exited() {
+        assert!(Instant::now() < end, "the shell did not exit");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    t.end();
+    // the Stop is over once the reaper stood the watcher down (after the session step)
+    assert!(exited_within(&w.fd, DEADLINE), "the watcher was not stood down");
+    assert!(!exited_within(&job.0, Duration::from_millis(300)), "the Stop searched the session of a child that had exited");
+    drop(t);
+}

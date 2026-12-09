@@ -545,7 +545,7 @@ fn a_stopped_remote_chat_tells_its_program_nothing() {
         &e,
         &format!(
             "{}{WAIT_READY}type x\nwait-for 20000 /chat/terminal/screen contains \"focus-events-on\"\nsettle\n\
-             cmd workbench.action.chat.terminal.stop\nwait-for 20000 /agent/terminal/chats/0/state == \"exited\"\nsettle\nadvance 500\nkey tab\nsettle\nresize 900 640\nsettle\nchat-term-send abc\nsettle\nblur\nsettle\ncmd workbench.action.chat.newChat\nsettle\n",
+             cmd workbench.action.chat.terminal.stop\nwait-for 20000 /agent/terminal/chats/0/state == \"exited\"\nsettle\nadvance 500\nkey tab\nsettle\nresize 900 640\nsettle\nchat-term-send abc\nsettle\nblur\nsettle\ncmd workbench.action.chat.newChat {{\"agent\": \"claude-code\"}}\nsettle\n",
             start_until("running")
         ),
         &[("FERRUM_TEST_SERVER", w.to_str().unwrap())],
@@ -659,7 +659,7 @@ fn a_finished_remote_chat_lets_its_host_channel_go() {
             "{}{WAIT_READY}assert-state /agent/terminal/liveAgentHosts 1\nchat-term-send x\nwait-for 20000 /agent/terminal/chats/0/state == \"exited\"\nsettle\n\
              cmd workbench.test.remote.kill\nwait-for 10000 /remote/state == \"disconnected\"\nsettle\n\
              cmd ferrum.remote.reconnect\nwait-for 30000 /remote/state == \"connected\"\nassert-state /remote/generation 2\nsettle\n\
-             cmd workbench.action.chat.newChat\nsettle\n{}wait-for 30000 /agent/terminal/resolving == false\nsettle\n",
+             cmd workbench.action.chat.newChat {{\"agent\": \"claude-code\"}}\nsettle\n{}wait-for 30000 /agent/terminal/resolving == false\nsettle\n",
             start_until("running"),
             resolved(),
         ),
@@ -680,7 +680,7 @@ fn with_the_feature_off_nothing_is_sent_to_the_server() {
     let (st, _) = run_remote(
         &e,
         &format!(
-            "cmd workbench.action.chat.open\nsettle\ntry-cmd workbench.action.chat.terminal.startAgain {{\"continue\": true}}\ntry-cmd workbench.action.chat.terminal.stop\ncmd workbench.action.chat.newChat\nsettle\n{}settle\ntry-cmd workbench.action.chat.terminal.startAgain {{\"continue\": true}}\nwait 500\nsettle\n",
+            "cmd workbench.action.chat.open\nsettle\ntry-cmd workbench.action.chat.terminal.startAgain {{\"continue\": true}}\ntry-cmd workbench.action.chat.terminal.stop\ncmd workbench.action.chat.newChat {{\"agent\": \"term:fake\"}}\nsettle\n{}settle\ntry-cmd workbench.action.chat.terminal.startAgain {{\"continue\": true}}\nwait 500\nsettle\n",
             pick()
         ),
         &[("FERRUM_TEST_SERVER", w.to_str().unwrap())],
@@ -864,7 +864,7 @@ fn a_review_comparison_never_crosses_a_reconnect() {
             "{}{WAIT_READY}write-file {ws}/x.txt hi\nchat-term-send x\nwait-for 20000 /agent/terminal/chats/0/state == \"exited\"\nwait-for 20000 /agent/terminal/counts/snapshots == 2\nsettle\n\
              cmd workbench.test.remote.kill\nwait-for 10000 /remote/state == \"disconnected\"\nsettle\n\
              cmd ferrum.remote.reconnect\nwait-for 30000 /remote/state == \"connected\"\nassert-state /remote/generation 2\nsettle\n\
-             cmd workbench.action.chat.newChat\nsettle\n{}wait-for 60000 /agent/terminal/chats/1/state == \"running\"\nwait-for 20000 /agent/terminal/counts/snapshots == 3\nsettle\n\
+             cmd workbench.action.chat.newChat {{\"agent\": \"claude-code\"}}\nsettle\n{}wait-for 60000 /agent/terminal/chats/1/state == \"running\"\nwait-for 20000 /agent/terminal/counts/snapshots == 3\nsettle\n\
              write-file {ws}/y.txt hi\n\
              cmd agent.test.history {{\"do\": \"open\", \"agent\": \"term:fake\", \"of\": \"firstTerminal\"}}\nsettle\nwait-for 20000 /agent/terminal/chats/0/shown == true\n\
              cmd agent.reviewLastTurn\nsettle\nwait 1500\nsettle\n",
@@ -938,4 +938,244 @@ fn cancel_then_start_again_on_a_host_asks_the_first_run_dialog_again() {
     assert_eq!(st["agent"]["terminal"]["counts"]["spawns"], 0);
     let (opens, _, _, _) = agent_traffic(&recorded(&log));
     assert_eq!(opens, 0, "nothing was opened on the host");
+}
+
+// ---------------------------------------------------------------- the Terminal entry on a host
+
+/// The sentence of a server without `terminal-chat` (`ferrum_remote::term::NO_CHAT_CAPABILITY`).
+const RECONNECT_TERMINAL: &str = "Reconnect to update the Ferrum server to use Terminal here.";
+/// The lines that open the chat view and choose the Terminal entry (nothing waited for).
+const PICK_SHELL: &str = "cmd workbench.action.chat.open\nsettle\ncmd agent.test.welcome {\"do\": \"pick\", \"agent\": \"term:_shell\"}\n";
+
+/// Every `OpenTerminal` of `msgs`.
+fn opens_of<'a>(msgs: impl IntoIterator<Item = &'a Msg>) -> Vec<&'a ferrum_remote_proto::msg::OpenTerminal> {
+    msgs.into_iter().filter_map(|m| if let Msg::OpenTerminal(o) = m { Some(o) } else { None }).collect()
+}
+
+/// [`recorder`], and from the second connection on the server behaves as one without
+/// `terminal-chat` (its debug switch: a protocol 19 server).
+fn recorder_older_after_reconnect(e: &Env) -> (PathBuf, PathBuf) {
+    use std::os::unix::fs::PermissionsExt;
+    let log = e.dir.path().join("to-server");
+    std::fs::create_dir_all(&log).unwrap();
+    let w = e.dir.path().join("record-server-older");
+    let (d, fifo) = (log.display(), e.dir.path().join("to-server-fifo").display().to_string());
+    std::fs::write(&w, format!("#!/bin/sh\nn=$(ls '{d}' | wc -l)\nif [ \"$n\" -ge 1 ]; then FERRUM_SERVER_WITHOUT_CAPS=terminal-chat; export FERRUM_SERVER_WITHOUT_CAPS; fi\nrm -f '{fifo}'$n\nmkfifo '{fifo}'$n\nexec 3<&0\ntee '{d}/'$n.bin <&3 >'{fifo}'$n 3<&- &\nexec 3<&-\nexec '{}' \"$@\" <'{fifo}'$n\n", server_bin().display())).unwrap();
+    std::fs::set_permissions(&w, std::fs::Permissions::from_mode(0o755)).unwrap();
+    (w, log)
+}
+
+/// The user settings that make `/bin/sh -c <command>` the shell (links resolved).
+fn sh_settings(command: &str) -> Value {
+    let sh = std::fs::canonicalize("/bin/sh").expect("/bin/sh");
+    json!({"terminal.integrated.shell.linux": sh.to_string_lossy(), "terminal.integrated.shellArgs.linux": ["-c", command]})
+}
+
+/// `mark` makes an empty file: wait for the file itself.
+fn wait_exists(p: &Path) -> bool {
+    let end = std::time::Instant::now() + DEADLINE;
+    while std::time::Instant::now() < end {
+        if p.exists() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    false
+}
+
+#[test]
+fn terminal_runs_the_hosts_shell_in_the_hosts_folder() {
+    let e = shell_env();
+    let (cwd, pid) = (e.dir.path().join("cwd"), e.dir.path().join("pid"));
+    set_script(&e, &format!("cwd-to {}\npid-to {}\n{READY}read-key\n", cwd.display(), pid.display()));
+    let (w, log) = recorder(&e);
+    let (st, _) = run_remote(&e, &format!("{PICK_SHELL}{START_FAKE}{WAIT_READY}"), &[("FERRUM_TEST_SERVER", w.to_str().unwrap())]);
+    let c = chat(&st, 0);
+    assert_eq!((&c["state"], &c["agent"], &c["name"], &c["remote"]), (&json!("running"), &json!("term:_shell"), &json!("Terminal"), &json!(true)), "{c}");
+    assert_eq!(wait_file(&cwd).unwrap().trim(), e.ws.to_string_lossy(), "the host's folder");
+    let p: u64 = wait_file(&pid).unwrap().trim().parse().unwrap();
+    assert_eq!(c["pid"], json!(p), "{c}");
+    let msgs = recorded(&log);
+    let opens = opens_of(&msgs);
+    assert_eq!(opens.len(), 1, "{opens:?}");
+    let o = opens[0];
+    // exactly what a terminal in a chat is (requirement 4): no variable, no agent field
+    let want = ferrum_remote_proto::msg::OpenTerminal {
+        shell: Some(FAKE_TERM.into()),
+        args: vec![e.fake_script.to_string_lossy().into_owned()],
+        cwd: Some(ferrum_remote_proto::RemotePath::parse(&e.ws.to_string_lossy()).unwrap()),
+        env: Vec::new(),
+        cols: o.cols,
+        rows: o.rows,
+        scrollback: o.scrollback,
+        osc52: 0,
+        visibility: o.visibility,
+        agent_host: 0,
+        expect: None,
+        gate: None,
+        notify: true,
+        expect_launch: Default::default(),
+        chat: true,
+    };
+    assert_eq!(o, &want);
+    // the title: the host's name (`<where> — Terminal`)
+    let id = c["id"].as_str().unwrap();
+    let ix: Value = serde_json::from_str(&std::fs::read_to_string(e.state.join("chat-history.json")).expect("the chat index")).unwrap();
+    let entry = ix["entries"].as_array().unwrap().iter().find(|x| x["id"] == id).cloned().unwrap_or_else(|| panic!("no entry: {ix}"));
+    assert_eq!(entry["title"], "Ubuntu \u{2014} Terminal");
+    no_canary(&st);
+}
+
+/// No user setting: nothing is named, and the server starts the host user's login shell
+/// (`$SHELL` of the host: `/bin/sh` here) with the user's arguments.
+#[test]
+fn without_a_setting_the_host_users_login_shell_runs() {
+    let e = shell_env_with(json!({"terminal.integrated.shell.linux": null, "terminal.integrated.shellArgs.linux": null}));
+    let marker = e.dir.path().join("login-shell-ran");
+    std::fs::write(&e.user, json!({"terminal.integrated.shellArgs.linux": ["-c", format!(": > {}; read x", marker.display())]}).to_string()).unwrap();
+    let (w, log) = recorder(&e);
+    let (st, _) = run_remote(&e, &format!("{PICK_SHELL}{START_FAKE}"), &[("FERRUM_TEST_SERVER", w.to_str().unwrap())]);
+    assert_eq!(chat(&st, 0)["state"], "running", "{}", chat(&st, 0));
+    assert!(wait_exists(&marker), "the host's login shell ran");
+    let msgs = recorded(&log);
+    let opens = opens_of(&msgs);
+    assert_eq!(opens.len(), 1);
+    assert_eq!((&opens[0].shell, opens[0].chat, opens[0].env.is_empty()), (&None, true, true), "{:?}", opens[0]);
+}
+
+#[test]
+fn a_server_without_terminal_chat_says_reconnect_and_sends_nothing() {
+    let e = shell_env();
+    let mark = e.dir.path().join("mark");
+    set_script(&e, &format!("mark {}\nread-key\n", mark.display()));
+    let (w, log) = recorder(&e);
+    let (st, _) = run_remote(
+        &e,
+        &format!("{PICK_SHELL}wait-for 20000 /agent/terminal/chats/0/state == \"ended\"\nsettle\nwait 1000\nsettle\n"),
+        &[("FERRUM_SERVER_WITHOUT_CAPS", "terminal-chat"), ("FERRUM_TEST_SERVER", w.to_str().unwrap())],
+    );
+    assert_eq!(chat(&st, 0)["error"], RECONNECT_TERMINAL, "{}", chat(&st, 0));
+    assert_eq!(st["agent"]["terminal"]["counts"]["spawns"], 0);
+    // such a server would have started a plain terminal (the fake marks its start)
+    assert!(!mark.exists(), "a process ran on the host");
+    let msgs = recorded(&log);
+    assert!(msgs.iter().any(|m| matches!(m, Msg::Hello(_))), "the stream was recorded");
+    assert!(opens_of(&msgs).is_empty(), "a terminal was opened on the server");
+}
+
+#[test]
+fn no_dialog_and_no_gate_on_a_host() {
+    let e = shell_env();
+    std::fs::create_dir_all(e.ws.join(".claude")).unwrap();
+    std::fs::write(e.ws.join(".claude").join("settings.json"), "{\"hooks\": {}}").unwrap();
+    std::fs::create_dir_all(e.ws.join(".gemini")).unwrap();
+    std::fs::write(e.ws.join(".gemini/settings.json"), "{}\n").unwrap();
+    std::fs::write(e.ws.join("AGENTS.md"), "Do things.\n").unwrap();
+    let mark = e.dir.path().join("ran");
+    set_script(&e, &format!("mark {}\nread-key\n", mark.display()));
+    let (w, log) = recorder(&e);
+    let (st, _) = run_remote(&e, &format!("{PICK_SHELL}{START_FAKE}settle\n"), &[("FERRUM_TEST_SERVER", w.to_str().unwrap())]);
+    assert!(st["modal"].is_null() || st["modal"]["message"].is_null(), "a dialog: {}", st["modal"]);
+    assert_eq!(st["agent"]["terminal"]["confirm"]["shown"], 0);
+    assert_eq!(st["agent"]["terminal"]["counts"]["spawns"], 1);
+    assert!(wait_exists(&mark), "the shell ran");
+    let msgs = recorded(&log);
+    assert!(!msgs.iter().any(|m| matches!(m, Msg::AgentScan(_))), "the folder was scanned for a gate");
+    assert!(!msgs.iter().any(|m| matches!(m, Msg::AgentResolve(q) if q.program.terminal)), "a program was resolved");
+    assert_eq!(opens_of(&msgs).len(), 1);
+}
+
+#[test]
+fn a_lost_connection_ends_the_terminal_as_lost_and_the_host_process_dies() {
+    let e = shell_env();
+    let pid = e.dir.path().join("pid");
+    set_script(&e, &format!("ignore-hup\npid-to {}\n{READY}wait-hup\nread-key\n", pid.display()));
+    let (st, _) = run_remote(&e, &format!("{PICK_SHELL}{START_FAKE}{WAIT_READY}cmd workbench.test.remote.kill\nwait-for 30000 /agent/terminal/chats/0/state == \"lost\"\nsettle\n"), &[]);
+    assert_eq!(chat(&st, 0)["state"], "lost");
+    let p: u32 = wait_file(&pid).unwrap().trim().parse().unwrap();
+    assert!(pid_gone(p, Duration::from_secs(5)), "the shell on the host died with the link");
+}
+
+/// (Requirement 5) The server's own environment holds the Vault address in three spellings,
+/// another `FERRUM_` name and a plain canary name; its login profile exports one more. The shell
+/// records the NAMES of its environment only: the plain one is there (so it inherited the
+/// server's environment), no `FERRUM_` name in any case is.
+#[test]
+fn the_shell_on_a_host_has_no_ferrum_name() {
+    let e = shell_env();
+    let names = e.dir.path().join("names");
+    std::fs::write(&e.user, sh_settings(&format!("env | sed 's/=.*//' > {}; echo names-done; read x", names.display())).to_string()).unwrap();
+    std::fs::write(e.home.join(".profile"), "FERRUM_FROM_PROFILE=zq7canary-rc\nexport FERRUM_FROM_PROFILE\nZQ7_PROFILE_PLAIN=yes\nexport ZQ7_PROFILE_PLAIN\n").unwrap();
+    let (st, _) = run_remote(
+        &e,
+        &format!("{PICK_SHELL}wait-for 30000 /chat/terminal/screen contains \"names-done\"\nsettle\n"),
+        &[
+            ("FERRUM_VAULT_URL", "http://127.0.0.1:9/zq7canary-vault"),
+            ("ferrum_vault_url", "http://127.0.0.1:9/zq7canary-vault2"),
+            ("Ferrum_Vault_Url", "http://127.0.0.1:9/zq7canary-vault3"),
+            ("FERRUM_TEST_SOMETHING", "zq7canary-env"),
+            ("ZQ7_PLAIN_NAME", "yes"),
+        ],
+    );
+    let text = std::fs::read_to_string(&names).expect("the names");
+    let got: Vec<&str> = text.lines().collect();
+    assert!(got.contains(&"PATH") && got.contains(&"ZQ7_PLAIN_NAME"), "the recorder works and the server's environment is inherited: {got:?}");
+    let ferrum: Vec<&&str> = got.iter().filter(|n| n.to_ascii_uppercase().starts_with("FERRUM_")).collect();
+    assert!(ferrum.is_empty(), "FERRUM_ names reached the shell on the host: {ferrum:?}");
+    assert!(!text.contains(CANARY));
+    no_canary(&st);
+}
+
+/// (Requirement 3) Start Again after a reconnect opens one new terminal on the new connection:
+/// nothing of the old channel is replayed.
+#[test]
+fn start_again_after_a_reconnect_opens_one_terminal_on_the_new_connection() {
+    let e = shell_env();
+    set_script(&e, &format!("{READY}read-key\n"));
+    let (w, log) = recorder(&e);
+    let (st, _) = run_remote(
+        &e,
+        &format!(
+            "{PICK_SHELL}{START_FAKE}{WAIT_READY}cmd workbench.test.remote.kill\nwait-for 30000 /agent/terminal/chats/0/state == \"lost\"\nsettle\n\
+             cmd ferrum.remote.reconnect\nwait-for 30000 /remote/state == \"connected\"\nassert-state /remote/generation 2\nsettle\n\
+             cmd workbench.action.chat.terminal.startAgain\nwait-for 60000 /agent/terminal/counts/spawns == 2\nwait-for 30000 /agent/terminal/chats/0/state == \"running\"\nsettle\n"
+        ),
+        &[("FERRUM_TEST_SERVER", w.to_str().unwrap())],
+    );
+    assert_eq!(chat(&st, 0)["state"], "running", "{}", chat(&st, 0));
+    let s = recorded_sessions(&log);
+    assert_eq!(s.len(), 2, "two connections");
+    for (n, sess) in s.iter().enumerate() {
+        let opens = opens_of(sess.iter().map(|(_, m)| m));
+        assert_eq!(opens.len(), 1, "connection {n}: {opens:?}");
+        assert!(opens[0].chat, "connection {n}");
+    }
+}
+
+/// (Requirement 3) The capability is asked again after a reconnect: the new server lacks
+/// `terminal-chat`, so Start Again says to reconnect and nothing is sent to it.
+#[test]
+fn start_again_after_a_reconnect_to_an_older_server_sends_nothing() {
+    let e = shell_env();
+    let pid = e.dir.path().join("pid");
+    set_script(&e, &format!("pid-to {}\n{READY}read-key\n", pid.display()));
+    let (w, log) = recorder_older_after_reconnect(&e);
+    let (st, _) = run_remote(
+        &e,
+        &format!(
+            "{PICK_SHELL}{START_FAKE}{WAIT_READY}cmd workbench.test.remote.kill\nwait-for 30000 /agent/terminal/chats/0/state == \"lost\"\nsettle\n\
+             cmd ferrum.remote.reconnect\nwait-for 30000 /remote/state == \"connected\"\nassert-state /remote/generation 2\nsettle\n\
+             cmd workbench.action.chat.terminal.startAgain\nwait-for 20000 /agent/terminal/chats/0/state == \"ended\"\nsettle\nwait 1000\nsettle\n"
+        ),
+        &[("FERRUM_TEST_SERVER", w.to_str().unwrap())],
+    );
+    assert_eq!(chat(&st, 0)["error"], RECONNECT_TERMINAL, "{}", chat(&st, 0));
+    assert_eq!(st["agent"]["terminal"]["counts"]["spawns"], 1);
+    let first: u32 = wait_file(&pid).unwrap().trim().parse().unwrap();
+    assert!(pid_gone(first, Duration::from_secs(5)), "the first shell died with its link");
+    let s = recorded_sessions(&log);
+    assert_eq!(s.len(), 2, "two connections");
+    assert_eq!(opens_of(s[0].iter().map(|(_, m)| m)).len(), 1, "the first server got the terminal");
+    assert!(s[1].iter().any(|(_, m)| matches!(m, Msg::Hello(_))), "the second stream was recorded");
+    assert!(opens_of(s[1].iter().map(|(_, m)| m)).is_empty(), "a terminal was opened on the older server");
 }

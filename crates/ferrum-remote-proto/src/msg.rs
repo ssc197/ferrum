@@ -381,6 +381,16 @@ record! {
         /// terminal agent with an empty one. Bounded as [`LaunchW`] says. Paths are
         /// bound, not the programs' contents, as locally.
         expect_launch: LaunchW = LaunchW::default(),
+        /// Capability `terminal-chat` (protocol 20): a terminal in a chat, the host user's
+        /// shell started by the server's own rules (`ferrum-server`'s `TermSvc::open_chat`):
+        /// `shell` only as an absolute path (`None`: the user's login shell), no `FERRUM_`
+        /// name in its environment (nor `FERRUM_REMOTE`), OSC 52 denied, stopped with the
+        /// server on Linux together with its background jobs (except jobs left by a shell that
+        /// exited on its own, protocol 20), no frame while hidden; refused
+        /// together with any terminal-agent field and with a non-empty `env`. A
+        /// client sends it only to a server with the capability: an older one ignores the
+        /// field and would start a plain terminal.
+        chat: bool = false,
     }
 }
 
