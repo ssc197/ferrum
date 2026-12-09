@@ -2829,6 +2829,24 @@ fn register_commands(wb: &mut Workbench) {
         })
         .test_only(),
     );
+    // scripted tests: `n` snapshots on the window's agent host that nobody releases
+    // (`{"n": 16}`), so the server bounds its slots and drops its oldest
+    c.register(
+        Command::new("agent.test.fillSnapshots", "Take Unkept Host Snapshots (test)", |wb, _cx, a| {
+            let n = a.get("n").and_then(Value::as_u64).unwrap_or(16);
+            if let Some(r) = hostfs::remote(wb).cloned() {
+                let waker = wb.waker.clone();
+                let _ = std::thread::Builder::new().name("ferrum-agent-test-fill".into()).spawn(move || {
+                    // (each also carries the slots let go so far, as any snapshot message does)
+                    for _ in 0..n {
+                        let _ = r.snapshot(None, false);
+                    }
+                    waker();
+                });
+            }
+        })
+        .test_only(),
+    );
     c.register(
         Command::new("agent.test.expandCard", "Expand Permission Card (test)", |wb, _cx, a| {
             if let Some(id) = card_from_args(wb, a)

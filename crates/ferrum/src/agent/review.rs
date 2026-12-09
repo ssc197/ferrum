@@ -1233,7 +1233,7 @@ impl ReviewView {
         // Refresh (nothing to compare with)
         let dropped = tr::dropped(wb, chat);
         // a chat whose snapshot is another agent host's (a reconnect since): its last
-        // list, without Refresh and without a sentence of its own yet
+        // list, without Refresh (with its own sentences)
         let stale = tr::stale(wb, chat);
         let mut buttons: Vec<Value> = Vec::new();
         if !dropped && !stale {
@@ -1245,14 +1245,17 @@ impl ReviewView {
         // the line that stands for the list or above it (dump-state `status`)
         let mut status: Option<&str> = None;
         match tr::changes(wb, chat) {
-            None if stale => {}
             None => {
-                let t = if tr::comparing(wb, chat) {
+                let t = if stale {
+                    // never compared before the connection was replaced
+                    tr::STALE_EARLY_TEXT
+                } else if tr::comparing(wb, chat) {
                     tr::COMPARING_TEXT
                 } else if tr::has_snapshot(wb, chat) {
                     tr::NOT_COMPARED_TEXT
                 } else if dropped {
-                    tr::DROPPED_TEXT
+                    // There is no list to call the last comparison
+                    tr::DROPPED_EARLY_TEXT
                 } else {
                     tr::NO_SNAPSHOT_YET_TEXT
                 };
@@ -1263,6 +1266,10 @@ impl ReviewView {
                 if dropped {
                     para(cx, scene, &mut y, tr::DROPPED_TEXT, th.desc_fg, false);
                     status = Some(tr::DROPPED_TEXT);
+                } else if stale {
+                    // the last list, and why it cannot be refreshed
+                    para(cx, scene, &mut y, tr::STALE_TEXT, th.desc_fg, false);
+                    status = Some(tr::STALE_TEXT);
                 }
                 let root = super::hostfs::root_display(wb);
                 if c.partial {

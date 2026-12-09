@@ -369,6 +369,15 @@ impl RemoteHost {
         self.authority = self.reopen_authority();
     }
 
+    /// The distribution named by the server's environment reply, when the bootstrap
+    /// did not name one: kept, and pinned at once (not only at the next connect).
+    fn learn_distribution(&mut self, d: &str) {
+        if self.distro.is_empty() && !d.is_empty() {
+            self.distro = d.to_string();
+            self.pin_distribution();
+        }
+    }
+
     /// The authority to open another folder of this host with (the distro resolved).
     pub fn reopen_authority(&self) -> Authority {
         match &self.authority {
@@ -685,9 +694,7 @@ fn reply(wb: &mut Workbench, cx: &mut Cx, id: u64, m: Msg) {
                 if e.login_env { "captured".to_string() } else { format!("not captured: {}", e.login_env_error.clone().unwrap_or_default()) }
             );
             if let Some(r) = wb.host.remote_mut() {
-                if r.distro.is_empty() && !e.distro.is_empty() {
-                    r.distro = e.distro.clone();
-                }
+                r.learn_distribution(&e.distro);
                 r.env = Some(e);
             }
             maybe_open_folder(wb, cx);
@@ -906,6 +913,21 @@ mod tests {
         let mut t = RemoteHost::new(Authority::Test("Ubuntu".into()), None);
         t.pin_distribution();
         assert_eq!(t.authority, Authority::Test("Ubuntu".into()));
+    }
+
+    /// The distribution learned from the environment reply (the bootstrap named none) is
+    /// pinned at once; one the bootstrap named is not replaced.
+    #[test]
+    fn a_distribution_learned_from_the_environment_is_pinned_at_once() {
+        let mut r = RemoteHost::new(Authority::Wsl(None), None);
+        r.learn_distribution("Debian");
+        assert_eq!(r.authority, Authority::Wsl(Some("Debian".into())));
+        let mut n = RemoteHost::new(Authority::Wsl(Some("Ubuntu".into())), None);
+        n.learn_distribution("Debian");
+        assert_eq!((n.distro.as_str(), n.authority.clone()), ("Ubuntu", Authority::Wsl(Some("Ubuntu".into()))));
+        let mut x = RemoteHost::new(Authority::Wsl(None), None);
+        x.learn_distribution("");
+        assert_eq!(x.authority, Authority::Wsl(None));
     }
 
     #[test]

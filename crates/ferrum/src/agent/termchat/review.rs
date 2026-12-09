@@ -38,6 +38,14 @@ pub const NOT_COMPARED_TEXT: &str = "The folder was not compared yet. Choose Ref
 pub const NO_SNAPSHOT_YET_TEXT: &str = "No snapshot of the folder was taken for this chat.";
 /// A chat whose snapshot the cap dropped ([`KEPT`]): its last list stays, without Refresh
 pub const DROPPED_TEXT: &str = "The snapshot for this chat was dropped to save memory. This list is the last comparison; it cannot be refreshed.";
+/// The same before any comparison: the cap, or
+/// a remote host that bounds its snapshots, dropped it.
+pub const DROPPED_EARLY_TEXT: &str = "The snapshot for this chat was dropped to save memory before the folder was compared, so it cannot be compared now.";
+/// The chat's "before" snapshot is an earlier connection's
+/// over its last list, without Refresh.
+pub const STALE_TEXT: &str = "The connection to the remote host was replaced, so this folder can no longer be compared with the snapshot taken when this chat started. This list is the last comparison; it cannot be refreshed.";
+/// The same when it was never compared (it was running when the connection dropped).
+pub const STALE_EARLY_TEXT: &str = "The connection to the remote host was replaced before this chat's folder was compared, so it cannot be compared now.";
 /// The run's "before" snapshot is the folder's last one, not one taken for its start
 pub const APPROX_TEXT: &str = "This folder's file system does not report changes (a WSL or network folder opened from Windows), so the start did not wait for a new snapshot: the comparison starts from Ferrum's last snapshot of the folder, and changes made before this chat started may be listed too. Reopen the folder in WSL for exact, fast snapshots.";
 /// A comparison is running.
@@ -272,6 +280,7 @@ pub fn started(wb: &mut Workbench, chat: &str) {
         let old = t.entries.insert(chat.to_string(), Entry { root: h.root, start: h.start, running: true, ended: 0, again: false, before: Some(h.before), approx, truncated, changes: None });
         free(t, old);
         cap(wb);
+        flush_released(wb);
     }
     wb.agent.chat_dirty = true;
 }
@@ -283,6 +292,8 @@ pub(super) fn start_over(wb: &mut Workbench, chat: &str) {
     let s = t.held.remove(chat).map(|h| h.before);
     drop_snap(t, s);
     t.queue.retain(|(c, k, _)| !(c == chat && *k == Kind::Before));
+    flush_released(wb);
+    let t = &mut wb.agent.term.review;
     if t.job.as_ref().is_some_and(|j| j.chat == chat && j.kind == Kind::Before) {
         // (its thread finishes and its send fails: nothing of it is used)
         t.job = None;
@@ -329,10 +340,12 @@ pub fn refresh(wb: &mut Workbench, chat: &str) {
     pump(wb);
 }
 
-/// Start the next queued snapshot when none runs.
-fn pump(wb: &mut Workbench) {
-    //  the slots let go are released on their own host only (`RemoteAgents::release`
-    // checks the host; with none open now they went with their channel)
+/// The slots let go go to their own host's list (`RemoteAgents::release` checks the
+/// host; with none open now they went with their channel), which the next snapshot message of
+/// any kind carries (a start's "before" is one, so the list never outgrows the chats let go since
+/// the last start). Called where a snapshot is let go, not only before the next
+/// snapshot of a terminal chat.
+fn flush_released(wb: &mut Workbench) {
     if !wb.agent.term.review.released.is_empty() {
         let gone = std::mem::take(&mut wb.agent.term.review.released);
         if let Some(r) = crate::agent::hostfs::remote(wb) {
@@ -341,6 +354,11 @@ fn pump(wb: &mut Workbench) {
             }
         }
     }
+}
+
+/// Start the next queued snapshot when none runs.
+fn pump(wb: &mut Workbench) {
+    flush_released(wb);
     while wb.agent.term.review.job.is_none() {
         let Some((chat, kind, start)) = wb.agent.term.review.queue.pop_front() else { return };
         let before = match kind {
@@ -444,6 +462,14 @@ fn after_arrived(wb: &mut Workbench, chat: &str, start: u64, result: SnapResult)
             free_snap(Some(after));
             // only into the run it was taken for (an earlier run's comparison is not this one's)
             let Some(e) = wb.agent.term.review.entries.get_mut(chat).filter(|e| e.start == start) else { return };
+            // a remote host that no longer holds the "before" snapshot (it bounds
+            // its snapshots) answers "not compared": the last list stays, the snapshot is gone
+            // as if the cap dropped it (no Refresh)
+            if diff.is_none() && e.before.as_ref().is_some_and(|b| b.slot.is_some()) {
+                e.before = None;
+                e.again = false;
+                return;
+            }
             e.changes = diff.map(|(d, partial)| Changes {
                 dirs: d.iter().filter(|d| d.after.is_some_and(|s| s.kind == 'd')).map(|d| d.path.clone()).collect(),
                 rows: d.into_iter().map(|d| Unannounced { path: d.path, change: d.change.as_str(), dangerous: d.dangerous, saved: None }).collect(),
@@ -465,7 +491,8 @@ pub fn changes<'a>(wb: &'a Workbench, chat: &str) -> Option<&'a Changes> {
 
 /// Does `chat` have a "before" snapshot (is a comparison possible)?
 pub fn has_snapshot(wb: &Workbench, chat: &str) -> bool {
-    wb.agent.term.review.entries.get(chat).is_some_and(|e| e.before.is_some())
+    // Another host's snapshot is not one to compare with
+    wb.agent.term.review.entries.get(chat).is_some_and(|e| e.before.is_some() && !stale_entry(wb, e))
 }
 
 /// Was the "before" snapshot of `chat`'s run dropped by the cap (its last list is kept)?
@@ -498,6 +525,8 @@ pub fn forget(wb: &mut Workbench, chat: &str) {
     drop_snap(t, s);
     t.queue.retain(|(c, _, _)| c != chat);
     free(t, old);
+    flush_released(wb);
+    let t = &mut wb.agent.term.review;
     if t.job.as_ref().is_some_and(|j| j.chat == chat) {
         t.job = None;
         pump(wb);
@@ -514,14 +543,15 @@ pub fn forget_all(wb: &mut Workbench) {
     let held: Vec<Held> = std::mem::take(&mut t.held).into_values().collect();
     t.queue.clear();
     t.job = None;
-    //  nothing is released: every chat's host channel goes with this (the switch)
-    t.released.clear();
+    // released on the host they are on: the feature Terminal agents off keeps the
+    // channel (Agents stays on); a folder or host switch closes it right after (nothing is lost)
     for e in old {
-        free_snap(e.before);
+        drop_snap(t, e.before);
     }
     for h in held {
-        free_snap(Some(h.before));
+        drop_snap(t, Some(h.before));
     }
+    flush_released(wb);
 }
 
 /// `/agent/terminal/chats[i]/review`: the rows of the last comparison (paths relative to the

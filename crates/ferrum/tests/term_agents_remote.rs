@@ -702,6 +702,109 @@ fn with_the_feature_off_nothing_is_sent_to_the_server() {
 
 // ---------------------------------------------------------------- Review on a host
 
+/// The Review pane's terminal section (as painted).
+fn pane(st: &Value) -> &Value {
+    let v = st["auxViews"].as_array().expect("auxViews").iter().find(|v| v["id"] == "workbench.view.agentReview").expect("the Review view");
+    &v["state"]["terminal"]
+}
+
+/// `termchat::review::DROPPED_TEXT`.
+const DROPPED: &str = "The snapshot for this chat was dropped to save memory. This list is the last comparison; it cannot be refreshed.";
+/// The same, before any comparison.
+const DROPPED_EARLY: &str = "The snapshot for this chat was dropped to save memory before the folder was compared, so it cannot be compared now.";
+/// The chat's snapshot is an earlier connection's.
+const STALE: &str = "The connection to the remote host was replaced, so this folder can no longer be compared with the snapshot taken when this chat started. This list is the last comparison; it cannot be refreshed.";
+const STALE_EARLY: &str = "The connection to the remote host was replaced before this chat's folder was compared, so it cannot be compared now.";
+/// 16 snapshots on the host that nobody keeps: the server's bound drops its oldest.
+const FILL: &str = "cmd agent.test.fillSnapshots {\"n\": 16}\nwait 3000\nsettle\n";
+
+/// The host dropped a compared chat's "before" snapshot (its slot bound): the
+/// next comparison comes back not compared; the last list stays, the pane says the snapshot was
+/// dropped, no Refresh (never "not compared yet").
+#[test]
+fn a_snapshot_the_host_dropped_keeps_the_last_list() {
+    let e = env();
+    set_script(&e, &format!("{READY}read-key\nexit 0\n"));
+    let (st, _) = run_remote(
+        &e,
+        &format!(
+            "{}{WAIT_READY}write-file {ws}/x.txt hi\nchat-term-send x\nwait-for 20000 /agent/terminal/chats/0/state == \"exited\"\nwait-for 20000 /agent/terminal/counts/snapshots == 2\nsettle\n\
+             {FILL}write-file {ws}/y.txt hi\ncmd agent.reviewLastTurn\nwait-for 20000 /agent/terminal/counts/snapshots == 3\nsettle\n",
+            start_until("running"),
+            ws = e.ws.display()
+        ),
+        &[],
+    );
+    assert_eq!(review_paths(&st, 0), vec!["x.txt".to_string()], "the last list stays: {}", chat(&st, 0)["review"]);
+    assert_eq!(chat(&st, 0)["reviewSnapshot"], false, "{}", chat(&st, 0));
+    assert_eq!(pane(&st)["status"], DROPPED, "{}", pane(&st));
+    assert_eq!(pane(&st)["refresh"], Value::Null, "{}", pane(&st));
+}
+
+/// The feature Terminal agents off (Agents stays on, the host channel stays): the
+/// chats' snapshots are released on the host with its next snapshot message.
+#[test]
+fn terminal_agents_off_releases_the_chats_snapshots() {
+    let e = env();
+    set_script(&e, &format!("{READY}read-key\nexit 0\n"));
+    let (w, log) = recorder(&e);
+    let (_st, _) = run_remote(
+        &e,
+        &format!(
+            "{}{WAIT_READY}chat-term-send x\nwait-for 20000 /agent/terminal/chats/0/state == \"exited\"\nwait-for 20000 /agent/terminal/counts/snapshots == 2\nsettle\n\
+             cmd ferrum.features.disable {{\"id\": \"terminalAgents\"}}\nsettle\ncmd agent.test.fillSnapshots {{\"n\": 1}}\nwait 2000\nsettle\n",
+            start_until("running"),
+        ),
+        &[("FERRUM_TEST_SERVER", w.to_str().unwrap())],
+    );
+    let snaps = snapshots_on(&recorded_sessions(&log), 0);
+    assert_eq!(snaps.len(), 3, "before, the comparison, the next message: {snaps:?}");
+    let (before, cmp, next) = (&snaps[0], &snaps[1], &snaps[2]);
+    assert!(next.2.contains(&before.0) && next.2.contains(&cmp.0), "the chat's snapshots were not released: {snaps:?}");
+}
+
+/// Dropped before the first comparison (the program's end): the pane says so.
+#[test]
+fn a_snapshot_the_host_dropped_before_any_comparison_is_said_so() {
+    let e = env();
+    set_script(&e, &format!("{READY}read-key\nread-key\n"));
+    let (st, _) = run_remote(
+        &e,
+        &format!(
+            "{}{WAIT_READY}{FILL}cmd workbench.action.chat.terminal.stop\nwait-for 20000 /agent/terminal/chats/0/state == \"exited\"\nwait-for 20000 /agent/terminal/counts/snapshots == 2\nsettle\ncmd agent.reviewLastTurn\nsettle\nwait 500\nsettle\n",
+            start_until("running"),
+        ),
+        &[],
+    );
+    assert_eq!(chat(&st, 0)["review"], Value::Null, "{}", chat(&st, 0));
+    assert_eq!(chat(&st, 0)["reviewSnapshot"], false, "{}", chat(&st, 0));
+    assert_eq!(pane(&st)["status"], DROPPED_EARLY, "{}", pane(&st));
+    assert_eq!(pane(&st)["refresh"], Value::Null, "{}", pane(&st));
+}
+
+/// a chat that was running when the connection dropped (never compared): after
+/// the reconnect its pane says why it cannot be compared (not a bare heading that reads as
+/// "nothing changed").
+#[test]
+fn a_chat_cut_off_by_a_reconnect_says_why() {
+    let e = env();
+    set_script(&e, &format!("{READY}read-key\n"));
+    let (st, _) = run_remote(
+        &e,
+        &format!(
+            "{}{WAIT_READY}cmd workbench.test.remote.kill\nwait-for 30000 /agent/terminal/chats/0/state == \"lost\"\nsettle\n\
+             cmd ferrum.remote.reconnect\nwait-for 30000 /remote/state == \"connected\"\nassert-state /remote/generation 2\nsettle\n\
+             cmd agent.reviewLastTurn\nsettle\nwait 500\nsettle\n",
+            start_until("running"),
+        ),
+        &[],
+    );
+    assert_eq!(chat(&st, 0)["review"], Value::Null, "{}", chat(&st, 0));
+    assert_eq!(chat(&st, 0)["reviewStale"], true, "{}", chat(&st, 0));
+    assert_eq!(pane(&st)["status"], STALE_EARLY, "{}", pane(&st));
+    assert_eq!(pane(&st)["refresh"], Value::Null, "{}", pane(&st));
+}
+
 /// Every `AgentSnapshot` of connection `n`: (slot, compare, forget).
 fn snapshots_on(sessions: &[Vec<(u32, Msg)>], n: usize) -> Vec<(u32, Option<u32>, Vec<u32>)> {
     sessions[n].iter().filter_map(|(_, m)| if let Msg::AgentSnapshot(s) = m { Some((s.slot, s.compare, s.forget.clone())) } else { None }).collect()
@@ -774,6 +877,11 @@ fn a_review_comparison_never_crosses_a_reconnect() {
     // the old chat: its last list stays, it is not refreshable; the new chat keeps its snapshot
     assert_eq!(review_paths(&st, 0), vec!["x.txt".to_string()], "{}", chat(&st, 0)["review"]);
     assert_eq!(chat(&st, 0)["reviewStale"], true, "{}", chat(&st, 0));
+    // a stale snapshot is not one to compare with
+    assert_eq!(chat(&st, 0)["reviewSnapshot"], false, "{}", chat(&st, 0));
+    // the pane says why, over the last list; no Refresh
+    assert_eq!(pane(&st)["status"], STALE, "{}", pane(&st));
+    assert_eq!(pane(&st)["refresh"], Value::Null, "{}", pane(&st));
     assert_eq!(chat(&st, 1)["reviewSnapshot"], true, "{}", chat(&st, 1));
     assert_eq!(chat(&st, 1)["reviewStale"], false, "{}", chat(&st, 1));
     let s = recorded_sessions(&log);

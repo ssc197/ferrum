@@ -423,7 +423,13 @@ impl RemoteAgents {
         if !keep_before {
             forget.extend(cmp);
         }
-        let d = self.host.snapshot(slot, cmp, &forget)?;
+        let d = match self.host.snapshot(slot, cmp, &forget) {
+            Ok(d) => d,
+            Err(e) => {
+                put_back(&self.released, forget, Some(slot));
+                return Err(e);
+            }
+        };
         if keep_before && cmp.is_some() {
             // the comparison's own snapshot is not kept: released with the next message
             lock(&self.released).push(slot);
@@ -456,6 +462,8 @@ impl RemoteAgents {
         forget.extend(lock(&self.warm_slot).take());
         if self.host.snapshot(slot, None, &forget).is_ok() {
             *lock(&self.warm_slot) = Some(slot);
+        } else {
+            put_back(&self.released, forget, Some(slot));
         }
     }
 
@@ -890,9 +898,24 @@ impl FileView for RemoteView {
     }
 }
 
+/// A snapshot message that failed (not sent, or not answered in time on a live
+/// connection): the slots it was to forget, and its own (the server may have taken it after
+/// all), go with the next message on this host (`released` is this host's own list).
+fn put_back(released: &Mutex<Vec<u32>>, forget: Vec<u32>, slot: Option<u32>) {
+    lock(released).extend(forget.into_iter().chain(slot));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What a failed message was to release is released with the next one.
+    #[test]
+    fn slots_a_failed_message_was_to_release_are_kept_for_the_next() {
+        let r = Mutex::new(vec![9]);
+        put_back(&r, vec![2, 3], Some(4));
+        assert_eq!(*lock(&r), vec![9, 2, 3, 4]);
+    }
 
     #[test]
     fn the_inspector_finds_the_paths_the_policy_will_check() {

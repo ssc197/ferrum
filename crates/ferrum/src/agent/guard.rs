@@ -1502,7 +1502,9 @@ pub fn send_prompt(wb: &mut Workbench, id: &str, session: &str, text: String, bl
     }
     wb.agent.scans.pending = Some((id.to_string(), session.to_string(), text, blocks));
     wb.agent.scans.rechecked = false;
-    wb.agent.scans.held = None;
+    if let Some(old) = wb.agent.scans.held.take() {
+        release_snap(wb, &old);
+    }
     prompt_check(wb, id);
     if let Some(m) = unwatched_recent(wb) {
         // A folder whose changes the file system does not report (a WSL share, a network
@@ -1618,7 +1620,9 @@ pub fn poll_scans(wb: &mut Workbench) -> Option<u64> {
             Err(_) => {
                 // the check did not finish (its thread died): never "no answer = allowed"
                 wb.agent.scans.gate = None;
-                wb.agent.scans.held = None;
+                if let Some(old) = wb.agent.scans.held.take() {
+                    release_snap(wb, &old);
+                }
                 if let Some((id, _, _, _)) = wb.agent.scans.pending.take() {
                     super::push_extra(wb, &id, super::Extra::Error("Ferrum could not check this folder's agent configuration before sending.".into()));
                     super::send::on_agent(wb, &id, super::send::Event::PromptFailed, Some(super::NOT_SENT.into()));
@@ -1630,7 +1634,9 @@ pub fn poll_scans(wb: &mut Workbench) -> Option<u64> {
         && let Some((id, _, text, blocks)) = wb.agent.scans.pending.take()
     {
         // never a prompt that may start a process for a configuration the user did not accept
-        wb.agent.scans.held = None;
+        if let Some(old) = wb.agent.scans.held.take() {
+            release_snap(wb, &old);
+        }
         wb.agent.scans.ready_before = None;
         log::info!("prompt of {id} held back by the configuration gate: {e}");
         if e.contains(project_config::GATE_TIMED_OUT) {
@@ -1672,6 +1678,17 @@ pub fn poll_scans(wb: &mut Workbench) -> Option<u64> {
         && let Ok(m) = rx.try_recv()
     {
         let (job, _) = wb.agent.scans.job.take().expect("job");
+        // the after-snapshot that would serve the waiting message compares with a
+        // "before" of an earlier connection: nothing was sent; the message takes a fresh
+        // "before" as a first turn's does (the old turn is not compared)
+        if fresh_before_instead(&job, m.as_ref().err().map(String::as_str), wb.agent.scans.pending.is_some()) {
+            if let Job::After(c, t) = &job {
+                wb.agent.scans.before.remove(&(c.clone(), *t));
+            }
+            spawn_snapshot(wb, Job::Before);
+            let now = ferrum_agent::util::now_ms();
+            return wb.agent.scans.due.iter().map(|d| d.2.saturating_sub(now)).min();
+        }
         let (snap, diff) = match m {
             Ok(x) => (Some(x.0), x.1),
             Err(e) => {
@@ -1727,7 +1744,12 @@ pub fn poll_scans(wb: &mut Workbench) -> Option<u64> {
             (Some((id, session, text, blocks)), Some(m)) => super::prompt_now(wb, &id, &session, &text, blocks, Some(m)).map_err(|e| (id, e)),
             // never a prompt without the snapshot Review compares against
             (Some((id, ..)), None) => Err((id, "Ferrum could not take the snapshot of this folder that Review compares against (the remote host did not answer), so the message was not sent.".to_string())),
-            (None, _) => Ok(()),
+            // no message uses this snapshot: its slot is released on the host
+            (None, Some(m)) => {
+                release_snap(wb, &m);
+                Ok(())
+            }
+            (None, None) => Ok(()),
         };
         if let Err((id, e)) = sent {
             super::push_extra(wb, &id, super::Extra::Error(e));
@@ -1757,8 +1779,24 @@ pub fn note_before(wb: &mut Workbench, conn: &str, turn: TurnId, m: super::remot
     wb.agent.scans.before.insert((conn.to_string(), turn), m);
     while wb.agent.scans.before.len() > 8 {
         let k = wb.agent.scans.before.keys().next().cloned().expect("key");
-        wb.agent.scans.before.remove(&k);
+        if let Some(old) = wb.agent.scans.before.remove(&k) {
+            release_snap(wb, &old);
+        }
     }
+}
+
+/// A remote snapshot nothing uses any more: its slot is forgotten on its host
+/// with the next snapshot message (`RemoteAgents::release`: only on the host it is on).
+fn release_snap(wb: &Workbench, s: &super::remote::Snap) {
+    if let Some(r) = super::hostfs::remote(wb) {
+        r.release(s);
+    }
+}
+
+/// An after-snapshot that would serve a waiting message failed because its
+/// "before" is another (earlier) agent host's: the message takes a fresh "before" instead.
+fn fresh_before_instead(job: &Job, err: Option<&str>, waiting: bool) -> bool {
+    matches!(job, Job::After(..)) && waiting && err == Some(super::remote::OTHER_HOST)
 }
 
 /// One change of the folder during a turn that is not attributed to the agent.
@@ -1812,6 +1850,19 @@ mod tests {
 
     fn found(file: &str, kind: Kind) -> Finding {
         Finding { file: file.into(), kind, outside: false, lines: vec!["present".into()] }
+    }
+
+    /// Only an after-snapshot refused for another host's "before", with a message
+    /// waiting, takes a fresh "before" (a host that did not answer still refuses the message).
+    #[test]
+    fn a_message_behind_a_snapshot_of_another_host_takes_a_fresh_one() {
+        let after = Job::After("fake".into(), TurnId(1));
+        let other = Some(crate::agent::remote::OTHER_HOST);
+        assert!(fresh_before_instead(&after, other, true));
+        assert!(!fresh_before_instead(&after, other, false), "no message: nothing to take");
+        assert!(!fresh_before_instead(&after, Some("the remote host did not answer"), true));
+        assert!(!fresh_before_instead(&after, None, true));
+        assert!(!fresh_before_instead(&Job::Before, other, true));
     }
 
     /// A remote folder without its host's channel is never walked on this
