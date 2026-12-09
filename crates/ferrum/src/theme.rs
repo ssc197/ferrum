@@ -655,6 +655,9 @@ pub const CONTRAST_PAIRS: &[(&str, &str, f32)] = &[
     // chip's label
     ("sideBar.foreground", "list.activeSelectionBackground", 4.5),
     ("sideBar.foreground", "ferrum.surface.chip", 4.5),
+    // a hovered list row (the fill is faint but the text on it must still read)
+    ("foreground", "list.hoverBackground", 4.5),
+    ("sideBar.foreground", "list.hoverBackground", 4.5),
     // the Vault section's error lines: text contrast
     ("errorForeground", "sideBar.background", 4.5),
     // icons, marks, focus rings
@@ -762,6 +765,32 @@ mod tests {
             }
         }
         assert!(failures.is_empty(), "{} contrast failures:\n{}", failures.len(), failures.join("\n"));
+    }
+
+    /// A hovered list row can be seen: its fill stands at least 1.12 : 1 off the editor and the side bar
+    /// (Agent Mode's nav is the side bar) and is not the colour of a selected or of a tab row. Where the
+    /// fill is translucent it is composited over each background in turn.
+    #[test]
+    fn the_list_hover_can_be_seen_in_every_builtin_theme() {
+        let mut failures = Vec::new();
+        for name in Theme::BUILTIN_NAMES {
+            let t = Theme::builtin(name).expect("built in");
+            let ed = key(&t, "editor.background", Color::rgb(0));
+            for bg_key in ["editor.background", "sideBar.background"] {
+                let bg = key(&t, bg_key, ed);
+                let hover = key(&t, "list.hoverBackground", bg);
+                let r = contrast(hover, bg);
+                if r < 1.12 {
+                    failures.push(format!("{name}: list.hoverBackground on {bg_key} = {r:.3} < 1.12"));
+                }
+                for other in ["list.activeSelectionBackground", "list.inactiveSelectionBackground", "tab.activeBackground"] {
+                    if hover.to_u8() == key(&t, other, bg).to_u8() {
+                        failures.push(format!("{name}: list.hoverBackground is {other} on {bg_key}"));
+                    }
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 
     #[test]

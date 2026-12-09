@@ -246,7 +246,7 @@ fn the_connect_row_is_listed_only_with_remote_on() {
 
 /// `list.hoverBackground` of the default theme (Ferrum Forge): what a hovered list row is painted with
 /// everywhere.
-const LIST_HOVER: &str = "#1D1915FF";
+const LIST_HOVER: &str = "#251F1AFF";
 
 /// The point of a row where a click and the hover are tried: inside the row, off its text.
 fn spot(r: &[f64]) -> (f64, f64) {

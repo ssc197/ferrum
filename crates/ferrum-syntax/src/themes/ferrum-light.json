@@ -88,7 +88,7 @@
     "list.activeSelectionBackground": "#E0D6C8",
     "list.activeSelectionForeground": "#1A1612",
     "list.inactiveSelectionBackground": "#E8E0D4",
-    "list.hoverBackground": "#FDFBF8",
+    "list.hoverBackground": "#E4DACE",
     "list.focusOutline": "#9A360B",
     "list.highlightForeground": "#9A360B",
     "tree.indentGuidesStroke": "#0000000F",
