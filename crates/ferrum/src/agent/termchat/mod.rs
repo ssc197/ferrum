@@ -180,6 +180,9 @@ pub struct TermChat {
     pub approved: Option<Approved>,
     /// (Terminal in chat) The shell the Terminal entry's chat started last (its `<where>`).
     pub shell: Option<shell::Spec>,
+    /// (Terminal in chat) The Windows shell the user picked for this start ("PowerShell" or
+    /// "Command Prompt", asked each time and never remembered); `None` where nothing is asked.
+    shell_choice: Option<&'static str>,
     /// What the first-run dialog of this start asks about (`None`: no dialog
     /// asks): it approves nothing; only the dialog's Start moves it to [`Self::approved`].
     pub asking: Option<Approved>,
@@ -743,6 +746,7 @@ pub fn dump(wb: &Workbench) -> Value {
             "cols": c.surface.as_ref().map(|s| s.dims.0),
             "rows": c.surface.as_ref().map(|s| s.dims.1),
             "resolving": c.job.is_some() || c.shell_job.is_some(),
+            "shellChoice": c.shell_choice,
             // A past chat's page (nothing runs)
             "past": c.past.is_some(),
             // The program's signals, every text through `title_text` / `notice_text`
@@ -800,7 +804,25 @@ pub fn running(wb: &Workbench) -> usize {
 }
 
 /// A new terminal chat with `agent_id` (`term:<id>`), started at once (the dialog, the gate).
+/// The Terminal entry in a Windows local folder asks first, PowerShell or Command Prompt
+/// ([`ask_shell`]): at the Quick Pick here, as no control is known; [`new_chat_at`] knows one.
 pub fn new_chat(wb: &mut Workbench, cx: &mut Cx, agent_id: &str) {
+    new_chat_at(wb, cx, agent_id, None, false);
+}
+
+/// [`new_chat`] from the control that was clicked (`anchor`) or the keyboard (`keyboard`): where
+/// the Windows question opens. No chat is made until it is answered; a start that would be
+/// refused anyway asks nothing (the chat is made and says why).
+pub fn new_chat_at(wb: &mut Workbench, cx: &mut Cx, agent_id: &str, anchor: Option<ferrum_gfx::Rect>, keyboard: bool) {
+    if is_shell(agent_id) && asks_here(wb) && question_refusal(wb).is_none() {
+        let then: ShellThen = Box::new(|wb, cx, name| make_chat(wb, cx, SHELL_ID, Some(name)));
+        return ask_shell(wb, cx, anchor, keyboard, then);
+    }
+    make_chat(wb, cx, agent_id, None);
+}
+
+/// [`new_chat`] after the question: the chat is made with the answer (`choice`) and started.
+fn make_chat(wb: &mut Workbench, cx: &mut Cx, agent_id: &str, choice: Option<&'static str>) {
     // a chat without a project: its scratch folder first, once, before the chat exists
     // (opening it as the window's folder ends every chat of the old one); never for a start that
     // is refused anyway
@@ -819,6 +841,7 @@ pub fn new_chat(wb: &mut Workbench, cx: &mut Cx, agent_id: &str) {
         resumed: false,
         approved: None,
         shell: None,
+        shell_choice: choice,
         asking: None,
         surface: None,
         title: None,
@@ -1446,6 +1469,77 @@ fn shell_refusal(wb: &Workbench) -> Option<String> {
     refusal(wb)
 }
 
+/// (Terminal in chat, Windows) What is asked when the Terminal entry starts in a local folder:
+/// the PowerShell / Command Prompt question. Answers its pick.
+type ShellThen = Box<dyn FnOnce(&mut Workbench, &mut Cx, &'static str)>;
+
+/// The start cannot ask: nothing chose between the two shells (a start that reached the shell
+/// without the question: never by a button, always refused).
+const CHOOSE_SHELL_TEXT: &str = "Choose PowerShell or Command Prompt to start Terminal.";
+
+/// A debug build's scripted run only (`FERRUM_TEST_TERMINAL_ASK_SHELL`): the value that makes a
+/// Linux window ask the Windows question (`1`; `missing`: the pick is answered "not found";
+/// `env`: the Windows environment refusal applies). A release build has no such name.
+#[cfg(debug_assertions)]
+fn ask_forced(wb: &Workbench) -> Option<String> {
+    wb.start.test_mode.then(|| std::env::var("FERRUM_TEST_TERMINAL_ASK_SHELL").ok().filter(|v| !v.is_empty())).flatten()
+}
+#[cfg(not(debug_assertions))]
+fn ask_forced(_wb: &Workbench) -> Option<String> {
+    None
+}
+
+/// Does the Terminal entry ask now (`shell::needs_choice`)? On the UI thread, so by the words of
+/// the folder's path only: a `\\wsl$\<distro>\...` folder never asks (the distribution's shell
+/// starts). A drive letter mapped into a distribution is not known here and asks; the pick then
+/// starts that Windows shell in the folder.
+fn asks_here(wb: &Workbench) -> bool {
+    let windows = cfg!(windows) || ask_forced(wb).is_some();
+    let root = wb.workspace.as_ref().and_then(|w| w.root.as_local()).map(|r| r.to_string_lossy().into_owned());
+    shell::needs_choice(windows, super::hostfs::folder_is_remote(wb), root.is_some_and(|r| shell::in_distribution_words(&r)))
+}
+
+/// Why the question is not asked: the start would be refused ([`shell_refusal`]: the feature,
+/// Restricted Mode, the folder, a remote window, the Windows environment), or the limit is
+/// reached. A chat without a project has no folder yet (its scratch folder is made after the
+/// answer): its folder is not asked about.
+fn question_refusal(wb: &Workbench) -> Option<String> {
+    let scratch = wb.workspace.is_none() && wb.agent.scratch.pending;
+    let why = match scratch {
+        false => shell_refusal(wb),
+        true => (!on(wb)).then(|| crate::features::terminal_agents_off_text(wb).to_string()).or_else(|| super::unavailable_reason(wb)),
+    };
+    let forced = ask_forced(wb).is_some_and(|v| v == "env");
+    why.or_else(|| windows_env_refusal(cfg!(windows) || forced, std::env::vars_os().map(|(k, _)| k)).map(str::to_string))
+        .or_else(|| (running(wb) >= MAX_RUNNING).then(|| LIMIT_TEXT.to_string()))
+}
+
+/// The Windows question: PowerShell or Command Prompt, each time, no default, nothing remembered
+/// (nothing is written to settings or state). A menu at `anchor` (the control that was clicked);
+/// with none, the Quick Pick (no control on screen). `keyboard` highlights the first row, a click
+/// none. A pick runs `then` with the fixed name; Escape runs nothing.
+fn ask_shell(wb: &mut Workbench, cx: &mut Cx, anchor: Option<ferrum_gfx::Rect>, keyboard: bool, then: ShellThen) {
+    let _ = &cx;
+    let items: Vec<crate::quick_input::QuickItem> = [shell::POWERSHELL, shell::COMMAND_PROMPT]
+        .into_iter()
+        .map(|n| crate::quick_input::QuickItem { label: n.into(), id: n.into(), ..Default::default() })
+        .collect();
+    let pick = move |wb: &mut Workbench, cx: &mut Cx, it: &crate::quick_input::QuickItem| {
+        // only the two fixed names ever leave here
+        let name = match it.id.as_str() {
+            shell::POWERSHELL => shell::POWERSHELL,
+            shell::COMMAND_PROMPT => shell::COMMAND_PROMPT,
+            _ => return,
+        };
+        then(wb, cx, name);
+    };
+    match anchor {
+        Some(at) => crate::dropdown::open_menu(wb, at, None, items, vec![None, None], vec![crate::dropdown::Break::None, crate::dropdown::Break::None], keyboard.then_some(0), Box::new(pick)),
+        None => crate::quick_input::open_pick(wb, "Start Terminal with", items, pick),
+    }
+    wb.agent.chat_dirty = true;
+}
+
 /// The start of the Terminal entry's chat `chat`, at once: no definition, no first-run dialog,
 /// no approval, no folder question. The checks ([`shell_refusal`], the limit), then the shell
 /// is looked for on a thread (`terminal::shell::local`: the USER settings or the environment,
@@ -1473,10 +1567,21 @@ fn start_shell(wb: &mut Workbench, chat: &str) {
     let slow = wb.start.test_mode.then(|| std::env::var("FERRUM_TEST_TERMINAL_RESOLVE_MS").ok().and_then(|v| v.parse::<u64>().ok())).flatten();
     #[cfg(not(debug_assertions))]
     let slow: Option<u64> = None;
+    // (Windows local folder) the shell the user picked; asked for before the start, never here
+    let choice = chat_mut(wb, chat).and_then(|c| c.shell_choice);
+    if choice.is_none() && asks_here(wb) {
+        return fail(wb, chat, &question_refusal(wb).unwrap_or_else(|| CHOOSE_SHELL_TEXT.into()));
+    }
+    let missing = ask_forced(wb).is_some_and(|v| v == "missing");
     let (tx, rx) = unbounded();
     let waker = wb.waker.clone();
     let spawned = std::thread::Builder::new().name("ferrum-agent-term-start".into()).spawn(move || {
-        let found = shell::local(&facts).and_then(|s| shell::exec_path(&facts, &s).map(|exec| (s, exec)));
+        let looked = match (choice, missing) {
+            (Some(name), true) => Err(format!("{name} was not found on this computer.")),
+            (Some(name), false) => shell::chosen(&facts, name),
+            (None, _) => shell::local(&facts),
+        };
+        let found = looked.and_then(|s| shell::exec_path(&facts, &s).map(|exec| (s, exec)));
         if let Some(ms) = slow {
             std::thread::sleep(std::time::Duration::from_millis(ms));
         }
@@ -2147,6 +2252,12 @@ fn chat_arg(wb: &Workbench, args: &Value) -> Option<String> {
 /// true}`: with `resumeArgs`): the program resolved anew, the first-run dialog unless that
 /// definition is approved, the folder's gate. Nothing while it runs or waits for an answer.
 pub(crate) fn start_again(wb: &mut Workbench, cx: &mut Cx, args: &Value) {
+    start_again_at(wb, cx, args, None, false);
+}
+
+/// [`start_again`] from the button that was pressed (`anchor`) or the keyboard: the Terminal
+/// entry in a Windows local folder asks again, there.
+pub(crate) fn start_again_at(wb: &mut Workbench, cx: &mut Cx, args: &Value, anchor: Option<ferrum_gfx::Rect>, keyboard: bool) {
     let Some(chat) = chat_arg(wb, args) else { return };
     let resume = args.get("continue").and_then(Value::as_bool).unwrap_or(false);
     let Some(c) = chat_mut(wb, &chat) else { return };
@@ -2157,6 +2268,18 @@ pub(crate) fn start_again(wb: &mut Workbench, cx: &mut Cx, args: &Value) {
     // (an approval kept from the last start is asked of the store again before the spawn)
     if let Some(a) = c.approved.as_mut() {
         a.resume = resume;
+    }
+    if is_shell(&c.agent) {
+        c.shell_choice = None;
+        if asks_here(wb) && question_refusal(wb).is_none() {
+            let then: ShellThen = Box::new(move |wb, cx, name| {
+                if let Some(c) = chat_mut(wb, &chat) {
+                    c.shell_choice = Some(name);
+                }
+                start(wb, cx, &chat, resume);
+            });
+            return ask_shell(wb, cx, anchor, keyboard, then);
+        }
     }
     start(wb, cx, &chat, resume);
 }
@@ -2385,6 +2508,7 @@ fn past_chat(wb: &mut Workbench, agent_id: &str, id: &str) -> Option<TermChat> {
         resumed: false,
         approved: None,
         shell: None,
+        shell_choice: None,
         asking: None,
         surface: None,
         title: None,
