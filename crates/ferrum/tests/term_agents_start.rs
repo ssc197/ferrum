@@ -749,7 +749,7 @@ fn an_approval_removed_before_the_spawn_starts_nothing() {
     let st = run_args(
         &e,
         &format!(
-            "{}{}{GATE_UP}wait 500\nwrite-file {} {{\"confirmed\": {{}}}}\nadvance 500\nclick-at /modal/rects/0\nsettle\nwait-for 20000 /agent/terminal/chats/0/state == \"ended\"\nsettle\n",
+            "{}{}{GATE_UP}wait-for 20000 /agent/terminal/confirm/written == 1\nwait-for 20000 /agent/history/writerIdle == true\nwrite-file {} {{\"confirmed\": {{}}}}\nadvance 500\nclick-at /modal/rects/0\nsettle\nwait-for 20000 /agent/terminal/chats/0/state == \"ended\"\nsettle\n", // waits for the approval's write
             open_dialog(),
             read_and_start(3),
             store.display()
@@ -760,4 +760,35 @@ fn an_approval_removed_before_the_spawn_starts_nothing() {
     assert_eq!(chats(&st)[0]["error"], WITHDRAWN, "{}", chats(&st)[0]);
     assert_eq!(st["agent"]["terminal"]["confirm"]["confirmed"], json!({}), "{}", st["agent"]["terminal"]["confirm"]);
     nothing_started(&st);
+}
+
+/// Chat A ran definition X (approved); chat B then approved Y for the same agent
+/// (the store keeps one fingerprint per host and agent: Y replaced X); the definition goes back
+/// to X. Start Again on A: the first-run dialog for X at once (A's approval of its last run is
+/// not one the store holds), never the folder's question and a withdrawn start; nothing runs.
+#[test]
+fn a_kept_approval_the_store_no_longer_holds_asks_the_dialog_again() {
+    let e = env();
+    let st = run_args(
+        &e,
+        &format!(
+            "cmd workbench.action.chat.open\n{}cmd workbench.action.chat.terminal.stop\nwait-for 20000 /agent/terminal/chats/0/state == \"exited\"\nsettle\n\
+             {}{}wait-for 20000 /modal/message == \"{TITLE}\"\nsettle\n{}{GATE_START}wait-for 20000 /agent/terminal/chats/1/state == \"running\"\nsettle\n\
+             cmd workbench.action.chat.terminal.stop\nwait-for 20000 /agent/terminal/chats/1/state == \"exited\"\nsettle\n{}\
+             wait-for 20000 /agentMode/nav/totalRows == 2\nsettle\nclick-at /agentMode/nav/sections/0/rows/1/rect\nsettle\n{START_AGAIN}",
+            first_start(),
+            rewrite_with_extra(&e),
+            pick("term:fake"),
+            read_and_start(3),
+            rewrite_back(&e)
+        ),
+        &["--agent"],
+        &[],
+    );
+    assert_eq!(st["modal"]["message"], TITLE, "the first-run dialog for X: {}", st["modal"]["message"]);
+    assert!(!rows(&st).iter().any(|r| r == "extra"), "the dialog shows X, not Y: {:?}", rows(&st));
+    assert_eq!(spawns(&st), 2, "nothing more ran");
+    let a = chats(&st).iter().find(|c| c["state"] == "confirming").unwrap_or_else(|| panic!("{}", st["agent"]["terminal"]["chats"]));
+    assert!(a["approved"].is_null() && !a["asking"].is_null(), "{a}");
+    assert_eq!(st["agent"]["terminal"]["confirm"]["shown"], 3);
 }

@@ -320,19 +320,26 @@ fn an_osc8_over_its_cap_is_no_link_and_a_long_legal_one_works() {
     // an open link, then the over-cap one: its text carries neither
     out.extend_from_slice(format!("\x1b]8;;https://first.example/\x1b\\FIRST\x1b]8;id={};{long_url}\x1b\\NEXT\x1b]8;;\x1b\\ ", "j".repeat(3000)).as_bytes());
     // ended by SUB (the emulator dispatches it there, then executes SUB)
-    out.extend_from_slice(format!("\x1b]8;id={};{long_url}\x1aSUBX\x1b]8;;\x1b\\ END\n", "k".repeat(3000)).as_bytes());
+    out.extend_from_slice(format!("\x1b]8;id={};{long_url}\x1aSUBX\x1b]8;;\x1b\\ ", "k".repeat(3000)).as_bytes()); // the line goes on
+    // a legal link open before a synchronized update survives a normal update
+    out.extend_from_slice(b"\x1b]8;;https://keep.example/\x1b\\\x1b[?2026hKEEP\x1b[?2026l\x1b]8;;\x1b\\ ");
+    // inside a synchronized update (the emulator buffers it and replays it at its end)
+    out.extend_from_slice(format!("\x1b]8;;https://before.example/\x1b\\\x1b[?2026h\x1b]8;id={};{long_url}\x1b\\SYNC\x1b]8;;\x1b\\\x1b[?2026l ", "l".repeat(3000)).as_bytes());
+    // an update that is never ended (the 150 ms timeout replays it)
+    out.extend_from_slice(format!("\x1b[?2026h\x1b]8;id={};{long_url}\x1b\\TMO\x1b]8;;\x1b\\ END\n", "m".repeat(3000)).as_bytes());
     std::fs::write(&file, &out).unwrap();
     let (t, buf, r) = link_term(&format!("cat '{}'; sleep 30", file.display()));
     let _ = std::fs::remove_dir_all(&dir);
     let line = buf.row_text(r);
     let at = |s: &str| line.find(s).unwrap_or_else(|| panic!("{s} in {line:?}")) + 1;
-    for word in ["LONG", "NEXT", "SUBX"] {
+    for word in ["LONG", "NEXT", "SUBX", "SYNC", "TMO"] { // SYNC, TMO
         let li = t.link_info_at(r, at(word));
         assert!(li.as_ref().is_none_or(|l| l.uri == long_url), "{word}: a cut URL: {:?}", li.map(|l| l.uri.len()));
         assert_eq!(t.link_at(r, at(word)), None, "{word}: no link");
     }
     assert_eq!(t.link_at(r, at("GOOD")).as_deref(), Some(good_url.as_str()), "a 2048-byte URL is a link");
     assert_eq!(t.link_at(r, at("FIRST")).as_deref(), Some("https://first.example/"));
+    assert_eq!(t.link_at(r, at("KEEP")).as_deref(), Some("https://keep.example/"), "a link across a normal update");
 }
 
 #[test]

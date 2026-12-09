@@ -1147,7 +1147,14 @@ fn resolved(wb: &mut Workbench, cx: &mut Cx, chat: &str, r: Result<Program, Reso
             c.state = State::Confirming;
         }
     }
-    let approved_now = wb.agent.term.chats.iter().find(|c| c.id == chat).is_some_and(|c| c.approved.is_some());
+    // an approval kept from an earlier run counts only while the store holds it
+    // (one fingerprint per host and agent: another chat's approval may have replaced it)
+    confirm::ensure_loaded(wb);
+    let kept = wb.agent.term.chats.iter().find(|c| c.id == chat).and_then(|c| c.approved.as_ref()).map(|a| (a.host.clone(), a.fingerprint));
+    let approved_now = kept.is_some_and(|(h, fp)| confirm::approved(wb, &h, &agent_id, &fp));
+    if !approved_now && let Some(c) = chat_mut(wb, chat) {
+        c.approved = None;
+    }
     if !approved_now {
         let fingerprint = def.fingerprint(&host, &program);
         let a = Approved { agent: def, program, host, fingerprint, resume };

@@ -359,6 +359,12 @@ where
                         while let Some(c) = cuts.next_if(|&c| c <= to) {
                             parser.advance(term, &buf[*from..c]);
                             *from = c;
+                            // inside a synchronized update the emulator only
+                            // buffered the cut link: the update ends here (its bytes replayed, as
+                            // its timeout would), so the link is dispatched before it is ended
+                            if parser.sync_timeout().sync_timeout().is_some() {
+                                parser.stop_sync(term);
+                            }
                             ansi::Handler::set_hyperlink(term, None);
                         }
                         parser.advance(term, &buf[*from..to]);

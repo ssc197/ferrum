@@ -107,6 +107,10 @@ pub struct History {
     pub resumed: u64,
     /// Writes of the index handed to the writer thread
     pub writes: u64,
+    /// Files handed to the writer thread, and those it has written (or failed to):
+    /// equal when nothing waits in its queue (dump `/agent/history/writerIdle`, for tests).
+    handed: u64,
+    flushed: std::sync::Arc<std::sync::atomic::AtomicU64>,
     /// Bumped on every change of the index (Agent Mode's chat list rebuilds on a change).
     pub version: u64,
     /// The IDE chat's History tab while it is open (`history_tab.rs`).
@@ -140,6 +144,8 @@ impl Default for History {
             reads: 0,
             resumed: 0,
             writes: 0,
+            handed: 0,
+            flushed: Default::default(),
             version: 0,
             tab: None,
             loaded_mtime: None,
@@ -245,6 +251,7 @@ pub(crate) fn write_on_writer(wb: &mut Workbench, path: PathBuf, text: String) {
         let (tx, rx) = unbounded::<(PathBuf, String)>();
         let (done_tx, done_rx) = unbounded::<()>();
         let written = hs.written_mtime.clone();
+        let flushed = hs.flushed.clone();
         let index = index_path();
         let spawned = std::thread::Builder::new().name("ferrum-agent-history".into()).spawn(move || {
             // told when the queue is drained and closed (the quit waits for it: `quit_flush`)
@@ -257,7 +264,9 @@ pub(crate) fn write_on_writer(wb: &mut Workbench, path: PathBuf, text: String) {
                 }
                 // only the newest of what is queued, per file
                 let mut newest: Vec<(PathBuf, String)> = vec![first];
+                let mut taken = 1u64;
                 for (p, t) in rx.try_iter() {
+                    taken += 1;
                     match newest.iter_mut().find(|(q, _)| *q == p) {
                         Some(slot) => slot.1 = t,
                         None => newest.push((p, t)),
@@ -276,6 +285,7 @@ pub(crate) fn write_on_writer(wb: &mut Workbench, path: PathBuf, text: String) {
                         *w = Some(m);
                     }
                 }
+                flushed.fetch_add(taken, std::sync::atomic::Ordering::Release);
             }
         });
         if spawned.is_err() {
@@ -284,8 +294,10 @@ pub(crate) fn write_on_writer(wb: &mut Workbench, path: PathBuf, text: String) {
         hs.writer = Some(tx);
         hs.writer_done = Some(done_rx);
     }
-    if let Some(w) = &hs.writer {
-        let _ = w.send((path, text));
+    if let Some(w) = &hs.writer
+        && w.send((path, text)).is_ok()
+    {
+        hs.handed += 1;
     }
 }
 
@@ -1308,6 +1320,7 @@ pub fn dump(wb: &Workbench) -> Value {
         "reads": hs.reads,
         "resumed": hs.resumed,
         "writes": hs.writes,
+        "writerIdle": hs.handed == hs.flushed.load(std::sync::atomic::Ordering::Acquire),
         "gathering": hs.gather.is_some(),
         "open": hs.index.as_ref().and_then(|ix| folder(wb).and_then(|(k, _)| ix.open.get(&k).cloned())).map(|(a, i)| json!([a, i])),
         "indexEntries": hs.index.as_ref().map(|ix| ix.entries.len()),
