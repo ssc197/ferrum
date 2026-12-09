@@ -852,7 +852,7 @@ fn every_printed_name_says_terminal() {
     let dump = |i: usize| format!("dump-state {}\n", p[i].display());
     let script = format!(
         "cmd workbench.action.chat.open\n{}{}{}settle\n{}\
-         cmd workbench.action.chat.selectAgent\nwait-for 5000 /quickInput != null\nsettle\n{}key escape\nsettle\n\
+         cmd workbench.action.chat.selectAgent\nwait-for 5000 /dropdown != null\nsettle\n{}key escape\nsettle\n\
          {}{}{}{}{GATE_UP}{}advance 500\nclick-at /modal/rects/0\nsettle\n{}{WAIT_READY}{}\
          {BLUR}chat-term-send x\nwait-for 20000 /agent/terminal/chats/0/toasted == true\nsettle\n{}\
          click-toast Show chat\nsettle\n{BLUR}chat-term-send y\nwait-for 20000 /agent/terminal/chats/0/notice == \"hello\"\nwait-for 20000 /agent/terminal/chats/0/toasted == true\nsettle\n{}\
@@ -889,7 +889,8 @@ fn every_printed_name_says_terminal() {
     let dumps: Vec<Value> = p.iter().map(|f| read_dump(f)).collect();
     // each surface was there when its dump was taken
     let at = |i: usize| &dumps[i];
-    assert!(at(1)["quickInput"]["items"].as_array().is_some_and(|i| i.len() >= 3), "the Quick Pick: {}", at(1)["quickInput"]);
+    // Select Agent... is the agent menu, a dropdown at the + button, not the Quick Pick
+    assert!(at(1)["dropdown"]["rows"].as_array().is_some_and(|i| i.len() >= 3), "the menu: {}", at(1)["dropdown"]);
     assert_eq!(at(2)["modal"]["message"], TITLE);
     assert!(at(3)["modal"]["message"].as_str().unwrap().contains("Ferrum does not know which files"), "{}", at(3)["modal"]);
     assert!(at(3)["modal"]["summary"]["details"][0]["text"].as_str().is_some_and(|s| s.starts_with("A terminal agent runs")), "the statement is the gate list's first row: {}", at(3)["modal"]["summary"]);

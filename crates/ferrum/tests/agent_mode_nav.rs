@@ -353,6 +353,46 @@ fn new_chat_keeps_the_project_and_without_a_project_does_not() {
     assert_eq!(none["mode"], "agent");
 }
 
+/// Agent Mode's "New chat" in a project opens the agent menu at its own button and starts nothing
+/// by itself (terminal-simple 3b).
+#[test]
+fn agent_modes_new_chat_in_a_project_opens_the_menu_at_its_button() {
+    let e = env_claude();
+    let s = format!(
+        "wait-for 15000 /agent/history/restored/id == \"{A}\"\nwait-for 15000 /agent/availKind/claude-code == \"ready\"\n{SETTLE}{}click-at /agentMode/nav/newChat\n{SETTLE}{}key escape\n{SETTLE}{}",
+        dump(&e, "before.json"),
+        dump(&e, "menu.json"),
+        dump(&e, "closed.json")
+    );
+    ok(&e, &s, &[&p(&e.ws)]);
+    let (before, menu, closed) = (state(&e, "before.json"), state(&e, "menu.json"), state(&e, "closed.json"));
+    assert!(menu["dropdown"].is_object(), "{menu}");
+    assert_eq!(menu["quickInput"], Value::Null);
+    assert_eq!(menu["dropdown"]["anchor"], nav(&before)["newChat"], "at the button that was clicked: {}", menu["dropdown"]);
+    let labels: Vec<&str> = menu["dropdown"]["rows"].as_array().unwrap().iter().map(|r| r["label"].as_str().unwrap()).collect();
+    assert_eq!(labels.first(), Some(&"Terminal"), "{labels:?}");
+    assert!(labels.contains(&"Claude Code"), "{labels:?}");
+    assert_eq!(labels.last(), Some(&"+ Add more agents"), "{labels:?}");
+    // nothing started: the chat on screen is still the restored one; Escape leaves it so
+    assert_eq!(menu["agent"]["history"]["restored"]["id"], A, "{}", menu["agent"]["history"]["restored"]);
+    assert_eq!(closed["dropdown"], Value::Null);
+    assert_eq!(closed["agent"]["history"]["restored"]["id"], A);
+    assert_eq!(closed["agent"]["terminal"]["chats"].as_array().map(Vec::len), Some(0));
+}
+
+/// Agent Mode's own New chat command (the key, and what the flows after a project switch call through
+/// `agent::new_chat`) still starts an empty chat by itself and opens no menu (terminal-simple 3b).
+#[test]
+fn agent_modes_new_chat_command_still_starts_an_empty_chat_and_opens_no_menu() {
+    let e = env_claude();
+    let s = format!("wait-for 15000 /agent/history/restored/id == \"{A}\"\n{SETTLE}cmd ferrum.agentMode.newChat\n{SETTLE}{}", dump(&e, "n.json"));
+    ok(&e, &s, &[&p(&e.ws)]);
+    let n = state(&e, "n.json");
+    assert_eq!(n["dropdown"], Value::Null, "{}", n["dropdown"]);
+    assert_eq!(n["quickInput"], Value::Null);
+    assert_eq!(n["agent"]["history"]["restored"], Value::Null, "an empty chat was started: {}", n["agent"]["history"]["restored"]);
+}
+
 #[test]
 fn a_chat_of_another_folder_switches_light_and_resumes_there() {
     let e = env_claude();

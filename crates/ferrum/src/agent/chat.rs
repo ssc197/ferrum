@@ -436,6 +436,8 @@ struct Painted {
     tabs: Vec<(&'static str, Rect, bool)>,
     review_count: usize,
     more: Rect,
+    /// The + button (New Chat): where the agent menu opens.
+    new_chat: Rect,
     follow: bool,
     /// (used, size, %, warning)
     gauge: Option<(u64, u64, u64, bool, Rect)>,
@@ -488,6 +490,11 @@ impl ChatView {
             let stored = super::history::stored_agent_name(wb, agent);
             Arc::new(crate::agent_mode::nav::mark_in(&crate::agent_mode::nav::configured_agents(wb), agent, stored.as_deref()))
         })
+    }
+
+    /// Where the + button was painted (`None`: it is not on screen).
+    pub fn new_chat_rect(&self) -> Option<Rect> {
+        Some(self.painted.new_chat).filter(|r| r.w > 0.0 && r.h > 0.0)
     }
 
     pub fn new() -> ChatView {
@@ -1265,6 +1272,7 @@ impl SidebarView for ChatView {
                 let eye = Rect::new(new_r.x - m.px(4.0) - b, y0, b, b);
                 self.icon_act(scene, wb, eye, Act::Follow, true, super::follow::draw_eye);
             }
+            self.painted.new_chat = new_r;
             self.icon_act(scene, wb, new_r, Act::NewChat, false, |s, r, c| view_kit::draw_glyph(s, view_kit::Glyph::Plus, r, c));
             self.icon_act(scene, wb, more_r, Act::More, false, |s, r, c| {
                 let d = (r.w * 0.2).round().max(2.0);
@@ -2812,9 +2820,11 @@ impl ChatView {
 
     fn activate(&mut self, wb: &mut Workbench, cx: &mut Cx, act: Act, clicked: bool) {
         match act {
+            // the menu opens at this button and starts nothing: the user picks (a click: no row is
+            // highlighted; Enter on the focused button: the agent used last is)
             Act::NewChat => {
                 super::termchat::form::close(wb);
-                super::new_chat(wb, cx)
+                super::menu::open_agent_menu(wb, cx, Some(self.painted.new_chat), !clicked)
             }
             Act::More if centre::is_agent(wb) => centre::header_menu(wb, self.painted.more, !clicked),
             Act::TitleRename => centre::rename(wb, cx),
@@ -3017,6 +3027,7 @@ impl ChatView {
                 "tabs": p.tabs.iter().map(|(l, r, on)| json!({"label": l, "rect": rj(*r), "active": on})).collect::<Vec<_>>(),
                 "reviewCount": p.review_count,
                 "more": rj(p.more),
+                "newChat": rj(p.new_chat),
                 "follow": p.follow,
             },
             "gauge": p.gauge.map(|(used, size, pct, warn, r)| json!({"pct": pct, "used": used, "size": size, "warning": warn, "rect": rj(r), "tooltip": format!("Context used: {} of {} tokens", k(used), k(size))})),
@@ -5613,73 +5624,12 @@ pub fn show_history_tab(wb: &mut Workbench, cx: &mut Cx) {
     super::history_tab::open(wb, cx);
 }
 
-/// The "+ Add another agent..." item of Select Agent... (never an agent id: those are at most
-/// 64 characters of a settings key).
-const ADD_AGENT_ITEM: &str = "\u{0}add-agent";
-
-/// The line under a terminal agent's name in the pickers. changed:
-/// the statement's own constant.
-const TERMINAL_PICK_STATEMENT: &str = super::termchat::form::STATEMENT_SHORT;
-
 /// The pickers' last item: the add form. The id is longer than any agent id (a custom
 /// agent's is at most 64 bytes, a terminal agent's 37), so it is never one.
 pub(crate) const ADD_TERMINAL_AGENT_ITEM: &str = "\u{0}add-terminal-agent: the form in the chat's body, never an agent id of any kind";
 
 /// Its label.
 pub(crate) const ADD_TERMINAL_AGENT_LABEL: &str = "Add a terminal agent...";
-
-pub fn pick_agent(wb: &mut Workbench, _cx: &mut Cx) {
-    super::ensure_detect(wb, false);
-    // the added agents only; the others through "+ Add another agent..." (`added.rs`)
-    let mut items: Vec<QuickItem> = wb
-        .agent
-        .entries
-        .iter()
-        .filter(|e| super::added::is_added(wb, &e.id))
-        .map(|e| {
-            // the same words as the welcome's rows
-            let st = super::welcome::row_state(wb, &e.id).label();
-            QuickItem { label: e.display_name.clone(), description: st.into(), detail: e.quirks.notes.first().cloned().unwrap_or_default(), id: e.id.clone(), ..Default::default() }
-        })
-        .collect();
-    //  the terminal agents of the user settings, always added (none while the feature is
-    // off): "<name> (terminal)" and the one-line statement; a pick starts a terminal chat of its own
-    let configured = crate::agent_mode::nav::configured_agents(wb);
-    for r in super::termchat::rows(wb) {
-        let label = crate::mark::label(&crate::agent_mode::nav::mark_in(&configured, &r.id, None));
-        items.push(QuickItem { label, description: r.state.label().into(), detail: TERMINAL_PICK_STATEMENT.into(), id: r.id, ..Default::default() });
-    }
-    if !super::added::not_added(wb).is_empty() {
-        items.push(QuickItem { label: "+ Add another agent...".into(), description: String::new(), detail: "Installed agents you have not added to Ferrum yet".into(), id: ADD_AGENT_ITEM.into(), ..Default::default() });
-    }
-    //  the last item, while the feature is in effect
-    if crate::features::terminal_agents_on(wb) && super::termchat::old_definitions_on(wb) {
-        items.push(QuickItem { label: ADD_TERMINAL_AGENT_LABEL.into(), id: ADD_TERMINAL_AGENT_ITEM.into(), ..Default::default() });
-    }
-    // the agent is fixed per chat: choosing one opens a new chat with it (the old chat
-    // stays in the history)
-    crate::quick_input::open_pick(wb, "Start a chat with", items, |wb, cx, it| {
-        if it.id == ADD_AGENT_ITEM {
-            super::added::show_add(wb);
-            return;
-        }
-        if it.id == ADD_TERMINAL_AGENT_ITEM {
-            super::termchat::form::open(wb, cx);
-            return;
-        }
-        if super::termchat::is_terminal(&it.id) {
-            // a terminal chat of its own (the first-run dialog, the gate); the selected ACP agent is unchanged
-            super::termchat::new_chat(wb, cx, &it.id);
-            wb.agent.chat_dirty = true;
-            return;
-        }
-        wb.agent.last_choice = Some(it.id.clone());
-        wb.agent.choice = None;
-        wb.agent.selected = it.id.clone();
-        super::new_chat_for_selected(wb, cx);
-        wb.agent.chat_dirty = true;
-    });
-}
 
 /// The agent of the chat on screen: the live chat's connection, a chat restored from the
 /// history (it carries its agent), else the agent the next message starts. Every status

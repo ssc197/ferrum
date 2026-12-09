@@ -370,7 +370,7 @@ fn the_chat_header_and_the_choice_cards_carry_marks() {
     b["name"] = json!("Beta Agent");
     st["ferrum.agent.customAgents"].as_array_mut().unwrap().push(b);
     std::fs::write(e.cfg.join("settings.json"), st.to_string()).unwrap();
-    let s = format!("{}wait-for 60000 /agent/availKind/fakeb == \"ready\"\ncmd workbench.action.chat.newChat\nsettle\n{}", agent_env::OPEN, agent_env::dump(&e, "choice.json"));
+    let s = format!("{}wait-for 60000 /agent/availKind/fakeb == \"ready\"\ncmd workbench.action.chat.newChat {{\"agent\": \"fake\"}}\nsettle\n{}", agent_env::OPEN, agent_env::dump(&e, "choice.json"));
     let (code, out) = agent_env::run_local(&e, &s, &[&agent_env::p(&e.ws)]);
     assert_eq!(code, 0, "{out}");
     let o = agent_env::state(&e, "choice.json");
@@ -395,7 +395,9 @@ fn the_quick_pick_rows_say_terminal() {
     assert!(desc(&format!("term:gone\n{GONE_CHAT}")).starts_with("Old Tool (terminal) \u{b7} "), "{pick:?}");
     assert!(desc(&format!("zeta\n{ZETA_CHAT}")).starts_with("Zeta \u{b7} "), "{pick:?}");
     // Select Agent...: the terminal agent "<name> (terminal)", with the one-line statement
-    let st = run(&e, &format!("{}cmd workbench.action.chat.selectAgent\nwait-for 5000 /quickInput != null\nsettle\n", resolved_agents()));
+    // (Select Agent... is the agent menu, a dropdown at the + button; with the chat
+    // hidden no control is on screen and the Quick Pick shows the same rows, which is what this checks)
+    let st = run(&e, &format!("{}cmd workbench.action.chat.close\nsettle\ncmd workbench.action.chat.selectAgent\nwait-for 5000 /quickInput != null\nsettle\n", resolved_agents()));
     let q = &st["quickInput"];
     let at = q["items"].as_array().expect("the items").iter().position(|l| l == "Gemini CLI (terminal)").unwrap_or_else(|| panic!("{}", q["items"]));
     assert_eq!(q["ids"][at], "term:gem", "{q}");

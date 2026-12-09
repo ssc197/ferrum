@@ -84,6 +84,9 @@ fn cmd(id: &str, args: Value) -> String {
 }
 
 /// The tool answer to call `id`: (its JSON, is an error).
+/// The row of Codex in the agent menu: Terminal, Claude Code, Codex.
+const CODEX_ROW: usize = 2;
+
 fn answer_to(e: &agent_env::Env, id: u64) -> (Value, bool) {
     tool_answer(e, &json!(id)).unwrap_or_else(|| panic!("no tool answer to {id}: {:?}", claude_log(e).iter().rev().take(8).collect::<Vec<_>>()))
 }
@@ -928,7 +931,7 @@ fn a_card_for_another_agent_gets_a_toast() {
     settings["ferrum.agent.addedAgents"] = json!(["claude-code", "codex"]);
     std::fs::write(e.cfg.join("settings.json"), settings.to_string()).unwrap();
     let s = format!(
-        "{}{OPEN_CLAUDE}wait-for 15000 /agent/availKind/codex == \"ready\"\n{SUBMIT}wait-for 20000 /agent/conns/0/session != null\ncmd workbench.action.chat.selectAgent\nwait 200\ntype Codex\nwait 200\nkey enter\nsettle\nwait-for 20000 /vault/hub/waiting == 1\nwait-for 20000 /agent/cards >= 1\nsettle\n{}{}settle\n{}{}{}",
+        "{}{OPEN_CLAUDE}wait-for 15000 /agent/availKind/codex == \"ready\"\n{SUBMIT}wait-for 20000 /agent/conns/0/session != null\ncmd workbench.action.chat.selectAgent\nsettle\nclick-at /dropdown/rows/2/rect\nsettle\nwait-for 20000 /vault/hub/waiting == 1\nwait-for 20000 /agent/cards >= 1\nsettle\n{}{}settle\n{}{}{}",
         unlock_lines(),
         dump(&e, "b.json"),
         cmd("agent.showPermission", json!({"id": 1})),
@@ -973,7 +976,8 @@ fn a_card_shown_again_is_armed_again() {
             dump(e, "s.json")
         )
     };
-    let pick = |name: &str| format!("cmd workbench.action.chat.selectAgent\nwait 200\ntype {name}\nwait 200\nkey enter\n");
+    // Select Agent... is the agent menu (no filter field): the row of the agent is clicked
+    let pick = |row: usize| format!("cmd workbench.action.chat.selectAgent\nsettle\nclick-at /dropdown/rows/{row}/rect\n");
     let srv = server();
     let e = setup(&srv);
     go(&e, &format!("{}cmd agent.denyPermission {{\"id\": 1}}\n{}", shown(&e), turn_done(0)));
@@ -983,7 +987,7 @@ fn a_card_shown_again_is_armed_again() {
     let s = format!(
         "{}{}settle\n{}advance 2000\nsettle\n{}{}wait 300\nsettle\n{}{PAST_GUARD}{}wait-for 20000 /vault/hub/calls == 0\n{}{}",
         shown(&e),
-        pick("Codex"),
+        pick(CODEX_ROW),
         dump(&e, "o.json"),
         cmd("agent.showPermission", json!({"id": 1})),
         click(allow),
@@ -1373,13 +1377,14 @@ fn a_seen_card_back_after_frames_without_it_has_to_be_seen_again() {
     let mut settings: Value = serde_json::from_str(&std::fs::read_to_string(e.cfg.join("settings.json")).unwrap()).unwrap();
     settings["ferrum.agent.addedAgents"] = json!(["claude-code", "codex"]);
     std::fs::write(e.cfg.join("settings.json"), settings.to_string()).unwrap();
-    let pick = |name: &str| format!("cmd workbench.action.chat.selectAgent\nwait 200\ntype {name}\nwait 200\nkey enter\n");
+    // Select Agent... is the agent menu (no filter field): the row of the agent is clicked
+    let pick = |row: usize| format!("cmd workbench.action.chat.selectAgent\nsettle\nclick-at /dropdown/rows/{row}/rect\n");
     let s = format!(
         "{}{OPEN_CLAUDE}wait-for 15000 /agent/availKind/codex == \"ready\"\n{SUBMIT}wait-for 20000 /vault/hub/waiting == 1\nwait-for 20000 /agent/cards >= 1\n{}settle\n{PAST_GUARD}settle\nscroll 1000 300 -20000\nsettle\nscroll 1000 300 20000\nsettle\n{PAST_GUARD}settle\n{}{}settle\nadvance 2000\nsettle\n{}{}{}settle\n{PAST_GUARD}settle\n{}{}{}",
         unlock_lines(),
         cmd("agent.showPermission", json!({"id": 1})),
         dump(&e, "s.json"),
-        pick("Codex"),
+        pick(CODEX_ROW),
         dump(&e, "o.json"),
         cmd("agent.showPermission", json!({"id": 1})),
         cmd("agent.test.typeConfirm", json!({"id": 1, "text": "prod"})),

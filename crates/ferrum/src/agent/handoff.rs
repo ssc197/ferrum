@@ -358,6 +358,10 @@ pub fn continue_new(wb: &mut Workbench, cx: &mut Cx, args: &Value) {
 
 /// Continue the reviewed handoff in a new chat with `agent`.
 pub fn continue_with(wb: &mut Workbench, cx: &mut Cx, agent: &str) {
+    // a terminal chat is not an agent a handoff can continue with (nothing reads the document there)
+    if super::termchat::is_terminal(agent) {
+        return;
+    }
     let Some(Job { conn, session, stage: Stage::Review { path }, .. }) = wb.agent.handoff.job.clone() else {
         wb.notify(Level::Info, "There is no handoff document to continue from.");
         return;

@@ -643,6 +643,11 @@ pub(crate) use crate::mark::agent_colour;
 
 // ---------------------------------------------------------------------------- layout
 
+/// Where the nav's "New chat" is painted (`None`: the nav is not on screen).
+pub(crate) fn new_chat_rect(wb: &Workbench) -> Option<Rect> {
+    (wb.am.nav.visible && wb.layout.sidebar.w > 0.0).then_some(wb.am.nav.geo.new_chat).filter(|r| r.w > 0.0)
+}
+
 /// The nav's rects inside the panel `r`.
 fn geometry(wb: &Workbench, r: Rect) -> Geo {
     let m = wb.m;
@@ -1050,7 +1055,7 @@ pub fn pointer(wb: &mut Workbench, ev: &Event, cx: &mut Cx) -> bool {
                 }
                 (Some(Hover::Part(p)), MouseButton::Left) => {
                     wb.am.nav.focus = p;
-                    activate(wb, cx, p);
+                    activate(wb, cx, p, false);
                 }
                 (Some(Hover::Segment(i)), MouseButton::Left) => {
                     wb.am.nav.focus = Part::Group;
@@ -1194,7 +1199,7 @@ pub fn key(wb: &mut Workbench, ev: &Event, cx: &mut Cx) {
         Part::List => list_key(wb, cx, k, mods),
         p => {
             if matches!(k, Key::Enter | Key::Space) {
-                activate(wb, cx, p);
+                activate(wb, cx, p, true);
             }
         }
     }
@@ -1305,8 +1310,14 @@ fn back_to_composer(wb: &mut Workbench, cx: &mut Cx) {
 }
 
 /// Enter / a click on a part.
-fn activate(wb: &mut Workbench, cx: &mut Cx, p: Part) {
+fn activate(wb: &mut Workbench, cx: &mut Cx, p: Part, keyboard: bool) {
     match p {
+        // in a project: the agent menu at this button, nothing starts until a row is picked (the
+        // flows after a switch and without a project call `agent::new_chat`, the cards show)
+        Part::NewChat if wb.workspace.is_some() && !wb.trust.scratch => {
+            let at = wb.am.nav.geo.new_chat;
+            crate::agent::menu::open_agent_menu(wb, cx, Some(at), keyboard);
+        }
         Part::NewChat => {
             wb.run_command(cx, NEW_CHAT, &Value::Null);
         }

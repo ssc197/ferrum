@@ -637,6 +637,65 @@ fn files_written_after_the_snapshot_are_listed() {
     assert!(review_rows(&st).iter().any(|r| r.contains("late.txt created")), "{}", review_view(&st));
 }
 
+// ---------------------------------------------------------------- the agent menu
+
+/// The + button of the chat's header, then a row of the menu it opens.
+fn plus_then_row(row: usize) -> String {
+    format!("click-at /chat/header/newChat\nsettle\nclick-at /dropdown/rows/{row}/rect\n")
+}
+
+#[test]
+fn picking_terminal_starts_a_terminal_chat() {
+    let e = shell_env();
+    let steps = format!("{OPEN_CHAT}{}{START_FAKE}settle\n", plus_then_row(0));
+    set_script(&e, "read-key\n");
+    let st = run(&e, &steps);
+    let c = &chats(&st)[0];
+    assert_eq!((c["agent"].as_str(), c["state"].as_str()), (Some("term:_shell"), Some("running")), "{c}");
+    assert_eq!(chats(&st).len(), 1);
+    assert_eq!(spawns(&st), 1);
+    // no dialog and no folder question; the menu is gone; the selected ACP agent is not the terminal
+    no_modal(&st, "after picking Terminal");
+    assert_eq!(st["dropdown"], Value::Null);
+    assert!(!st["agent"]["selected"].as_str().unwrap_or("").starts_with("term:"), "selected: {}", st["agent"]["selected"]);
+}
+
+/// The menu through the real rows: Terminal first, then "+ Add more agents" (no agent is added in
+/// this environment), and the entry is reachable through the menu alone (no card for it).
+#[test]
+fn the_terminal_row_is_in_the_real_menu_and_the_cards_have_no_terminal_card() {
+    let e = shell_env();
+    let m = e.dir.path().join("menu.json");
+    let steps = format!("{OPEN_CHAT}click-at /chat/header/newChat\nsettle\n{}", dump(&m));
+    run(&e, &steps);
+    let d = read_json(&m);
+    let labels: Vec<&str> = d["dropdown"]["rows"].as_array().unwrap_or_else(|| panic!("{d}")).iter().map(|r| r["label"].as_str().unwrap()).collect();
+    assert_eq!(labels.first(), Some(&"Terminal"), "{labels:?}");
+    assert_eq!(labels.last(), Some(&"+ Add more agents"), "{labels:?}");
+    assert!(!d["chat"]["choice"].to_string().contains("term:"), "a card for the entry: {}", d["chat"]["choice"]);
+}
+
+/// A debug test run still has the old definitions: the menu lists them after the AI agents (their
+/// own rows, no "Add a terminal agent..." in the menu); a release-like run lists none.
+#[test]
+fn the_menu_lists_old_definitions_only_while_they_are_read() {
+    for release in [false, true] {
+        let e = shell_env();
+        let mut st: Value = serde_json::from_str(&std::fs::read_to_string(&e.user).unwrap()).unwrap();
+        st["ferrum.agent.terminalAgents"] = json!([fake_agent(&e.fake_script)]);
+        std::fs::write(&e.user, st.to_string()).unwrap();
+        let m = e.dir.path().join("menu.json");
+        let steps = format!("{OPEN_CHAT}click-at /chat/header/newChat\nsettle\n{}", dump(&m));
+        let extra: &[(&str, &str)] = if release { &[RELEASE_LIKE] } else { &[] };
+        run_args(&e, &steps, &[], extra);
+        let d = read_json(&m);
+        let labels: Vec<&str> = d["dropdown"]["rows"].as_array().unwrap_or_else(|| panic!("{d}")).iter().map(|r| r["label"].as_str().unwrap()).collect();
+        assert_eq!(labels.iter().any(|l| l.contains("Fake CLI")), !release, "release-like {release}: {labels:?}");
+        assert_eq!((labels.first(), labels.last()), (Some(&"Terminal"), Some(&"+ Add more agents")), "{labels:?}");
+        assert!(!labels.iter().any(|l| l.contains("Add a terminal agent")), "{labels:?}");
+    }
+}
+
 // ---------------------------------------------------------------- the old definitions
 
 /// A run as a release build makes it: no user-defined terminal agent is read or offered
@@ -661,7 +720,7 @@ fn a_release_like_run_offers_no_definition_and_no_form() {
          cmd workbench.action.showCommands\nwait-for 5000 /quickInput != null\ntext terminal agent\nsettle\n{}key escape\nsettle\n\
          cmd workbench.action.chat.addTerminalAgent\nsettle\n{}\
          cmd workbench.action.chat.manageTerminalAgents\nsettle\n{}\
-         cmd workbench.action.chat.selectAgent\nwait-for 5000 /quickInput != null\nsettle\n{}key escape\nsettle\n\
+         cmd workbench.action.chat.selectAgent\nwait-for 5000 /dropdown != null\nsettle\n{}key escape\nsettle\n\
          try-cmd workbench.action.chat.addAgent\nsettle\n{}key escape\nsettle\n\
          write-file {} {rewritten}\nwait 800\nsettle\n{}\
          {}settle\n",
@@ -697,11 +756,17 @@ fn a_release_like_run_offers_no_definition_and_no_form() {
     }
     assert_ne!(read_json(&p("manage.json"))["active"]["path"].as_str().map(Path::new), Some(e.user.as_path()), "Manage Terminal Agents opened the settings");
     // Select Agent... and Add Agent... offer no "Add a terminal agent..."
+    // (Select Agent... is the agent menu, a dropdown at the + button, not the Quick Pick)
     for n in ["select.json", "addagent.json"] {
         let d = read_json(&p(n));
-        assert!(!d["quickInput"].to_string().contains("Add a terminal agent"), "{n}: {}", d["quickInput"]);
-        assert!(!d["quickInput"].to_string().contains("Fake CLI"), "{n}: {}", d["quickInput"]);
+        for part in [&d["quickInput"], &d["dropdown"]] {
+            assert!(!part.to_string().contains("Add a terminal agent"), "{n}: {part}");
+            assert!(!part.to_string().contains("Fake CLI"), "{n}: {part}");
+        }
     }
+    let sel = read_json(&p("select.json"));
+    assert_eq!(sel["quickInput"], Value::Null, "Select Agent... opens the menu at the + button: {}", sel["quickInput"]);
+    assert!(sel["dropdown"].is_object(), "{sel}");
     // the file was never rewritten; the Terminal entry still runs
     assert_eq!(std::fs::read_to_string(&e.user).unwrap(), rewritten, "the user's settings were rewritten");
     let c = &chats(&st)[0];

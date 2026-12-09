@@ -77,7 +77,7 @@ fn card_ids_do_not_collide_across_two_connected_agents() {
     std::fs::write(cfg.join("settings.json"), settings.to_string()).unwrap();
     let s = format!(
         "cmd workbench.action.chat.open\nwait-for 15000 /agent/availKind/fakea == \"ready\"\n{SUBMIT}wait-for 15000 /agent/cards >= 1\ndump-state {}\n\
-         cmd workbench.action.chat.selectAgent\nwait 200\ntype Fake B\nwait 200\nkey enter\nwait 300\n{SUBMIT}wait-for 15000 /agent/cards >= 2\ndump-state {}\n",
+         cmd workbench.action.chat.selectAgent\nsettle\nclick-at /dropdown/rows/2/rect\nwait 300\n{SUBMIT}wait-for 15000 /agent/cards >= 2\ndump-state {}\n",
         root.join("one.json").display(),
         root.join("two.json").display()
     );

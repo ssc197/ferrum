@@ -509,7 +509,7 @@ fn a_chat_that_stops_being_shown_tells_its_program_it_lost_the_focus() {
     run(
         &e,
         &format!(
-            "{}{WAIT_READY}type x\nwait-for 20000 /chat/terminal/screen contains \"focus-events-on\"\nsettle\ncmd workbench.action.chat.newChat\nsettle\nwait-for 20000 /agent/terminal/chats/0/state == \"exited\"\n",
+            "{}{WAIT_READY}type x\nwait-for 20000 /chat/terminal/screen contains \"focus-events-on\"\nsettle\ncmd workbench.action.chat.newChat {{\"agent\": \"term:fake\"}}\nsettle\nwait-for 20000 /agent/terminal/chats/0/state == \"exited\"\n",
             open()
         ),
     );
@@ -980,6 +980,9 @@ fn a_flood_of_bells_and_notifications_is_one_toast() {
 #[test]
 fn a_hidden_chats_title_wakes_only_while_a_list_is_shown() {
     let e = env();
+    // What hides the chat is a new chat of an ACP agent, named (New Chat with no argument
+    // opens the menu and starts nothing)
+    with_acp(&e);
     let (d0, d1) = (e.dir.path().join("d0.json"), e.dir.path().join("d1.json"));
     // phase 1: 500 titles, then (after a key) a notification; phase 2: 20 titles, one per key
     let titles: String = (0..20).map(|i| format!("read-key\ntitle s{i}\n")).collect();
@@ -988,7 +991,7 @@ fn a_hidden_chats_title_wakes_only_while_a_list_is_shown() {
     let st = run(
         &e,
         &format!(
-            "{}{WAIT_READY}cmd workbench.action.chat.newChat\nsettle\nwait-for 20000 /agent/terminal/chats/0/visibility == \"Hidden\"\nwait 1200\nsettle\ndump-state {}\n\
+            "{}{WAIT_READY}cmd workbench.action.chat.newChat {{\"agent\": \"acp\"}}\nsettle\nwait-for 20000 /agent/terminal/chats/0/visibility == \"Hidden\"\nwait 1200\nsettle\ndump-state {}\n\
              chat-term-send a\nwait 800\nsettle\ndump-state {}\nchat-term-send b\nwait-for 20000 /agent/terminal/chats/0/notice == \"phase-one-done\"\nsettle\n\
              click-at /chat/header/tabs/2/rect\nsettle\nwait 300\n{keys}wait-for 20000 /agent/terminal/chats/0/title == \"s19\"\nsettle\n",
             open(),
@@ -1431,11 +1434,12 @@ fn field_error(st: &Value, i: usize) -> Option<String> {
 #[test]
 fn the_add_item_opens_the_form_in_the_chat_not_a_quick_pick() {
     let e = env();
-    // Select Agent...: the last item
-    let st = run(&e, &format!("cmd workbench.action.chat.open\nsettle\n{}cmd workbench.action.chat.selectAgent\nwait-for 5000 /quickInput != null\nsettle\n", resolved()));
+    // Add Agent...: the last item (Select Agent... is the agent menu, a dropdown
+    // without this item; the add page is the Quick Pick that still lists it while the old definitions are read)
+    let st = run(&e, &format!("cmd workbench.action.chat.open\nsettle\n{}cmd workbench.action.chat.addAgent\nwait-for 5000 /quickInput != null\nsettle\n", resolved()));
     let items: Vec<String> = st["quickInput"]["items"].as_array().unwrap().iter().map(|i| i.as_str().unwrap().to_string()).collect();
     assert_eq!(items.last().map(String::as_str), Some("Add a terminal agent..."), "{items:?}");
-    let st = run(&e, &format!("cmd workbench.action.chat.open\nsettle\n{}cmd workbench.action.chat.selectAgent\nwait-for 5000 /quickInput != null\ntext Add a terminal agent\nkey enter\nsettle\n", resolved()));
+    let st = run(&e, &format!("cmd workbench.action.chat.open\nsettle\n{}cmd workbench.action.chat.addAgent\nwait-for 5000 /quickInput != null\ntext Add a terminal agent\nkey enter\nsettle\n", resolved()));
     assert_eq!(st["quickInput"], Value::Null, "no second Quick Pick");
     let f = form(&st);
     assert_eq!(f["open"], true, "{f}");
@@ -1735,8 +1739,9 @@ fn the_statement_is_in_the_dialog_the_gate_the_picker_the_strip_and_the_about_pa
     with_acp(&e2);
     let st = run(&e2, "cmd workbench.action.chat.open\nwait-for 60000 /agent/availKind/acp == \"ready\"\ncmd workbench.action.chat.submit {\"text\": \"go\"}\nsettle\nwait-for 20000 /modal/buttons/0 == \"Start Agent\"\nsettle\n");
     assert!(!st["modal"]["detail"].as_str().unwrap_or_default().contains("A terminal agent runs"), "{}", st["modal"]["detail"]);
-    // the picker rows
-    let st = run(&e, &format!("cmd workbench.action.chat.open\nsettle\n{}cmd workbench.action.chat.selectAgent\nwait-for 5000 /quickInput != null\nsettle\n", resolved()));
+    // the picker rows (with the chat hidden no control is on screen and Select Agent...
+    // shows the agent menu's rows in the Quick Pick)
+    let st = run(&e, &format!("cmd workbench.action.chat.open\nsettle\n{}cmd workbench.action.chat.close\nsettle\ncmd workbench.action.chat.selectAgent\nwait-for 5000 /quickInput != null\nsettle\n", resolved()));
     let q = &st["quickInput"];
     let at = q["ids"].as_array().unwrap().iter().position(|i| i == "term:fake").unwrap();
     assert_eq!(q["details"][at], STATEMENT_SHORT);
@@ -1763,9 +1768,10 @@ fn with_the_feature_off_nothing_offers_or_opens_the_form() {
         assert_eq!(form(&st), &Value::Null, "{id}");
         assert_ne!(st["active"]["path"].as_str().map(std::path::Path::new), Some(e.user.as_path()), "{id}");
     }
-    // the pickers do not offer it
-    let st = run(&e, "cmd workbench.action.chat.open\nsettle\ncmd workbench.action.chat.selectAgent\nwait-for 5000 /quickInput != null\nsettle\n");
-    assert!(!st["quickInput"]["items"].to_string().contains("Add a terminal agent"), "{}", st["quickInput"]);
+    // the pickers do not offer it (Select Agent... is the menu, a dropdown)
+    let st = run(&e, "cmd workbench.action.chat.open\nsettle\ncmd workbench.action.chat.selectAgent\nwait-for 5000 /dropdown != null\nsettle\n");
+    assert!(!st["dropdown"].to_string().contains("Add a terminal agent"), "{}", st["dropdown"]);
+    assert!(!st["dropdown"].to_string().contains("\"Terminal\""), "no Terminal row with the feature off: {}", st["dropdown"]);
     let st = run(&e, "cmd workbench.action.chat.open\nsettle\ntry-cmd workbench.action.chat.addAgent\nsettle\n");
     assert!(!st["quickInput"].to_string().contains("Add a terminal agent"), "{}", st["quickInput"]);
     assert!(!st["agent"]["view"]["acts"].to_string().contains("AddTerminalAgent"));

@@ -214,7 +214,7 @@ fn new_chat_with_two_agents_offers_the_choice_and_remembers_it() {
     st["ferrum.agent.customAgents"].as_array_mut().unwrap().push(b);
     std::fs::write(e.cfg.join("settings.json"), st.to_string()).unwrap();
     let s = format!(
-        "{OPEN}wait-for 60000 /agent/availKind/fakeb == \"ready\"\ncmd workbench.action.chat.newChat\nsettle\n{}click-at /chat/choice/cards/1/rect\nsettle\n{}{}wait-for 15000 /agent/conns contains \"from b\"\nsettle\n{}cmd workbench.action.chat.newChat\nsettle\n{}",
+        "{OPEN}wait-for 60000 /agent/availKind/fakeb == \"ready\"\ncmd workbench.action.chat.newChat {{\"agent\": \"fake\"}}\nsettle\n{}click-at /chat/choice/cards/1/rect\nsettle\n{}{}wait-for 15000 /agent/conns contains \"from b\"\nsettle\n{}cmd workbench.action.chat.newChat\nsettle\n{}",
         dump(&e, "offer.json"),
         dump(&e, "picked.json"),
         submit("hi"),
@@ -235,21 +235,38 @@ fn new_chat_with_two_agents_offers_the_choice_and_remembers_it() {
     let sent = state(&e, "sent.json");
     assert_eq!(sent["chat"]["choosing"], Value::Null, "the first message fixes the agent");
     let again = state(&e, "again.json");
-    assert_eq!(again["chat"]["choosing"], "NewChat");
-    assert_eq!(again["chat"]["agent"], "fakeb", "the last choice is the default");
-    assert_eq!(again["chat"]["choice"]["cards"][1]["selected"], true);
+    // New Chat with no argument opens the agent menu (no cards, nothing
+    // starts by itself); "the last choice is the default" is now "the last choice is the highlighted row"
+    assert_eq!(again["chat"]["choosing"], Value::Null, "the menu starts nothing: {}", again["chat"]);
+    assert_eq!(again["chat"]["agent"], "fakeb", "the chat on screen is unchanged");
+    assert_eq!(again["dropdown"]["rows"][2]["label"], "Fake B", "{}", again["dropdown"]);
+    assert_eq!(again["dropdown"]["selected"], 2, "the last choice's row is highlighted: {}", again["dropdown"]);
 }
 
-/// One agent can start a chat: New Chat starts with it, no question.
+/// One agent can start a chat: New Chat naming it starts with it, no question (the script names the agent;
+/// 3b): the script names the agent; New Chat with no argument now opens the menu, see the next test.)
 #[test]
 fn new_chat_with_one_agent_starts_directly() {
     let e = env(true, "claude", json!([]));
-    ok(&e, &format!("{OPEN}cmd workbench.action.chat.newChat\nsettle\n{}", dump(&e, "n.json")), &[&p(&e.ws)]);
+    ok(&e, &format!("{OPEN}cmd workbench.action.chat.newChat {{\"agent\": \"fake\"}}\nsettle\n{}", dump(&e, "n.json")), &[&p(&e.ws)]);
     let n = state(&e, "n.json");
     assert_eq!(n["chat"]["available"], json!(["fake"]), "{}", n["chat"]);
     assert_eq!(n["chat"]["choosing"], Value::Null);
     assert_eq!(n["chat"]["choice"], Value::Null);
     assert_eq!(n["chat"]["agent"], "fake");
+}
+
+/// The + button shows the menu even with one agent; Terminal is
+/// always a second choice; nothing starts until a row is picked.
+#[test]
+fn the_plus_button_shows_the_menu_even_with_one_agent() {
+    let e = env(true, "claude", json!([]));
+    ok(&e, &format!("{OPEN}click-at /chat/header/newChat\nsettle\n{}", dump(&e, "n.json")), &[&p(&e.ws)]);
+    let n = state(&e, "n.json");
+    let labels: Vec<&str> = n["dropdown"]["rows"].as_array().unwrap_or_else(|| panic!("{n}")).iter().map(|r| r["label"].as_str().unwrap()).collect();
+    assert_eq!(labels, ["Terminal", "Fake Agent", "+ Add more agents"]);
+    assert_eq!(n["chat"]["choosing"], Value::Null);
+    assert_eq!(n["agent"]["terminal"]["chats"].as_array().map(Vec::len), Some(0));
 }
 
 #[test]
@@ -358,5 +375,5 @@ fn screenshots() {
     b["name"] = json!("Fake B");
     st["ferrum.agent.customAgents"].as_array_mut().unwrap().push(b);
     std::fs::write(e.cfg.join("settings.json"), st.to_string()).unwrap();
-    run_shot(&e, &format!("{OPEN}wait-for 60000 /agent/availKind/fakeb == \"ready\"\ncmd workbench.action.chat.newChat\nsettle\n{}", shot("chat-new-choice")), &[&p(&e.ws)]);
+    run_shot(&e, &format!("{OPEN}wait-for 60000 /agent/availKind/fakeb == \"ready\"\ncmd workbench.action.chat.newChat {{\"agent\": \"fake\"}}\nsettle\n{}", shot("chat-new-choice")), &[&p(&e.ws)]);
 }

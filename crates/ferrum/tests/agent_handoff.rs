@@ -490,7 +490,7 @@ fn an_installed_agent_is_offered_only_once_it_is_added() {
     std::os::unix::fs::symlink(FAKE_CODEX, bin.join("codex")).unwrap();
     std::fs::write(bin.join("codex.json"), json!({"turns": [[{"text": "Codex here"}]]}).to_string()).unwrap();
     let s = format!(
-        "{OPEN_CLAUDE}wait-for 15000 /agent/availKind/codex == \"ready\"\ncmd workbench.action.chat.newChat {{\"agent\": \"claude-code\"}}\nsettle\n{}cmd workbench.action.chat.selectAgent\nwait-for 5000 /quickInput != null\n{}key escape\n\
+        "{OPEN_CLAUDE}wait-for 15000 /agent/availKind/codex == \"ready\"\ncmd workbench.action.chat.newChat {{\"agent\": \"claude-code\"}}\nsettle\n{}cmd workbench.action.chat.selectAgent\nwait-for 5000 /dropdown != null\n{}key escape\n\
          cmd workbench.action.chat.addAgent\nwait-for 5000 /quickInput != null\n{}type Codex\nwait 200\nkey enter\nsettle\n{}",
         dump(&e, "before.json"),
         dump(&e, "select.json"),
@@ -502,9 +502,10 @@ fn an_installed_agent_is_offered_only_once_it_is_added() {
     let avail = before["chat"]["available"].to_string();
     assert!(avail.contains("claude-code") && !avail.contains("codex"), "Codex is installed but not added: {avail}");
     assert!(!before["chat"]["choice"].to_string().contains("codex"), "{}", before["chat"]["choice"]);
-    let select = state(&e, "select.json")["quickInput"]["items"].to_string();
+    // Select Agent... is the agent menu: its rows (a dropdown), and its last row is "+ Add more agents"
+    let select = state(&e, "select.json")["dropdown"]["rows"].to_string();
     assert!(!select.contains("\"Codex\""), "never a ready choice: {select}");
-    assert!(select.contains("Add another agent"), "{select}");
+    assert!(select.contains("+ Add more agents"), "{select}");
     let add = state(&e, "add.json")["quickInput"]["items"].to_string();
     assert!(add.contains("Codex") && !add.contains("Claude Code"), "the add flow lists what is not added: {add}");
     let after = state(&e, "after.json");

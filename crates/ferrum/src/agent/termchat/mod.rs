@@ -2229,7 +2229,9 @@ pub fn register(wb: &mut Workbench) {
     c.register(
         Command::new("workbench.action.chat.newTerminal", "New Terminal", |wb, cx, _| {
             super::open_chat(wb, cx);
-            new_chat(wb, cx, SHELL_ID);
+            // the + button of the chat header when it is on screen
+            let anchor = super::menu_anchor(wb);
+            super::pick_terminal(wb, cx, anchor, true);
             cx.request_redraw();
         })
         .category("Chat"),

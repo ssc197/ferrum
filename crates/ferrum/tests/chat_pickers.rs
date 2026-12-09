@@ -1004,3 +1004,270 @@ fn switching_the_folder_closes_the_history_tab_and_the_next_one_lists_the_new_fo
     let g = state(&e, "again.json");
     assert!(titles(&g).is_empty(), "the old folder's chats are not listed under the new one: {:?}", titles(&g));
 }
+
+// ------------------------------------------------------------------ the agent menu (terminal-simple 3b)
+
+/// [`env_two`] with more user settings.
+fn env_two_with(extra: Value) -> Env {
+    let e = env_two();
+    let mut st: Value = serde_json::from_str(&std::fs::read_to_string(e.cfg.join("settings.json")).unwrap()).unwrap();
+    for (k, v) in extra.as_object().unwrap() {
+        st[k] = v.clone();
+    }
+    std::fs::write(e.cfg.join("settings.json"), st.to_string()).unwrap();
+    e
+}
+
+/// A run as a release build makes it: no user-defined terminal agent is offered anywhere.
+fn release_like_run(e: &Env, script: &str) {
+    let (code, out) = run_local_env(e, script, &[&p(&e.ws)], &[("FERRUM_TEST_TERMINAL_NO_OLD_DEFINITIONS", "1")]);
+    assert_eq!(code, 0, "{out}");
+}
+
+/// A click on the + button of the chat's header.
+const PLUS: &str = "click-at /chat/header/newChat\nsettle\n";
+const NEW_CHAT_KEY: &str = "cmd workbench.action.chat.newChat\nsettle\n";
+
+fn menu_labels(st: &Value) -> Vec<String> {
+    st["dropdown"]["rows"].as_array().unwrap_or_else(|| panic!("no menu: {}", st["dropdown"])).iter().map(|r| r["label"].as_str().unwrap().to_string()).collect()
+}
+
+fn menu_breaks(st: &Value) -> Vec<Value> {
+    st["dropdown"]["rows"].as_array().unwrap().iter().map(|r| r["break"].clone()).collect()
+}
+
+fn session_of(st: &Value) -> Value {
+    st["agent"]["conns"][0]["session"].clone()
+}
+
+fn no_terminal_chat(st: &Value) {
+    assert_eq!(st["agent"]["terminal"]["chats"].as_array().map(Vec::len), Some(0), "{}", st["agent"]["terminal"]["chats"]);
+}
+
+#[test]
+fn the_plus_button_opens_the_menu_at_itself_and_starts_nothing() {
+    let e = env_two();
+    let s = format!("{}{TWO_READY}{}{PLUS}{}", started(), dump(&e, "a.json"), dump(&e, "b.json"));
+    plain_run(&e, &s);
+    let (a, b) = (state(&e, "a.json"), state(&e, "b.json"));
+    assert!(b["dropdown"].is_object(), "the menu is open: {b}");
+    assert_eq!(b["quickInput"], Value::Null, "not the Quick Pick");
+    assert_eq!(b["dropdown"]["filter"], false, "a menu has no filter field");
+    assert_eq!(b["dropdown"]["anchor"], a["chat"]["header"]["newChat"], "at the + button, not the top of the window: {}", b["dropdown"]);
+    assert!(a["chat"]["header"]["newChat"][2].as_f64().unwrap() > 0.0, "{}", a["chat"]["header"]);
+    // nothing started by itself
+    assert_eq!(session_of(&b), session_of(&a), "the chat on screen is the same: {}", b["agent"]["conns"]);
+    assert_eq!(b["agent"]["selected"], a["agent"]["selected"]);
+    assert_eq!(b["chat"]["choosing"], Value::Null, "no cards: {}", b["chat"]);
+    no_terminal_chat(&b);
+}
+
+#[test]
+fn the_menu_lists_terminal_then_ai_agents_then_add_more() {
+    let e = env_two();
+    let s = format!("{}{TWO_READY}{PLUS}{}", started(), dump(&e, "m.json"));
+    plain_run(&e, &s);
+    let m = state(&e, "m.json");
+    assert_eq!(menu_labels(&m), ["Terminal", "Fake Agent", "Fake B", "+ Add more agents"], "{}", m["dropdown"]);
+    // the heading is drawn above the first agent (with its separator line), a separator above the last row
+    assert_eq!(menu_breaks(&m), [Value::Null, json!({"kind": "heading", "text": "AI agents"}), Value::Null, json!({"kind": "separator"})]);
+    let rows = m["dropdown"]["rows"].as_array().unwrap();
+    assert_eq!(rows[0]["mark"]["kind"], "terminal", "{}", rows[0]);
+    assert_eq!(rows[1]["mark"]["kind"], "acp", "{}", rows[1]);
+    assert_eq!(rows[2]["mark"]["kind"], "acp");
+    assert!(rows[3]["mark"].is_null(), "no mark on the add row: {}", rows[3]);
+}
+
+#[test]
+fn add_more_agents_is_always_the_last_row() {
+    // (settings, the rows before the last one): something left to add; nothing left to add (the
+    // built-in agents added: Claude Code and Codex are listed with their state words); Terminal in chat off
+    let cases = [
+        (json!({}), vec!["Terminal", "Fake Agent", "Fake B"]),
+        (json!({"ferrum.agent.addedAgents": ["claude-code", "codex"]}), vec!["Terminal", "Claude Code", "Codex", "Fake Agent", "Fake B"]),
+        (json!({"ferrum.features.terminalAgents": false}), vec!["Fake Agent", "Fake B"]),
+    ];
+    for (extra, before) in cases {
+        let e = env_two_with(extra.clone());
+        plain_run(&e, &format!("{}{TWO_READY}{PLUS}{}", started(), dump(&e, "m.json")));
+        let m = state(&e, "m.json");
+        let labels = menu_labels(&m);
+        assert_eq!(labels.last().map(String::as_str), Some("+ Add more agents"), "{extra}: {labels:?}");
+        let mut got: Vec<&str> = labels[..labels.len() - 1].iter().map(String::as_str).collect();
+        let mut want = before.clone();
+        got.sort();
+        want.sort();
+        assert_eq!(got, want, "{extra}: {labels:?}");
+    }
+}
+
+#[test]
+fn opened_with_the_key_the_last_used_agent_is_highlighted_and_enter_takes_it() {
+    let e = env_two();
+    // Fake B is picked from the menu (it becomes the last used), another chat is started by name
+    // (that does not count as a use), then the key: the row of Fake B is highlighted and Enter takes it
+    let s = format!(
+        "{}{TWO_READY}{PLUS}click-at /dropdown/rows/2/rect\nsettle\ncmd workbench.action.chat.newChat {{\"agent\": \"fake\"}}\nsettle\n{}{NEW_CHAT_KEY}{}key enter\nsettle\n{}",
+        started(),
+        dump(&e, "before.json"),
+        dump(&e, "open.json"),
+        dump(&e, "after.json")
+    );
+    plain_run(&e, &s);
+    let (before, open, after) = (state(&e, "before.json"), state(&e, "open.json"), state(&e, "after.json"));
+    assert_eq!(before["chat"]["agent"], "fake", "{}", before["chat"]);
+    assert_eq!(menu_labels(&open)[2], "Fake B");
+    assert_eq!(open["dropdown"]["selected"], 2, "the last used agent's row: {}", open["dropdown"]);
+    assert_eq!(after["dropdown"], Value::Null, "Enter closed the menu: {after}");
+    assert_eq!(after["chat"]["agent"], "fakeb", "Enter took the highlighted agent: {}", after["chat"]);
+}
+
+#[test]
+fn opened_with_a_click_no_row_is_highlighted() {
+    let e = env_two();
+    let s = format!("{}{TWO_READY}{}{PLUS}{}key enter\nsettle\n{}", started(), dump(&e, "a.json"), dump(&e, "open.json"), dump(&e, "enter.json"));
+    plain_run(&e, &s);
+    let (a, open, enter) = (state(&e, "a.json"), state(&e, "open.json"), state(&e, "enter.json"));
+    assert_eq!(open["dropdown"]["selected"], Value::Null, "{}", open["dropdown"]);
+    // Enter with no row highlighted picks nothing
+    assert_eq!(session_of(&enter), session_of(&a));
+    assert_eq!(enter["chat"]["agent"], a["chat"]["agent"]);
+    no_terminal_chat(&enter);
+}
+
+#[test]
+fn a_click_on_a_break_picks_nothing_and_arrows_skip_it() {
+    let e = env_two();
+    let s = format!("{}{TWO_READY}{PLUS}key down\nkey down\n{}", started(), dump(&e, "arrows.json"));
+    plain_run(&e, &s);
+    // Down, Down from no highlight: the first row, then the second row (the heading is no row)
+    let a = state(&e, "arrows.json");
+    assert_eq!(a["dropdown"]["selected"], 1, "{}", a["dropdown"]);
+    assert_eq!(menu_labels(&a)[1], "Fake Agent");
+}
+
+#[test]
+fn picking_an_agent_starts_its_chat_without_the_cards() {
+    let e = env_two();
+    let s = format!("{}{TWO_READY}{PLUS}click-at /dropdown/rows/2/rect\nsettle\n{}", started(), dump(&e, "p.json"));
+    plain_run(&e, &s);
+    let p = state(&e, "p.json");
+    assert_eq!(p["dropdown"], Value::Null);
+    assert_eq!(p["chat"]["agent"], "fakeb", "{}", p["chat"]);
+    assert_eq!(p["agent"]["selected"], "fakeb");
+    assert_eq!(p["chat"]["choosing"], Value::Null, "the choice was made in the menu: no cards: {}", p["chat"]);
+    assert_eq!(p["chat"]["choice"], Value::Null, "{}", p["chat"]["choice"]);
+    no_terminal_chat(&p);
+}
+
+#[test]
+fn add_more_agents_opens_at_the_same_control_not_the_quick_pick() {
+    let e = env_two();
+    let s = format!("{}{TWO_READY}{PLUS}{}click-at /dropdown/rows/3/rect\nsettle\n{}", started(), dump(&e, "m.json"), dump(&e, "add.json"));
+    plain_run(&e, &s);
+    let (m, add) = (state(&e, "m.json"), state(&e, "add.json"));
+    assert_eq!(add["quickInput"], Value::Null, "not the Quick Pick: {}", add["quickInput"]);
+    assert!(add["dropdown"].is_object(), "{add}");
+    assert_eq!(add["dropdown"]["anchor"], m["dropdown"]["anchor"], "at the same control");
+    let labels = menu_labels(&add);
+    assert!(labels.iter().any(|l| l == "Claude Code") && labels.iter().any(|l| l == "Codex"), "{labels:?}");
+    // when every agent is added it says so, in one row, at the same control
+    // (a release-like run: "Add a terminal agent..." is only offered while the old definitions are read)
+    let e = env_two_with(json!({"ferrum.agent.addedAgents": ["claude-code", "codex"]}));
+    let s = format!("{}{TWO_READY}{PLUS}{}click-at /dropdown/rows/5/rect\nsettle\n{}", started(), dump(&e, "m.json"), dump(&e, "add.json"));
+    release_like_run(&e, &s);
+    let (m, add) = (state(&e, "m.json"), state(&e, "add.json"));
+    assert_eq!(menu_labels(&add), ["Every agent Ferrum knows is already added."], "{}", add["dropdown"]);
+    assert_eq!(add["dropdown"]["anchor"], m["dropdown"]["anchor"]);
+    assert_eq!(add["quickInput"], Value::Null);
+}
+
+#[test]
+fn escape_closes_the_menu_and_starts_nothing() {
+    let e = env_two();
+    let s = format!("{}{TWO_READY}{}{PLUS}key escape\nsettle\n{}", started(), dump(&e, "a.json"), dump(&e, "b.json"));
+    plain_run(&e, &s);
+    let (a, b) = (state(&e, "a.json"), state(&e, "b.json"));
+    assert_eq!(b["dropdown"], Value::Null, "{b}");
+    assert_eq!(session_of(&b), session_of(&a), "the current chat is untouched");
+    assert_eq!(b["agent"]["selected"], a["agent"]["selected"]);
+    no_terminal_chat(&b);
+}
+
+#[test]
+fn select_agent_from_the_palette_uses_the_same_rows() {
+    let e = env_two();
+    let s = format!("{}{TWO_READY}{PLUS}{}key escape\ncmd workbench.action.chat.selectAgent\nsettle\n{}", started(), dump(&e, "plus.json"), dump(&e, "sel.json"));
+    plain_run(&e, &s);
+    let (plus, sel) = (state(&e, "plus.json"), state(&e, "sel.json"));
+    assert_eq!(sel["quickInput"], Value::Null, "{}", sel["quickInput"]);
+    assert_eq!(menu_labels(&sel), menu_labels(&plus));
+    assert_eq!(menu_breaks(&sel), menu_breaks(&plus));
+    assert_eq!(sel["dropdown"]["anchor"], plus["dropdown"]["anchor"], "at the + button");
+}
+
+#[test]
+fn the_new_chat_command_without_a_control_on_screen_uses_the_quick_pick_with_the_rows() {
+    // the chat is hidden: no + button is painted
+    let e = env_two();
+    let s = format!("{OPEN}{TWO_READY}cmd workbench.action.chat.close\nsettle\n{NEW_CHAT_KEY}{}", dump(&e, "q.json"));
+    plain_run(&e, &s);
+    let q = state(&e, "q.json");
+    assert_eq!(q["dropdown"], Value::Null, "{}", q["dropdown"]);
+    let labels: Vec<&str> = q["quickInput"]["items"].as_array().unwrap_or_else(|| panic!("{}", q["quickInput"])).iter().map(|i| i.as_str().unwrap()).collect();
+    assert_eq!(labels, ["Terminal", "Fake Agent", "Fake B", "+ Add more agents"]);
+    no_terminal_chat(&q);
+}
+
+#[test]
+fn with_terminal_in_chat_off_the_menu_has_no_terminal_row_and_no_first_separator() {
+    let e = env_two_with(json!({"ferrum.features.terminalAgents": false}));
+    plain_run(&e, &format!("{}{TWO_READY}{PLUS}{}", started(), dump(&e, "m.json")));
+    let m = state(&e, "m.json");
+    assert_eq!(menu_labels(&m), ["Fake Agent", "Fake B", "+ Add more agents"], "{}", m["dropdown"]);
+    // the menu starts at the heading (the first row has no line above it) and ends with the separator
+    assert_eq!(menu_breaks(&m), [json!({"kind": "heading", "text": "AI agents"}), Value::Null, json!({"kind": "separator"})]);
+    // one agent and Terminal off: one agent row and "+ Add more agents"
+    let e = env_fake();
+    {
+        let mut st: Value = serde_json::from_str(&std::fs::read_to_string(e.cfg.join("settings.json")).unwrap()).unwrap();
+        st["ferrum.features.terminalAgents"] = json!(false);
+        std::fs::write(e.cfg.join("settings.json"), st.to_string()).unwrap();
+    }
+    plain_run(&e, &format!("{}{PLUS}{}", started(), dump(&e, "one.json")));
+    assert_eq!(menu_labels(&state(&e, "one.json")), ["Fake Agent", "+ Add more agents"]);
+}
+
+#[test]
+fn restricted_mode_has_no_terminal_row() {
+    let e = env(false, "claude", json!([]));
+    let s = format!("cmd workbench.action.chat.open\nsettle\n{NEW_CHAT_KEY}{}", dump(&e, "r.json"));
+    plain_run(&e, &s);
+    let r = state(&e, "r.json");
+    let rows: Vec<String> = match r["dropdown"].is_object() {
+        true => menu_labels(&r),
+        false => r["quickInput"]["items"].as_array().unwrap_or_else(|| panic!("{r}")).iter().map(|i| i.as_str().unwrap().to_string()).collect(),
+    };
+    assert!(!rows.iter().any(|l| l == "Terminal"), "{rows:?}");
+    assert_eq!(rows.last().map(String::as_str), Some("+ Add more agents"));
+    no_terminal_chat(&r);
+}
+
+#[test]
+fn the_cards_have_no_terminal_card_and_a_picked_terminal_never_becomes_the_selected_agent() {
+    // the shell is `/bin/sh -c "sleep 20"`, chosen by the test's own user settings
+    let sh = std::fs::canonicalize("/bin/sh").unwrap();
+    let e = env_two_with(json!({"terminal.integrated.shell.linux": sh.to_string_lossy(), "terminal.integrated.shellArgs.linux": ["-c", "sleep 20"]}));
+    // the cards (a chat started by name while two agents are ready), then Terminal from the menu
+    let s = format!("{}{TWO_READY}cmd workbench.action.chat.newChat {{\"agent\": \"fake\"}}\nsettle\n{}{PLUS}click-at /dropdown/rows/0/rect\nwait-for 60000 /agent/terminal/chats/0/state == \"running\"\n{}",
+        started(), dump(&e, "cards.json"), dump(&e, "term.json"));
+    release_like_run(&e, &s);
+    let (cards, term) = (state(&e, "cards.json"), state(&e, "term.json"));
+    let ids: Vec<String> = cards["chat"]["choice"]["cards"].as_array().unwrap_or_else(|| panic!("no cards: {}", cards["chat"])).iter().map(|c| c["id"].as_str().unwrap().to_string()).collect();
+    assert_eq!(ids, ["fake", "fakeb"], "no Terminal card");
+    assert!(!cards["agent"]["view"]["acts"].to_string().contains("AddTerminalAgent"), "no Add a terminal agent link in a release-like run");
+    // the terminal chat is running and the selected agent is still an agent a handoff can continue with
+    assert_eq!(term["agent"]["terminal"]["chats"][0]["agent"], "term:_shell");
+    assert!(!term["agent"]["selected"].as_str().unwrap().starts_with("term:"), "selected: {}", term["agent"]["selected"]);
+    assert_eq!(term["agent"]["selected"], cards["agent"]["selected"]);
+}

@@ -24,6 +24,7 @@ pub mod history_tab;
 pub mod host;
 pub mod hostfs;
 pub mod inline;
+pub mod menu;
 pub mod modes;
 pub mod remote;
 pub mod review;
@@ -1388,10 +1389,22 @@ pub fn new_chat(wb: &mut Workbench, cx: &mut Cx) {
 /// shows for it (sign-in, install, why not usable): no new chat, the selection stays; an id Ferrum
 /// does not know changes nothing.
 pub fn new_chat_with(wb: &mut Workbench, cx: &mut Cx, id: &str) {
+    start_chat_with(wb, cx, id, true);
+}
+
+/// [`new_chat_with`]; `cards`: with two or more agents available the empty chat shows the choice
+/// with `id` preselected (the command with an argument). The agent menu passes false: the choice
+/// was made there.
+pub(crate) fn start_chat_with(wb: &mut Workbench, cx: &mut Cx, id: &str, cards: bool) {
     if termchat::is_terminal(id) {
         history_tab::close(wb);
         wb.agent.choice = None;
-        termchat::new_chat(wb, cx, id);
+        if termchat::is_shell(id) {
+            let anchor = menu_anchor(wb);
+            pick_terminal(wb, cx, anchor, true);
+        } else {
+            termchat::new_chat(wb, cx, id);
+        }
         return;
     }
     if wb.agent.entry(id).is_none() {
@@ -1409,8 +1422,37 @@ pub fn new_chat_with(wb: &mut Workbench, cx: &mut Cx, id: &str) {
     }
     let avail = available_agents(wb);
     wb.agent.selected = id.to_string();
-    wb.agent.choice = (avail.len() > 1 && avail.iter().any(|a| a == id)).then_some(ChoicePurpose::NewChat);
+    wb.agent.choice = (cards && avail.len() > 1 && avail.iter().any(|a| a == id)).then_some(ChoicePurpose::NewChat);
     new_chat_for_selected(wb, cx);
+}
+
+/// The control the agent menu opens at: the + button of the chat header (IDE) or the nav's "New
+/// chat" (Agent Mode), whichever is on screen; `None`: no control is painted.
+pub(crate) fn menu_anchor(wb: &mut Workbench) -> Option<ferrum_gfx::Rect> {
+    if wb.mode == crate::agent_mode::WindowMode::Agent {
+        return crate::agent_mode::nav::new_chat_rect(wb);
+    }
+    if !chat_visible(wb) {
+        return None;
+    }
+    crate::workbench::views::with_aux_of::<chat::ChatView, _>(wb, VIEW_ID, |v, _| v.new_chat_rect()).flatten()
+}
+
+/// The one route of every user-facing start of the Terminal entry: the agent menu's pick, the
+/// command with the entry's id, New Terminal. `anchor` is the control the menu was opened at (the
+/// plus button, Agent Mode's New chat; `None`: no control on screen) and `keyboard` whether it was
+/// opened by a key.
+pub(crate) fn pick_terminal(wb: &mut Workbench, cx: &mut Cx, anchor: Option<ferrum_gfx::Rect>, keyboard: bool) {
+    // Termchat::new_chat_at(wb, cx, SHELL_ID, anchor, keyboard)
+    let _ = (anchor, keyboard);
+    termchat::new_chat(wb, cx, ferrum_agent::terminal_agent::SHELL_ID);
+}
+
+/// New Chat with no argument (the key, the palette) and Select Agent...: the agent menu at the
+/// + button, the agent used last highlighted. Nothing starts until a row is picked.
+pub fn open_menu_by_command(wb: &mut Workbench, cx: &mut Cx) {
+    let anchor = menu_anchor(wb);
+    menu::open_agent_menu(wb, cx, anchor, true);
 }
 
 /// What the inline agent choice is for.
@@ -2735,11 +2777,12 @@ fn register_commands(wb: &mut Workbench) {
     // when the chat is what it shows.
     c.register(Command::new("workbench.action.chat.toggle", "Toggle Chat", |wb, cx, _| toggle_chat(wb, cx)).category("Chat"));
     c.register(Command::new("workbench.action.chat.close", "Hide Chat", |wb, cx, _| hide_chat(wb, cx)).category("Chat"));
-    // with {"agent": "<id>"}: a new chat with that agent; with no argument: the same as `new_chat`
+    // with {"agent": "<id>"}: a new chat with that agent; with no argument: the agent menu at the + button
+    // (nothing starts until a row is picked; `new_chat` itself is what the flows of Agent Mode call)
     c.register(
         Command::new("workbench.action.chat.newChat", "New Chat", |wb, cx, a| match a.get("agent").and_then(Value::as_str) {
             Some(id) => new_chat_with(wb, cx, id),
-            None => new_chat(wb, cx),
+            None => open_menu_by_command(wb, cx),
         })
         .category("Chat"),
     );
@@ -2747,7 +2790,7 @@ fn register_commands(wb: &mut Workbench) {
     c.register(Command::new("workbench.action.chat.filterHistoryByAgent", "Filter History by Agent...", |wb, cx, _| history::filter_by_agent(wb, cx)).category("Chat"));
     c.register(Command::new("workbench.action.chat.attachFile", "Attach File...", |wb, cx, _| chat::attach_file(wb, cx)).category("Chat"));
     c.register(Command::new("workbench.action.chat.attachSelection", "Attach Selection", |wb, cx, _| chat::attach_selection(wb, cx)).category("Chat"));
-    c.register(Command::new("workbench.action.chat.selectAgent", "Select Agent...", |wb, cx, _| chat::pick_agent(wb, cx)).category("Chat"));
+    c.register(Command::new("workbench.action.chat.selectAgent", "Select Agent...", |wb, cx, _| open_menu_by_command(wb, cx)).category("Chat"));
     c.register(Command::new("workbench.action.chat.addAgent", "Add Agent...", |wb, _cx, _| added::show_add(wb)).category("Chat"));
     // the Show of the notice about skipped custom agents: the user settings at their list
     c.register(

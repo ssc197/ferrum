@@ -14,6 +14,7 @@
 use serde_json::json;
 
 use super::welcome::{self, RowState};
+use crate::dropdown::Break;
 use crate::notify::Level;
 use crate::workbench::Workbench;
 
@@ -104,12 +105,26 @@ pub fn not_added(wb: &Workbench) -> Vec<String> {
 /// Ferrum found about each. Choosing one adds it; a ready one opens a new chat with it, one
 /// that needs a sign-in or an install shows that step.
 pub fn show_add(wb: &mut Workbench) {
+    show_add_at(wb, None, false);
+}
+
+/// [`show_add`] as the agent menu's "+ Add more agents": with `anchor` a menu at that control (the
+/// one the user clicked; `keyboard`: its first row highlighted), else the Quick Pick. When every
+/// agent is added the menu says so in its one row (the Quick Pick route: a toast, as before).
+pub fn show_add_at(wb: &mut Workbench, anchor: Option<ferrum_gfx::Rect>, keyboard: bool) {
     super::ensure_detect(wb, false);
     let rows: Vec<welcome::Row> = welcome::rows(wb).into_iter().filter(|r| !is_added(wb, &r.id)).collect();
     //  the last item, "Add a terminal agent...", while the feature is in effect
     let terminal = crate::features::terminal_agents_on(wb) && super::termchat::old_definitions_on(wb);
     if rows.is_empty() && !terminal {
-        wb.notify(Level::Info, "Every agent Ferrum knows is already added. Your own ACP agents are added in the setting ferrum.agent.customAgents.");
+        match anchor {
+            // one row that says so; picking it does nothing
+            Some(a) => {
+                let item = crate::quick_input::QuickItem { label: super::menu::ALL_ADDED_TEXT.into(), id: "\u{0}all-added".into(), ..Default::default() };
+                crate::dropdown::open_menu(wb, a, None, vec![item], vec![None], vec![Break::None], keyboard.then_some(0), Box::new(|_, _, _| {}));
+            }
+            None => wb.notify(Level::Info, "Every agent Ferrum knows is already added. Your own ACP agents are added in the setting ferrum.agent.customAgents."),
+        }
         return;
     }
     let mut items: Vec<crate::quick_input::QuickItem> = rows
@@ -131,29 +146,41 @@ pub fn show_add(wb: &mut Workbench) {
     if terminal {
         items.push(crate::quick_input::QuickItem { label: super::chat::ADD_TERMINAL_AGENT_LABEL.into(), id: super::chat::ADD_TERMINAL_AGENT_ITEM.into(), ..Default::default() });
     }
-    crate::quick_input::open_pick(wb, "Add an agent to Ferrum", items, |wb, cx, it| {
-        if it.id == super::chat::ADD_TERMINAL_AGENT_ITEM {
-            super::termchat::form::open(wb, cx);
-            return;
+    match anchor {
+        Some(a) => {
+            // the agents' marks, as the menu paints them
+            let configured = crate::agent_mode::nav::configured_agents(wb);
+            let marks = items.iter().map(|it| (it.id != super::chat::ADD_TERMINAL_AGENT_ITEM).then(|| (crate::agent_mode::nav::mark_in(&configured, &it.id, None), it.id.clone()))).collect();
+            let breaks = vec![Break::None; items.len()];
+            crate::dropdown::open_menu(wb, a, None, items, marks, breaks, keyboard.then_some(0), Box::new(added_pick));
         }
-        let id = it.id.clone();
-        add(wb, &id);
-        match welcome::row_state(wb, &id) {
-            RowState::Ready => {
-                wb.agent.last_choice = Some(id.clone());
-                wb.agent.choice = None;
-                wb.agent.selected = id;
-                super::new_chat_for_selected(wb, cx);
-            }
-            _ => {
-                // its own step (sign-in, install, why not usable), in the chat
-                wb.agent.welcome.forced = true;
-                welcome::pick(wb, cx, &id);
-                super::open_chat(wb, cx);
-            }
+        None => crate::quick_input::open_pick(wb, "Add an agent to Ferrum", items, added_pick),
+    }
+}
+
+/// A row of the add list was picked: the agent is added, and a ready one starts a chat.
+fn added_pick(wb: &mut Workbench, cx: &mut ferrum_gfx::Cx, it: &crate::quick_input::QuickItem) {
+    if it.id == super::chat::ADD_TERMINAL_AGENT_ITEM {
+        super::termchat::form::open(wb, cx);
+        return;
+    }
+    let id = it.id.clone();
+    add(wb, &id);
+    match welcome::row_state(wb, &id) {
+        RowState::Ready => {
+            wb.agent.last_choice = Some(id.clone());
+            wb.agent.choice = None;
+            wb.agent.selected = id;
+            super::new_chat_for_selected(wb, cx);
         }
-        wb.agent.chat_dirty = true;
-    });
+        _ => {
+            // its own step (sign-in, install, why not usable), in the chat
+            wb.agent.welcome.forced = true;
+            welcome::pick(wb, cx, &id);
+            super::open_chat(wb, cx);
+        }
+    }
+    wb.agent.chat_dirty = true;
 }
 
 #[cfg(test)]

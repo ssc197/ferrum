@@ -320,9 +320,9 @@ fn a_resumed_codex_chat_names_codex_everywhere() {
     std::fs::write(e.cfg.join("settings.json"), settings.to_string()).unwrap();
     let s = format!(
         "cmd workbench.action.chat.open\nwait-for 15000 /agent/availKind/codex == \"ready\"\nwait-for 15000 /agent/availKind/claude-code == \"ready\"\nsettle\n{}\
-         cmd workbench.action.chat.selectAgent\nwait 200\ntype Codex\nwait 200\nkey enter\nsettle\n{}\
+         cmd workbench.action.chat.selectAgent\nsettle\nclick-at /dropdown/rows/2/rect\nsettle\n{}\
          cmd workbench.action.chat.submit {{\"text\": \"hi\"}}\nwait-for 15000 /chat/pendingStatusSeen contains \"Codex\"\n{}{}\
-         cmd workbench.action.chat.selectAgent\nwait 200\ntype Claude\nwait 200\nkey enter\nsettle\n\
+         cmd workbench.action.chat.selectAgent\nsettle\nclick-at /dropdown/rows/1/rect\nsettle\n\
          {SHOW}wait-for 15000 /agent/history/picksOpened == 1\nwait-for 15000 /agent/history/gathering == false\n{}wait-for 15000 /agent/history/restored/id == \"019a0000-0000-7000-8000-0000000000aa\"\nsettle\n{}",
         dump(&e, "start.json"),
         dump(&e, "new.json"),
