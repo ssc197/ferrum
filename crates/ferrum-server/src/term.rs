@@ -183,6 +183,13 @@ impl TermSvc {
         if self.seq - self.acked >= MAX_UNACKED {
             return;
         }
+        // a hidden terminal agent's screen is not sent: its client shows nothing of it,
+        // and each frame's ack would ask for the next one while the program writes (a flood
+        // woke the window at the round trip's rate). The snapshot stays dirty: the frame goes
+        // out when the client shows the chat again (its `TermVisibility` ends here).
+        if self.agent && t.visibility() == Visibility::Hidden {
+            return;
+        }
         if !t.snapshot(&mut self.buf) {
             return;
         }
