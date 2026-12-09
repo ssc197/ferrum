@@ -255,8 +255,9 @@ fn idle_costs_zero_wakes_with_the_chat_hidden_and_shown() {
 fn hovering_a_control_repaints_only_its_tiles() {
     let e = env(true, "claude", json!([]));
     let shot = e.root.join("hover.png");
-    // frame 1: nothing hovered; frame 2: the Panel toggle hovered (no tooltip yet)
-    let s = format!("settle\nmove 640 400\nsettle\nshot {}\nmove-to {}\nshot {}\n{}", shot.display(), at(PANEL), shot.display(), dump(&e, "h.json"));
+    // frame 1: nothing hovered (the pointer is parked off the compact page's rows, which now show a hover
+    // of their own); frame 2: the Panel toggle hovered (no tooltip yet)
+    let s = format!("settle\nmove 1100 150\nsettle\nshot {}\nmove-to {}\nshot {}\n{}", shot.display(), at(PANEL), shot.display(), dump(&e, "h.json"));
     let (code, out) = window(&e, &s, Some(&e.ws), Some(&shot));
     assert_eq!(code, 0, "{out}");
     let h = state(&e, "h.json");

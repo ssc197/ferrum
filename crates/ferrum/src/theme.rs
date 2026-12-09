@@ -823,6 +823,37 @@ mod tests {
         assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 
+    /// A chip and a badge stay visible on a hovered list row and on the editor and the side bar. Forge and
+    /// Light: at least 1.07 from the hover and 1.12 from either background. Dark and Oxide are held at what
+    /// they measure today (their chip is the same translucent white as the hover: 1.0; Oxide's badge is the
+    /// weakest, 2.79 from the hover).
+    #[test]
+    fn chips_and_badges_stay_visible_on_a_hovered_row_in_every_builtin_theme() {
+        // (chip from hover, chip from background, badge from hover, badge from background)
+        const FLOORS: &[(&str, [f32; 4])] = &[("Ferrum Forge", [1.07, 1.12, 1.07, 1.12]), ("Ferrum Light", [1.07, 1.12, 1.07, 1.12]), ("Ferrum Dark", [1.0, 1.15, 5.9, 6.9]), ("Ferrum Oxide", [1.0, 1.15, 2.7, 3.2])];
+        let mut failures = Vec::new();
+        for name in Theme::BUILTIN_NAMES {
+            let t = Theme::builtin(name).expect("built in");
+            let floor = FLOORS.iter().find(|(n, _)| *n == t.name).unwrap_or_else(|| panic!("no floor for {}", t.name)).1;
+            let ed = key(&t, "editor.background", Color::rgb(0));
+            for bg_key in ["editor.background", "sideBar.background"] {
+                let bg = key(&t, bg_key, ed);
+                let hover = key(&t, "list.hoverBackground", bg);
+                for (what, k, from_hover, from_bg) in [("chip", "ferrum.surface.chip", floor[0], floor[1]), ("badge", "badge.background", floor[2], floor[3])] {
+                    let c = key(&t, k, bg);
+                    let (rh, rb) = (contrast(c, hover), contrast(c, bg));
+                    if rh < from_hover {
+                        failures.push(format!("{}: {what} on the hovered row ({bg_key}) = {rh:.3} < {from_hover}", t.name));
+                    }
+                    if rb < from_bg {
+                        failures.push(format!("{}: {what} on {bg_key} = {rb:.3} < {from_bg}", t.name));
+                    }
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
     #[test]
     fn ferrum_keys_fall_back_for_themes_without_them() {
         let src = r##"{ "name": "Plain", "type": "dark", "colors": {

@@ -566,3 +566,125 @@ fn a_pointer_over_the_page_under_an_open_dropdown_asks_for_no_frame_and_hovers_n
     assert!(st["welcome"]["hover"].is_null(), "{}", st["welcome"]);
     assert_eq!(st["cursor"], "Default");
 }
+
+#[test]
+fn the_agent_pills_stay_visible_on_the_hovered_card() {
+    let e = env(None);
+    let st = run_empty(&e, "settle");
+    let card = rect(&st["welcome"]["agentCard"]);
+    let painted = e.root.join("painted.json");
+    let (x, y) = (card[0] + card[2] - 4.0, card[1] + 4.0);
+    let st = run_empty(&e, &format!("settle\nmove {x} {y}\nsettle\ndump-painted {}", painted.display()));
+    assert_eq!(st["welcome"]["hover"], "Agent", "{}", st["welcome"]);
+    let p: Value = serde_json::from_str(&std::fs::read_to_string(&painted).unwrap()).unwrap();
+    let items = p.as_array().cloned().or_else(|| p["items"].as_array().cloned()).unwrap();
+    // the card itself carries the hover fill; the pills are the small rounded rects inside it
+    let inside = |r: &[f64]| r[0] >= card[0] && r[1] >= card[1] && r[0] + r[2] <= card[0] + card[2] && r[1] + r[3] <= card[1] + card[3] && r[3] < card[3] * 0.5;
+    let pills: Vec<String> = items.iter().filter(|i| i["kind"] == "rect").filter(|i| inside(&rect(&i["rect"]))).map(|i| i["fill"].as_str().unwrap().to_string()).collect();
+    assert!(pills.len() >= 2, "the agent pills were not painted: {pills:?}");
+    // WCAG contrast of two "#RRGGBBAA" fills
+    let lum = |hex: &str| {
+        let v: Vec<f64> = (0..3).map(|i| u8::from_str_radix(&hex[1 + 2 * i..3 + 2 * i], 16).unwrap() as f64 / 255.0).map(|c| if c <= 0.03928 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }).collect();
+        0.2126 * v[0] + 0.7152 * v[1] + 0.0722 * v[2]
+    };
+    for f in &pills {
+        assert_ne!(f, LIST_HOVER, "a pill is painted in the hover colour of the card: {pills:?}");
+        let (a, b) = (lum(f), lum(LIST_HOVER));
+        let ratio = (a.max(b) + 0.05) / (a.min(b) + 0.05);
+        assert!(ratio >= 1.07, "a pill stands only {ratio:.3} : 1 off the hovered card: {f}");
+    }
+}
+
+// ---- a popup under the pointer: the highlight follows it, one frame per changed row, none inside a row ----
+
+fn centre(r: &[f64]) -> (f64, f64) {
+    (r[0] + r[2] * 0.5, r[1] + r[3] * 0.5)
+}
+
+/// Runs `open` (which leaves a popup up), then each of `steps` (a `move` line) and returns the frames
+/// (`redraws`) each step asked for. `args` are the window's arguments.
+fn frames_per_step(e: &Env, args: &[&Path], open: &str, steps: &[String]) -> Vec<u64> {
+    let mut script = format!("settle\n{open}\nsettle\n");
+    let files: Vec<PathBuf> = (0..=steps.len()).map(|i| e.root.join(format!("step{i}.json"))).collect();
+    script.push_str(&format!("dump-state {}\n", files[0].display()));
+    for (i, s) in steps.iter().enumerate() {
+        script.push_str(&format!("{s}\ndump-state {}\n", files[i + 1].display()));
+    }
+    let (code, out, _) = run_args(e, "1440x900", args, &script, None);
+    assert_eq!(code, 0, "{out}");
+    let r: Vec<u64> = files.iter().map(|f| serde_json::from_str::<Value>(&std::fs::read_to_string(f).unwrap()).unwrap()["redraws"].as_u64().unwrap()).collect();
+    r.windows(2).map(|w| w[1] - w[0]).collect()
+}
+
+fn popup_rows(e: &Env, args: &[&Path], open: &str, ptr: &str) -> (Vec<Vec<f64>>, Value) {
+    let (code, out, st) = run_args(e, "1440x900", args, &format!("settle\n{open}\nsettle"), None);
+    assert_eq!(code, 0, "{out}");
+    let rows = st.pointer(ptr).unwrap_or_else(|| panic!("no {ptr}: popup {} dropdown {}", st["popupMenu"], st["dropdown"])).as_array().unwrap().iter().map(|r| rect(if r["rect"].is_array() { &r["rect"] } else { r })).collect();
+    (rows, st)
+}
+
+fn mv(p: (f64, f64)) -> String {
+    format!("move {} {}", p.0, p.1)
+}
+
+#[test]
+fn a_context_menu_highlight_follows_the_pointer_one_frame_per_changed_row() {
+    let e = env(None);
+    let open = "rclick 700 300";
+    let file = e.ws.join("src/main.rs");
+    let args: [&Path; 2] = [&e.ws, &file];
+    let (rows, st) = popup_rows(&e, &args, open, "/popupMenu/rows");
+    assert!(rows.len() >= 2, "{}", st["popupMenu"]);
+    let (a, b) = (&rows[0], &rows[1]);
+    let steps = vec![
+        mv(centre(a)),                                // none -> row 0: one frame
+        mv((a[0] + 8.0, a[1] + 3.0)),                  // inside row 0: none
+        mv((a[0] + a[2] - 8.0, a[1] + a[3] - 3.0)),    // inside row 0: none
+        mv(centre(b)),                                // row 0 -> row 1: one frame
+        mv((b[0] + 9.0, b[1] + 4.0)),                  // inside row 1: none
+        "move 700 800".to_string(),                    // off the menu, in the editor: none
+        "move 720 810".to_string(),                    // still off it: none
+    ];
+    assert_eq!(frames_per_step(&e, &args, open, &steps), [1, 0, 0, 1, 0, 0, 0]);
+}
+
+#[test]
+fn a_title_bar_menu_highlight_follows_the_pointer_and_another_title_switches_the_menu() {
+    let e = env(None);
+    let open = "click-at /titleBar/menus/0";
+    let (rows, st) = popup_rows(&e, &[], open, "/popupMenu/rows");
+    assert!(rows.len() >= 2, "{}", st["popupMenu"]);
+    let titles: Vec<Vec<f64>> = st["titleBar"]["menus"].as_array().unwrap().iter().map(rect).collect();
+    assert!(titles.len() >= 2, "{}", st["titleBar"]);
+    let (a, b) = (&rows[0], &rows[1]);
+    let steps = vec![
+        mv(centre(a)),                    // one frame
+        mv((a[0] + 8.0, a[1] + 3.0)),      // inside the row: none
+        mv(centre(b)),                    // one frame
+        mv((b[0] + 9.0, b[1] + 4.0)),      // inside: none
+        mv(centre(&titles[1])),           // another title while a menu is open: the menu switches, one frame
+        mv((titles[1][0] + 3.0, titles[1][1] + 3.0)), // still that title: none
+        "move 5 700".to_string(),          // off the menu: none
+    ];
+    assert_eq!(frames_per_step(&e, &[], open, &steps), [1, 0, 1, 0, 1, 0, 0]);
+}
+
+#[test]
+fn a_dropdown_highlight_follows_the_pointer_one_frame_per_changed_row() {
+    let e = env(None);
+    let open = "cmd workbench.action.chat.open\nsettle\ncmd workbench.action.chat.selectAgent\nwait-for 5000 /dropdown != null";
+    let (rows, st) = popup_rows(&e, &[&e.ws], open, "/dropdown/rows");
+    assert!(rows.len() >= 2, "{}", st["dropdown"]);
+    let (a, b) = (&rows[0], &rows[1]);
+    let steps = vec![
+        mv(centre(a)),                 // enters row 0: one frame
+        mv(centre(b)),                 // row 0 -> row 1: one frame
+        mv((b[0] + 9.0, b[1] + 4.0)),   // inside row 1: none
+        mv((b[0] + b[2] - 9.0, b[1] + b[3] - 4.0)), // inside row 1: none
+        mv(centre(a)),                 // back to row 0: one frame
+        "move 3 3".to_string(),         // off the dropdown: none
+        "move 6 40".to_string(),        // still off it: none
+    ];
+    let f = frames_per_step(&e, &[&e.ws], open, &steps);
+    assert_eq!(f, [1, 1, 0, 0, 1, 0, 0], "{f:?}");
+}
