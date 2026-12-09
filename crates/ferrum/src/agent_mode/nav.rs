@@ -620,7 +620,7 @@ fn acp_busy(wb: &Workbench) -> bool {
 /// The agents the project-switch question names ("Stop and Switch" stops
 /// every one): the window's ACP agent while it works, else the first running terminal chat's
 /// agent ("<name> (terminal agent)"), then how many more terminal chats run: "<first> is", or
-/// "<first> and N [other] terminal agent(s) are". `true`: more than one (the detail says "them").
+/// "<first> and N [other] terminal(s) are". `true`: more than one (the detail says "them").
 fn busy_agents_text(wb: &Workbench) -> (String, bool) {
     use crate::agent::termchat::State;
     let terms: Vec<String> = wb.agent.term.chats.iter().filter(|c| matches!(c.state, State::Starting | State::Running)).map(|c| c.name.clone()).collect();
@@ -631,8 +631,8 @@ fn busy_agents_text(wb: &Workbench) -> (String, bool) {
     };
     match more {
         0 => (format!("{first} is"), false),
-        1 => (format!("{first} and 1 {other}terminal agent are"), true),
-        n => (format!("{first} and {n} {other}terminal agents are"), true),
+        1 => (format!("{first} and 1 {other}terminal are"), true),
+        n => (format!("{first} and {n} {other}terminals are"), true),
     }
 }
 
@@ -1145,7 +1145,9 @@ fn row_menu(wb: &mut Workbench, pos: Point, r: &Row) {
     ];
     // a terminal chat whose program runs in this window: stop exactly it
     if crate::agent::termchat::is_terminal(&r.agent) && crate::agent::termchat::is_running_in(wb, &r.folder, &r.agent, &r.id) {
-        entries.push(MenuEntry::with_args("Stop Terminal Agent", "workbench.action.chat.terminal.stop", json!({"chat": r.id})));
+        // the Terminal entry says "Stop Terminal"; an old definition keeps its words
+        let label = if crate::agent::termchat::is_shell(&r.agent) { "Stop Terminal" } else { "Stop Terminal Agent" };
+        entries.push(MenuEntry::with_args(label, "workbench.action.chat.terminal.stop", json!({"chat": r.id})));
     }
     wb.open_context_menu(pos, entries);
 }

@@ -5921,14 +5921,19 @@ pub fn learn_more(wb: &mut Workbench, cx: &mut Cx) {
     }
     text.push_str("\n\nThis folder's own agent configuration\n-------------------------------------\n\n");
     text.push_str("A folder can ship configuration for agents (CLAUDE.md, .claude/, .mcp.json, AGENTS.md, .codex/).\nBefore every start of an agent Ferrum checks it and, when there is any, shows what it found and asks.\nClaude Code through Ferrum starts without the folder's settings, MCP servers and hooks; the user setting\n`ferrum.agent.claude.projectSettings: true` loads them (and hooks).\nInstruction files may still be read by the agent.\n");
-    //  the terminal agents: the plain statement, or one sentence while the feature is off;
-    // the custom agents skipped for their name
-    text.push_str("\nTerminal agents\n---------------\n\n");
+    // Terminal in chat: what it is, or one sentence while the feature is off; the old definitions'
+    // statement only while they are read (a debug test run); the custom agents skipped for their name
+    text.push_str(&format!("\n{}\n{}\n\n", super::termchat::ABOUT_TITLE, "-".repeat(super::termchat::ABOUT_TITLE.chars().count())));
     if crate::features::terminal_agents_on(wb) {
-        text.push_str(super::termchat::form::STATEMENT);
+        text.push_str(super::termchat::ABOUT_TEXT);
         text.push('\n');
+        if super::termchat::old_definitions_on(wb) {
+            text.push_str("\nTerminal agents\n---------------\n\n");
+            text.push_str(super::termchat::form::STATEMENT);
+            text.push('\n');
+        }
     } else {
-        text.push_str("Terminal agents is turned off.\n");
+        text.push_str(&format!("{} is turned off.\n", super::termchat::ABOUT_TITLE));
     }
     for line in &wb.agent.skipped_lines {
         text.push_str(&format!("\n{line}\n"));

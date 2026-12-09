@@ -1754,6 +1754,8 @@ fn the_statement_is_in_the_dialog_the_gate_the_picker_the_strip_and_the_about_pa
     // the About page's section
     let st = run(&e, "cmd workbench.action.chat.learnMore\nsettle\n");
     let text = st["active"]["text"].as_str().unwrap_or("").to_string();
+    assert!(text.contains("\nTerminal in chat\n----------------\n\nTerminal runs your own shell"), "{text}");
+    // (old definitions are read in this debug run: their statement follows under its own heading)
     assert!(text.contains("\nTerminal agents\n---------------\n"), "{text}");
     assert!(text.contains(STATEMENT), "{text}");
     no_canary(&st);
@@ -1778,7 +1780,7 @@ fn with_the_feature_off_nothing_offers_or_opens_the_form() {
     // the About page says it is off, in one sentence
     let st = run(&e, "cmd workbench.action.chat.learnMore\nsettle\n");
     let text = st["active"]["text"].as_str().unwrap_or("").to_string();
-    assert!(text.contains("\nTerminal agents\n---------------\n\nTerminal agents is turned off.\n"), "{text}");
+    assert!(text.contains("\nTerminal in chat\n----------------\n\nTerminal in chat is turned off.\n"), "{text}");
     assert!(!text.contains(STATEMENT));
     assert_eq!(std::fs::read(&e.user).unwrap(), before, "the settings file is unchanged");
     // an open form closes when the feature is turned off; nothing of it is written

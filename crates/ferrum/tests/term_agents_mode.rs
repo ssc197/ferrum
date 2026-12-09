@@ -421,7 +421,7 @@ fn switching_to_another_project_asks_and_then_stops_them() {
         );
         let (a, b) = (wa.join().unwrap(), wb.join().unwrap());
         let m = &read_json(&asked)["modal"];
-        assert_eq!(m["message"], "Fake CLI (terminal agent) and 1 other terminal agent are still working in ws.", "{m}");
+        assert_eq!(m["message"], "Fake CLI (terminal agent) and 1 other terminal are still working in ws.", "{m}");
         assert_eq!(m["buttons"], json!(["Stop and Switch", "Open in New Window", "Cancel"]), "{m}");
         assert_eq!(m["default"], "Cancel");
         match answer {
@@ -963,7 +963,7 @@ fn the_switch_question_names_an_acp_turn_and_the_terminal_chats() {
         );
         let ended = wa.join().unwrap();
         let m = &read_json(&asked)["modal"];
-        assert_eq!(m["message"], "Fake ACP and 1 terminal agent are still working in ws.", "{m}");
+        assert_eq!(m["message"], "Fake ACP and 1 terminal are still working in ws.", "{m}");
         assert!(m["detail"].as_str().unwrap_or("").contains("stops them"), "{m}");
         match answer {
             "escape" => {

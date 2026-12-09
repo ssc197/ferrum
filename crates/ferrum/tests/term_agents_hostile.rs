@@ -1271,7 +1271,7 @@ fn with_the_feature_off_no_route_starts_a_terminal_agent() {
         let st = run(&e, &format!("{ide}{tail}"));
         nothing_of_a_terminal_agent(&st, &mark, &e, label);
         let items = read_dump(&pal)["quickInput"]["items"].to_string();
-        for c in ["Add Terminal Agent", "Manage Terminal Agents", "Start Again", "Stop Terminal Agent"] {
+        for c in ["Add Terminal Agent", "Manage Terminal Agents", "Start Again", "Stop Terminal Agent", "Stop Terminal", "Start Terminal Again", "Show Terminal Chat"] {
             assert!(!items.contains(c), "{label}: the palette offers {c}: {items}");
         }
         assert_eq!(st["features"]["terminalAgents"]["on"], false, "{label}: {}", st["features"]["terminalAgents"]);

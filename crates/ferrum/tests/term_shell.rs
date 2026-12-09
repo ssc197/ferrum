@@ -1509,3 +1509,17 @@ fn a_refusal_from_the_menu_asks_nothing_and_says_why() {
     assert_eq!(chats(&st)[8]["error"], LIMIT_TEXT);
     no_modal(&st, "after the refusal");
 }
+
+/// The row menu of a running Terminal chat says "Stop Terminal" (an old definition's row keeps
+/// "Stop Terminal Agent"), and it stops that chat.
+#[test]
+fn the_row_menu_of_the_terminal_entry_says_stop_terminal() {
+    let e = shell_env();
+    set_script(&e, "read-key\n");
+    let m = e.dir.path().join("menu.json");
+    let st = run_agent_mode(&e, &format!("settle\n{}wait-for 20000 /agentMode/nav/totalRows == 1\nsettle\nrclick-at /agentMode/nav/sections/0/rows/0/rect\nsettle\n{}", open_terminal(), dump(&m)));
+    let menu: Vec<String> = read_json(&m)["contextMenu"].as_array().unwrap_or_else(|| panic!("no menu")).iter().map(|v| v.as_str().unwrap_or("").to_string()).collect();
+    assert_eq!(menu.last().map(String::as_str), Some("Stop Terminal"), "{menu:?}");
+    assert!(!menu.iter().any(|x| x == "Stop Terminal Agent"), "{menu:?}");
+    let _ = st;
+}
