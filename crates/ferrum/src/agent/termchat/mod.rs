@@ -1526,8 +1526,10 @@ fn surfaces_on_wake(wb: &mut Workbench) -> bool {
         let Some(s) = c.surface.as_mut() else { continue };
         for ev in s.poll() {
             match ev {
-                HostTermEvent::Exit(code) if matches!(c.state, State::Starting | State::Running) => {
-                    c.state = State::Exited(code);
+                HostTermEvent::Exit(code) if matches!(c.state, State::Starting | State::Running) && !s.exited => {
+                    // the state changes where the exit is applied, after the signals that came
+                    // before it in this wake (a program's last message and title before
+                    // its exit were dropped as those of an ended chat)
                     // from now on nothing typed, pasted or sent reaches the program (the surface's own check)
                     s.exited = true;
                     ended.push(c.id.clone());
@@ -1535,7 +1537,7 @@ fn surfaces_on_wake(wb: &mut Workbench) -> bool {
                     signalled.push((c.id.clone(), HostTermEvent::Exit(code)));
                 }
                 ev @ (HostTermEvent::Title(_) | HostTermEvent::Bell | HostTermEvent::Notify { .. } | HostTermEvent::Progress(_)) => signalled.push((c.id.clone(), ev)),
-                HostTermEvent::Failed(why) if matches!(c.state, State::Starting | State::Running) => {
+                HostTermEvent::Failed(why) if matches!(c.state, State::Starting | State::Running) && !s.exited => { // not after an exit of this wake
                     c.state = State::Lost(lost_text(&why));
                     s.exited = true;
                     ended.push(c.id.clone());
@@ -1549,11 +1551,18 @@ fn surfaces_on_wake(wb: &mut Workbench) -> bool {
         }
     }
     wb.agent.term.counts.exits += ended.len() as u64;
+    for (id, ev) in signalled {
+        if let HostTermEvent::Exit(code) = ev
+            && let Some(c) = chat_mut(wb, &id)
+            && matches!(c.state, State::Starting | State::Running)
+        {
+            c.state = State::Exited(code);
+        }
+        signals::apply(wb, &id, ev);
+    }
+    // after the signals (the chats' states are final here)
     for id in &ended {
         review::ended(wb, id);
-    }
-    for (id, ev) in signalled {
-        signals::apply(wb, &id, ev);
     }
     // the program's title reaches the index on its exit (the signals of the same
     // wake, its last title among them, first)

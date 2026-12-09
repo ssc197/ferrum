@@ -24,8 +24,14 @@
 //! `the_scanner_agrees_with_vte` holds the two together.
 //!
 //! **Bounds:** at most [`MAX_PAYLOAD`] bytes of parameters are held; a longer OSC is dropped
-//! whole (the emulator itself has no limit). An OSC 99 notification in parts is held only
-//! while its parts add up to at most [`MAX_PAYLOAD`] bytes.
+//! whole. An OSC 99 notification in parts is held only while its parts add up to at most
+//! [`MAX_PAYLOAD`] bytes. The emulator itself has no limit (`vte` keeps an OSC's bytes in a
+//! growing buffer): past [`EMULATOR_CAP`] bytes of one OSC's payload the scanner marks the
+//! payload bytes that follow as [`OscScanner::skips`], which the pty loop does not give the
+//! emulator. Only payload bytes are skipped (never BEL, CAN, SUB or ESC), so the emulator's state
+//! is the one it would have had, and the scanner stays in step with it; the emulator then
+//! dispatches the OSC cut at the cap (a title is cut anyway; an OSC 52 that long decodes to more
+//! than the clipboard's limit and is refused).
 
 use std::path::PathBuf;
 
@@ -35,6 +41,9 @@ use crate::Progress;
 pub(crate) const MAX_PAYLOAD: usize = 4096;
 /// `vte`'s `MAX_OSC_PARAMS`.
 const MAX_PARAMS: usize = 16;
+/// The most payload bytes of one OSC given to the emulator: above the base64 form of
+/// the largest OSC 52 write (`shared::MAX_OSC52_BYTES`, 1 MiB) with room to spare.
+pub(crate) const EMULATOR_CAP: usize = 2 * 1024 * 1024;
 
 /// What the scanner found.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -59,6 +68,10 @@ pub(crate) struct OscScanner {
     overflow: bool,
     /// An OSC 99 notification in parts.
     kitty: Kitty,
+    /// Payload bytes of the current OSC the emulator would keep.
+    emulator_len: usize,
+    /// The ranges of the last [`OscScanner::feed`]'s bytes not to give the emulator.
+    skips: Vec<(usize, usize)>,
 }
 
 #[derive(Default, PartialEq, Clone, Copy, Debug)]
@@ -90,6 +103,8 @@ impl OscScanner {
     /// Feeds bytes; calls `out` with the parameters of every OSC (any number) that ended
     /// with BEL or ST and holds at most [`MAX_PAYLOAD`] bytes.
     pub(crate) fn feed_params(&mut self, mut bytes: &[u8], mut out: impl FnMut(&[&[u8]])) {
+        let len = bytes.len();
+        self.skips.clear();
         while !bytes.is_empty() {
             if self.state == State::Idle {
                 match bytes.iter().position(|&b| b == 0x1b) {
@@ -115,9 +130,23 @@ impl OscScanner {
                     // the emulator dispatches here and prints what follows: not reported
                     0x18 | 0x1a => self.abort(),
                     0x1b => self.state = State::PayloadEsc,
+                    // past the cap no byte that leaves the state as it is reaches the emulator
+                    _ if self.emulator_len >= EMULATOR_CAP => {
+                        let at = len - bytes.len() - 1;
+                        match self.skips.last_mut() {
+                            Some(last) if last.1 == at => last.1 = at + 1,
+                            _ => self.skips.push((at, at + 1)),
+                        }
+                        if b != b';' {
+                            self.put(b);
+                        }
+                    }
                     0x00..=0x06 | 0x08..=0x17 | 0x19 | 0x1c..=0x1f => {}
                     b';' => self.end_param(),
-                    _ => self.put(b),
+                    _ => {
+                        self.emulator_len += 1;
+                        self.put(b)
+                    }
                 },
                 State::PayloadEsc => match b {
                     b'\\' => self.dispatch(&mut out),
@@ -131,6 +160,12 @@ impl OscScanner {
         }
     }
 
+    /// The ranges (start, end) of the last fed bytes that must not reach the emulator, in order
+    /// (usually none; see [`EMULATOR_CAP`]).
+    pub(crate) fn skips(&self) -> &[(usize, usize)] {
+        &self.skips
+    }
+
     /// Bytes held (tests: the scanner's memory stays bounded).
     #[cfg(test)]
     pub(crate) fn held(&self) -> usize {
@@ -141,6 +176,7 @@ impl OscScanner {
         self.raw.clear();
         self.ends.clear();
         self.overflow = false;
+        self.emulator_len = 0;
         self.state = State::Payload;
     }
 
@@ -754,6 +790,41 @@ mod notify_tests {
             check(&stream, &chunks);
         }
         assert!(compared > 2_000, "{compared}");
+    }
+
+    ///  an endless OSC: past the cap its payload is skipped for the emulator, in
+    /// chunks of any size; what the emulator gets dispatches the OSC cut at the cap, then reads
+    /// what follows as it would have (text, the next OSC), and the scanner agrees with it.
+    #[test]
+    fn an_endless_osc_is_cut_for_the_emulator_and_both_stay_in_step() {
+        let mut stream = b"\x1b]2;".to_vec();
+        stream.extend(std::iter::repeat_n(b'A', EMULATOR_CAP + 3 * 65_536 + 17));
+        stream.extend_from_slice(b";x\x01y\x07after\x1b]9;ok\x1b\\tail");
+        for size in [1usize, 7, 4096, 65_536, stream.len()] {
+            let mut s = OscScanner::default();
+            let mut kept = Vec::new();
+            let mut outs = Vec::new();
+            for chunk in stream.chunks(size) {
+                s.feed(chunk, |o| outs.push(o));
+                let mut from = 0;
+                for &(a, b) in s.skips() {
+                    assert!(a >= from && b > a && b <= chunk.len());
+                    assert!(chunk[a..b].iter().all(|&c| !matches!(c, 0x07 | 0x18 | 0x1a | 0x1b)), "a state byte was skipped");
+                    kept.extend_from_slice(&chunk[from..a]);
+                    from = b;
+                }
+                kept.extend_from_slice(&chunk[from..]);
+            }
+            // the emulator's buffer holds the OSC's number too ("2"): the cap counts it
+            assert_eq!(kept.len(), "\x1b]2;".len() + EMULATOR_CAP - 1 + "\x07after\x1b]9;ok\x1b\\tail".len(), "chunks of {size}");
+            let mut parser = vte::Parser::new();
+            let mut rec = Rec::default();
+            parser.advance(&mut rec, &kept);
+            assert_eq!(rec.got.len(), 2, "chunks of {size}");
+            assert_eq!(rec.got[0].2, vec![b"2".to_vec(), vec![b'A'; EMULATOR_CAP - 1]]);
+            assert_eq!(rec.got[1].2, vec![b"9".to_vec(), b"ok".to_vec()]);
+            assert_eq!(outs, vec![n("", "ok")], "chunks of {size}");
+        }
     }
 
     #[test]
