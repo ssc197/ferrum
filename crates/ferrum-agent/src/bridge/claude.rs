@@ -1426,7 +1426,10 @@ impl ClaudeBridge {
             // ended: it ends no prompt turn (an open one is the user's next, still running)
             "result" if v.pointer("/origin/kind").and_then(Value::as_str) == Some("task-notification") => {
                 self.counters.task_cycle_results += 1;
-                if let Some(s) = self.sessions.get_mut(sid) {
+                // (an open turn keeps its stream state until its own result)
+                if let Some(s) = self.sessions.get_mut(sid)
+                    && s.turn.is_none()
+                {
                     s.turn_streams_done();
                 }
             }

@@ -444,6 +444,22 @@ fn the_result_of_a_task_notification_cycle_leaves_the_users_turn_open() {
     assert_eq!(t.b.counters.results_without_turn, 0);
 }
 
+/// The cycle's result arrives while the user's turn streams a message: that message's text is
+/// not sent a second time when its complete form follows.
+#[test]
+fn the_result_of_a_task_notification_cycle_keeps_the_open_turns_stream() {
+    let (mut t, _) = ready_clock();
+    let (p1, _) = t.prompt("x");
+    let ev = |e: Value| json!({"type":"stream_event","parent_tool_use_id":null,"event":e});
+    t.cli(ev(json!({"type":"message_start","message":{"id":"m1"}})));
+    let u = updates(&t.cli(ev(json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Hello"}}))));
+    assert_eq!(u[0]["content"]["text"], "Hello");
+    assert!(t.cli(cycle_result()).is_empty());
+    let u = updates(&t.cli(json!({"type":"assistant","parent_tool_use_id":null,"message":{"id":"m1","content":[{"type":"text","text":"Hello"}]}})));
+    assert!(u.is_empty(), "streamed already: {u:?}");
+    assert_eq!(response(&t.cli(ok_result()), p1)["result"]["stopReason"], "end_turn");
+}
+
 /// A result that does not say where it comes from is the open turn's, as before; with no
 /// turn open it answers nothing.
 #[test]

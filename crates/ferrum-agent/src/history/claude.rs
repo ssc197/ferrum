@@ -117,7 +117,8 @@ fn user_text(v: &Value) -> Option<String> {
 /// `/name args`, its output and reminders are not user messages.
 fn clean_user(raw: &str) -> Option<String> {
     let t = raw.trim();
-    if t.is_empty() || t.starts_with("<local-command-") || t.starts_with("<system-reminder>") || t.starts_with("[Request interrupted") {
+    // (`<task-notification>`: what Claude Code tells the model when a background task ended)
+    if t.is_empty() || t.starts_with("<local-command-") || t.starts_with("<system-reminder>") || t.starts_with("<task-notification>") || t.starts_with("[Request interrupted") {
         return None;
     }
     if t.starts_with("<command-") {
@@ -358,7 +359,9 @@ fn line_user(t: &mut Transcript, v: &Value) {
         for b in blocks.iter().filter(|b| b.get("type").and_then(Value::as_str) == Some("tool_result")) {
             let Some(id) = b.get("tool_use_id").and_then(Value::as_str) else { continue };
             let failed = b.get("is_error").and_then(Value::as_bool) == Some(true);
-            let out = cap(&strip_ansi(&result_text(b.get("content"))), TEXT_MAX);
+            // a subagent started in the background: its result text is a note to the model
+            let launched = v.get("toolUseResult").and_then(|r| r.get("status")).and_then(Value::as_str).is_some_and(|s| s == "async_launched" || s == "remote_launched");
+            let out = if launched { String::new() } else { cap(&strip_ansi(&result_text(b.get("content"))), TEXT_MAX) };
             if let Some(Item::Tool { status, output, .. }) = t.items.iter_mut().rev().find(|i| matches!(i, Item::Tool { id: x, .. } if x == id)) {
                 *status = if failed { "failed".into() } else { "completed".into() };
                 *output = out;
@@ -473,6 +476,32 @@ mod tests {
         // another folder sees nothing; ids must be uuids
         assert!(list(h.path(), "/w/other").items.is_empty());
         assert!(read(h.path(), folder, "../x").is_err());
+    }
+
+    /// A background subagent leaves two things the user never wrote or should see: the
+    /// user-role `<task-notification>` block of the cycle Claude Code starts by itself, and
+    /// the internal text of the launching call's result.
+    #[test]
+    fn a_task_notification_and_a_background_launch_text_are_not_shown() {
+        let h = tempfile::tempdir().unwrap();
+        let folder = "/w/proj";
+        let d = h.path().join("projects").join(encode_dir(folder));
+        std::fs::create_dir_all(&d).unwrap();
+        let note = "<task-notification>\n<task-id>a1</task-id>\n<status>completed</status>\n</task-notification>";
+        session(&d, A, folder, "look around", &[
+            serde_json::json!({"type": "assistant", "cwd": folder, "message": {"role": "assistant", "content": [{"type": "tool_use", "id": "task1", "name": "Agent", "input": {"description": "Explore", "prompt": "p"}}]}}),
+            serde_json::json!({"type": "user", "cwd": folder, "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "task1", "content": [{"type": "text", "text": "Async agent launched successfully. agentId: a1"}]}]},
+                "toolUseResult": {"status": "async_launched", "agentId": "a1"}}),
+            serde_json::json!({"type": "user", "cwd": folder, "message": {"role": "user", "content": [{"type": "text", "text": note}]}}),
+            serde_json::json!({"type": "user", "cwd": folder, "message": {"role": "user", "content": note}}),
+        ]);
+        let t = read(h.path(), folder, A).unwrap();
+        let users: Vec<&Item> = t.items.iter().filter(|i| matches!(i, Item::User(_))).collect();
+        assert_eq!(users, [&Item::User("look around".into())], "{:?}", t.items);
+        let launch = t.items.iter().find(|i| matches!(i, Item::Tool { id, .. } if id == "task1")).unwrap();
+        assert!(matches!(launch, Item::Tool { output, .. } if output.is_empty()), "{launch:?}");
+        assert!(!format!("{:?}", t.items).contains("Async agent launched"));
+        assert_eq!(list(h.path(), folder).items[0].messages, Some(1), "not counted as a message");
     }
 
     #[test]
