@@ -1,0 +1,182 @@
+#!/usr/bin/env bash
+# macOS package for Ferrum, written to <repo>/dist:
+#   Ferrum.app                             the app bundle: Contents/MacOS/ferrum, Contents/Info.plist,
+#                                          Contents/Resources/Ferrum.icns (from assets/brand/png) and
+#                                          Contents/Resources/licenses/ (LICENSE*, THIRD-PARTY-NOTICES.txt)
+#   ferrum-<version>-macos-<arch>.zip      Ferrum.app zipped with ditto (keeps the bundle's metadata)
+#   ferrum-<version>-macos-<arch>.dmg      only with --dmg: a compressed disk image with Ferrum.app and a link
+#                                          to /Applications
+#
+# Usage: scripts/package-macos.sh [--check] [--dmg] [--bin PATH] [--no-build] [--out DIR] [--target-dir DIR]
+#   --check               after writing, verify the bundle: Info.plist parses and names the executable and
+#                         icon, the icon and licences are there, the binary is a Mach-O for this machine's
+#                         architecture, the ad-hoc signature verifies, and the PACKAGED binary runs once in
+#                         script mode (no window, fresh isolated profile) and writes a state dump.
+#                         Exit non-zero on the first failure. Touches nothing outside temporary directories.
+#   --dmg                 also write a .dmg (hdiutil)
+#   --bin PATH            use this ferrum binary instead of building target/release/ferrum
+#   --no-build            do not run cargo (the binary must already exist)
+#   --out DIR             output directory (default <repo>/dist)
+#   --target-dir DIR      cargo target directory (default <repo>/target)
+#
+# The binary is built with the default features (`cargo build --release -p ferrum --locked`): grammars and the
+# symbols font are inside it, and there is no component list (the remote server is not downloaded by a
+# build from source; see "Build the remote server" in README.md). It is built for this machine's architecture
+# only: no universal binary.
+# The bundle is signed AD-HOC (codesign --sign -) so the bundle's signature matches its contents; that is
+# not a Developer ID signature and the app is not notarized. On another Mac, Gatekeeper blocks it until
+# it is opened with right-click > Open (or the quarantine attribute is removed).
+# The version comes from crates/ferrum/Cargo.toml. Nothing is installed.
+set -euo pipefail
+umask 022
+
+REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
+OUT="$REPO/dist"
+TARGET_DIR="$REPO/target"
+BIN=""
+BUILD=1
+CHECK=0
+DMG=0
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --bin) [ $# -ge 2 ] || { echo "--bin needs a path" >&2; exit 2; }; BIN="$2"; BUILD=0; shift 2;;
+    --no-build) BUILD=0; shift;;
+    --out) [ $# -ge 2 ] || { echo "--out needs a directory" >&2; exit 2; }; OUT="$2"; shift 2;;
+    --target-dir) [ $# -ge 2 ] || { echo "--target-dir needs a directory" >&2; exit 2; }; TARGET_DIR="$2"; shift 2;;
+    --check) CHECK=1; shift;;
+    --dmg) DMG=1; shift;;
+    -h|--help) sed -n '2,/^set -euo pipefail/{/^set -euo pipefail/!p;}' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0;;
+    *) echo "unknown argument: $1 (see --help)" >&2; exit 2;;
+  esac
+done
+
+[ "$(uname -s)" = Darwin ] || { echo "scripts/package-macos.sh runs on macOS only" >&2; exit 1; }
+for tool in iconutil plutil codesign ditto lipo; do
+  command -v "$tool" > /dev/null || { echo "$tool not found (install the Xcode command line tools: xcode-select --install)" >&2; exit 1; }
+done
+
+VERSION="$(sed -n 's/^version *= *"\(.*\)"/\1/p' "$REPO/crates/ferrum/Cargo.toml" | head -1)"
+[ -n "$VERSION" ] || { echo "no version in crates/ferrum/Cargo.toml" >&2; exit 1; }
+ARCH="$(uname -m)"   # arm64 or x86_64
+
+if [ -z "$BIN" ]; then
+  if [ "$BUILD" = 1 ]; then
+    echo "==> cargo build --release -p ferrum --locked"
+    (cd "$REPO" && CARGO_TARGET_DIR="$TARGET_DIR" cargo build --release -p ferrum --locked)
+  fi
+  BIN="$TARGET_DIR/release/ferrum"
+fi
+[ -x "$BIN" ] || { echo "no ferrum binary at $BIN" >&2; exit 1; }
+
+mkdir -p "$OUT"
+OUT="$(cd "$OUT" && pwd -P)"
+WORK="$(mktemp -d "${TMPDIR:-/tmp}/ferrum-package-macos.XXXXXX")"
+trap 'rm -rf "$WORK"' EXIT
+
+APP="$WORK/Ferrum.app"
+echo "==> Ferrum.app ($VERSION, $ARCH)"
+mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources/licenses"
+cp "$BIN" "$APP/Contents/MacOS/ferrum"
+chmod 755 "$APP/Contents/MacOS/ferrum"
+
+# Icon: the brand PNGs at the sizes an .icns needs (the 1024 px slot is left out: there is no 1024 px PNG).
+PNG="$REPO/assets/brand/png"
+ICONSET="$WORK/Ferrum.iconset"
+mkdir -p "$ICONSET"
+while read -r src dst; do
+  [ -f "$PNG/$src" ] || { echo "missing icon $PNG/$src" >&2; exit 1; }
+  cp "$PNG/$src" "$ICONSET/$dst"
+done <<'EOF'
+ferrum-16.png icon_16x16.png
+ferrum-32.png icon_16x16@2x.png
+ferrum-32.png icon_32x32.png
+ferrum-64.png icon_32x32@2x.png
+ferrum-128.png icon_128x128.png
+ferrum-256.png icon_128x128@2x.png
+ferrum-256.png icon_256x256.png
+ferrum-512.png icon_256x256@2x.png
+ferrum-512.png icon_512x512.png
+EOF
+iconutil -c icns "$ICONSET" -o "$APP/Contents/Resources/Ferrum.icns"
+
+for f in LICENSE LICENSE-MIT LICENSE-APACHE THIRD-PARTY-NOTICES.txt; do
+  [ -f "$REPO/$f" ] || { echo "missing $REPO/$f" >&2; exit 1; }
+  cp "$REPO/$f" "$APP/Contents/Resources/licenses/"
+done
+
+cat > "$APP/Contents/Info.plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleName</key><string>Ferrum</string>
+  <key>CFBundleDisplayName</key><string>Ferrum</string>
+  <key>CFBundleIdentifier</key><string>io.github.ssc197.ferrum</string>
+  <key>CFBundleExecutable</key><string>ferrum</string>
+  <key>CFBundleIconFile</key><string>Ferrum</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+  <key>CFBundleShortVersionString</key><string>$VERSION</string>
+  <key>CFBundleVersion</key><string>$VERSION</string>
+  <key>LSMinimumSystemVersion</key><string>11.0</string>
+  <key>LSApplicationCategoryType</key><string>public.app-category.developer-tools</string>
+  <key>NSHighResolutionCapable</key><true/>
+  <key>NSSupportsAutomaticGraphicsSwitching</key><true/>
+</dict>
+</plist>
+EOF
+plutil -lint "$APP/Contents/Info.plist" > /dev/null
+
+echo "==> codesign (ad-hoc)"
+codesign --force --sign - --timestamp=none "$APP"
+
+rm -rf "$OUT/Ferrum.app"
+ditto "$APP" "$OUT/Ferrum.app"
+ZIP="$OUT/ferrum-$VERSION-macos-$ARCH.zip"
+rm -f "$ZIP"
+ditto -c -k --sequesterRsrc --keepParent "$OUT/Ferrum.app" "$ZIP"
+echo "wrote $OUT/Ferrum.app"
+echo "wrote $ZIP"
+
+if [ "$DMG" = 1 ]; then
+  command -v hdiutil > /dev/null || { echo "hdiutil not found" >&2; exit 1; }
+  DMGFILE="$OUT/ferrum-$VERSION-macos-$ARCH.dmg"
+  STAGE="$WORK/dmg"
+  mkdir -p "$STAGE"
+  ditto "$APP" "$STAGE/Ferrum.app"
+  ln -s /Applications "$STAGE/Applications"
+  rm -f "$DMGFILE"
+  hdiutil create -quiet -volname "Ferrum $VERSION" -srcfolder "$STAGE" -fs HFS+ -format UDZO "$DMGFILE"
+  echo "wrote $DMGFILE"
+fi
+
+if [ "$CHECK" = 1 ]; then
+  echo "==> check"
+  A="$OUT/Ferrum.app"
+  fail() { echo "check failed: $*" >&2; exit 1; }
+  [ "$(plutil -extract CFBundleExecutable raw "$A/Contents/Info.plist")" = ferrum ] || fail "CFBundleExecutable is not ferrum"
+  [ "$(plutil -extract CFBundleIconFile raw "$A/Contents/Info.plist")" = Ferrum ] || fail "CFBundleIconFile is not Ferrum"
+  [ "$(plutil -extract CFBundleShortVersionString raw "$A/Contents/Info.plist")" = "$VERSION" ] || fail "version is not $VERSION"
+  [ -s "$A/Contents/Resources/Ferrum.icns" ] || fail "no Ferrum.icns"
+  for f in LICENSE LICENSE-MIT LICENSE-APACHE THIRD-PARTY-NOTICES.txt; do
+    [ -s "$A/Contents/Resources/licenses/$f" ] || fail "no licenses/$f"
+  done
+  lipo -archs "$A/Contents/MacOS/ferrum" | grep -qw "$ARCH" || fail "binary is not built for $ARCH"
+  codesign --verify --strict "$A" || fail "codesign --verify"
+  # Listed into a variable first: `unzip -l | grep -q` fails under pipefail when grep stops reading early.
+  ZIPLIST="$(unzip -l "$ZIP")"
+  case "$ZIPLIST" in *"Ferrum.app/Contents/MacOS/ferrum"*) ;; *) fail "zip has no Ferrum.app/Contents/MacOS/ferrum";; esac
+  # The packaged binary, once, in script mode: no window, every directory fresh inside $D.
+  D="$WORK/run"
+  mkdir -p "$D/home" "$D/config" "$D/state" "$D/components"
+  printf 'dump-state %s\n' "$D/state.json" > "$D/script.txt"
+  # perl's alarm stands in for `timeout`, which macOS does not have.
+  env -u XDG_CONFIG_HOME -u XDG_STATE_HOME -u XDG_DATA_HOME -u XDG_DATA_DIRS -u FERRUM_INSTALL_DIR \
+    HOME="$D/home" FERRUM_CONFIG_DIR="$D/config" FERRUM_STATE_DIR="$D/state" FERRUM_COMPONENTS_DIR="$D/components" \
+    perl -e 'alarm shift; exec @ARGV or die "exec: $!"' 120 \
+    "$A/Contents/MacOS/ferrum" --no-render --script "$D/script.txt" > "$D/run.log" 2>&1 \
+    || { tail -n 20 "$D/run.log" >&2; fail "the packaged binary did not run cleanly in script mode"; }
+  [ -s "$D/state.json" ] || { tail -n 20 "$D/run.log" >&2; fail "the packaged binary wrote no state dump"; }
+  echo "check passed"
+fi

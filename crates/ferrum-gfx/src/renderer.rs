@@ -70,10 +70,14 @@ fn backend_plan() -> Vec<wgpu::Backends> {
         match v.to_ascii_lowercase().as_str() {
             "gl" | "gles" | "opengl" => return vec![wgpu::Backends::GL],
             "vulkan" | "vk" => return vec![wgpu::Backends::VULKAN],
+            "metal" | "mtl" => return vec![wgpu::Backends::METAL],
             _ => log::warn!("unknown FERRUM_BACKEND={v}, using defaults"),
         }
     }
-    if is_wsl() {
+    if cfg!(target_os = "macos") {
+        // Metal is the only backend built in on macOS (see ferrum-gfx/Cargo.toml).
+        vec![wgpu::Backends::METAL]
+    } else if is_wsl() {
         // GL (-> D3D12) first: Vulkan on WSL is usually only llvmpipe, and initializing it
         // pulls a large software rasterizer into memory.
         vec![wgpu::Backends::GL, wgpu::Backends::VULKAN]

@@ -150,8 +150,10 @@ Linux under WSL; what was checked against the real agents or on Windows is said 
   sandboxed extension system is on the roadmap and not started.
 - **Debugging**: no debugger.
 - **Notebooks**: none.
-- **macOS**: coming soon; no build has been made or tested yet. The Rust code type-checks for macOS, and the
-  code that would keep the Vault's key in the macOS Keychain is written, but none of it has run on a Mac.
+- **macOS**: builds and launches on one Apple Silicon Mac (M1, macOS 27.2.1); it was only launched and
+  closed. Editing, terminals, remote windows, file dialogs and file watching were not tried. The `.app`,
+  zip and DMG from `scripts/package-macos.sh` are signed ad-hoc only (no Developer ID, not notarized), and
+  there is no Intel (x86_64) build. Known gaps are listed under "macOS" below.
 - **Windows**: the Windows zip and MSI are built and used by the author on Windows 11; the automated tests
   has the table) 24 passed, 3 had failing tests, 3 did not compile and 5 are Unix-only. The docs still mark
   these as not verified on Windows: the loader for downloaded grammar libraries, crash recovery, and the
@@ -164,9 +166,9 @@ Linux under WSL; what was checked against the real agents or on Windows is said 
 - **Collaboration** (shared editing sessions on a LAN or over SSH): the code is in the tree, off by default,
   and has no relay server. Treat it as experimental. Agents inside a shared session are designed, not built.
 - **Vault**: storing MCP server tokens and multi-step plans are designed, not built. On Linux the vault is
-  unlocked with a passphrase only (no Secret Service support). Nothing is kept in the macOS Keychain, because
-  there is no macOS build. Codex support was tested against a stand-in program only, and does not work in
-  remote windows.
+  unlocked with a passphrase only (no Secret Service support). The code that would keep the Vault's key in the
+  macOS Keychain is written, but it has never run (the Mac build was only launched).
+  Codex support was tested against a stand-in program only, and does not work in remote windows.
 - **Terminal in chat**: a terminal chat's screen is kept in memory only. After Ferrum restarts, the chat is
   listed in History without its screen. In a remote window an ended terminal chat keeps its last screen only.
 - **Memory**: the figures under "Why Ferrum" are one machine's. There is no figure for Windows, and none
@@ -213,7 +215,7 @@ The packaging is in the tree: an MSI and a portable zip for Windows, a `.deb` an
 |---|---|---|
 | Windows 10 or 11, x64 | works, used daily by the author | [Windows](#windows) |
 | Linux, x86_64 | builds; tested under WSL only | [Linux](#linux) |
-| macOS | coming soon | [macOS (coming soon)](#macos-coming-soon) |
+| macOS | builds and launches; tested on one Apple Silicon Mac | [macOS](#macos) |
 
 No Rust toolchain version is pinned; the crates use the 2024 edition, so use a current stable Rust. A build
 with the default features carries the grammars and the symbols font inside the binary. It does not carry the
@@ -275,12 +277,11 @@ passed. The library list is what the running program had loaded there (a Wayland
 session, a native GPU driver and other distributions were not tested, and X11 may need more libraries
 (libXcursor, libXi, libXrandr).
 
-### macOS (coming soon)
-
-macOS support is coming soon. These steps have not been run on a Mac yet:
+### macOS
 
 1. Install the Xcode command line tools: `xcode-select --install`.
 2. Install Rust: `curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh`, then open a new shell.
+   (`brew install rust` also works; the check below used that.)
 3. Clone, build and run:
 
    ```sh
@@ -290,12 +291,25 @@ macOS support is coming soon. These steps have not been run on a Mac yet:
    target/release/ferrum
    ```
 
-Status: these steps have not been run on a Mac yet. The Rust code type-checks for `aarch64-apple-darwin`
-(checked on Linux, with the C parts left out); compiling the C parts, linking and running are untested.
-Known gaps: on macOS there is no file watcher, the file dialogs use Linux desktop services, grammar
-libraries cannot be loaded from files, and the Vault's Keychain code has never run.
+4. A quick test: `cargo test -p ferrum-text --lib`.
 
-Packaging and the remaining steps: coming soon.
+The GPU renderer uses Metal on macOS. `FERRUM_BACKEND=metal` is accepted.
+
+Checked (2026-12-11): on one Apple M1 Mac, macOS 27.2.1, arm64, with the Xcode command line tools and Rust
+1.100.1 from Homebrew (`brew install rust`; rustup was not used). `cargo build --release -p ferrum` built in
+about 4 minutes from clean, and `target/release/ferrum` is a 44 MB arm64 Mach-O. Launching it opened the
+window and chose the GPU renderer "Apple M1 (Metal, IntegratedGpu)"; startup to init took about 0.5 s and
+resident memory was about 100 MB after 10 s idle. `cargo test -p ferrum-text --lib`: 31 passed, 1 ignored.
+Two fixes were needed first: `crates/ferrum-gfx/Cargo.toml` now enables wgpu's `metal` feature on macOS
+(before that the app panicked at launch with "No wgpu backend feature that is implemented for the target
+platform was enabled"), and `backend_plan()` in `crates/ferrum-gfx/src/renderer.rs` now picks Metal on macOS.
+
+Not tested: the app was only launched and closed. Editing, terminals, remote, WSL and SSH windows, the Vault
+and Keychain, file dialogs and file watching were not tried. Not done: no Developer ID signing or
+notarization (`scripts/package-macos.sh` signs ad-hoc only), no Intel (x86_64) build, and
+`cargo test --workspace` was not run.
+Known gaps (not investigated on the Mac): there is no file watcher on macOS, the file dialogs use Linux
+desktop services, grammar libraries cannot be loaded from files, and the Vault's Keychain code has never run.
 
 ### Build the remote server (optional)
 
@@ -318,8 +332,12 @@ Connecting with a server built this way was not tried again; the aarch64 server 
   (`dotnet tool install --global wix --version 5.0.2`). Without WiX it still makes the zip.
 - Linux: `scripts/release-components.sh`, then `scripts/package-linux.sh --components dist/components --check`
   writes a `tar.gz` and `.deb` packages to `dist/`. No AppImage or `.rpm`.
+- macOS: `scripts/package-macos.sh --check` writes `Ferrum.app` (with the Ferrum icon) and a zip to `dist/`;
+  `--dmg` adds a disk image. The app is signed ad-hoc only (no Developer ID, not notarized), so another Mac
+  blocks it until it is opened with right-click > Open. It is built for the Mac's own architecture only.
 
 Checked: the author builds the Windows zip and MSI on Windows 11. The Linux packages were built and checked on one
+`scripts/package-macos.sh --check --dmg` was run on one Apple M1 Mac (2026-12-11) and its check passed.
 
 ## Remote
 
