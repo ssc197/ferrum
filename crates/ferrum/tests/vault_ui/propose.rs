@@ -219,7 +219,7 @@ fn a_proposal_fills_the_plain_boxes_and_the_key_box_is_empty() {
     assert_eq!(code, 0, "{out}");
     let q = quick(&e, "a.json");
     assert_eq!(q["proposed"], true, "{q}");
-    assert_eq!(q["name"]["value"], "stage-azure");
+    assert_eq!(q["name"]["value"], "staging-api");
     assert_eq!(q["address"]["value"], ADDRESS);
     assert_eq!((q["sent"]["value"].as_str(), q["extra"]["value"].as_str()), (Some("header"), Some("api-key")), "{q}");
     assert_eq!(q["key"]["filled"], false, "the Key box is never filled by a proposal");
@@ -234,7 +234,7 @@ fn a_proposal_fills_the_plain_boxes_and_the_key_box_is_empty() {
 #[test]
 fn a_typed_key_is_never_carried_into_a_proposed_form() {
     // (the proposal is row 1 of a real turn; its Review clicked twice)
-    let e = proposing_at(&[], &[(ORIGIN, "stage-azure")]);
+    let e = proposing_at(&[], &[(ORIGIN, "staging-api")]);
     let open = "cmd vault.addKey\nwait-for 5000 /vault/quick/focus == \"name\"\nsettle\n";
     let typed = format!("text mine\nkey tab\ntext https://mine.example.org\nkey tab\ntext {KEY}\nsettle\n");
     let p = review(1);
@@ -270,14 +270,14 @@ fn a_typed_key_is_never_carried_into_a_proposed_form() {
     // Replace: a new form, the old one wiped, its key not carried
     let r = quick(&e, "replaced.json");
     assert_ne!(r["id"], typed_id, "a new form");
-    assert_eq!((r["proposed"].as_bool(), r["name"]["value"].as_str(), r["key"]["filled"].as_bool()), (Some(true), Some("stage-azure"), Some(false)), "{r}");
+    assert_eq!((r["proposed"].as_bool(), r["name"]["value"].as_str(), r["key"]["filled"].as_bool()), (Some(true), Some("staging-api"), Some(false)), "{r}");
     no_canary(&e, &out);
 }
 
 #[test]
 fn opening_the_same_rows_form_again_keeps_the_typed_key_and_asks_nothing() {
     // (the same row's second click is its "Open again")
-    let e = proposing_at(&[], &[(ORIGIN, "stage-azure")]);
+    let e = proposing_at(&[], &[(ORIGIN, "staging-api")]);
     let p = propose_row(1);
     let again = row_click(1, "openAgain");
     let s = format!("{START}{p}{OPENED}{TYPE_KEY}text {KEY}\nsettle\n{}{again}settle\n{}", dump(&e, "typed.json"), dump(&e, "again.json"));
@@ -294,7 +294,7 @@ fn opening_the_same_rows_form_again_keeps_the_typed_key_and_asks_nothing() {
 #[test]
 fn an_untouched_proposed_form_is_replaced_without_the_question() {
     // (the other row is Claude Code's row 2 of a later turn, was Codex's)
-    let e = proposing_at(&[], &[(ORIGIN, "stage-azure"), ("https://billing.example.org", "billing")]);
+    let e = proposing_at(&[], &[(ORIGIN, "staging-api"), ("https://billing.example.org", "billing")]);
     let s = format!(
         "{START}{}{}{}{OPENED}{}",
         propose_default(),
@@ -315,7 +315,7 @@ fn an_untouched_proposed_form_is_replaced_without_the_question() {
 fn a_touched_proposed_form_of_another_row_asks_before_it_is_replaced() {
     // the key typed
     // (the other row is Claude Code's row 2 of a later turn, was Codex's)
-    let two = || proposing_at(&[], &[(ORIGIN, "stage-azure"), ("https://billing.example.org", "billing")]);
+    let two = || proposing_at(&[], &[(ORIGIN, "staging-api"), ("https://billing.example.org", "billing")]);
     let e = two();
     let other = propose_row(2);
     let s = format!("{START}{}{TYPE_KEY}text {KEY}\nsettle\n{other}settle\n{}{CANCEL}{}", propose_default(), dump(&e, "asked.json"), dump(&e, "kept.json"));
@@ -348,7 +348,7 @@ fn the_banner_names_the_agent_and_never_the_chats_title() {
     for (i, agent) in ["claude-code", "codex"].iter().enumerate() {
         let e = vault_with(&[]);
         agent_settings(&e, agent, json!({}));
-        let name = format!("stage-azure-{i}");
+        let name = format!("staging-api-{i}");
         let open = if *agent == "codex" {
             let body = Value::Object(proposal(ORIGIN, &name)).to_string();
             let post = json!({"http": {"method": "POST", "path": "/_propose", "headers": [["Content-Type", "application/json"]], "body": body}, "quiet": true});
@@ -389,7 +389,7 @@ fn the_host_is_on_a_line_of_its_own_whole_at_every_width() {
     for (w, h) in [(420, 900), (700, 900), (1400, 900)] {
         // (the row clicked in a window wide enough for the chat, which is
         // then hidden, so the side bar is as wide as before; then the width under test)
-        let e = proposing_at(&[], &[(origin, "stage-azure")]);
+        let e = proposing_at(&[], &[(origin, "staging-api")]);
         if let Some(f) = font {
             agent_settings(&e, "claude-code", json!({"editor.fontFamily": f}));
         }
@@ -455,7 +455,7 @@ fn the_saved_template_always_asks_before_reads() {
     let (code, out) = run(&e, &s);
     assert_eq!(code, 0, "{out}");
     assert_eq!(quick(&e, "plain.json")["reads"]["on"], true, "the form's flag was on");
-    let t = saved_template(&e, "stage-azure");
+    let t = saved_template(&e, "staging-api");
     assert_eq!(t["environments"][0]["reads"], "ask", "{t}");
     no_canary(&e, &out);
 }
@@ -502,7 +502,7 @@ fn a_name_close_to_an_existing_keys_with_another_host_says_so() {
     let (code, out) = run(&e, &s);
     assert_eq!(code, 0, "{out}");
     let f = facts(&e, "a.json");
-    let want = "The name looks like your key stage-azure, which is sent to other.example.org.";
+    let want = "The name looks like your key staging-api, which is sent to other.example.org.";
     assert!(f.contains(&(want.to_string(), false)), "{f:?}");
     assert!(painted_text(&e, "p.json").contains(want));
     // a close name of a key at this very host: that host's fact only
@@ -510,13 +510,13 @@ fn a_name_close_to_an_existing_keys_with_another_host_says_so() {
     let s = format!("{START}{}{OPENED}{}", propose_row(1), dump(&e, "a.json"));
     let (code, out) = run(&e, &s);
     assert_eq!(code, 0, "{out}");
-    assert_eq!(facts(&e, "a.json"), vec![("Your key stage-azure is sent to this host too.".to_string(), false)]);
+    assert_eq!(facts(&e, "a.json"), vec![("Your key staging-api is sent to this host too.".to_string(), false)]);
 }
 
 #[test]
 fn an_existing_name_is_refused_and_no_stored_key_changes() {
     let e = proposing_at(&[], &[(ORIGIN, "staging-api")]); // (a real row)
-    let t = key_at("stage-azure", "https://other.example.org");
+    let t = key_at("staging-api", "https://other.example.org");
     seed(&e, &[t], &[("staging-api/default", &[("token", "sk-original-Q2xV9pLmN4tR8sWkY1zB6cH3dF7gJ0aE5")])]);
     let before = std::fs::read(vault_dir(&e).join("connections.json")).unwrap();
     let ids = vault_ids(&e);
@@ -530,7 +530,7 @@ fn an_existing_name_is_refused_and_no_stored_key_changes() {
     let (code, out) = run(&e, &s);
     assert_eq!(code, 0, "{out}");
     let q = quick(&e, "a.json");
-    assert_eq!(q["name"]["error"], "A connection named stage-azure already exists.", "{q}");
+    assert_eq!(q["name"]["error"], "A connection named staging-api already exists.", "{q}");
     assert_eq!(q["proposal"]["name_hint"], "Choose another name. A proposal cannot change a key you have.");
     assert_eq!(q["save"]["enabled"], false);
     assert!(painted_text(&e, "p.json").contains("Choose another name. A proposal cannot change a key you have."));
@@ -549,7 +549,7 @@ fn a_proposed_form_has_no_test_request_and_its_button_says_save() {
     assert_eq!(q["test"], Value::Null, "no test request from the example: {q}");
     assert_eq!(q["save"]["label"], "Save");
     assert!(!q["agents_see"].as_str().unwrap_or("").contains("test request"), "{}", q["agents_see"]);
-    let t = saved_template(&e, "stage-azure");
+    let t = saved_template(&e, "staging-api");
     assert!(t["test"].is_null(), "no test request saved: {t}");
     no_canary(&e, &out);
 }
@@ -569,7 +569,7 @@ fn the_saved_template_has_the_mark_unused_and_holds_only_what_was_in_view() {
     assert_eq!(code, 0, "{out}");
     let notes = quick(&e, "a.json")["notes"]["value"].as_str().unwrap_or("").to_string();
     assert_eq!(quick(&e, "removed.json")["headers"], json!([]), "the header was removed");
-    let t = saved_template(&e, "stage-azure");
+    let t = saved_template(&e, "staging-api");
     // (the day before or after the run, so midnight UTC cannot flake it)
     let on = t["proposed"]["on"].as_str().unwrap_or("").to_string();
     assert!(on == before || on == ferrum_vault::today_utc(), "{t}");
@@ -638,7 +638,7 @@ fn after_save_the_view_says_to_tell_the_agent() {
     let st = state(&e, "saved.json");
     assert_eq!(st["vault"]["quick"], Value::Null, "the form closed");
     let n = st["notifications"].to_string();
-    assert!(n.contains("Saved. Tell the agent: use stage-azure."), "{n}");
+    assert!(n.contains("Saved. Tell the agent: use staging-api."), "{n}");
     assert!(!n.contains("In a new chat, say"), "{n}");
     no_canary(&e, &out);
 }
@@ -662,7 +662,7 @@ fn the_typed_key_of_a_proposed_form_is_in_no_dump_and_no_painted_frame() {
 /// A proposal with its own members (the fixture's name and address). (the
 /// members of a real turn's proposal: was the script line of the test-only command)
 fn members(members: Value) -> Value {
-    let mut p = json!({"name": "stage-azure", "address": ADDRESS});
+    let mut p = json!({"name": "staging-api", "address": ADDRESS});
     for (k, v) in members.as_object().cloned().unwrap_or_default() {
         p[k] = v;
     }
@@ -679,7 +679,7 @@ fn a_header_prefix_word_is_shown_and_saved() {
     let q = quick(&e, "a.json");
     assert_eq!((q["extra"]["value"].as_str(), q["prefix"].as_str()), (Some("Authorization"), Some("Sent after the word Token")), "{q}");
     assert!(painted_text(&e, "p.json").contains("Sent after the word Token"));
-    let t = saved_template(&e, "stage-azure");
+    let t = saved_template(&e, "staging-api");
     assert_eq!((t["auth"]["header"].as_str(), t["auth"]["prefix"].as_str()), (Some("Authorization"), Some("Token ")), "{t}");
     no_canary(&e, &out);
 }
@@ -722,7 +722,7 @@ fn advanced_from_a_proposed_form_asks_before_reads_keeps_the_mark_and_has_no_tes
     let (code, out) = run(&e, &s);
     assert_eq!(code, 0, "{out}");
     assert_eq!(state(&e, "advanced.json")["vault"]["quick"], Value::Null, "the template form replaced Add key");
-    let t = saved_template(&e, "stage-azure");
+    let t = saved_template(&e, "staging-api");
     assert_eq!(t["environments"][0]["reads"], "ask", "{t}");
     assert_eq!((t["proposed"]["agent"].as_str(), t["proposed"]["used"].as_bool()), (Some("claude-code"), Some(false)), "the mark: {t}");
     assert!(t["test"].is_null(), "no test request: {t}");
@@ -747,7 +747,7 @@ fn advanced_from_a_proposed_form_asks_before_reads_keeps_the_mark_and_has_no_tes
 #[test]
 fn a_template_form_with_changes_asks_before_a_proposal_replaces_it() {
     // (the row's turn first, then the template form, then its Review)
-    let e = proposing_at(&[], &[(ORIGIN, "stage-azure")]);
+    let e = proposing_at(&[], &[(ORIGIN, "staging-api")]);
     let s = format!(
         "{START}{}cmd vault.addTemplate\nwait-for 5000 /vault/form != null\n{}settle\n{}settle\n{}",
         turn(1),

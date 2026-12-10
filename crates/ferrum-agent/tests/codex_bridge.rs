@@ -784,7 +784,7 @@ impl Drop for Served {
 }
 
 fn http_script() -> Value {
-    json!({"turns": [[{"http": {"method": "GET", "path": "/stage-azure/items?x=1", "headers": [["Accept", "application/json"]]}}], [{"text": "two"}]]})
+    json!({"turns": [[{"http": {"method": "GET", "path": "/staging-api/items?x=1", "headers": [["Accept", "application/json"]]}}], [{"text": "two"}]]})
 }
 
 /// The fake's environment line (`env_names`, `env_needles`) and its `http` entries.
@@ -902,7 +902,7 @@ fn the_fake_codex_calls_the_address_in_its_environment() {
         _ => unreachable!(),
     }
     let got = served.got();
-    assert_eq!(got, [format!("GET /k/{QTOKEN}/stage-azure/items?x=1 HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAccept: application/json\r\n\r\n", served.port)]);
+    assert_eq!(got, [format!("GET /k/{QTOKEN}/staging-api/items?x=1 HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAccept: application/json\r\n\r\n", served.port)]);
     assert_eq!(fake_http(&h), [json!({"status": 200, "headers": [["Content-Type", "text/plain"], ["Content-Length", "5"]], "body": "hello"})]);
     assert!(h.agent_text(&sid).contains("http:200 hello"), "{}", h.agent_text(&sid));
     let env = fake_env(&h);

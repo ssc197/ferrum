@@ -23,7 +23,7 @@ const ADDRESS: &str = "https://api.example.test/v1";
 fn a_scripted_run_with_the_fake_store_makes_a_key_store_vault() {
     let e = env();
     let s = format!(
-        "{SHOWN}{}cmd vault.addKey\nwait-for 5000 /vault/quick/focus == \"name\"\nsettle\ntext stage-azure\nkey tab\ntext {ADDRESS}\nkey tab\ntext {KEY}\nsettle\nkey enter\nwait-for 15000 /vault/counts/templates == 1\nwait-for 15000 /vault/file/state == \"open\"\n{}",
+        "{SHOWN}{}cmd vault.addKey\nwait-for 5000 /vault/quick/focus == \"name\"\nsettle\ntext staging-api\nkey tab\ntext {ADDRESS}\nkey tab\ntext {KEY}\nsettle\nkey enter\nwait-for 15000 /vault/counts/templates == 1\nwait-for 15000 /vault/file/state == \"open\"\n{}",
         dump(&e, "before.json"),
         dump(&e, "after.json")
     );
@@ -227,7 +227,7 @@ fn the_status_row_always_says_how_the_vault_unlocks() {
     let s = format!(
         "{REFRESH}{}{}{}{}{}cmd vault.lock\nwait-for 15000 /vault/file/state == \"locked\"\n{}",
         dump(&e, "ks-locked.json"),
-        add_key("stage-azure"),
+        add_key("staging-api"),
         dump(&e, "ks-open.json"),
         turn_on(),
         dump(&e, "pp-open.json"),
@@ -311,7 +311,7 @@ fn feature_words(e: &Env, dumps: &[&str], paints: &[&str]) -> Vec<String> {
 fn a_key_store_vault_shows_nothing_else_about_the_feature() {
     let e = env();
     let s = format!(
-        "{SHOWN}{PAINTED}{}{}cmd vault.addKey\nwait-for 5000 /vault/quick/focus == \"name\"\nsettle\ntext stage-azure\nkey tab\ntext {ADDRESS}\nkey tab\ntext {KEY}\nsettle\n{}key enter\nwait-for 15000 /vault/counts/templates == 1\nwait-for 15000 /vault/file/state == \"open\"\nsettle\n{}{}click-at /vault/tree/actions/3/rect\nsettle\n{}key escape\nsettle\ncmd vault.lock\nwait-for 15000 /vault/file/state == \"locked\"\nsettle\n{}{}{}{}",
+        "{SHOWN}{PAINTED}{}{}cmd vault.addKey\nwait-for 5000 /vault/quick/focus == \"name\"\nsettle\ntext staging-api\nkey tab\ntext {ADDRESS}\nkey tab\ntext {KEY}\nsettle\n{}key enter\nwait-for 15000 /vault/counts/templates == 1\nwait-for 15000 /vault/file/state == \"open\"\nsettle\n{}{}click-at /vault/tree/actions/3/rect\nsettle\n{}key escape\nsettle\ncmd vault.lock\nwait-for 15000 /vault/file/state == \"locked\"\nsettle\n{}{}{}{}",
         dump(&e, "s0.json"),
         painted(&e, "p0.json"),
         painted(&e, "p1.json"),
@@ -384,7 +384,7 @@ fn the_menu_offers_require_a_passphrase_for_a_key_store_vault_only() {
     let s = format!(
         "{SHOWN}{PAINTED}{}{}{PAINTED}{menu_click}{}key escape\nsettle\n{}{PAINTED}{menu_click}{}key escape\n",
         dump(&e, "ks-locked.json"),
-        add_key("stage-azure"),
+        add_key("staging-api"),
         dump(&e, "ks-open.json"),
         turn_on(),
         dump(&e, "pp-open.json")
@@ -1129,7 +1129,7 @@ fn a_replaced_vault_is_not_opened_by_any_click_but_the_confirmed_dialog() {
          cmd vault.refresh\nwait-for 15000 /vault/file/state == \"failed\"\nsettle\n{}\
          cmd vault.unlock\nsettle\nwait 300\n{}\
          cmd notifications.clearAll\n{}settle\nwait 300\n{}\
-         cmd notifications.clearAll\ncmd vault.addKey\nwait-for 5000 /vault/quick/focus == \"name\"\nsettle\ntext stage-azure\nkey tab\ntext {ADDRESS}\nkey tab\ntext {KEY}\nsettle\nkey enter\nsettle\nwait 500\n{}click-at /vault/quick/cancel/rect\nwait-for 5000 /vault/quick == null\n\
+         cmd notifications.clearAll\ncmd vault.addKey\nwait-for 5000 /vault/quick/focus == \"name\"\nsettle\ntext staging-api\nkey tab\ntext {ADDRESS}\nkey tab\ntext {KEY}\nsettle\nkey enter\nsettle\nwait 500\n{}click-at /vault/quick/cancel/rect\nwait-for 5000 /vault/quick == null\n\
          {}wait-for 5000 /modal != null\nsettle\n{}key enter\nsettle\n{}\
          {}wait-for 5000 /modal != null\nsettle\n{}advance 500\nkey enter\nsettle\nwait 300\n{}\
          cmd vault.useKeyStoreVault\n{DIALOG_OK}wait-for 15000 /vault/file/state == \"open\"\nsettle\n{}",
@@ -1218,7 +1218,7 @@ fn after_a_restart_a_planted_vault_opens_and_the_status_row_says_so() {
     std::fs::rename(&bin, vault_dir(&e).join("vault.bin")).unwrap();
     std::fs::create_dir_all(test_keystore_dir(&e)).unwrap();
     std::fs::rename(&item, test_keystore_dir(&e).join("current")).unwrap();
-    let (code, out) = run_with_store(&e, &format!("{REFRESH}{}{}{}", dump(&e, "b.json"), add_key("stage-azure"), dump(&e, "c.json")));
+    let (code, out) = run_with_store(&e, &format!("{REFRESH}{}{}{}", dump(&e, "b.json"), add_key("staging-api"), dump(&e, "c.json")));
     assert_eq!(code, 0, "{out}");
     let b = state(&e, "b.json");
     assert_eq!(b["vault"]["file"]["kind"], "keystore");
@@ -1625,7 +1625,7 @@ fn the_deadline_is_armed_only_for_an_open_passphrase_vault_with_a_time_set() {
         v.set_auto_lock_minutes(Some(5)).expect("written");
     }
     // (a key-store vault opens at its first write: Add Key)
-    let (code, out) = run_with_store(&e, &format!("{REFRESH}{}wait-for 15000 /vault/file/state == \"open\"\nsettle\n{}", add_key("stage-azure"), dump(&e, "ks.json")));
+    let (code, out) = run_with_store(&e, &format!("{REFRESH}{}wait-for 15000 /vault/file/state == \"open\"\nsettle\n{}", add_key("staging-api"), dump(&e, "ks.json")));
     assert_eq!(code, 0, "{out}");
     let i = idle(&e, "ks.json");
     assert_eq!((i["at"].clone(), i["arms"].clone()), (Value::Null, json!(0)), "a key-store vault: {i}");
@@ -1924,7 +1924,7 @@ fn every_click(e: &Env, tag: &str) -> String {
         "cmd notifications.clearAll\ncmd vault.unlock\nsettle\nwait 300\n{}\
          cmd notifications.clearAll\n{}settle\nwait 500\n{}\
          cmd notifications.clearAll\ncmd vault.test.needOpen\nsettle\nwait 300\n{}\
-         cmd notifications.clearAll\ncmd vault.addKey\nwait-for 5000 /vault/quick/focus == \"name\"\nsettle\ntext stage-azure\nkey tab\ntext {ADDRESS}\nkey tab\ntext {KEY}\nsettle\nkey enter\nsettle\nwait 500\n{}click-at /vault/quick/cancel/rect\nwait-for 5000 /vault/quick == null\n",
+         cmd notifications.clearAll\ncmd vault.addKey\nwait-for 5000 /vault/quick/focus == \"name\"\nsettle\ntext staging-api\nkey tab\ntext {ADDRESS}\nkey tab\ntext {KEY}\nsettle\nkey enter\nsettle\nwait 500\n{}click-at /vault/quick/cancel/rect\nwait-for 5000 /vault/quick == null\n",
         dump(e, &format!("{tag}-0.json")),
         cmd("vault.test", json!({"key": "i:catalogs/catalog/stage"})),
         dump(e, &format!("{tag}-1.json")),
@@ -2012,7 +2012,7 @@ fn a_fresh_start_on_a_planted_vault_opens_and_the_status_row_is_the_only_sign() 
     for (to, from) in &plant {
         std::fs::rename(from, to).unwrap();
     }
-    let s = format!("{SHOWN}{PAINTED}{}{}{}{}{}", dump(&e, "a.json"), painted(&e, "p.json"), add_key("stage-azure"), dump(&e, "b.json"), painted(&e, "q.json"));
+    let s = format!("{SHOWN}{PAINTED}{}{}{}{}{}", dump(&e, "a.json"), painted(&e, "p.json"), add_key("staging-api"), dump(&e, "b.json"), painted(&e, "q.json"));
     let (code, out) = run_with_store(&e, &s);
     assert_eq!(code, 0, "{out}");
     let a = state(&e, "a.json");

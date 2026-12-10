@@ -1100,9 +1100,9 @@ fn the_vault_address_never_reaches_a_terminal_agent() {
     let e = env_with(Value::Null, json!({"ferrum.agent.defaultAgent": "claude-code"}));
     claude_on_path(&e, json!([[{"text": "hi"}]]));
     let key = agent_vault_env::canary(1).0;
-    let quick = ferrum_vault::model::quick_template("stage-azure", "http://127.0.0.1:9/api", Auth::Bearer { token: "token".into() }, true).expect("a quick template");
-    let keys: &[(&str, &[(&str, &str)])] = &[("stage-azure/default", &[("token", key.as_str())])];
-    agent_vault_env::seed_vault(&e.cfg, &[quick], keys, &[(&e.ws.to_string_lossy(), "stage-azure")]);
+    let quick = ferrum_vault::model::quick_template("staging-api", "http://127.0.0.1:9/api", Auth::Bearer { token: "token".into() }, true).expect("a quick template");
+    let keys: &[(&str, &[(&str, &str)])] = &[("staging-api/default", &[("token", key.as_str())])];
+    agent_vault_env::seed_vault(&e.cfg, &[quick], keys, &[(&e.ws.to_string_lossy(), "staging-api")]);
     let d = e.dir.path();
     let (envf, urls) = (d.join("env"), d.join("vault-url.txt"));
     let def = agent_def(&e, "fake", "Fake CLI", &format!("env-to {}\n{READY}read-key\n", envf.display()), &[], json!({}));
@@ -1740,9 +1740,9 @@ fn the_vault_and_the_endpoint_are_nowhere_in_the_terminal_child() {
     let e = env_with(Value::Null, json!({"ferrum.agent.defaultAgent": "claude-code"}));
     claude_on_path(&e, json!([[{"text": "hi"}]]));
     let key = agent_vault_env::canary(1).0;
-    let quick = ferrum_vault::model::quick_template("stage-azure", "http://127.0.0.1:9/api", Auth::Bearer { token: "token".into() }, true).expect("a quick template");
-    let keys: &[(&str, &[(&str, &str)])] = &[("stage-azure/default", &[("token", key.as_str())])];
-    agent_vault_env::seed_vault(&e.cfg, &[quick], keys, &[(&e.ws.to_string_lossy(), "stage-azure")]);
+    let quick = ferrum_vault::model::quick_template("staging-api", "http://127.0.0.1:9/api", Auth::Bearer { token: "token".into() }, true).expect("a quick template");
+    let keys: &[(&str, &[(&str, &str)])] = &[("staging-api/default", &[("token", key.as_str())])];
+    agent_vault_env::seed_vault(&e.cfg, &[quick], keys, &[(&e.ws.to_string_lossy(), "staging-api")]);
     let d = e.dir.path();
     let (envf, argf, fdsf, urls, a, b) = (d.join("env"), d.join("args"), d.join("fds"), d.join("vault-url.txt"), d.join("a.json"), d.join("b.json"));
     let def = agent_def(&e, "fake", "Fake CLI", &format!("env-to {}\nargs-to {}\nfds-to {}\n{READY}read-key\n", envf.display(), argf.display(), fdsf.display()), &["--one", "two words"], json!({}));

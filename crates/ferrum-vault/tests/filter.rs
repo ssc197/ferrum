@@ -49,7 +49,7 @@ fn a_term_matches_template_project_label_environment_or_description() {
     let mut i = instance("catalogs/delta/prod", Some("Delta Catalog"));
     set(&mut i, "public_key");
     set(&mut i, "secret_key");
-    for term in ["counc", "bren", "ROD", "planning", "portal"] {
+    for term in ["catal", "delt", "ROD", "planning", "portal"] {
         assert!(Filter::parse(term).matches(&t, &i, true), "{term}");
     }
     assert!(!Filter::parse("zzz").matches(&t, &i, true));

@@ -189,7 +189,7 @@ fn get(target: &str, extra: &[&str]) -> Vec<u8> {
 }
 
 fn ok_target() -> String {
-    format!("/k/{}/stage-azure/items", token())
+    format!("/k/{}/staging-api/items", token())
 }
 
 fn written(r: &Response, head_only: bool) -> Vec<u8> {
@@ -231,15 +231,15 @@ const REFUSALS: [Refusal; 12] = [
 
 #[test]
 fn a_plain_get_is_read() {
-    // curl 8's own bytes for `curl "$FERRUM_VAULT_URL/stage-azure/items?x=1"`.
+    // curl 8's own bytes for `curl "$FERRUM_VAULT_URL/staging-api/items?x=1"`.
     let t = token();
     let bytes = format!(
-        "GET /k/{t}/stage-azure/items?x=1 HTTP/1.1\r\nHost: {HOST}\r\nUser-Agent: curl/8.5.0\r\nAccept: */*\r\n\r\n"
+        "GET /k/{t}/staging-api/items?x=1 HTTP/1.1\r\nHost: {HOST}\r\nUser-Agent: curl/8.5.0\r\nAccept: */*\r\n\r\n"
     );
     let mut p = Pipe::of(bytes.as_bytes());
     let h = read(&mut p).unwrap();
     assert_eq!(h.method, Method::Get);
-    assert_eq!(h.target, format!("/k/{t}/stage-azure/items?x=1"));
+    assert_eq!(h.target, format!("/k/{t}/staging-api/items?x=1"));
     let names: Vec<&str> = h.headers.iter().map(|(n, _)| n.as_str()).collect();
     assert_eq!(names, ["host", "user-agent", "accept"]);
     assert_eq!(h.headers[1].1, "curl/8.5.0");
@@ -250,7 +250,7 @@ fn a_plain_get_is_read() {
     assert_eq!(p.unlimited_reads, 0, "every read had a deadline");
     let split = split_target(&h.target).unwrap();
     assert_eq!(split.token, t);
-    assert_eq!(split.name, Some("stage-azure"));
+    assert_eq!(split.name, Some("staging-api"));
     assert_eq!(split.rest, Some("/items"));
     assert_eq!(split.raw_query, Some("x=1"));
     let now = p.now();
@@ -421,7 +421,7 @@ fn a_request_from_a_browser_is_refused() {
     // Check 4: no `Origin`, no `Sec-Fetch-*`, no `Access-Control-Request-*`, no
     // `Referer` (403, the fixed body), whatever the target holds. The reader looks no token up:
     let t = token();
-    let targets = [format!("/k/{t}/stage-azure/items"), format!("/k/{}", "B".repeat(43)), format!("/k/{}", "B".repeat(42)), "/".to_string()];
+    let targets = [format!("/k/{t}/staging-api/items"), format!("/k/{}", "B".repeat(43)), format!("/k/{}", "B".repeat(42)), "/".to_string()];
     let browser = [
         "Origin: http://evil.example",
         "origin: null",
@@ -728,7 +728,7 @@ fn the_target_splits_into_token_name_rest_and_query() {
         (format!("/k/{t}/a"), Some((Some("a"), None, None))),
         (format!("/k/{t}/a/"), Some((Some("a"), Some("/"), None))),
         (format!("/k/{t}/a/b%2Fc?x=1"), Some((Some("a"), Some("/b%2Fc"), Some("x=1")))),
-        (format!("/k/{t}/stage-azure/jobs/runs?changed_since=2026-11-01&limit=10"), Some((Some("stage-azure"), Some("/jobs/runs"), Some("changed_since=2026-11-01&limit=10")))),
+        (format!("/k/{t}/staging-api/jobs/runs?changed_since=2026-11-01&limit=10"), Some((Some("staging-api"), Some("/jobs/runs"), Some("changed_since=2026-11-01&limit=10")))),
         (format!("/k/{t}/a/../b"), Some((Some("a"), Some("/../b"), None))),
         (format!("/k/{t}/a//b"), Some((Some("a"), Some("//b"), None))),
         (format!("/k/{t}/a?"), Some((Some("a"), None, Some("")))),
@@ -786,9 +786,9 @@ fn a_trailing_slash_after_the_token_is_the_list_address() {
     for target in [format!("/k/{t}"), format!("/k/{t}/")] {
         assert!(matches!(call(&target), Ok(ToolCall::List(_))), "{target}");
     }
-    assert!(matches!(call(&format!("/k/{t}/stage-azure")), Ok(ToolCall::Describe(_))));
-    match call(&format!("/k/{t}/stage-azure/")) {
-        Ok(ToolCall::Fetch(f)) => assert_eq!((f.connection.as_str(), f.request.path.as_str()), ("stage-azure", "/")),
+    assert!(matches!(call(&format!("/k/{t}/staging-api")), Ok(ToolCall::Describe(_))));
+    match call(&format!("/k/{t}/staging-api/")) {
+        Ok(ToolCall::Fetch(f)) => assert_eq!((f.connection.as_str(), f.request.path.as_str()), ("staging-api", "/")),
         other => panic!("a fetch of `/`: {other:?}"),
     }
     // the list address takes no query, with or without the slash
@@ -1099,8 +1099,8 @@ fn random_and_mutated_heads_never_panic_overrun_or_outlive_the_deadline() {
     let methods = ["GET", "GET", "HEAD", "POST", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "get", "CONNECT"];
     let targets = [
         format!("/k/{t}"),
-        format!("/k/{t}/stage-azure"),
-        format!("/k/{t}/stage-azure/items?x=1&{CANARY}=2"),
+        format!("/k/{t}/staging-api"),
+        format!("/k/{t}/staging-api/items?x=1&{CANARY}=2"),
         format!("/k/{t}/a/{CANARY}/b%2F"),
         format!("/k/{t}/a/"),
         "/".to_string(),
@@ -1394,14 +1394,14 @@ fn through_the_listener(right: &str) -> Vec<Vec<u8>> {
     ep.test_fixed_token(Slot(1), right);
     let at = ep.local_addr();
     let wrong = "B".repeat(43);
-    let body = r#"{"name":"stage-azure","address":"https://api.example.com","sent_as":"bearer"}"#;
+    let body = r#"{"name":"staging-api","address":"https://api.example.com","sent_as":"bearer"}"#;
     let mut out = Vec::new();
     for (method, target, body) in [
         ("POST", format!("/k/{wrong}/_propose"), Some(body)),
         ("POST", format!("/k/{wrong}/_propose/x"), Some(body)),
         ("POST", format!("/k/{right}/_propose/x"), Some(body)),
         ("POST", format!("/k/{right}/_propose/"), Some(body)),
-        ("GET", format!("/k/{wrong}/stage-azure/items"), None),
+        ("GET", format!("/k/{wrong}/staging-api/items"), None),
         ("GET", format!("/k/{wrong}"), None),
     ] {
         let mut head = format!("{method} {target} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nUser-Agent: curl/8.5.0\r\n", at.port());

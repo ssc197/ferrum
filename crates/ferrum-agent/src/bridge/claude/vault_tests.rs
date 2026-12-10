@@ -138,7 +138,7 @@ fn a_value_that_is_not_the_exact_shape_sets_nothing() {
         json!([[VAULT_URL_VAR, format!("http://localhost:49731/k/{T43}")]]),
         json!([[VAULT_URL_VAR, format!("http://10.0.0.2:49731/k/{T43}")]]),
         json!([[VAULT_URL_VAR, format!("http://127.0.0.1:49731/k/{t42}")]]),
-        json!([[VAULT_URL_VAR, format!("http://127.0.0.1:49731/k/{T43}/stage-azure")]]),
+        json!([[VAULT_URL_VAR, format!("http://127.0.0.1:49731/k/{T43}/staging-api")]]),
         json!([[VAULT_URL_VAR, url()], [VAULT_URL_VAR, url()]]),
         json!([[VAULT_URL_VAR, url()], ["OTHER", "x"]]),
         json!([["FERRUM_VAULT", url()]]),
@@ -298,7 +298,7 @@ fn bash_flow(command: &str) -> String {
 #[test]
 fn a_bash_command_naming_the_variable_is_asked_like_any_other() {
     // no quotes or escapes: the command's text is the same in every form it is shown
-    let vault = "curl -sS $FERRUM_VAULT_URL/stage-azure/jobs/runs";
+    let vault = "curl -sS $FERRUM_VAULT_URL/staging-api/jobs/runs";
     let plain = "curl -sS https://api.example.invalid/jobs/runs";
     let a = bash_flow(vault);
     let b = bash_flow(plain);

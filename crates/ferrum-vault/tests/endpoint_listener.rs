@@ -239,11 +239,11 @@ fn a_request_with_a_known_token_reaches_the_channel_and_gets_its_answer() {
     assert_eq!(url, format!("http://127.0.0.1:{}/k/{}", at.port(), token_of(&url)));
     let tok = token_of(&url);
 
-    let mut c = send(at, &head(at, "GET", &format!("/k/{tok}/stage-azure/items?x=1"), "Accept: application/json\r\n"));
+    let mut c = send(at, &head(at, "GET", &format!("/k/{tok}/staging-api/items?x=1"), "Accept: application/json\r\n"));
     let r = f.incoming();
     assert_eq!(r.slot, Slot(7));
     assert_eq!(r.method, Method::Get);
-    assert_eq!(r.name.as_deref(), Some("stage-azure"));
+    assert_eq!(r.name.as_deref(), Some("staging-api"));
     assert_eq!(r.rest.as_deref(), Some("/items"));
     assert_eq!(r.raw_query.as_deref(), Some("x=1"));
     assert!(r.headers.contains(&("accept".to_string(), "application/json".to_string())));
@@ -263,7 +263,7 @@ fn a_request_with_a_known_token_reaches_the_channel_and_gets_its_answer() {
     drop(c);
 
     // A body, and the index address.
-    let mut c = send(at, &format!("{}abcde", head(at, "POST", &format!("/k/{tok}/stage-azure/runs"), "Content-Type: text/plain\r\nContent-Length: 5\r\n")));
+    let mut c = send(at, &format!("{}abcde", head(at, "POST", &format!("/k/{tok}/staging-api/runs"), "Content-Type: text/plain\r\nContent-Length: 5\r\n")));
     let r = f.incoming();
     assert_eq!((r.method, r.body.as_deref()), (Method::Post, Some("abcde")));
     f.ep().answer(r.id, ok("made"));
@@ -297,7 +297,7 @@ fn an_unknown_token_is_404_and_reaches_nobody() {
     let never = "N".repeat(43);
     let mut answers = Vec::new();
     for t in [&last, &first, &never, &b] {
-        answers.push(get(at, &format!("/k/{t}/stage-azure/items")));
+        answers.push(get(at, &format!("/k/{t}/staging-api/items")));
         answers.push(get(at, &format!("/k/{t}")));
     }
     for r in &answers {
@@ -326,7 +326,7 @@ fn an_unknown_token_s_body_is_never_read() {
     let unknown = canary_token('B');
     for expect in ["", "Expect: 100-continue\r\n"] {
         let extra = format!("Content-Type: application/json\r\nContent-Length: 1048576\r\n{expect}");
-        let mut c = send(at, &head(at, "POST", &format!("/k/{unknown}/stage-azure/runs"), &extra));
+        let mut c = send(at, &head(at, "POST", &format!("/k/{unknown}/staging-api/runs"), &extra));
         c.set_read_timeout(Some(Duration::from_secs(3))).unwrap_or_else(|e| panic!("timeout: {e}"));
         let started = Instant::now();
         let got = text(&read_all(&mut c));
@@ -555,7 +555,7 @@ fn a_proposal_request_is_marked_for_a_key_in_a_credential_header_but_not_for_its
         ("/_propose", "traceparent: 00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01\r\n".to_string(), false),
         ("/_propose", String::new(), false),
         // another route is never marked: a fetch's headers go to the service's own secret check
-        ("/stage-azure/runs", format!("Authorization: Bearer {key}\r\n"), false),
+        ("/staging-api/runs", format!("Authorization: Bearer {key}\r\n"), false),
     ];
     for (path, extra, want) in cases.drain(..) {
         let extra = format!("{extra}Content-Type: application/json\r\nContent-Length: {}\r\n", body.len());
@@ -943,7 +943,7 @@ fn a_relayed_stream_needs_the_remote_host_and_a_token_of_its_own_window() {
     let url = f.ep().url_on(&t, REMOTE_PORT);
     assert_eq!(url, format!("http://127.0.0.1:{REMOTE_PORT}/k/{}", token_of(&url)));
     let remote = token_of(&url);
-    let target = format!("/k/{remote}/stage-azure/items");
+    let target = format!("/k/{remote}/staging-api/items");
 
     // the remote host's address: served, the request says where it came from
     let mut c = relayed_send(&f, 1, &head_to(&remote_host(), "GET", &target));

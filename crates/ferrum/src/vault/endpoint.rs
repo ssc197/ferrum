@@ -1182,7 +1182,7 @@ mod tests {
 
     #[test]
     fn names_follow_the_grammar_and_never_a_key() {
-        assert!(name_ok("stage-azure") && name_ok("a") && name_ok("x9"));
+        assert!(name_ok("staging-api") && name_ok("a") && name_ok("x9"));
         for bad in ["", "Stage", "9a", "a_b", "a b", &"a".repeat(33), "sk-live-0123456789abcdefABCDEF0123"] {
             assert!(!name_ok(bad), "{bad}");
         }

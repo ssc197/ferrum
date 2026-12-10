@@ -20,7 +20,7 @@ const ADDRESS: &str = "https://exampleapp-stage-web-api.central.cloudapp.azure.c
 /// What a test put into a proposal, searched for in every refusal and every dump.
 const NEEDLES: &[&str] = &[
     NEEDLE,
-    "stage-azure",
+    "staging-api",
     "exampleapp",
     "central",
     "public/v1",
@@ -67,7 +67,7 @@ fn refused(v: &Value) -> Refused {
 /// A typical proposal: a header `api-key`, one version header, an example.
 fn header_proposal() -> Value {
     json!({
-        "name": "stage-azure",
+        "name": "staging-api",
         "address": ADDRESS,
         "sent_as": "header",
         "header_name": "api-key",
@@ -106,7 +106,7 @@ fn without(v: &Value, member: &str) -> Value {
 #[test]
 fn a_header_proposal_is_checked_and_gives_the_base_the_scheme_and_no_key() {
     let c = ok(&header_proposal());
-    assert_eq!(c.name(), "stage-azure");
+    assert_eq!(c.name(), "staging-api");
     assert_eq!(c.base_url(), ADDRESS);
     assert_eq!(c.host(), HOST);
     assert_eq!(c.port(), None);
@@ -274,8 +274,8 @@ fn a_user_name_with_a_space_is_refused() {
     let header = json!({"name": "orders", "address": "https://api.example.com", "sent_as": "header", "header_name": "X-Api-Key"});
     let query = json!({"name": "orders", "address": "https://api.example.com", "sent_as": "query", "parameter_name": "api_key"});
     let table: Vec<(&str, Value, Refused)> = vec![
-        ("name", with(&p, "name", json!("stage azure")), Refused::Name),
-        ("name, a tab", with(&p, "name", json!("stage\tazure")), Refused::Name),
+        ("name", with(&p, "name", json!("staging api")), Refused::Name),
+        ("name, a tab", with(&p, "name", json!("staging\tapi")), Refused::Name),
         ("address", with(&p, "address", json!("https://api.example.com/public v1")), Refused::Address),
         ("address, a tab", with(&p, "address", json!("https://api.example.com/\tv1")), Refused::Address),
         ("address, a space in the host", with(&p, "address", json!("https://api .example.com")), Refused::Host),
@@ -942,7 +942,7 @@ fn hostile_arguments_do_not_panic() {
         json!({}),
         json!({"name": null, "address": null, "sent_as": null}),
         with(&p, "name", json!({"a": {"b": {"c": "d"}}})),
-        with(&p, "name", json!(["stage-azure"])),
+        with(&p, "name", json!(["staging-api"])),
         with(&p, "address", json!([ADDRESS])),
         with(&p, "address", json!({"url": ADDRESS})),
         with(&p, "sent_as", json!(["header"])),
@@ -953,7 +953,7 @@ fn hostile_arguments_do_not_panic() {
         with(&p, "example", json!({"method": "GET", "path": {"p": "/a"}})),
         with(&p, "example", json!({"method": "GET", "path": "/a", "query_names": [["a"]]})),
         with(&p, "example", json!(null)),
-        with(&p, "name", json!("stage\u{0}azure")),
+        with(&p, "name", json!("staging\u{0}api")),
         with(&p, "address", json!("https://api.example.com\u{0}.evil.example")),
         with(&p, "address", json!("https://api.example.com/\u{202e}v1")),
         with(&p, "name", json!("\u{1f511}")),
@@ -1033,11 +1033,11 @@ fn close_hosts_and_close_names_are_found_and_plain_different_ones_are_not() {
         assert!(!propose::close_host(a, b), "{a} {b}");
     }
     // names: one starts with the other, or at most two characters apart
-    for (a, b) in [("stage-azure", "stage-azure-v2"), ("stage-azure", "stage-azur"), ("stage-azure", "stage-azura"), ("stripe", "strpe"), ("orders", "ordres")] {
+    for (a, b) in [("staging-api", "staging-api-v2"), ("staging-api", "staging-ap"), ("staging-api", "staging-apo"), ("stripe", "strpe"), ("orders", "ordres")] {
         assert!(propose::close_name(a, b), "{a} {b}");
         assert!(propose::close_name(b, a), "{b} {a}");
     }
-    for (a, b) in [("stage-azure", "stage-azure"), ("stage-azure", "azure-stage"), ("orders", "billing"), ("stripe", "github")] {
+    for (a, b) in [("staging-api", "staging-api"), ("staging-api", "api-staging"), ("orders", "billing"), ("stripe", "github")] {
         assert!(!propose::close_name(a, b), "{a} {b}");
     }
 }

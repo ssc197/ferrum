@@ -134,13 +134,13 @@ fn extras(a: &Value) -> Vec<String> {
 #[test]
 fn the_row_shows_ferrums_labels_and_the_bounded_members_and_nothing_else() {
     let basic = json!({"name": "billing", "address": "https://billing.example.org:8443", "sent_as": "basic", "user_name": "svc-reader"});
-    let e = claude(json!([[propose(proposal("stage-azure"), 41), {"text": "done"}], [propose(basic, 42), {"text": "done"}]]));
+    let e = claude(json!([[propose(proposal("staging-api"), 41), {"text": "done"}], [propose(basic, 42), {"text": "done"}]]));
     let s = format!("{}{}{}{}settle\n{}{}", one_turn(&e), click(1, "dismiss"), submit("two"), turn_done(1), painted(&e, "q.json"), dump(&e, "b.json"));
     ok(&e, &s);
     let a = state(&e, "a.json");
     let t = texts_of(&a, 1);
     // Ferrum's title and labels, each member after its label, Ferrum's warning, the buttons
-    assert_eq!(t[..10].to_vec(), fixture_head("stage-azure"), "{t:?}");
+    assert_eq!(t[..10].to_vec(), fixture_head("staging-api"), "{t:?}");
     assert_eq!(t[10..t.len() - 2].join(" "), p::ROW_WARNING, "{t:?}");
     assert_eq!(t[t.len() - 2..].to_vec(), vec![p::REVIEW.to_string(), p::DISMISS.to_string()]);
     // nothing else of the proposal: not its example, not its query names
@@ -180,7 +180,7 @@ fn the_row_shows_ferrums_labels_and_the_bounded_members_and_nothing_else() {
 #[test]
 fn the_row_takes_no_focus_opens_no_form_and_shows_no_notification() {
     // the user is typing in the chat's input when the proposal comes
-    let e = claude(json!([[sleep(1500), propose(proposal("stage-azure"), 41), {"text": "done"}]]));
+    let e = claude(json!([[sleep(1500), propose(proposal("staging-api"), 41), {"text": "done"}]]));
     let s = format!("{WIDE}{OPEN_CLAUDE}{SUBMIT}settle\nclick-at /agent/view/forge/composer/textRect\nsettle\n{}text half a sent\nwait-for 20000 /vault/propose/shown == 1\nsettle\n{}{}", dump(&e, "b.json"), turn_done(0), dump(&e, "a.json"));
     ok(&e, &s);
     let (b, a) = (state(&e, "b.json"), state(&e, "a.json"));
@@ -209,7 +209,7 @@ fn the_host_line_of_the_row_is_whole_at_a_narrow_width() {
     let host = host.trim_start_matches(['-', '.']);
     let host = format!("{}{}", &"abcdefgh"[..80 - host.len()], host);
     assert_eq!(host.len(), 80, "{host}");
-    let mut pr = proposal("stage-azure");
+    let mut pr = proposal("staging-api");
     pr["address"] = json!(format!("https://{host}"));
     assert!(ferrum_vault::propose::check(pr.as_object().unwrap()).is_ok(), "the fixture is a proposal Ferrum takes");
     let e = claude(json!([[propose(pr, 41), {"text": "done"}]]));
@@ -241,7 +241,7 @@ fn the_host_line_of_the_row_is_whole_at_a_narrow_width() {
 
 #[test]
 fn a_chat_not_on_screen_gets_its_row_and_nothing_else_moves() {
-    let e = claude(json!([[sleep(2500), propose(proposal("stage-azure"), 41), {"text": "done"}]]));
+    let e = claude(json!([[sleep(2500), propose(proposal("staging-api"), 41), {"text": "done"}]]));
     let s = format!(
         "{WIDE}{OPEN_CLAUDE}{SUBMIT}settle\ncmd workbench.action.chat.close\nsettle\n{}wait-for 20000 /vault/propose/shown == 1\n{}settle\n{}cmd workbench.action.chat.open\nsettle\n{}",
         dump(&e, "b.json"),
@@ -260,20 +260,20 @@ fn a_chat_not_on_screen_gets_its_row_and_nothing_else_moves() {
     assert_eq!(rows(&a).len(), 1);
     // shown again: the row is there, waiting
     assert_eq!(rows(&c)[0]["state"], "waiting");
-    assert_eq!(texts_of(&c, 1)[..10].to_vec(), fixture_head("stage-azure"));
+    assert_eq!(texts_of(&c, 1)[..10].to_vec(), fixture_head("staging-api"));
 }
 
 // ------------------------------------------------------------------ the buttons
 
 #[test]
 fn review_opens_the_form_and_the_row_says_opened_with_open_again() {
-    let e = claude(json!([[propose(proposal("stage-azure"), 41), {"text": "done"}]]));
+    let e = claude(json!([[propose(proposal("staging-api"), 41), {"text": "done"}]]));
     let s = format!("{}{}wait-for 5000 /vault/quick/focus == \"address\"\nsettle\n{}{}", one_turn(&e), click(1, "review"), painted(&e, "q.json"), dump(&e, "b.json"));
     ok(&e, &s);
     let b = state(&e, "b.json");
     assert_eq!(rows(&b)[0]["state"], "opened");
     let q = &b["vault"]["quick"];
-    assert_eq!((q["name"]["value"].clone(), q["address"]["value"].clone(), q["key"]["filled"].clone()), (json!("stage-azure"), json!(format!("{ORIGIN}/public/v1")), json!(false)), "{q}");
+    assert_eq!((q["name"]["value"].clone(), q["address"]["value"].clone(), q["key"]["filled"].clone()), (json!("staging-api"), json!(format!("{ORIGIN}/public/v1")), json!(false)), "{q}");
     // one line: "Opened in Add key" and its link; no button of the waiting row
     assert_eq!(texts_of(&b, 1), vec![p::OPENED.to_string(), p::OPEN_AGAIN.to_string()]);
     let r = row_of(&b, 1);
@@ -286,7 +286,7 @@ fn review_opens_the_form_and_the_row_says_opened_with_open_again() {
 
 #[test]
 fn open_again_on_the_rows_own_open_form_only_shows_it_and_keeps_the_typed_key() {
-    let e = claude(json!([[propose(proposal("stage-azure"), 41), {"text": "done"}]]));
+    let e = claude(json!([[propose(proposal("staging-api"), 41), {"text": "done"}]]));
     let s = format!(
         "{}{}wait-for 5000 /vault/quick/focus == \"address\"\nsettle\nclick-at /vault/quick/key/rect\nsettle\ntext {KEY}\nsettle\n{}{}{}",
         one_turn(&e),
@@ -308,7 +308,7 @@ fn open_again_on_the_rows_own_open_form_only_shows_it_and_keeps_the_typed_key() 
 
 #[test]
 fn dismiss_makes_the_row_one_line_and_its_buttons_go() {
-    let e = claude(json!([[propose(proposal("stage-azure"), 41), {"text": "done"}]]));
+    let e = claude(json!([[propose(proposal("staging-api"), 41), {"text": "done"}]]));
     let s = format!("{}{}{}{}", one_turn(&e), click(1, "dismiss"), painted(&e, "q.json"), dump(&e, "b.json"));
     ok(&e, &s);
     let b = state(&e, "b.json");
@@ -320,13 +320,13 @@ fn dismiss_makes_the_row_one_line_and_its_buttons_go() {
     assert!(!acts.contains("Proposal"), "{acts}");
     // the proposal's facts are painted nowhere any more
     let all = painted_texts(&e, "q.json").join("\n");
-    assert!(!all.contains("stage-azure") && !all.contains("api.example.com"), "{all}");
+    assert!(!all.contains("staging-api") && !all.contains("api.example.com"), "{all}");
     assert!(b["vault"]["quick"].is_null());
 }
 
 #[test]
 fn the_buttons_wait_for_the_input_guard_and_enter_in_the_chat_never_presses_them() {
-    let e = claude(json!([[propose(proposal("stage-azure"), 41), {"text": "done"}], [{"text": "two"}]]));
+    let e = claude(json!([[propose(proposal("staging-api"), 41), {"text": "done"}], [{"text": "two"}]]));
     let s = format!(
         "{WIDE}{OPEN_CLAUDE}{SUBMIT}{}settle\n{}{}{}{}click-at /agent/view/forge/composer/textRect\ntext go on\nkey enter\n{}settle\n{}{}{}{}",
         turn_done(0),
@@ -358,7 +358,7 @@ fn the_buttons_wait_for_the_input_guard_and_enter_in_the_chat_never_presses_them
 /// Tab onto the row's button, then Enter: taken only after the guard (the keyboard too).
 #[test]
 fn enter_on_a_focused_button_of_the_row_waits_for_the_guard() {
-    let e = claude(json!([[propose(proposal("stage-azure"), 41), {"text": "done"}]]));
+    let e = claude(json!([[propose(proposal("staging-api"), 41), {"text": "done"}]]));
     // Tab from the input walks the chat's actions until the row's Dismiss has the focus
     let mut tabs = String::new();
     for _ in 0..40 {
@@ -369,7 +369,7 @@ fn enter_on_a_focused_button_of_the_row_waits_for_the_guard() {
     let acts: Vec<String> = state(&e, "a.json")["agent"]["view"]["acts"].as_array().cloned().unwrap_or_default().iter().map(|a| a["act"].as_str().unwrap_or("").to_string()).collect();
     let n = acts.iter().filter(|a| !a.starts_with("Input")).position(|a| a == "ProposalDismiss(1)").expect("the row's Dismiss is an action") + 1;
     let tabs: String = "key tab\n".repeat(n);
-    let e = claude(json!([[propose(proposal("stage-azure"), 41), {"text": "done"}]]));
+    let e = claude(json!([[propose(proposal("staging-api"), 41), {"text": "done"}]]));
     let s = format!("{WIDE}{OPEN_CLAUDE}{SUBMIT}{}settle\nclick-at /agent/view/forge/composer/textRect\n{tabs}{}key enter\nsettle\n{}{GUARD}key enter\nsettle\n{}", turn_done(0), dump(&e, "f.json"), dump(&e, "b.json"), dump(&e, "c.json"));
     ok(&e, &s);
     let f = state(&e, "f.json");
@@ -450,7 +450,7 @@ fn copying_the_chat_or_handing_it_off_carries_no_proposal_row() {
 
 #[test]
 fn the_row_says_how_many_more_were_not_shown() {
-    let t0 = json!([propose(proposal("stage-azure"), 41), propose(proposal("other-api"), 42), {"text": "a"}]);
+    let t0 = json!([propose(proposal("staging-api"), 41), propose(proposal("other-api"), 42), {"text": "a"}]);
     let t1 = json!([propose(proposal("third-api"), 43), propose(proposal("fourth-api"), 44), propose(proposal("fifth-api"), 45), {"text": "b"}]);
     let e = claude(json!([t0, t1]));
     let s = format!("{}{}{}{}settle\n{}", one_turn(&e), click(1, "dismiss"), submit("two"), turn_done(1), dump(&e, "b.json"));
@@ -471,13 +471,13 @@ fn the_row_says_how_many_more_were_not_shown() {
 /// is closed; no service starts (m1).
 #[test]
 fn with_vault_turned_off_the_row_stays_and_review_opens_nothing() {
-    let e = claude(json!([[propose(proposal("stage-azure"), 41), {"text": "done"}]]));
+    let e = claude(json!([[propose(proposal("staging-api"), 41), {"text": "done"}]]));
     let settings = json!({"ferrum.agent.defaultAgent": "claude-code", "ferrum.features.vault": false});
     let s = format!("{}write-file {} {settings}\nwait-state 10000 /features/vault/on false\nsettle\n{}{}{}", one_turn(&e), e.cfg.join("settings.json").display(), dump(&e, "b.json"), click(1, "review"), dump(&e, "c.json"));
     ok(&e, &s);
     let b = state(&e, "b.json");
     assert_eq!(rows(&b).len(), 1, "the row survives Vault off: {:?}", rows(&b));
-    assert_eq!(texts_of(&b, 1)[..10].to_vec(), fixture_head("stage-azure"));
+    assert_eq!(texts_of(&b, 1)[..10].to_vec(), fixture_head("staging-api"));
     let c = state(&e, "c.json");
     assert_eq!((rows(&c)[0]["state"].clone(), rows(&c)[0]["noDoor"].clone()), (json!("waiting"), json!(true)), "{:?}", rows(&c));
     assert!(c["vault"]["quick"].is_null(), "nothing opens: {}", c["vault"]["quick"]);
@@ -490,10 +490,10 @@ fn with_vault_turned_off_the_row_stays_and_review_opens_nothing() {
 /// takes its rows.
 #[test]
 fn switching_chats_through_history_keeps_the_rows_and_the_notice() {
-    let mut shaped = proposal("stage-azure");
+    let mut shaped = proposal("staging-api");
     shaped["header_name"] = json!("Authorization-sk-proj-abcdefgh12345678");
     let by = json!({
-        "one": [propose(shaped.clone(), 40), propose(proposal("stage-azure"), 41), {"text": "a"}],
+        "one": [propose(shaped.clone(), 40), propose(proposal("staging-api"), 41), {"text": "a"}],
         "again": [propose(shaped, 42), {"text": "c"}],
         "other": [{"text": "b"}],
     });
@@ -520,7 +520,7 @@ fn switching_chats_through_history_keeps_the_rows_and_the_notice() {
     assert!(o["agent"]["view"]["forge"]["proposals"].as_object().is_some_and(|m| m.is_empty()), "not painted in the other chat");
     let b = state(&e, "b.json");
     assert_eq!(rows(&b)[0]["state"], "waiting", "{:?}", rows(&b));
-    assert_eq!(texts_of(&b, 1)[..10].to_vec(), fixture_head("stage-azure"), "painted again");
+    assert_eq!(texts_of(&b, 1)[..10].to_vec(), fixture_head("staging-api"), "painted again");
     let c = state(&e, "c.json");
     assert_refused(&e, 42, Refused::HoldsKey);
     assert_eq!(c["vault"]["propose"]["notices"], 1, "the notice once a chat, also after the switch");
@@ -540,7 +540,7 @@ fn assert_refused(e: &agent_env::Env, id: u64, r: Refused) {
 /// "Opened" when nothing opened); Replace: it opens.
 #[test]
 fn a_cancelled_replace_question_leaves_the_row_waiting() {
-    let e = claude(json!([[propose(proposal("stage-azure"), 41), {"text": "done"}]]));
+    let e = claude(json!([[propose(proposal("staging-api"), 41), {"text": "done"}]]));
     let typed = "cmd vault.addKey\nwait-for 5000 /vault/quick != null\nsettle\nclick-at /vault/quick/name/rect\ntext my-own\nsettle\n";
     let cancel = "wait-for 5000 /modal/guarded == true\nadvance 500\nkey enter\nsettle\n";
     let replace = "wait-for 5000 /modal/guarded == true\nadvance 500\nkey left\nkey enter\nsettle\n";
@@ -553,14 +553,14 @@ fn a_cancelled_replace_question_leaves_the_row_waiting() {
     assert!(row_of(&b, 1)["review"].is_array(), "the row's buttons are still there");
     let c = state(&e, "c.json");
     assert_eq!(rows(&c)[0]["state"], "opened");
-    assert_eq!(c["vault"]["quick"]["name"]["value"], "stage-azure");
+    assert_eq!(c["vault"]["quick"]["name"]["value"], "staging-api");
 }
 
 /// Replace answered while Add key is saving: nothing is replaced, the user is told
 /// (`quick::REPLACE_SAVING`), and the row of the proposal not opened still waits.
 #[test]
 fn replace_while_add_key_saves_says_so_and_opens_nothing() {
-    let t0 = json!([propose(proposal("stage-azure"), 41), {"text": "a"}]);
+    let t0 = json!([propose(proposal("staging-api"), 41), {"text": "a"}]);
     let t1 = json!([propose(proposal("billing-api"), 42), {"text": "b"}]);
     let e = claude(json!([t0, t1]));
     seed_vault(&e.cfg, &[], &[], &[]);
@@ -578,7 +578,7 @@ fn replace_while_add_key_saves_says_so_and_opens_nothing() {
     );
     let out = ok(&e, &s);
     let m = state(&e, "m.json");
-    assert_eq!((m["vault"]["quick"]["name"]["value"].clone(), m["vault"]["quick"]["saving"].clone()), (json!("stage-azure"), json!(true)), "nothing was replaced: {}", m["vault"]["quick"]);
+    assert_eq!((m["vault"]["quick"]["name"]["value"].clone(), m["vault"]["quick"]["saving"].clone()), (json!("staging-api"), json!(true)), "nothing was replaced: {}", m["vault"]["quick"]);
     assert!(m["notifications"].to_string().contains(ferrum::vault::quick::REPLACE_SAVING), "{}", m["notifications"]);
     let a = state(&e, "a.json");
     assert_eq!(rows(&a)[1]["state"], "waiting", "{:?}", rows(&a));
@@ -594,7 +594,7 @@ fn no_proposal_text_is_in_the_app_log_through_either_door() {
     let mut taken = proposal("zq7canary");
     taken["address"] = json!("https://zq7canary.example.com/zq7canary");
     assert!(ferrum_vault::propose::check(taken.as_object().unwrap()).is_ok(), "the fixture is a proposal Ferrum takes");
-    let mut refused = proposal("stage-azure");
+    let mut refused = proposal("staging-api");
     refused["notes"] = json!("zq7canary-in-a-note");
     let body = |v: &Value| v.to_string();
     let post = |b: String| json!({"http": {"method": "POST", "path": "/_propose", "headers": [["Content-Type", "application/json"]], "body": b}, "quiet": true});
@@ -630,7 +630,7 @@ fn rect4(v: &Value) -> (f64, f64, f64, f64) {
 #[test]
 fn a_rows_buttons_under_the_chat_input_take_no_click() {
     let long: String = (0..60).map(|i| format!("line {i} of the answer\n\n")).collect();
-    let turns = json!([[{"text": long}], [propose(proposal("stage-azure"), 41), {"text": "done"}]]);
+    let turns = json!([[{"text": long}], [propose(proposal("staging-api"), 41), {"text": "done"}]]);
     let head = format!("{WIDE}{OPEN_CLAUDE}{SUBMIT}{}settle\n{}{}settle\n", turn_done(0), submit("two"), turn_done(1));
     // where the row's Review and the input are when the row is in view
     let e = claude(turns.clone());
@@ -663,14 +663,14 @@ fn a_rows_buttons_under_the_chat_input_take_no_click() {
 #[test]
 fn the_guard_starts_again_after_a_scroll_a_resize_and_a_chat_switch() {
     let long: String = (0..60).map(|i| format!("line {i} of the answer\n\n")).collect();
-    let tall = json!([[{"text": long}], [propose(proposal("stage-azure"), 41), {"text": "done"}]]);
+    let tall = json!([[{"text": long}], [propose(proposal("staging-api"), 41), {"text": "done"}]]);
     let two = format!("{WIDE}{OPEN_CLAUDE}{SUBMIT}{}settle\n{}{}settle\n", turn_done(0), submit("two"), turn_done(1));
     let one = format!("{WIDE}{OPEN_CLAUDE}{SUBMIT}{}settle\n", turn_done(0));
     let back = "cmd agent.test.history {\"do\": \"open\", \"agent\": \"claude-code\", \"of\": \"previous\"}\nsettle\n";
-    let by = json!({"one": [propose(proposal("stage-azure"), 41), {"text": "a"}], "other": [{"text": "b"}]});
+    let by = json!({"one": [propose(proposal("staging-api"), 41), {"text": "a"}], "other": [{"text": "b"}]});
     let cases: Vec<(&str, agent_env::Env, String, String)> = vec![
         ("a scroll", claude(tall), two, "scroll 1100 400 -40\nsettle\n".to_string()),
-        ("a resize", claude(json!([[propose(proposal("stage-azure"), 41), {"text": "done"}]])), one, "resize 1300 1000\nsettle\n".to_string()),
+        ("a resize", claude(json!([[propose(proposal("staging-api"), 41), {"text": "done"}]])), one, "resize 1300 1000\nsettle\n".to_string()),
         (
             "a chat switch",
             env_claude(json!({"by_text": by, "unique_rids": true})),
@@ -697,7 +697,7 @@ fn the_guard_starts_again_after_a_scroll_a_resize_and_a_chat_switch() {
 fn the_at_popup_over_a_row_takes_the_click() {
     // a long answer first, so the row sits right above the input, where the popup opens
     let long: String = (0..60).map(|i| format!("line {i} of the answer\n\n")).collect();
-    let turns = json!([[{"text": long}], [propose(proposal("stage-azure"), 41), {"text": "done"}]]);
+    let turns = json!([[{"text": long}], [propose(proposal("staging-api"), 41), {"text": "done"}]]);
     let head = format!("{WIDE}{OPEN_CLAUDE}{SUBMIT}{}settle\n{}{}settle\n", turn_done(0), submit("two"), turn_done(1));
     let e = claude(turns.clone());
     for i in 0..12 {
