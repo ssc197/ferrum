@@ -24,6 +24,7 @@
   "received": [
     {
       "request": {
+        "perTaskStopAffordance": true,
         "subtype": "initialize"
       },
       "request_id": "ferrum-1",

@@ -764,8 +764,8 @@ fn ferrum_named(tc: &ferrum_agent::protocol::ToolCallFields) -> bool {
 
 /// The lines of an expanded tool row: a record's fields first, then (`tc`, not for a row of its
 /// own) the agent's report under [`REPORTED`]; a claim's report under the same label.
-fn expanded_count(rec: Option<&crate::vault::hub::Record>, tc: Option<&ferrum_agent::protocol::ToolCallFields>) -> usize {
-    let theirs = || tool_detail_lines(tc).len().min(24);
+fn expanded_count(rec: Option<&crate::vault::hub::Record>, tc: Option<&ferrum_agent::protocol::ToolCallFields>, sub: &[(String, char)]) -> usize {
+    let theirs = || (sub.len() + tool_detail_lines(tc).len()).min(24);
     match rec {
         Some(r) => r.fields.len() + if tc.is_some() { 1 + theirs() } else { 0 },
         None if tc.is_some_and(ferrum_named) => 1 + theirs(),
@@ -3953,7 +3953,7 @@ impl ChatView {
                         if self.expanded_tools.contains(id) {
                             // the record of a live chat's call (a chat from History has none)
                             let rec = rto.and_then(|_| crate::vault::hub::claim(wb, &sel, &sid, id, *i));
-                            h += expanded_count(rec.as_deref(), sess.tool_calls.get(id)) as f32 * m.px(18.0) + m.px(20.0);
+                            h += expanded_count(rec.as_deref(), sess.tool_calls.get(id), &subagent_lines(sess, id)) as f32 * m.px(18.0) + m.px(20.0);
                         }
                         h
                     }
@@ -3961,7 +3961,7 @@ impl ChatView {
                 Row::Extra(Extra::VaultCall(rec)) => {
                     let mut h = m.px(24.0);
                     if self.expanded_tools.contains(&rec.key) {
-                        h += expanded_count(Some(rec), None) as f32 * m.px(18.0) + m.px(20.0);
+                        h += expanded_count(Some(rec), None, &[]) as f32 * m.px(18.0) + m.px(20.0);
                     }
                     h
                 }
@@ -4178,12 +4178,13 @@ impl ChatView {
                             // the first row of the id takes the chat's record of the call; a live
                             // chat only (a chat from History has none)
                             let rec = rto.and_then(|_| crate::vault::hub::claim(wb, &sel, &sid, id, *i));
-                            self.paint_tool_row(wb, scene, cx, Rect::new(x, y, cw, h), id, Some(&tc), rec.as_deref());
+                            let sub = if self.expanded_tools.contains(id) { subagent_lines(sess, id) } else { Vec::new() };
+                            self.paint_tool_row(wb, scene, cx, Rect::new(x, y, cw, h), id, Some(&tc), rec.as_deref(), &sub);
                         }
                     },
                     Row::Extra(Extra::VaultCall(rec)) => {
                         let rec = rec.clone();
-                        self.paint_tool_row(wb, scene, cx, Rect::new(x, y, cw, h), &rec.key, None, Some(&rec));
+                        self.paint_tool_row(wb, scene, cx, Rect::new(x, y, cw, h), &rec.key, None, Some(&rec), &[]);
                     }
                     Row::Extra(Extra::KeyProposal(_)) => {
                         if let Some(p) = props.get(&ri) {
@@ -4390,7 +4391,8 @@ impl ChatView {
     /// agent report. A row named like a Ferrum tool without a record is the agent's claim: a
     /// hollow mark, "Reported by the agent", then its title. Every other row: its status glyph.
     #[allow(clippy::too_many_arguments)]
-    fn paint_tool_row(&mut self, wb: &Workbench, scene: &mut Scene, cx: &mut Cx, r: Rect, id: &str, tc: Option<&ferrum_agent::protocol::ToolCallFields>, rec: Option<&crate::vault::hub::Record>) {
+    /// `sub`: the lines of a subagent's row ([`subagent_lines`]), shown first in the agent's block.
+    fn paint_tool_row(&mut self, wb: &Workbench, scene: &mut Scene, cx: &mut Cx, r: Rect, id: &str, tc: Option<&ferrum_agent::protocol::ToolCallFields>, rec: Option<&crate::vault::hub::Record>, sub: &[(String, char)]) {
         let th = &wb.theme;
         let m = wb.m;
         let fs = m.px(12.0);
@@ -4549,7 +4551,8 @@ impl ChatView {
                 if vault_row {
                     line(scene, cx, REPORTED, 'h', false);
                 }
-                let lines = tool_detail_lines(tc);
+                let mut lines = sub.to_vec();
+                lines.extend(tool_detail_lines(tc));
                 let n = lines.len().min(24);
                 for (t, kind) in lines.iter().take(24) {
                     line(scene, cx, t, *kind, true);
@@ -5468,6 +5471,27 @@ fn card_height(cx: &mut Cx, wb: &Workbench, c: &super::Card, cw: f32) -> f32 {
     }
     h + m.px(14.0) + m.px(4.0)
 }
+/// What the expanded row of a call that started a subagent lists before the call's own
+/// details: the subagent's state, the titles of its last steps, the first lines of its answer.
+fn subagent_lines(sess: &ferrum_agent::runtime::SessionState, id: &str) -> Vec<(String, char)> {
+    const STEPS: usize = 10;
+    const ANSWER: usize = 6;
+    let Some(run) = sess.subagents.get(id) else { return vec![] };
+    let mut out = vec![(run.label().to_string(), 'h')];
+    let skipped = run.dropped_steps as usize + run.steps.len().saturating_sub(STEPS);
+    if skipped > 0 {
+        out.push((format!("\u{2026} {skipped} earlier steps"), 'h'));
+    }
+    for step in run.steps.iter().skip(run.steps.len().saturating_sub(STEPS)) {
+        let title = sess.tool_calls.get(step).and_then(|t| t.title.as_deref()).unwrap_or("Tool");
+        out.push((ferrum_agent::policy::reveal(&crate::vault::cards::one_line(title)).chars().take(200).collect(), ' '));
+    }
+    for l in run.answer.lines().filter(|l| !l.trim().is_empty()).take(ANSWER) {
+        out.push((ferrum_agent::policy::reveal(l).chars().take(200).collect(), ' '));
+    }
+    out
+}
+
 /// Expanded tool row content: diff lines ('+', '-', ' '), command, output, text.
 fn tool_detail_lines(tc: Option<&ferrum_agent::protocol::ToolCallFields>) -> Vec<(String, char)> {
     let Some(tc) = tc else { return vec![] };

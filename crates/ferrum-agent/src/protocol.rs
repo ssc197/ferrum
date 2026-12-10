@@ -10,6 +10,8 @@ use std::path::PathBuf;
 
 use serde_json::{Value, json};
 
+use crate::subagent::SubagentInfo;
+
 /// Protocol version this client speaks (`initialize.protocolVersion`).
 pub const PROTOCOL_VERSION: u64 = 1;
 
@@ -278,6 +280,11 @@ pub struct ToolCallFields {
     pub locations: Option<Vec<ToolLocation>>,
     pub raw_input: Option<Value>,
     pub raw_output: Option<Value>,
+    /// The tool call that started the subagent this call belongs to
+    /// (`_meta.claudeCode.parentToolUseId`). Sticky across updates.
+    pub parent: Option<String>,
+    /// This call starts a subagent (`_meta.ferrum.subagent`); a later update patches it.
+    pub subagent: Option<SubagentInfo>,
     /// Something that decides what the call does exceeded a parse bound (more than
     /// [`caps::LIST`] locations or content items, a path over [`caps::SHORT`] bytes, a diff
     /// over [`caps::DIFF_TEXT`], a `rawInput` over [`MAX_RAW_BYTES`]): Ferrum could not
@@ -288,6 +295,12 @@ pub struct ToolCallFields {
 
 /// `rawInput` / `rawOutput` larger than this (serialized) are dropped.
 pub const MAX_RAW_BYTES: usize = 64 * 1024;
+
+/// `_meta.claudeCode.parentToolUseId` of an update: the launching call of the subagent the
+/// update belongs to (`None`: the main agent's, or a malformed member).
+fn parent_of(u: &Value) -> Option<String> {
+    short(u.pointer("/_meta/claudeCode/parentToolUseId")).filter(|p| !p.is_empty())
+}
 
 fn raw(v: Option<&Value>) -> Option<Value> {
     let v = v.filter(|v| !v.is_null())?;
@@ -324,6 +337,8 @@ impl ToolCallFields {
             locations,
             raw_input,
             raw_output: raw(v.get("rawOutput")),
+            parent: parent_of(v),
+            subagent: v.pointer("/_meta/ferrum/subagent").and_then(SubagentInfo::parse),
             refused: refused.or(refused2),
         })
     }
@@ -336,13 +351,19 @@ impl ToolCallFields {
         if self.refused.is_none() {
             self.refused = u.refused.clone();
         }
-        take!(title, name, kind, status, content, locations, raw_input, raw_output);
+        take!(title, name, kind, status, content, locations, raw_input, raw_output, parent);
+        match (&mut self.subagent, u.subagent) {
+            (Some(mine), Some(theirs)) => mine.merge(theirs),
+            (None, Some(theirs)) => self.subagent = Some(theirs),
+            _ => {}
+        }
     }
 
     pub fn cost(&self) -> usize {
         256 + self.content.as_ref().map_or(0, |c| c.iter().map(ToolContent::cost).sum())
             + self.title.as_ref().map_or(0, String::len)
             + self.locations.as_ref().map_or(0, |l| l.len() * 64)
+            + self.subagent.as_ref().map_or(0, SubagentInfo::cost)
     }
 }
 
@@ -370,8 +391,10 @@ pub struct AgentCommand {
 #[derive(Clone, Debug, PartialEq)]
 pub enum SessionUpdate {
     UserMessageChunk { message_id: Option<String>, content: ContentBlock },
-    AgentMessageChunk { message_id: Option<String>, content: ContentBlock },
-    AgentThoughtChunk { message_id: Option<String>, content: ContentBlock },
+    /// `parent`: the launching tool call of the subagent whose text this is
+    /// (`_meta.claudeCode.parentToolUseId`); `None`: the main agent's.
+    AgentMessageChunk { message_id: Option<String>, parent: Option<String>, content: ContentBlock },
+    AgentThoughtChunk { message_id: Option<String>, parent: Option<String>, content: ContentBlock },
     ToolCall(ToolCallFields),
     ToolCallUpdate(ToolCallFields),
     Plan(Vec<PlanEntry>),
@@ -399,8 +422,8 @@ impl SessionUpdate {
         let content = || u.get("content").map(ContentBlock::parse).unwrap_or(ContentBlock::Other(String::new()));
         let up = match kind {
             "user_message_chunk" => SessionUpdate::UserMessageChunk { message_id: mid(), content: content() },
-            "agent_message_chunk" => SessionUpdate::AgentMessageChunk { message_id: mid(), content: content() },
-            "agent_thought_chunk" => SessionUpdate::AgentThoughtChunk { message_id: mid(), content: content() },
+            "agent_message_chunk" => SessionUpdate::AgentMessageChunk { message_id: mid(), parent: parent_of(u), content: content() },
+            "agent_thought_chunk" => SessionUpdate::AgentThoughtChunk { message_id: mid(), parent: parent_of(u), content: content() },
             "tool_call" => SessionUpdate::ToolCall(ToolCallFields::parse(u)?),
             "tool_call_update" => SessionUpdate::ToolCallUpdate(ToolCallFields::parse(u)?),
             "plan" => SessionUpdate::Plan(
@@ -1095,6 +1118,39 @@ mod tests {
         assert!(TerminalCreateParams::parse(&json!({"sessionId": "s", "command": "ls", "env": [{"name": "A", "value": long}]})).is_none());
         assert_eq!(TerminalCreateParams::parse(&json!({"sessionId": "s", "command": "ls", "args": ["-l"]})).unwrap().args, vec!["-l".to_string()]);
         assert!(FsWriteParams::parse(&json!({"sessionId": "s", "path": "x".repeat(caps::SHORT + 1), "content": ""})).is_none());
+    }
+
+    /// The subagent members of `_meta`: the parent link on tool calls and chunks, the marker
+    /// on a launching call; both stay when a later update does not name them, and anything
+    /// malformed is as if absent.
+    #[test]
+    fn subagent_members_are_read_from_meta_and_stay_on_merge() {
+        use crate::subagent::SubagentState;
+        let mut launch = ToolCallFields::parse(&json!({"toolCallId":"task1","title":"Subagent: look","_meta":{"ferrum":{"subagent":{"state":"running","description":"look","startedMs":7}}}})).unwrap();
+        assert_eq!(launch.parent, None);
+        assert_eq!(launch.subagent.as_ref().unwrap().state, Some(SubagentState::Running));
+        launch.merge(ToolCallFields::parse(&json!({"toolCallId":"task1","status":"completed"})).unwrap());
+        assert_eq!(launch.subagent.as_ref().unwrap().description.as_deref(), Some("look"), "an update without the marker keeps it");
+        launch.merge(ToolCallFields::parse(&json!({"toolCallId":"task1","_meta":{"ferrum":{"subagent":{"state":"done","endedMs":9}}}})).unwrap());
+        let i = launch.subagent.as_ref().unwrap();
+        assert_eq!((i.state, i.started_ms, i.ended_ms, i.description.as_deref()), (Some(SubagentState::Done), Some(7), Some(9), Some("look")));
+        let mut child = ToolCallFields::parse(&json!({"toolCallId":"c1","title":"Read a","_meta":{"claudeCode":{"parentToolUseId":"task1"}}})).unwrap();
+        assert_eq!(child.parent.as_deref(), Some("task1"));
+        assert_eq!(child.subagent, None);
+        child.merge(ToolCallFields::parse(&json!({"toolCallId":"c1","status":"completed"})).unwrap());
+        assert_eq!(child.parent.as_deref(), Some("task1"), "sticky");
+        // a link added by a later update
+        let mut late = ToolCallFields::parse(&json!({"toolCallId":"c2","title":"Edit b"})).unwrap();
+        late.merge(ToolCallFields::parse(&json!({"toolCallId":"c2","_meta":{"claudeCode":{"parentToolUseId":"task1"}}})).unwrap());
+        assert_eq!(late.parent.as_deref(), Some("task1"));
+        for bad in [json!({"claudeCode":{"parentToolUseId":7}}), json!({"claudeCode":"x","ferrum":{"subagent":"running"}}), json!([1]), json!({"claudeCode":{"parentToolUseId":""}})] {
+            let t = ToolCallFields::parse(&json!({"toolCallId":"x","_meta":bad})).unwrap();
+            assert_eq!((t.parent, t.subagent), (None, None));
+        }
+        let chunk = |kind: &str, meta: Value| SessionUpdate::parse(&json!({"sessionId":"s","update":{"sessionUpdate":kind,"messageId":"m","content":{"type":"text","text":"hi"},"_meta":meta}})).unwrap().1;
+        assert!(matches!(chunk("agent_message_chunk", json!({"claudeCode":{"parentToolUseId":"task1"}})), SessionUpdate::AgentMessageChunk { parent: Some(p), .. } if p == "task1"));
+        assert!(matches!(chunk("agent_thought_chunk", json!({"claudeCode":{"parentToolUseId":"task1"}})), SessionUpdate::AgentThoughtChunk { parent: Some(p), .. } if p == "task1"));
+        assert!(matches!(chunk("agent_message_chunk", json!(null)), SessionUpdate::AgentMessageChunk { parent: None, .. }));
     }
 
     #[test]

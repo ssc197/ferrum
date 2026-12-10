@@ -182,7 +182,7 @@ fn initialize_requests(h: &H) -> Vec<Value> {
 fn vault_initialize_names_the_server() {
     let mut h = hub_start(json!({}));
     let sid = h.session();
-    assert_eq!(initialize_requests(&h), vec![json!({"subtype": "initialize", "sdkMcpServers": ["ferrum"], "sdkMcpServerConfigs": {"ferrum": {"timeout": TOOL_TIMEOUT_MS}}})]);
+    assert_eq!(initialize_requests(&h), vec![json!({"subtype": "initialize", "perTaskStopAffordance": true, "sdkMcpServers": ["ferrum"], "sdkMcpServerConfigs": {"ferrum": {"timeout": TOOL_TIMEOUT_MS}}})]);
     h.rt.prompt(&sid, "hi").unwrap();
     assert_eq!(h.turn_end().0, Some(StopReason::EndTurn));
     // the CLI reports it connected
@@ -192,7 +192,7 @@ fn vault_initialize_names_the_server() {
     let _inline = h.session_for(Purpose::InlineEdit);
     let inits = initialize_requests(&h);
     assert_eq!(inits.len(), 2);
-    assert_eq!(inits[1], json!({"subtype": "initialize"}));
+    assert_eq!(inits[1], json!({"subtype": "initialize", "perTaskStopAffordance": true}));
 }
 
 /// The fake reports an SDK server `failed` when the bridge's answer to its handshake is an
@@ -636,8 +636,9 @@ fn vault_mcp_message_bounds_and_ids() {
 
 /// With the hub cell empty (the default) nothing changes: the launch and every line the CLI
 /// receives are those the code BEFORE the attachment sent (a transcript recorded at commit
-/// ca2ec52 with the same harness, script and prompt: `hubless_golden.json`), and an
-/// `mcp_message` from the CLI is refused without reaching the app.
+/// ca2ec52 with the same harness, script and prompt: `hubless_golden.json`; its `initialize`
+/// request also holds `perTaskStopAffordance`, which every session declares with or without
+/// the hub), and an `mcp_message` from the CLI is refused without reaching the app.
 #[test]
 fn vault_without_the_hub_every_message_is_as_before() {
     let golden: Value = serde_json::from_str(include_str!("hubless_golden.json")).unwrap();

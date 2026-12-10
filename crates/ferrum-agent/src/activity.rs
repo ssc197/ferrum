@@ -257,9 +257,15 @@ pub struct ActivityLog {
     current_turn: Option<TurnId>,
     /// Per turn: tool call id -> what it claimed to write (see the module docs).
     claims: std::collections::BTreeMap<TurnId, HashMap<String, WriteClaim>>,
+    /// Tool calls that started a subagent which keeps running after its turn (a background
+    /// subagent): the end of the turn does not end their entries. Bounded.
+    outliving: std::collections::HashSet<String>,
     /// Entries dropped by whole-turn eviction (diagnostics).
     pub evicted: u64,
 }
+
+/// Background subagents whose entries are kept running past their turn.
+const MAX_OUTLIVING: usize = 1024;
 
 impl Default for ActivityLog {
     fn default() -> Self {
@@ -280,6 +286,7 @@ impl ActivityLog {
             generation: 0,
             current_turn: None,
             claims: std::collections::BTreeMap::new(),
+            outliving: std::collections::HashSet::new(),
             evicted: 0,
         }
     }
@@ -391,8 +398,9 @@ impl ActivityLog {
     }
 
     pub fn end_turn(&mut self, turn: TurnId, at_ms: u64, stop: &str) -> EntryId {
-        // whatever the agent left running is over now
-        for e in self.entries.iter_mut().filter(|e| e.turn == turn && e.status.is_active()) {
+        // whatever the agent left running is over now, except a subagent in the background
+        let outliving = &self.outliving;
+        for e in self.entries.iter_mut().filter(|e| e.turn == turn && e.status.is_active() && !e.tool_call.as_ref().is_some_and(|t| outliving.contains(t))) {
             e.status = if stop == "cancelled" { Status::Cancelled } else { Status::Done };
         }
         let id = self.push(turn, at_ms, Status::Done, Provenance::Observed, Kind::TurnEnd { stop: stop.into() }, None, None);
@@ -637,8 +645,41 @@ impl ActivityLog {
     /// Mark every active entry of a turn cancelled (the user cancelled the turn).
     pub fn cancel_active(&mut self, turn: TurnId) {
         self.generation += 1;
-        for e in self.entries.iter_mut().filter(|e| e.turn == turn && e.status.is_active()) {
+        let outliving = &self.outliving;
+        for e in self.entries.iter_mut().filter(|e| e.turn == turn && e.status.is_active() && !e.tool_call.as_ref().is_some_and(|t| outliving.contains(t))) {
             e.status = Status::Cancelled;
+        }
+    }
+
+    /// What tool call `id` says about the subagent it started (`marker`: everything known of
+    /// it, `None` for a call that starts none): while it runs in the background the end or
+    /// the cancelling of its turn leaves its entry running; a stopped one is cancelled.
+    pub fn note_subagent(&mut self, id: &str, marker: Option<&crate::subagent::SubagentInfo>) {
+        let Some(m) = marker else { return };
+        let state = m.state.unwrap_or_default();
+        if m.background == Some(true) && !state.is_ended() {
+            if self.outliving.len() < MAX_OUTLIVING || self.outliving.contains(id) {
+                self.outliving.insert(id.to_string());
+            }
+        } else {
+            self.outliving.remove(id);
+        }
+        if state == crate::subagent::SubagentState::Stopped {
+            self.subagent_ended(id, true);
+        }
+    }
+
+    /// The subagent started by tool call `id` is over without the agent's own report
+    /// (`stopped`: it was stopped): an entry still active is cancelled (or done).
+    pub fn subagent_ended(&mut self, id: &str, stopped: bool) {
+        self.outliving.remove(id);
+        if let Some(&i) = self.tool_entries.get(id)
+            && let Some(e) = self.entries.get_mut(i)
+            && e.tool_call.as_deref() == Some(id)
+            && (e.status.is_active() || (stopped && e.status == Status::Failed))
+        {
+            self.generation += 1;
+            e.status = if stopped { Status::Cancelled } else { Status::Done };
         }
     }
 }
@@ -681,6 +722,58 @@ mod tests {
 
     fn tc(id: &str, kind: &str, path: &str) -> ToolCallFields {
         ToolCallFields::parse(&serde_json::json!({"toolCallId": id, "kind": kind, "status": "completed", "locations": [{"path": path}]})).unwrap()
+    }
+
+    fn launch(id: &str, status: &str, sub: serde_json::Value) -> ToolCallFields {
+        ToolCallFields::parse(&serde_json::json!({"toolCallId": id, "kind": "think", "status": status, "title": "Subagent: look", "_meta": {"ferrum": {"subagent": sub}}})).unwrap()
+    }
+
+    fn status_of(log: &ActivityLog, id: &str) -> Status {
+        log.entries().iter().find(|e| e.tool_call.as_deref() == Some(id)).map(|e| e.status).unwrap()
+    }
+
+    /// A subagent in the background is not a finished step while it runs: the end of its turn
+    /// (or stopping the turn) leaves its entry running; a foreground one ends with the turn.
+    #[test]
+    fn a_background_subagent_outlives_its_turn_in_the_log() {
+        use serde_json::json;
+        let mut log = ActivityLog::new(100);
+        log.begin_turn(TurnId(1), 0, 1);
+        let fg = launch("fg", "pending", json!({"state": "running", "background": false}));
+        let bg = launch("bg", "in_progress", json!({"state": "running", "background": true}));
+        for f in [&fg, &bg] {
+            log.on_tool_call(TurnId(1), 1, f, true);
+            log.note_subagent(&f.id, f.subagent.as_ref());
+        }
+        log.end_turn(TurnId(1), 10, "end_turn");
+        assert_eq!(status_of(&log, "fg"), Status::Done);
+        assert_eq!(status_of(&log, "bg"), Status::Running, "still running after its turn");
+        // its end arrives later
+        let done = launch("bg", "completed", json!({"state": "done", "background": true}));
+        log.on_tool_call(TurnId(1), 20, &done, false);
+        log.note_subagent("bg", done.subagent.as_ref());
+        assert_eq!(status_of(&log, "bg"), Status::Done);
+
+        // stopping the turn: the foreground one is cancelled, the background one keeps running
+        log.begin_turn(TurnId(2), 30, 1);
+        let fg2 = launch("fg2", "pending", json!({"state": "running", "background": false}));
+        let bg2 = launch("bg2", "in_progress", json!({"state": "running", "background": true}));
+        for f in [&fg2, &bg2] {
+            log.on_tool_call(TurnId(2), 31, f, true);
+            log.note_subagent(&f.id, f.subagent.as_ref());
+        }
+        log.cancel_active(TurnId(2));
+        log.end_turn(TurnId(2), 40, "cancelled");
+        assert_eq!(status_of(&log, "fg2"), Status::Cancelled);
+        assert_eq!(status_of(&log, "bg2"), Status::Running);
+        // stopped by itself: cancelled, not failed
+        let stopped = launch("bg2", "failed", json!({"state": "stopped", "background": true}));
+        log.on_tool_call(TurnId(2), 50, &stopped, false);
+        log.note_subagent("bg2", stopped.subagent.as_ref());
+        assert_eq!(status_of(&log, "bg2"), Status::Cancelled);
+        // a call that starts no subagent is untouched
+        log.note_subagent("fg", None);
+        assert_eq!(status_of(&log, "fg"), Status::Done);
     }
 
     #[test]

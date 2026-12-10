@@ -29,6 +29,7 @@ pub mod prompt;
 pub mod raw;
 pub mod remember;
 pub mod seam;
+pub mod subagents;
 pub mod tools;
 
 #[cfg(test)]
@@ -68,6 +69,7 @@ pub enum ClaudeOut {
     CloseChild { child: ChildId },
 }
 use self::remember::{RememberCtx, remembered};
+use self::subagents::Owner;
 use self::tools::{Mapped, cap, map_tool_result, map_tool_use, one_line, result_text, strip_ansi};
 
 /// JSON-RPC error codes (same values as `crate::jsonrpc::codes`).
@@ -122,6 +124,8 @@ pub struct ClaudeConfig {
     pub runner: Arc<dyn crate::registry::ProbeRunner + Send + Sync>,
     /// The path rules of that host (the session's `cwd` and every tool path follow them).
     pub rules: crate::pathrules::PathRules,
+    /// When a subagent started and ended (milliseconds; wall clock unless a test sets it).
+    pub clock: subagents::Clock,
     /// The `--mcp-config` document of new processes (see [`launch::McpCell`]).
     pub mcp: launch::McpCell,
     /// The servers Ferrum hosts that new processes are told about (Vault; see [`hub`]).
@@ -149,6 +153,7 @@ impl ClaudeConfig {
             spawner: Arc::new(crate::hostops::LocalSpawner),
             runner: Arc::new(crate::registry::StdRunner),
             rules: crate::pathrules::PathRules::Host,
+            clock: subagents::Clock::default(),
             mcp: launch::McpCell::default(),
             hub: hub::HubCell::default(),
             settings: launch::McpCell::default(),
@@ -272,6 +277,9 @@ pub struct Counters {
     pub ignored_system: u64,
     pub duplicate_requests: u64,
     pub results_without_turn: u64,
+    /// Results of cycles Claude Code started by itself after a background task ended (they
+    /// end no prompt turn).
+    pub task_cycle_results: u64,
     pub stray_lines: u64,
     pub ignored_client: u64,
     pub unknown_control_responses: u64,
@@ -320,6 +328,8 @@ enum Ctl {
     Custom { what: &'static str },
     /// The context meter after a turn (`get_context_usage`).
     ContextUsage,
+    /// Stop one subagent (`stop_task`); `req`: the client's request.
+    StopTask { req: Value },
     /// A Ferrum slash command answered as a card (`_ferrum/command`: `get_usage`,
     /// `get_status`).
     Command { req: Value, which: &'static str },
@@ -349,6 +359,8 @@ struct ToolMeta {
     kind: &'static str,
     name: String,
     plan: bool,
+    /// The launching call of the subagent whose call this is (sent with its updates).
+    parent: Option<String>,
 }
 
 #[derive(Debug)]
@@ -373,7 +385,11 @@ struct Sess {
     perms: HashMap<String, Perm>,
     tools: HashMap<String, ToolMeta>,
     streamed: HashSet<String>,
-    stream_msg: Option<String>,
+    /// The message being streamed, per agent: `""` for the main agent, a subagent's launching
+    /// call (or the parent id of a line that has no known one) otherwise. Bounded.
+    stream_msg: HashMap<String, String>,
+    /// The session's subagents.
+    subs: subagents::Subs,
     models: Vec<(String, String)>,
     /// Per model value: the effort levels it lists (`supportedEffortLevels` of `initialize`,
     /// only where `supportsEffort` is not false). A model not here offers no effort option.
@@ -779,7 +795,10 @@ impl ClaudeBridge {
         let child = self.next_child;
         self.next_child = self.next_child.wrapping_add(1).max(1);
         let ctl = self.ctl_id();
-        let init = self.hub_initialize(sid);
+        let mut init = self.hub_initialize(sid);
+        // the bridge stops tasks one by one ([`crate::subagent::STOP_METHOD`]), so an
+        // interrupt stops the turn and what it waits for, not the background subagents
+        init["perTaskStopAffordance"] = json!(true);
         let Some(s) = self.sessions.get(sid) else { return };
         let plan = plan_launch(
             &self.cfg.program,
@@ -811,7 +830,7 @@ impl ClaudeBridge {
         s.proc = Proc::Starting;
         s.flips = 0;
         s.danger_noted = false;
-        s.stream_msg = None;
+        s.stream_msg.clear();
         s.streamed.clear();
         s.controls.insert(ctl.clone(), Ctl::Init);
         for n in plan.notes {
@@ -844,6 +863,8 @@ impl ClaudeBridge {
                         && s.perms.is_empty()
                         && s.controls.values().all(|c| matches!(c, Ctl::ContextUsage))
                         && self.hub.waiting_count(&s.id) == 0
+                        // a subagent still works in it
+                        && !s.subs.any_running()
                 })
                 .min_by_key(|s| s.last_used)
                 .map(|s| s.id.clone());
@@ -929,6 +950,7 @@ impl ClaudeBridge {
             "session/close" => self.session_close(id, &params, &mut out),
             "_ferrum/customize" => self.ferrum_customize(id, &params, &mut out),
             crate::slash::COMMAND_METHOD => self.ferrum_command(id, &params, &mut out),
+            crate::subagent::STOP_METHOD => self.session_stop_subagent(id, &params, &mut out),
             _ => out.push(rpc_error(&id, code::METHOD_NOT_FOUND, format!("`{}` is not supported by the Claude Code bridge", one_line(method, 80)))),
         }
         out
@@ -1008,7 +1030,8 @@ impl ClaudeBridge {
                 perms: HashMap::new(),
                 tools: HashMap::new(),
                 streamed: HashSet::new(),
-                stream_msg: None,
+                stream_msg: HashMap::new(),
+                subs: subagents::Subs::default(),
                 models: Vec::new(),
                 effort_levels: Vec::new(),
                 effort: None,
@@ -1399,6 +1422,14 @@ impl ClaudeBridge {
             "stream_event" => self.cli_stream_event(sid, &v, &mut out),
             "assistant" => self.cli_assistant(sid, &v, &mut out),
             "user" => self.cli_user(sid, &v, &mut out),
+            // the result of a cycle Claude Code started by itself when a background task
+            // ended: it ends no prompt turn (an open one is the user's next, still running)
+            "result" if v.pointer("/origin/kind").and_then(Value::as_str) == Some("task-notification") => {
+                self.counters.task_cycle_results += 1;
+                if let Some(s) = self.sessions.get_mut(sid) {
+                    s.turn_streams_done();
+                }
+            }
             "result" => {
                 let had_turn = self.sessions.get(sid).is_some_and(|s| s.turn.is_some());
                 self.cli_result(sid, &v, &mut out);
@@ -1592,6 +1623,14 @@ impl ClaudeBridge {
                 };
                 out.push(rpc_result(&req, card.to_json()));
             }
+            Ctl::StopTask { req } => {
+                // accepted is not stopped: the task's own end message changes its row
+                if ok {
+                    out.push(rpc_result(&req, json!({})));
+                } else {
+                    out.push(rpc_error(&req, code::INTERNAL_ERROR, format!("Claude Code did not stop the subagent: {}", err())));
+                }
+            }
             Ctl::Custom { what } => {
                 if ok {
                     self.counters.live_changes += 1;
@@ -1757,6 +1796,8 @@ impl ClaudeBridge {
         }
         let Some(s) = self.sessions.get(sid) else { return };
         let agent = str_of(&req, "agent_id").map(|a| one_line(a, 80));
+        // the subagent that asks, when its launching call is known already
+        let parent = str_of(&req, "agent_id").and_then(|a| s.subs.launch_of_task(a));
         let mcp = req.get("mcp_server").map(|m| (one_line(str_of(m, "name").unwrap_or("?"), 80), one_line(str_of(m, "source").unwrap_or("unknown source"), 40)));
         let roots: Vec<PathBuf> = std::iter::once(s.cwd.clone()).chain(s.add_dirs.iter().cloned()).collect();
         let view = self.cfg.file_view.clone();
@@ -1773,6 +1814,9 @@ impl ClaudeBridge {
         // a proposal's card, and the row it announces, show no argument
         if let Mapped::Call { fields, .. } = &mut mapped {
             hub::hide_input(&tool_name, fields);
+            if let Some(p) = &parent {
+                fields["_meta"] = json!({ "claudeCode": { "parentToolUseId": p } });
+            }
         }
         let mut tool_call = match &mapped {
             Mapped::Call { fields, .. } => fields.clone(),
@@ -1783,7 +1827,7 @@ impl ClaudeBridge {
             Mapped::Plan(_) => "other",
         };
         // The tool call the card belongs to (announced first so the transcript has it).
-        self.announce_mapped(sid, &tool_use_id, &tool_name, mapped, out);
+        self.announce_mapped(sid, &tool_use_id, &tool_name, mapped, parent.clone(), out);
         let Some(s) = self.sessions.get_mut(sid) else { return };
         let mut said: Vec<String> = Vec::new();
         for k in ["title", "decision_reason"] {
@@ -1820,6 +1864,9 @@ impl ClaudeBridge {
         let mut meta = json!({});
         if let Some(a) = &agent {
             meta["agentId"] = json!(a);
+        }
+        if let Some(p) = &parent {
+            meta["parentToolUseId"] = json!(p);
         }
         if let Some((name, source)) = &mcp {
             meta["mcpServer"] = json!({ "name": name, "source": source });
@@ -2019,11 +2066,18 @@ impl ClaudeBridge {
                     ));
                 }
             }
+            "task_started" | "task_progress" | "task_updated" | "task_notification" | "background_tasks_changed" => {
+                let subtype = str_of(v, "subtype").unwrap_or("");
+                self.cli_task(sid, subtype, v, out)
+            }
             _ => self.counters.ignored_system += 1,
         }
     }
 
-    fn chunk(sid: &str, thought: bool, msg: Option<&str>, text: &str) -> ClaudeOut {
+    /// A text chunk of `owner`: the main agent's message or thought; a known subagent's with
+    /// its launching call in `_meta`; text of an unknown parent as a thought.
+    fn chunk(sid: &str, owner: &Owner, thought: bool, msg: Option<&str>, text: &str) -> ClaudeOut {
+        let thought = thought || matches!(owner, Owner::Flat(_));
         let mut u = json!({
             "sessionUpdate": if thought { "agent_thought_chunk" } else { "agent_message_chunk" },
             "content": { "type": "text", "text": cap(text, 1 << 20) }
@@ -2031,48 +2085,79 @@ impl ClaudeBridge {
         if let Some(m) = msg {
             u["messageId"] = json!(m);
         }
+        if let Some(p) = owner.sub() {
+            u["_meta"] = json!({ "claudeCode": { "parentToolUseId": p } });
+        }
         update(sid, u)
     }
 
     fn cli_stream_event(&mut self, sid: &str, v: &Value, out: &mut Vec<ClaudeOut>) {
         let Some(s) = self.sessions.get_mut(sid) else { return };
         let ev = v.get("event").cloned().unwrap_or(Value::Null);
-        let sub = str_of(v, "parent_tool_use_id").is_some();
+        // each agent streams its own message: a subagent's never replaces the main agent's
+        let owner = s.subs.owner(v);
         match str_of(&ev, "type").unwrap_or("") {
-            "message_start" => s.stream_msg = ev.get("message").and_then(|m| str_of(m, "id")).map(|m| cap(m, 200)),
+            "message_start" => s.stream_start(owner.key(), ev.get("message").and_then(|m| str_of(m, "id")).map(|m| cap(m, 200))),
             "content_block_delta" => {
                 let d = ev.get("delta").cloned().unwrap_or(Value::Null);
                 let (thought, text, k) = match str_of(&d, "type") {
-                    Some("text_delta") => (sub, str_of(&d, "text"), "t"),
+                    Some("text_delta") => (false, str_of(&d, "text"), "t"),
                     Some("thinking_delta") => (true, str_of(&d, "thinking"), "th"),
                     _ => return,
                 };
                 let Some(text) = text.filter(|t| !t.is_empty()) else { return };
-                let mid = s.stream_msg.clone();
+                let mid = s.stream_msg.get(owner.key()).cloned();
                 if s.streamed.len() < MAX_STREAMED_KEYS {
-                    s.streamed.insert(format!("{}:{k}", mid.as_deref().unwrap_or("")));
+                    s.streamed.insert(Sess::stream_key(owner.key(), mid.as_deref().unwrap_or(""), k));
                 }
-                out.push(Self::chunk(sid, thought, mid.as_deref(), text));
+                out.push(Self::chunk(sid, &owner, thought, mid.as_deref(), text));
             }
             _ => {}
         }
     }
 
-    fn announce_tool(&mut self, sid: &str, id: &str, name: &str, input: &Value, parent: Option<&str>, out: &mut Vec<ClaudeOut>) {
+    fn announce_tool(&mut self, sid: &str, id: &str, name: &str, input: &Value, owner: &Owner, out: &mut Vec<ClaudeOut>) {
         let Some(s) = self.sessions.get(sid) else { return };
-        let mut m = map_tool_use(id, name, input, &s.cwd, parent);
+        if let Some(known) = s.tools.get(id) {
+            // announced by its permission request before the subagent was known: the link
+            // to its launching call follows now
+            if let (None, Some(p)) = (&known.parent, owner.sub()) {
+                let p = p.to_string();
+                out.push(update(sid, json!({ "sessionUpdate": "tool_call_update", "toolCallId": id, "_meta": { "claudeCode": { "parentToolUseId": p } } })));
+                if let Some(t) = self.sessions.get_mut(sid).and_then(|s| s.tools.get_mut(id)) {
+                    t.parent = Some(p);
+                }
+            }
+            return;
+        }
+        let mut m = map_tool_use(id, name, input, &s.cwd, match owner {
+            Owner::Main => None,
+            Owner::Sub(p) | Owner::Flat(p) => Some(p.as_str()),
+        });
+        let marker = self.launch_announced(sid, id, name, input);
         if let Mapped::Call { fields, .. } = &mut m {
             if let Some(row) = self.hub.row_for(sid, id, name, input) {
                 fields["title"] = json!(row);
             }
             // a proposal's row shows no argument, the hub attached or not
             hub::hide_input(name, fields);
+            // a call of a known subagent is a step of it: the client lists it under its
+            // launching call, so its title carries no mark of its own
+            if owner.sub().is_some()
+                && let Some(plain) = str_of(fields, "title").and_then(|t| t.strip_prefix(tools::SUB_MARK)).map(str::to_string)
+            {
+                fields["title"] = json!(plain);
+            }
+            if let Some(mk) = marker {
+                fields["_meta"]["ferrum"] = json!({ "subagent": mk });
+            }
         }
-        self.announce_mapped(sid, id, name, m, out);
+        self.announce_mapped(sid, id, name, m, owner.sub().map(str::to_string), out);
     }
 
-    /// Announce a tool call (once) from its mapping.
-    fn announce_mapped(&mut self, sid: &str, id: &str, name: &str, m: Mapped, out: &mut Vec<ClaudeOut>) {
+    /// Announce a tool call (once) from its mapping. `parent`: the launching call of the
+    /// subagent whose call it is.
+    fn announce_mapped(&mut self, sid: &str, id: &str, name: &str, m: Mapped, parent: Option<String>, out: &mut Vec<ClaudeOut>) {
         let Some(s) = self.sessions.get_mut(sid) else { return };
         if s.tools.contains_key(id) {
             return;
@@ -2082,11 +2167,11 @@ impl ClaudeBridge {
         }
         match m {
             Mapped::Plan(entries) => {
-                s.tools.insert(id.to_string(), ToolMeta { kind: "other", name: name.into(), plan: true });
+                s.tools.insert(id.to_string(), ToolMeta { kind: "other", name: name.into(), plan: true, parent });
                 out.push(update(sid, json!({ "sessionUpdate": "plan", "entries": entries })));
             }
             Mapped::Call { mut fields, kind } => {
-                s.tools.insert(id.to_string(), ToolMeta { kind, name: name.into(), plan: false });
+                s.tools.insert(id.to_string(), ToolMeta { kind, name: name.into(), plan: false, parent });
                 fields["sessionUpdate"] = json!("tool_call");
                 out.push(update(sid, fields));
             }
@@ -2096,23 +2181,22 @@ impl ClaudeBridge {
     fn cli_assistant(&mut self, sid: &str, v: &Value, out: &mut Vec<ClaudeOut>) {
         let msg = v.get("message").cloned().unwrap_or(Value::Null);
         let mid = str_of(&msg, "id").map(|m| cap(m, 200));
-        let parent = str_of(v, "parent_tool_use_id").map(|p| cap(p, 256));
         let Some(s) = self.sessions.get_mut(sid) else { return };
+        let owner = s.subs.owner(v);
         if let Some(e) = str_of(v, "error")
             && let Some(t) = s.turn.as_mut()
             && (e == "authentication_failed" || e == "oauth_org_not_allowed")
         {
             t.auth_failed = true;
         }
-        if parent.is_none()
+        if owner == Owner::Main
             && let Some(t) = s.turn.as_mut()
             && let Some(u) = msg.get("usage")
         {
             let n = |k: &str| u.get(k).and_then(Value::as_u64).unwrap_or(0);
             t.used = Some(n("input_tokens") + n("cache_creation_input_tokens") + n("cache_read_input_tokens") + n("output_tokens"));
         }
-        let key = |k: &str| format!("{}:{k}", mid.as_deref().unwrap_or(""));
-        let streamed = |s: &Sess, k: &str| s.streamed.contains(&key(k)) || s.streamed.contains(&format!(":{k}"));
+        let streamed = |s: &Sess, k: &str| s.streamed.contains(&Sess::stream_key(owner.key(), mid.as_deref().unwrap_or(""), k)) || s.streamed.contains(&Sess::stream_key(owner.key(), "", k));
         let Some(blocks) = msg.get("content").and_then(Value::as_array) else { return };
         for b in blocks.iter().take(512) {
             let Some(s) = self.sessions.get(sid) else { return };
@@ -2121,21 +2205,21 @@ impl ClaudeBridge {
                     if !streamed(s, "t")
                         && let Some(t) = str_of(b, "text").filter(|t| !t.is_empty())
                     {
-                        out.push(Self::chunk(sid, parent.is_some(), mid.as_deref(), t));
+                        out.push(Self::chunk(sid, &owner, false, mid.as_deref(), t));
                     }
                 }
                 "thinking" => {
                     if !streamed(s, "th")
                         && let Some(t) = str_of(b, "thinking").filter(|t| !t.is_empty())
                     {
-                        out.push(Self::chunk(sid, true, mid.as_deref(), t));
+                        out.push(Self::chunk(sid, &owner, true, mid.as_deref(), t));
                     }
                 }
                 "tool_use" => {
                     let Some(id) = str_of(b, "id").map(|i| cap(i, 256)) else { continue };
                     let name = str_of(b, "name").unwrap_or("").to_string();
                     let input = b.get("input").cloned().unwrap_or_else(|| json!({}));
-                    self.announce_tool(sid, &id, &name, &input, parent.as_deref(), out);
+                    self.announce_tool(sid, &id, &name, &input, &owner, out);
                 }
                 _ => {}
             }
@@ -2150,12 +2234,12 @@ impl ClaudeBridge {
         if blocks.len() > 512 {
             self.hub.drop_unpaired(sid);
         }
-        let Some(s) = self.sessions.get(sid) else { return };
         for b in blocks.iter().take(512) {
             if str_of(b, "type") != Some("tool_result") {
                 continue;
             }
             let Some(id) = str_of(b, "tool_use_id") else { continue };
+            let Some(s) = self.sessions.get(sid) else { return };
             let meta = s.tools.get(id);
             if meta.is_some_and(|m| m.plan) {
                 continue;
@@ -2165,8 +2249,21 @@ impl ClaudeBridge {
             let mut u = map_tool_result(id, meta.map(|m| m.kind), meta.map(|m| m.name.as_str()), is_error, &text, structured, &s.cwd);
             u["sessionUpdate"] = json!("tool_call_update");
             hub::hide_result(meta.map(|m| m.name.as_str()), &mut u);
+            // a step of a subagent keeps naming its launching call
+            if let Some(p) = meta.and_then(|m| m.parent.as_ref()) {
+                u["_meta"] = json!({ "claudeCode": { "parentToolUseId": p } });
+            }
             if let Some(row) = self.hub.row_done(sid, id, &text) {
                 u["title"] = json!(row);
+            }
+            // the result of a call that started a subagent: its end, or (in the background)
+            // not its end and nothing to show
+            if s.subs.is_launch(id) {
+                let parent = u.get("_meta").cloned();
+                u = self.launch_result(sid, id, is_error, structured, u);
+                if let Some(p) = parent.as_ref().and_then(|m| m.get("claudeCode")) {
+                    u["_meta"]["claudeCode"] = p.clone();
+                }
             }
             out.push(update(sid, u));
         }
@@ -2179,8 +2276,11 @@ impl ClaudeBridge {
             self.counters.results_without_turn += 1;
             return;
         };
-        s.stream_msg = None;
-        s.streamed.clear();
+        s.turn_streams_done();
+        if t.cancelling {
+            // the subagents the stopped turn waited for ended with it
+            self.foreground_stopped(sid, out);
+        }
         // usage: context use of the last call and the model's window, when reported
         let size = v.get("modelUsage").and_then(Value::as_object).map(|m| m.values().filter_map(|u| u.get("contextWindow").and_then(Value::as_u64)).max().unwrap_or(0)).unwrap_or(0);
         if let Some(used) = t.used
@@ -2244,10 +2344,12 @@ impl ClaudeBridge {
             }
         }
         for (_, c) in s.controls.drain() {
-            if let Ctl::SetMode { req: Some(id), .. } | Ctl::SetModel { req: Some(id), .. } | Ctl::SetEffort { req: Some(id), .. } | Ctl::Command { req: id, .. } = c {
+            if let Ctl::SetMode { req: Some(id), .. } | Ctl::SetModel { req: Some(id), .. } | Ctl::SetEffort { req: Some(id), .. } | Ctl::Command { req: id, .. } | Ctl::StopTask { req: id } = c {
                 out.push(rpc_error(&id, code::AGENT_EXITED, why.to_string()));
             }
         }
+        // no process: no subagent of it runs any more
+        self.subagents_gone(s, out);
         for (_, p) in s.perms.drain() {
             self.client_reqs.remove(&p.client_id);
             out.push(notify("$/cancel_request", json!({ "requestId": p.client_id })));

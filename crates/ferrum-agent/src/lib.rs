@@ -56,6 +56,7 @@ pub mod runtime;
 pub mod scratch;
 pub mod sha256;
 pub mod slash;
+pub mod subagent;
 pub mod terminal_agent;
 pub mod transport;
 pub mod util;

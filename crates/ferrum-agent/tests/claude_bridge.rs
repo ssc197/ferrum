@@ -1042,3 +1042,171 @@ fn slash_config_permission_mode_is_refused() {
     h.rt.prompt(&sid, "/config theme=dark").unwrap();
     assert_eq!(h.turn_end().0, Some(StopReason::EndTurn));
 }
+
+// ---------------------------------------------------------------------- subagents
+
+use ferrum_agent::runtime::TranscriptItem;
+use ferrum_agent::subagent::SubagentState;
+
+impl H {
+    /// Polls until `pred` holds for the session's state.
+    fn state_until(&mut self, what: &str, sid: &str, pred: impl Fn(&ferrum_agent::runtime::SessionState) -> bool) {
+        let end = Instant::now() + Duration::from_secs(20);
+        while !self.rt.session(sid).is_some_and(&pred) {
+            assert!(Instant::now() < end, "timed out waiting for {what}: {:#?}", self.rt.session(sid).map(|s| (&s.subagents, &s.transcript)));
+            let ev = self.rt.poll_blocking(&mut self.host, Duration::from_millis(100));
+            self.events.extend(ev);
+        }
+    }
+
+    fn tool_rows(&self, sid: &str) -> Vec<String> {
+        self.rt.session(sid).unwrap().transcript.iter().filter_map(|t| if let TranscriptItem::Tool(id) = t { Some(id.clone()) } else { None }).collect()
+    }
+
+    /// Everything of the session a view could show, as one text.
+    fn shown(&self, sid: &str) -> String {
+        let s = self.rt.session(sid).unwrap();
+        format!("{:?} {:?} {:?}", s.transcript, s.tool_calls, s.subagents)
+    }
+}
+
+fn background_start() -> Vec<Value> {
+    vec![json!({"agent_launch":{"id":"task1","description":"Explore the parser"}}), json!({"task_started":{"task":"a1","tool_use":"task1","background":true}}), json!({"async_launched":{"id":"task1","task":"a1"}})]
+}
+
+#[test]
+fn a_subagent_the_turn_waits_for_lists_its_steps_and_answer_under_its_launching_call() {
+    let turn = json!([
+        {"agent_launch":{"id":"task1","description":"Explore the parser","subagent_type":"Explore"}},
+        {"task_started":{"task":"a1","tool_use":"task1"}},
+        {"sub_tool":{"parent":"task1","task":"a1","id":"sub1","name":"Read","result":"hello world"}},
+        {"sub_text":{"parent":"task1","task":"a1","text":"The parser is small.","thinking":"hm"}},
+        {"agent_result":{"id":"task1","task":"a1","text":"The parser is small."}},
+        {"text":"Summary for you"}
+    ]);
+    let mut h = start(json!({"turns":[turn]}), |_| {});
+    let sid = h.session();
+    h.rt.prompt(&sid, "explore").unwrap();
+    assert_eq!(h.turn_end().0, Some(StopReason::EndTurn));
+    let s = h.rt.session(&sid).unwrap();
+    let run = &s.subagents["task1"];
+    assert_eq!((run.state, run.background, run.task_id.as_deref(), run.description.as_str()), (SubagentState::Done, false, Some("a1"), "Explore the parser"));
+    assert_eq!(run.subagent_type.as_deref(), Some("Explore"));
+    assert_eq!(run.steps.iter().collect::<Vec<_>>(), vec!["sub1"]);
+    assert_eq!(run.answer, "The parser is small.");
+    assert!(run.ended_ms.is_some());
+    assert!(s.tool_calls.contains_key("sub1"), "the step's details are kept");
+    assert_eq!(s.tool_calls["sub1"].title.as_deref().map(|t| t.starts_with(ferrum_agent::runtime::FLAT_MARK)), Some(false));
+    assert_eq!(h.tool_rows(&sid), vec!["task1"], "the step is no row of its own");
+    assert_eq!(h.agent_text(&sid), "Summary for you", "the subagent's text is not the agent's");
+    assert!(!s.transcript.iter().any(|t| matches!(t, TranscriptItem::Thought { .. })), "{:?}", s.transcript);
+}
+
+#[test]
+fn a_background_subagent_works_on_after_its_turn_and_its_own_cycle_ends_no_turn() {
+    let mut turn = background_start();
+    turn.push(json!({"later":{"after_ms":300,"steps":[
+        {"sub_tool":{"parent":"task1","task":"a1","id":"late1","name":"Read","result":"hello world"}},
+        {"sub_text":{"parent":"task1","task":"a1","text":"Found it."}},
+        {"task_progress":{"task":"a1","tool_uses":1,"last_tool":"Read","summary":"Reading"}},
+        {"task_end":{"task":"a1","tool_use":"task1","status":"completed"}},
+        {"notification_cycle":{"task":"a1","text":"The background agent finished."}}
+    ]}}));
+    turn.push(json!({"text":"Started it"}));
+    let mut h = start(json!({"turns":[turn, [{"text":"Second answer"}]]}), |_| {});
+    let sid = h.session();
+    h.rt.prompt(&sid, "explore in the background").unwrap();
+    assert_eq!(h.turn_end().0, Some(StopReason::EndTurn));
+    {
+        let run = &h.rt.session(&sid).unwrap().subagents["task1"];
+        assert_eq!((run.state, run.background), (SubagentState::Running, true), "the turn is over, the subagent is not");
+        assert_eq!(run.label(), ferrum_agent::subagent::RUNNING_IN_BACKGROUND);
+    }
+    // its rows, its end and Claude Code's own cycle arrive with no turn open
+    h.events.clear();
+    h.state_until("the end and the cycle's text", &sid, |s| s.subagents["task1"].state == SubagentState::Done && s.transcript.iter().any(|t| matches!(t, TranscriptItem::Agent { text, .. } if text.contains("background agent finished"))));
+    let s = h.rt.session(&sid).unwrap();
+    let run = &s.subagents["task1"];
+    assert_eq!(run.steps.iter().collect::<Vec<_>>(), vec!["late1"]);
+    assert_eq!(run.answer, "Found it.");
+    assert_eq!(h.tool_rows(&sid), vec!["task1"]);
+    assert_eq!(s.transcript.iter().filter(|t| matches!(t, TranscriptItem::User(_))).count(), 1, "the notification is no user message: {:?}", s.transcript);
+    let shown = h.shown(&sid);
+    for hidden in ["task-notification", "the hidden result", "Async agent launched", "do not mention", ".fake-agent-output"] {
+        assert!(!shown.contains(hidden), "{hidden}: {shown}");
+    }
+    assert!(!h.events.iter().any(|e| matches!(e, RuntimeEvent::TurnEnded { .. } | RuntimeEvent::TurnStarted { .. })), "the cycle is no turn: {:?}", h.events);
+    // the next prompt is an ordinary turn
+    h.rt.prompt(&sid, "and now?").unwrap();
+    assert_eq!(h.turn_end().0, Some(StopReason::EndTurn));
+    assert!(h.agent_text(&sid).ends_with("Second answer"));
+}
+
+#[test]
+fn the_cycle_of_a_background_subagent_leaves_the_users_running_turn_open() {
+    let mut first = background_start();
+    first.push(json!({"later":{"after_ms":1500,"steps":[
+        {"task_end":{"task":"a1","tool_use":"task1","status":"completed"}},
+        {"notification_cycle":{"task":"a1","text":"The background agent finished."}}
+    ]}}));
+    first.push(json!({"text":"Started it"}));
+    // the second turn runs across the background task's end
+    let second = json!([{"text":"Thinking"},{"sleep_ms":3000},{"text":" and done"}]);
+    let mut h = start(json!({"turns":[first, second]}), |_| {});
+    let sid = h.session();
+    h.rt.prompt(&sid, "explore in the background").unwrap();
+    assert_eq!(h.turn_end().0, Some(StopReason::EndTurn));
+    h.rt.prompt(&sid, "something else").unwrap();
+    h.state_until("the subagent's end", &sid, |s| s.subagents["task1"].state == SubagentState::Done);
+    h.state_until("the cycle's text", &sid, |s| s.transcript.iter().any(|t| matches!(t, TranscriptItem::Agent { text, .. } if text.contains("background agent finished"))));
+    // the turn ends with its own result, after its own last text
+    assert_eq!(h.turn_end().0, Some(StopReason::EndTurn));
+    assert!(h.agent_text(&sid).contains(" and done"), "the turn was ended early: {}", h.agent_text(&sid));
+}
+
+#[test]
+fn one_background_subagent_is_stopped_and_the_cli_reports_it() {
+    let mut turn = background_start();
+    turn.push(json!({"text":"Started it"}));
+    let mut h = start(json!({"turns":[turn]}), |_| {});
+    let sid = h.session();
+    h.rt.prompt(&sid, "explore in the background").unwrap();
+    assert_eq!(h.turn_end().0, Some(StopReason::EndTurn));
+    assert!(h.cli_got(|v| v["request"]["subtype"] == "initialize" && v["request"]["perTaskStopAffordance"] == true));
+    assert!(h.rt.stop_subagent(&sid, "nothing").is_none(), "an unknown one is not asked for");
+    assert!(h.rt.stop_subagent(&sid, "task1").is_some());
+    h.state_until("stopped", &sid, |s| s.subagents["task1"].state == SubagentState::Stopped);
+    assert!(h.cli_got(|v| v["request"] == json!({"subtype":"stop_task","task_id":"a1"})));
+    assert_eq!(h.rt.session(&sid).unwrap().subagents["task1"].label(), ferrum_agent::subagent::STOPPED);
+    assert!(h.rt.stop_subagent(&sid, "task1").is_none(), "an ended one is not asked for");
+    assert!(!h.cli_log().iter().filter_map(|l| l.get("in")).any(|v| v["request"]["subtype"] == "interrupt"), "the turn's interrupt is not used for it");
+}
+
+/// The CLI accepts the stop and reports nothing: the row is not changed by the request.
+#[test]
+fn a_stop_the_cli_only_accepts_changes_no_row() {
+    let mut turn = background_start();
+    turn.push(json!({"text":"Started it"}));
+    let mut h = start(json!({"turns":[turn], "stop_task":"accept_only"}), |_| {});
+    let sid = h.session();
+    h.rt.prompt(&sid, "explore in the background").unwrap();
+    assert_eq!(h.turn_end().0, Some(StopReason::EndTurn));
+    let req = h.rt.stop_subagent(&sid, "task1").unwrap();
+    let answer = h.until("the answer", Duration::from_secs(10), |e| matches!(e, RuntimeEvent::ExtDone { req: r, .. } if *r == req.0));
+    assert!(matches!(answer, RuntimeEvent::ExtDone { result: Ok(_), .. }), "{answer:?}");
+    assert_eq!(h.rt.session(&sid).unwrap().subagents["task1"].state, SubagentState::Running);
+}
+
+/// The agent's process ends while a subagent runs: it is shown as stopped.
+#[test]
+fn a_running_subagent_is_stopped_when_the_cli_exits() {
+    let mut turn = background_start();
+    turn.push(json!({"text":"Started it"}));
+    let mut h = start(json!({"turns":[turn, [{"exit": 3}]]}), |_| {});
+    let sid = h.session();
+    h.rt.prompt(&sid, "explore in the background").unwrap();
+    assert_eq!(h.turn_end().0, Some(StopReason::EndTurn));
+    h.rt.prompt(&sid, "go away").unwrap();
+    h.turn_end();
+    h.state_until("stopped", &sid, |s| s.subagents["task1"].state == SubagentState::Stopped);
+}

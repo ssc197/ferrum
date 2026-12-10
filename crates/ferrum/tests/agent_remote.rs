@@ -532,3 +532,34 @@ fn chat_turns_leave_no_snapshot_behind_on_the_host() {
     let live = live_slots(&snaps[0]);
     assert!(live.len() <= 1, "slots left on the host: {live:?} ({:?})", snaps[0]);
 }
+
+/// A subagent in the background of an agent on the remote host: its start, its late calls and
+/// text and its end reach the window's state after the turn that started it.
+#[test]
+fn a_background_subagent_on_the_remote_host_is_followed_to_its_end() {
+    let turn = json!([
+        {"agent_launch": {"id": "task1", "description": "Explore the parser"}},
+        {"task_started": {"task": "a1", "tool_use": "task1", "background": true}},
+        {"async_launched": {"id": "task1", "task": "a1"}},
+        {"later": {"after_ms": 400, "steps": [
+            {"sub_tool": {"parent": "task1", "task": "a1", "id": "late1", "name": "Grep", "input": {"pattern": "parse_line"}, "result": "src/parser.rs"}},
+            {"sub_text": {"parent": "task1", "task": "a1", "text": "Found it."}},
+            {"task_end": {"task": "a1", "tool_use": "task1", "status": "completed"}}
+        ]}},
+        {"text": "Started it"}
+    ]);
+    let e = env_claude(json!({"turns": [turn]}));
+    let done = "wait-for 30000 /agent/conns/0/subagents/task1/state == \"done\"\n";
+    let s = format!("{OPEN_CLAUDE}{SUBMIT}{}{done}{}", turn_done(0), dump(&e, "a.json"));
+    let (code, out) = run(&e, &s, &[&p(&e.ws)]);
+    assert_eq!(code, 0, "{out}");
+    let a = state(&e, "a.json");
+    assert_eq!(a["agent"]["remote"]["host"], "WSL: Ubuntu");
+    let conn = &a["agent"]["conns"][0];
+    let run = &conn["subagents"]["task1"];
+    assert_eq!((&run["state"], &run["background"], &run["taskId"], &run["steps"], &run["answerLen"]), (&json!("done"), &json!(true), &json!("a1"), &json!(["late1"]), &json!(9)), "{run}");
+    assert_eq!(conn["turns"].as_array().map(Vec::len), Some(1), "the late lines were no turn: {}", conn["turns"]);
+    let tr = transcript(&a);
+    assert!(tr.contains("Started it") && !tr.contains("late1"), "{tr}");
+    assert!(!conn.to_string().contains("Async agent launched"), "the launch text is never shown: {conn}");
+}

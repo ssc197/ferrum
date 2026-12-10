@@ -206,6 +206,27 @@ fn exit_mid_turn_is_an_error() {
 }
 
 #[test]
+fn a_sub_agent_row_is_marked_with_its_state() {
+    let d = tempfile::tempdir().unwrap();
+    let mut b = ready(d.path());
+    prompt(&mut b, 5, "x");
+    let item = |method: &str, ty: &str, id: &str, status: &str| json!({"method": method, "params": {"threadId": "thr-1", "turnId": "turn-1", "item": {"type": ty, "id": id, "status": status}}}).to_string();
+    for (ty, id, end, state, shown) in [("collabAgentToolCall", "s1", "completed", "done", "completed"), ("subAgentActivity", "s2", "failed", "failed", "failed")] {
+        let o = b.on_agent_line(&item("item/started", ty, id, "inProgress"));
+        let u = &client(&o)[0]["params"]["update"];
+        assert_eq!((u["title"].as_str(), u["status"].as_str()), (Some("Sub-agent"), Some("in_progress")));
+        assert_eq!(u["_meta"]["ferrum"]["subagent"], json!({"state": "running"}));
+        let o = b.on_agent_line(&item("item/completed", ty, id, end));
+        let u = &client(&o)[0]["params"]["update"];
+        assert_eq!(u["status"], shown);
+        assert_eq!(u["_meta"]["ferrum"]["subagent"], json!({"state": state}));
+    }
+    // no other row carries the mark
+    let o = b.on_agent_line(&json!({"method": "item/started", "params": {"threadId": "thr-1", "turnId": "turn-1", "item": {"type": "webSearch", "id": "w1", "query": "q"}}}).to_string());
+    assert!(client(&o)[0]["params"]["update"].get("_meta").is_none());
+}
+
+#[test]
 fn command_output_streams_and_completes() {
     let d = tempfile::tempdir().unwrap();
     let mut b = ready(d.path());

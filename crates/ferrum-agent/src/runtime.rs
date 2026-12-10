@@ -33,6 +33,8 @@ use crate::protocol::{
 use crate::transport::ExitInfo;
 
 mod connection;
+mod subagents;
+pub use subagents::FLAT_MARK;
 pub use connection::{ConnectionCard, MAX_MCP_HELD, MAX_MCP_HELD_BYTES, MAX_MCP_PENDING, McpEnd, McpReqId};
 
 /// Clock for activity timestamps (wall-clock ms; injectable for tests).
@@ -405,6 +407,9 @@ pub struct SessionState {
     pub transcript: Vec<TranscriptItem>,
     transcript_bytes: usize,
     pub tool_calls: HashMap<String, ToolCallFields>,
+    /// The subagents of the session, by the id of the tool call that started each (a row of
+    /// the transcript). Their own tool calls are in `tool_calls`, listed in the run's steps.
+    pub subagents: HashMap<String, crate::subagent::SubagentRun>,
     pub plan: Vec<PlanEntry>,
     pub current_turn: Option<TurnId>,
     pub usage: Option<(u64, u64)>,
@@ -653,6 +658,19 @@ impl AgentRuntime {
         let id = self.conn.request(method, params, Some(Duration::from_secs(60)));
         self.pending.insert(id, Pending::Ext);
         id
+    }
+
+    /// Ask the agent to stop ONE subagent of the session ([`crate::subagent::STOP_METHOD`]):
+    /// `launch` is the id of the tool call that started it. Its row changes only when the
+    /// agent reports the stop; the answer (or the agent's refusal) arrives as
+    /// [`RuntimeEvent::ExtDone`] with the returned id. `None`: no such running subagent.
+    pub fn stop_subagent(&mut self, session: &str, launch: &str) -> Option<ReqId> {
+        let r = self.sessions.get(session)?.subagents.get(launch).filter(|r| !r.state.is_ended())?;
+        let mut params = json!({ "sessionId": session, "toolCallId": launch });
+        if let Some(t) = &r.task_id {
+            params["taskId"] = json!(t);
+        }
+        Some(self.ext_request(crate::subagent::STOP_METHOD, params))
     }
 
     /// A chat's extras are taken at all: a connection marked for a chat's environment
@@ -1115,6 +1133,16 @@ impl AgentRuntime {
         for (id, _) in std::mem::take(&mut self.parked) {
             self.out.push(RuntimeEvent::PermissionResolved { id });
         }
+        // nothing of the agent runs any more: no subagent is left running
+        for s in self.sessions.values_mut() {
+            let running: Vec<String> = s.subagents.iter().filter(|(_, r)| !r.state.is_ended()).map(|(k, _)| k.clone()).collect();
+            if s.stop_subagents(now) {
+                for id in running {
+                    self.activity.subagent_ended(&id, true);
+                }
+                self.out.push(RuntimeEvent::SessionChanged { session: s.id.clone() });
+            }
+        }
         self.held.clear();
         self.waits.clear();
         for (_, t) in self.terminals.drain() {
@@ -1152,6 +1180,7 @@ impl AgentRuntime {
                         s.transcript = p.transcript;
                         s.transcript_bytes = p.transcript_bytes;
                         s.tool_calls = p.tool_calls;
+                        s.subagents = p.subagents;
                         s.title = p.title;
                     }
                     let want = match purpose {
@@ -1312,11 +1341,20 @@ impl AgentRuntime {
         self.turn(t).filter(|t| t.is_running()).map(|t| t.id)
     }
 
-    fn on_chunk(&mut self, session: &str, thought: bool, message_id: Option<String>, content: ContentBlock) {
+    /// `parent`: the chunk is a subagent's (the tool call that started it). Its run takes
+    /// it; without a run it is shown as a thought of the main agent.
+    fn on_chunk(&mut self, session: &str, mut thought: bool, message_id: Option<String>, parent: Option<String>, content: ContentBlock) {
         let now = self.now();
         let turn = self.turn_of(session);
         let max = self.cfg.max_transcript_bytes;
         let Some(s) = self.sessions.get_mut(session) else { return };
+        if let Some(p) = &parent {
+            if s.subagent_text(p, thought, message_id.as_deref(), content.text()) {
+                self.out.push(RuntimeEvent::SessionChanged { session: session.into() });
+                return;
+            }
+            thought = true;
+        }
         let activity_turn = turn.or(s.current_turn).unwrap_or(TurnId(0));
         let text = content.text();
         append_message(s, message_id.clone(), text, thought, max);
@@ -1340,11 +1378,11 @@ impl AgentRuntime {
 
     fn on_update(&mut self, session: &str, update: SessionUpdate, host: &mut dyn Host) {
         let update = match update {
-            SessionUpdate::AgentMessageChunk { message_id, content } if matches!(content, ContentBlock::Text { .. }) => {
-                return self.on_chunk(session, false, message_id, content);
+            SessionUpdate::AgentMessageChunk { message_id, parent, content } if matches!(content, ContentBlock::Text { .. }) => {
+                return self.on_chunk(session, false, message_id, parent, content);
             }
-            SessionUpdate::AgentThoughtChunk { message_id, content } if matches!(content, ContentBlock::Text { .. }) => {
-                return self.on_chunk(session, true, message_id, content);
+            SessionUpdate::AgentThoughtChunk { message_id, parent, content } if matches!(content, ContentBlock::Text { .. }) => {
+                return self.on_chunk(session, true, message_id, parent, content);
             }
             u => u,
         };
@@ -1362,15 +1400,11 @@ impl AgentRuntime {
                 // A re-sent `tool_call` with the same id replaces what a pending request is
                 // about exactly like an update does: the shown card must not stay live.
                 let changed = s.tool_calls.get(&id).is_some_and(|t| t.content != f.content || t.kind != f.kind || t.title != f.title || t.locations != f.locations || t.raw_input != f.raw_input);
-                let known = s.tool_calls.contains_key(&id);
-                if s.tool_calls.len() < 10_000 || known {
-                    s.tool_calls.insert(id.clone(), f.clone());
-                    if !known {
-                        push_transcript(s, TranscriptItem::Tool(id.clone()), max);
-                    }
-                }
+                s.store_tool_call(f.clone(), true, now, turn, max);
                 s.message_entry = None;
+                let marker = s.tool_calls.get(&id).and_then(|t| t.subagent.clone());
                 self.activity.on_tool_call(activity_turn, now, &f, true);
+                self.activity.note_subagent(&id, marker.as_ref());
                 if changed && self.parked.values().any(|p| p.prompt.session == session && p.prompt.tool_call.as_deref() == Some(id.as_str())) {
                     self.reprompt_changed(session, &id, host);
                 }
@@ -1385,13 +1419,14 @@ impl AgentRuntime {
                         || (f.raw_input.is_some() && f.raw_input != t.raw_input)
                 };
                 let changed = s.tool_calls.get(&f.id).is_some_and(changes);
-                if let Some(t) = s.tool_calls.get_mut(&f.id) {
-                    t.merge(f.clone());
-                } else if s.tool_calls.len() < 10_000 {
-                    s.tool_calls.insert(f.id.clone(), f.clone());
-                    push_transcript(s, TranscriptItem::Tool(f.id.clone()), max);
+                s.store_tool_call(f.clone(), false, now, turn, max);
+                let stored = s.tool_calls.contains_key(&f.id);
+                let marker = s.tool_calls.get(&f.id).and_then(|t| t.subagent.clone());
+                // an update of a step its run dropped is not recorded again
+                if stored {
+                    self.activity.on_tool_call(activity_turn, now, &f, false);
+                    self.activity.note_subagent(&f.id, marker.as_ref());
                 }
-                self.activity.on_tool_call(activity_turn, now, &f, false);
                 if changed && self.parked.values().any(|p| p.prompt.tool_call.as_deref() == Some(f.id.as_str())) {
                     self.reprompt_changed(session, &f.id, host);
                 }
@@ -2581,6 +2616,9 @@ fn push_transcript(s: &mut SessionState, item: TranscriptItem, max: usize) {
             TranscriptItem::Agent { text, .. } | TranscriptItem::Thought { text, .. } => text.len(),
             TranscriptItem::Tool(id) => id.len() + 64,
         };
+        if let TranscriptItem::Tool(id) = &r {
+            s.row_dropped(id);
+        }
     }
 }
 

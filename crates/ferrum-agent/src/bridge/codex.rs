@@ -1377,6 +1377,15 @@ impl CodexBridge {
         if !tool.locations.is_empty() {
             u["locations"] = json!(tool.locations);
         }
+        // a sub-agent's row says so, with the state its own status gives
+        if matches!(ty, "collabAgentToolCall" | "subAgentActivity") {
+            let state = match st {
+                "completed" => "done",
+                "failed" => "failed",
+                _ => "running",
+            };
+            u["_meta"] = json!({ "ferrum": { "subagent": { "state": state } } });
+        }
         if ty == "commandExecution" && completed {
             let agg = item.get("aggregatedOutput").and_then(Value::as_str);
             if let Some(a) = agg {

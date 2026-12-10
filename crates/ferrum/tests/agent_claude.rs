@@ -489,3 +489,40 @@ fn the_project_gate_says_when_the_installed_claude_cannot_apply_the_limits() {
     assert_eq!(m["buttons"], json!(["OK"]), "no Start Agent: {m}");
     assert!(m["detail"].to_string().contains("--setting-sources"), "the bridge's text: {m}");
 }
+
+/// A subagent the turn waited for: its calls and its text are no rows of the chat; the state
+/// lists them under the call that started it, and the expanded row shows them.
+#[test]
+fn a_subagents_steps_and_answer_are_listed_under_its_row() {
+    let turn = json!([
+        {"agent_launch": {"id": "task1", "description": "Explore the parser", "subagent_type": "Explore"}},
+        {"task_started": {"task": "a1", "tool_use": "task1"}},
+        {"sub_tool": {"parent": "task1", "task": "a1", "id": "sub1", "name": "Grep", "input": {"pattern": "parse_line"}, "result": "src/parser.rs"}},
+        {"sub_text": {"parent": "task1", "task": "a1", "text": "The parser is small."}},
+        {"agent_result": {"id": "task1", "task": "a1", "text": "The parser is small."}},
+        {"text": "Summary for you"}
+    ]);
+    let e = env_claude(json!({"turns": [turn]}));
+    let expand = "settle\nwait-for 10000 /agent/view/forge/tools/0/row != null\nclick-at /agent/view/forge/tools/0/row\nsettle\n";
+    let s = format!("{OPEN_CLAUDE}{SUBMIT}{}{}{expand}{}", turn_done(0), dump(&e, "a.json"), dump(&e, "b.json"));
+    let (code, out) = run(&e, &s, &[&p(&e.ws)]);
+    assert_eq!(code, 0, "{out}");
+    let a = state(&e, "a.json");
+    let conn = &a["agent"]["conns"][0];
+    let run = &conn["subagents"]["task1"];
+    assert_eq!((&run["state"], &run["background"], &run["label"], &run["taskId"]), (&json!("done"), &json!(false), &json!("Done"), &json!("a1")), "{conn}");
+    assert_eq!((&run["description"], &run["subagentType"], &run["steps"], &run["answerLen"]), (&json!("Explore the parser"), &json!("Explore"), &json!(["sub1"]), &json!(20)), "{run}");
+    assert!(run["startedMs"].is_u64() && run["endedMs"].is_u64(), "{run}");
+    let tools: Vec<&Value> = conn["transcript"].as_array().unwrap().iter().filter(|t| t.get("tool").is_some()).collect();
+    assert_eq!(tools.len(), 1, "the step is no row of its own: {tools:?}");
+    assert_eq!(tools[0]["tool"], "task1");
+    // collapsed: one painted row; expanded: its steps and the start of its answer
+    let rows = a["agent"]["view"]["forge"]["tools"].as_array().cloned().unwrap_or_default();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    let b = state(&e, "b.json");
+    let row = &b["agent"]["view"]["forge"]["tools"][0];
+    assert_eq!((&row["id"], &row["expanded"]), (&json!("task1"), &json!(true)), "{row}");
+    let lines: Vec<&str> = row["agentLines"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+    assert!(lines.contains(&"Search for parse_line"), "the step's title: {lines:?}");
+    assert!(lines.contains(&"The parser is small."), "the answer: {lines:?}");
+}

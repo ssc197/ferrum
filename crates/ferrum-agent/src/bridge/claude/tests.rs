@@ -5,6 +5,7 @@ use super::*;
 
 mod ask_tests;
 mod effort_tests;
+mod subagent_tests;
 
 const SID_ARG: &str = "--session-id";
 
@@ -736,11 +737,20 @@ fn todo_write_plan_and_subagents() {
     let out = t.cli(json!({"type":"assistant","parent_tool_use_id":"task1","message":{"id":"m4","content":[
         {"type":"text","text":"sub says"},{"type":"tool_use","id":"sub1","name":"Grep","input":{"pattern":"main"}}]}}));
     let u = updates(&out);
-    assert_eq!(u[0]["sessionUpdate"], "agent_thought_chunk", "subagent text is shown as a thought");
+    assert_eq!(u[0]["sessionUpdate"], "agent_message_chunk", "the subagent's text is its own message");
+    assert_eq!(u[0]["_meta"]["claudeCode"]["parentToolUseId"], "task1");
     assert_eq!(u[1]["toolCallId"], "sub1");
+    assert_eq!(u[1]["title"], "Search for main", "a step of the subagent: no mark of its own");
     assert_eq!(u[1]["_meta"]["claudeCode"]["parentToolUseId"], "task1");
     let out = t.cli(json!({"type":"user","parent_tool_use_id":"task1","message":{"content":[{"type":"tool_result","tool_use_id":"sub1","content":"src/main.rs"}]}}));
     assert_eq!(updates(&out)[0]["status"], "completed");
+    // a parent that is no launching call: text as a thought, the call a marked row of its own
+    let out = t.cli(json!({"type":"assistant","parent_tool_use_id":"forked-command-1","message":{"id":"m5","content":[
+        {"type":"text","text":"fork says"},{"type":"tool_use","id":"fork1","name":"Grep","input":{"pattern":"main"}}]}}));
+    let u = updates(&out);
+    assert_eq!(u[0]["sessionUpdate"], "agent_thought_chunk", "shown as a thought");
+    assert!(u[1]["title"].as_str().unwrap().starts_with("\u{21b3} "));
+    assert_eq!(u[1]["_meta"]["claudeCode"]["parentToolUseId"], "forked-command-1");
     // permission_denied system message fails the call
     let out = t.cli(json!({"type":"system","subtype":"permission_denied","tool_name":"Bash","tool_use_id":"sub1","message":"plan mode"}));
     assert_eq!(updates(&out)[0]["status"], "failed");

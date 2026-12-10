@@ -29,6 +29,37 @@
 //! at most 60 s, reading nothing). A turn without its own `result` line ends with a success
 //! result. The script's top-level `"by_text": {"<message>": [steps]}`: a user message whose
 //! text is exactly a key plays those steps instead of `turns[n]` (it still counts as a turn).
+//!
+//! Subagents (each step plays the lines Claude Code sends; `task` is the task / agent id,
+//! `id` / `tool_use` the launching `tool_use` id, `parent` the launching call of a child):
+//! - `{"agent_launch": {"id", "description", "prompt", "subagent_type", "name"}}`: the
+//!   assistant's `Agent` tool use (`"name": "Task"` for the older tool name);
+//! - `{"task_started": {"task", "tool_use", "background", "description", "subagent_type",
+//!   "prompt", "task_type", "run_id"}}`: `system/task_started`;
+//! - `{"async_launched": {"id", "task"}}`: the launching call's result of a background start
+//!   (`tool_use_result.status: "async_launched"` and the internal launch text);
+//!   `{"agent_result": {"id", "task", "text", "is_error"}}`: the result of one the turn waited
+//!   for (`status: "completed"`);
+//! - `{"sub_tool": {"parent", "task", "id", "name", "input", "result"}}`: a tool use of the
+//!   subagent and (unless `"result"` is absent) its result; `{"sub_text": {"parent", "task",
+//!   "text", "thinking"}}`: its text (stream events and the complete message) or thinking;
+//! - `{"task_progress": {"task", "tool_uses", "last_tool", "summary"}}`;
+//! - `{"task_end": {"task", "tool_use", "status", "via"}}`: `"via": "notification"` (default;
+//!   `task_notification` with `completed` / `failed` / `stopped`) or `"patch"`
+//!   (`task_updated` with `completed` / `failed` / `killed`);
+//! - `{"notification_cycle": {"task", "text"}}`: the cycle Claude Code starts by itself after
+//!   a background task: the user-role `<task-notification>` block, the assistant's `text`,
+//!   and a `result` with `origin.kind: "task-notification"` (it does not end the scripted turn).
+//! - `{"later": {"after_ms": n, "steps": [...]}}`: the lines of the given steps (`emit` and
+//!   the subagent steps above only) are written n ms later by a thread of their own, while
+//!   stdin keeps being read and the turn goes on or ends: output after `result`, or during
+//!   the next turn.
+//! - `{"wait_stop_task": [steps]}`: waits for a `stop_task` control request, then the steps.
+//!
+//! A `stop_task` control request is answered at once: success, then `task_notification`
+//! with `status: "stopped"` for its task. The script's top-level `"stop_task"`: `"accept_only"`
+//! (success, no notification), `"error"` (an error answer).
+//!
 //! `"unique_rids": true`: the `mcp_message` request ids are `mcp-<pid>-<n>` (processes of
 //! several chats write one log). `"init_delay_ms": n`: each process answers `initialize` n ms
 //! late (a session that takes a while to start).
@@ -136,6 +167,8 @@ struct Fake {
 enum Wait {
     Ask { id: String, allow: Vec<Value>, deny: Vec<Value> },
     Interrupt(Vec<Value>),
+    /// Until a `stop_task` control request: then these steps.
+    StopTask(Vec<Value>),
     /// Until a user message arrives in the running turn (steering): then these steps.
     Steer(Vec<Value>),
     /// Until the control response to `mcp_message` `rid` (or `deadline`).
@@ -151,14 +184,126 @@ fn subst(v: &Value, sid: &str, cwd: &str) -> Value {
     }
 }
 
+/// The internal text of a background launch's result (never meant for the user).
+const ASYNC_LAUNCH_TEXT: &str = "Async agent launched successfully. agentId: $TASK (internal ID - do not mention to user). The agent is working in the background. You will be notified automatically when it completes.";
+
+/// The lines of a step that only writes lines (`emit` and the subagent steps); `None` for
+/// any other step. `msg`: the message id counter.
+fn lines_of(s: &Value, msg: &mut u64) -> Option<Vec<Value>> {
+    let str_of = |v: &Value, k: &str, d: &str| v.get(k).and_then(Value::as_str).unwrap_or(d).to_string();
+    let mut mid = || {
+        *msg += 1;
+        format!("msg_{msg}")
+    };
+    if let Some(v) = s.get("emit") {
+        return Some(vec![v.clone()]);
+    }
+    if let Some(a) = s.get("agent_launch") {
+        let mut input = json!({"description": str_of(a, "description", "Explore"), "prompt": str_of(a, "prompt", "look around")});
+        if let Some(t) = a.get("subagent_type") {
+            input["subagent_type"] = t.clone();
+        }
+        return Some(vec![json!({"type":"assistant","message":{"id":mid(),"role":"assistant","content":[{"type":"tool_use","id":str_of(a, "id", "task1"),"name":str_of(a, "name", "Agent"),"input":input}]},
+            "parent_tool_use_id":a.get("parent").cloned().unwrap_or(Value::Null),"session_id":"$SID"})]);
+    }
+    if let Some(a) = s.get("task_started") {
+        let mut v = json!({"type":"system","subtype":"task_started","task_id":str_of(a, "task", "a1"),"tool_use_id":str_of(a, "tool_use", "task1"),
+            "description":str_of(a, "description", "Explore"),"subagent_type":str_of(a, "subagent_type", "Explore"),"prompt":str_of(a, "prompt", "look around"),
+            "is_backgrounded":a.get("background").and_then(Value::as_bool).unwrap_or(false),"task_type":str_of(a, "task_type", "local_agent"),"session_id":"$SID"});
+        if let Some(r) = a.get("run_id") {
+            v["run_id"] = r.clone();
+        }
+        return Some(vec![v]);
+    }
+    if let Some(a) = s.get("async_launched") {
+        let task = str_of(a, "task", "a1");
+        return Some(vec![json!({"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":str_of(a, "id", "task1"),"content":[{"type":"text","text":ASYNC_LAUNCH_TEXT.replace("$TASK", &task)}]}]},
+            "parent_tool_use_id":null,"session_id":"$SID",
+            "tool_use_result":{"status":"async_launched","agentId":task,"description":"Explore","prompt":"look around","outputFile":"$CWD/.fake-agent-output"}})]);
+    }
+    if let Some(a) = s.get("agent_result") {
+        let text = str_of(a, "text", "done");
+        let is_error = a.get("is_error").and_then(Value::as_bool).unwrap_or(false);
+        let mut v = json!({"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":str_of(a, "id", "task1"),"content":[{"type":"text","text":text}],"is_error":is_error}]},
+            "parent_tool_use_id":null,"session_id":"$SID"});
+        if !is_error {
+            v["tool_use_result"] = json!({"status":"completed","agentId":str_of(a, "task", "a1"),"content":[{"type":"text","text":text}],"totalToolUseCount":1,"totalDurationMs":10,"totalTokens":100});
+        }
+        return Some(vec![v]);
+    }
+    if let Some(a) = s.get("sub_tool") {
+        let (parent, id) = (str_of(a, "parent", "task1"), str_of(a, "id", "sub1"));
+        let agent = a.get("task").cloned().unwrap_or(Value::Null);
+        let mut out = vec![json!({"type":"assistant","message":{"id":mid(),"role":"assistant","content":[{"type":"tool_use","id":id,"name":str_of(a, "name", "Read"),"input":a.get("input").cloned().unwrap_or(json!({"file_path":"$CWD/a.txt"}))}]},
+            "parent_tool_use_id":parent,"agent_id":agent,"session_id":"$SID"})];
+        if let Some(r) = a.get("result").and_then(Value::as_str) {
+            out.push(json!({"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":id,"content":r}]},"parent_tool_use_id":parent,"agent_id":agent,"session_id":"$SID"}));
+        }
+        return Some(out);
+    }
+    if let Some(a) = s.get("sub_text") {
+        let parent = str_of(a, "parent", "task1");
+        let agent = a.get("task").cloned().unwrap_or(Value::Null);
+        let id = mid();
+        let mut out = vec![json!({"type":"stream_event","event":{"type":"message_start","message":{"id":id}},"parent_tool_use_id":parent,"agent_id":agent,"session_id":"$SID"})];
+        let mut content = Vec::new();
+        if let Some(t) = a.get("thinking").and_then(Value::as_str) {
+            out.push(json!({"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":t}},"parent_tool_use_id":parent,"agent_id":agent,"session_id":"$SID"}));
+            content.push(json!({"type":"thinking","thinking":t}));
+        }
+        if let Some(t) = a.get("text").and_then(Value::as_str) {
+            for part in t.split_inclusive(' ') {
+                out.push(json!({"type":"stream_event","event":{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":part}},"parent_tool_use_id":parent,"agent_id":agent,"session_id":"$SID"}));
+            }
+            content.push(json!({"type":"text","text":t}));
+        }
+        out.push(json!({"type":"assistant","message":{"id":id,"role":"assistant","content":content},"parent_tool_use_id":parent,"agent_id":agent,"session_id":"$SID"}));
+        return Some(out);
+    }
+    if let Some(a) = s.get("task_progress") {
+        return Some(vec![json!({"type":"system","subtype":"task_progress","task_id":str_of(a, "task", "a1"),"usage":{"total_tokens":100,"tool_uses":a.get("tool_uses").and_then(Value::as_u64).unwrap_or(1),"duration_ms":10},
+            "last_tool_name":str_of(a, "last_tool", "Read"),"summary":str_of(a, "summary", "Working"),"session_id":"$SID"})]);
+    }
+    if let Some(a) = s.get("task_end") {
+        let (task, status) = (str_of(a, "task", "a1"), str_of(a, "status", "completed"));
+        if a.get("via").and_then(Value::as_str) == Some("patch") {
+            return Some(vec![json!({"type":"system","subtype":"task_updated","task_id":task,"patch":{"status":status,"end_time":1},"session_id":"$SID"})]);
+        }
+        let mut v = json!({"type":"system","subtype":"task_notification","task_id":task,"status":status,"output_file":"$CWD/.fake-agent-output","summary":str_of(a, "summary", "Finished"),"session_id":"$SID"});
+        if let Some(t) = a.get("tool_use") {
+            v["tool_use_id"] = t.clone();
+        }
+        return Some(vec![v]);
+    }
+    if let Some(a) = s.get("notification_cycle") {
+        let task = str_of(a, "task", "a1");
+        let note = format!("<task-notification>\n<task-id>{task}</task-id>\n<status>completed</status>\n<summary>Agent finished</summary>\n<result>the hidden result</result>\n</task-notification>");
+        return Some(vec![
+            json!({"type":"user","message":{"role":"user","content":[{"type":"text","text":note}]},"parent_tool_use_id":null,"session_id":"$SID"}),
+            json!({"type":"assistant","message":{"id":mid(),"role":"assistant","content":[{"type":"text","text":str_of(a, "text", "The background agent finished.")}],
+                "usage":{"input_tokens":10,"cache_read_input_tokens":100,"output_tokens":5}},"parent_tool_use_id":null,"session_id":"$SID"}),
+            json!({"type":"result","subtype":"success","is_error":false,"stop_reason":"end_turn","result":"","session_id":"$SID","origin":{"kind":"task-notification"},
+                "total_cost_usd":0.001,"usage":{"input_tokens":10,"output_tokens":5},"modelUsage":{"fake-model":{"contextWindow":200000}}}),
+        ]);
+    }
+    None
+}
+
+/// One line on stdout in one write (a `later` thread writes beside the main thread).
+fn write_line(v: &Value) {
+    let mut out = std::io::stdout().lock();
+    let _ = out.write_all(format!("{v}\n").as_bytes());
+    let _ = out.flush();
+}
+
 impl Fake {
     fn emit(&mut self, v: Value) {
         let v = subst(&v, &self.sid, &self.cwd);
-        if v.get("type").and_then(Value::as_str) == Some("result") {
+        // (the result of a cycle Claude Code started by itself is not the scripted turn's)
+        if v.get("type").and_then(Value::as_str) == Some("result") && v.pointer("/origin/kind").and_then(Value::as_str) != Some("task-notification") {
             self.result_sent = true;
         }
-        let _ = writeln!(self.out, "{v}");
-        let _ = self.out.flush();
+        write_line(&v);
     }
 
     /// One line, in ONE write: several processes (a chat's and an inline session's) append
@@ -173,8 +318,28 @@ impl Fake {
     fn steps(&mut self, mut steps: Vec<Value>) {
         while !steps.is_empty() {
             let s = steps.remove(0);
-            if let Some(v) = s.get("emit") {
-                self.emit(v.clone());
+            if let Some(lines) = lines_of(&s, &mut self.msg) {
+                for l in lines {
+                    self.emit(l);
+                }
+            } else if let Some(l) = s.get("later") {
+                // the lines are built now and written by a thread of their own after the delay
+                let mut lines = Vec::new();
+                for st in l.get("steps").and_then(Value::as_array).cloned().unwrap_or_default() {
+                    for line in lines_of(&st, &mut self.msg).unwrap_or_default() {
+                        lines.push(subst(&line, &self.sid, &self.cwd));
+                    }
+                }
+                let ms = l.get("after_ms").and_then(Value::as_u64).unwrap_or(0).min(60_000);
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(ms));
+                    for line in &lines {
+                        write_line(line);
+                    }
+                });
+            } else if let Some(then) = s.get("wait_stop_task").and_then(Value::as_array) {
+                self.waiting = Some((Wait::StopTask(then.clone()), steps));
+                return;
             } else if let Some(t) = s.get("text").and_then(Value::as_str) {
                 self.msg += 1;
                 let id = format!("msg_{}", self.msg);
@@ -518,6 +683,28 @@ impl Fake {
                         match self.script.get(key).cloned().unwrap_or(dflt) {
                             Value::String(e) if e == "error" => self.emit(json!({"type":"control_response","response":{"subtype":"error","request_id":rid,"error":format!("{sub} is not supported in this context")}})),
                             r => self.emit(json!({"type":"control_response","response":{"subtype":"success","request_id":rid,"response":r}})),
+                        }
+                    }
+                    // one task is stopped: accepted, then its end is reported (the script's
+                    // `"stop_task"`: `"accept_only"` reports no end, `"error"` refuses)
+                    "stop_task" => {
+                        let task = v.pointer("/request/task_id").cloned().unwrap_or(Value::Null);
+                        let how = self.script.get("stop_task").and_then(Value::as_str).unwrap_or("ok").to_string();
+                        match how.as_str() {
+                            "error" => self.emit(json!({"type":"control_response","response":{"subtype":"error","request_id":rid,"error":"No task with that id is running"}})),
+                            how => {
+                                self.emit(json!({"type":"control_response","response":{"subtype":"success","request_id":rid,"response":{}}}));
+                                if how != "accept_only" {
+                                    self.emit(json!({"type":"system","subtype":"task_notification","task_id":task,"status":"stopped","summary":"Stopped","session_id":"$SID"}));
+                                }
+                            }
+                        }
+                        if matches!(self.waiting, Some((Wait::StopTask(_), _)))
+                            && let Some((Wait::StopTask(then), rest)) = self.waiting.take()
+                        {
+                            let mut s = then;
+                            s.extend(rest);
+                            self.steps(s);
                         }
                     }
                     "interrupt" => {

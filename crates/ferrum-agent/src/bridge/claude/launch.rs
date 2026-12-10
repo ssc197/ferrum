@@ -146,6 +146,9 @@ pub struct CliFeatures {
     pub strict_mcp_config: bool,
     pub disallowed_tools: bool,
     pub include_partial_messages: bool,
+    /// `--forward-subagent-text`: a subagent's text and thinking are part of the stream too
+    /// (without it only its tool calls are).
+    pub forward_subagent_text: bool,
     pub permission_prompts: bool,
     pub append_system_prompt: bool,
     /// `--append-system-prompt-file <file>`: hidden in `--help` (defined with `.hideHelp()`
@@ -245,6 +248,8 @@ impl Default for CliFeatures {
             strict_mcp_config: true,
             disallowed_tools: true,
             include_partial_messages: true,
+            // not read: not assumed (an unknown option would fail the launch)
+            forward_subagent_text: false,
             permission_prompts: false,
             append_system_prompt: true,
             // not read: not assumed (the project's instructions are then not loaded, stated)
@@ -299,6 +304,7 @@ impl CliFeatures {
             strict_mcp_config: has("--strict-mcp-config"),
             disallowed_tools: has("--disallowedTools") || has("--disallowed-tools"),
             include_partial_messages: has("--include-partial-messages"),
+            forward_subagent_text: has("--forward-subagent-text"),
             permission_prompts: has("--permission-prompts"),
             append_system_prompt: has("--append-system-prompt"),
             append_system_prompt_file: has("--append-system-prompt-file") || help.contains("--append-system-prompt-file") || help.contains("--append-system-prompt[-file]"),
@@ -369,6 +375,9 @@ pub fn plan_launch(program: &Path, features: &CliFeatures, limits: &LaunchLimits
     }
     if features.include_partial_messages {
         a.push("--include-partial-messages".into());
+    }
+    if features.forward_subagent_text {
+        a.push("--forward-subagent-text".into());
     }
     let mode = l.mode;
     let mode_value = match mode {
@@ -579,6 +588,30 @@ Commands:
         assert!(p.notes.is_empty());
         assert!(p.spec.env.is_empty(), "no environment is set (never ANTHROPIC_API_KEY)");
         assert_eq!(p.spec.cwd.as_deref(), Some(Path::new("/w")));
+    }
+
+    /// `--forward-subagent-text` is passed exactly when the help defines it, right after
+    /// `--include-partial-messages`; nothing else of the launch changes.
+    #[test]
+    fn subagent_text_is_forwarded_when_the_help_lists_the_flag() {
+        let without = CliFeatures::from_help(HELP, None);
+        assert!(!without.forward_subagent_text);
+        assert!(!CliFeatures::default().forward_subagent_text, "not read: not assumed");
+        let help = HELP.replace("  --include-partial-messages", "  --forward-subagent-text               Forward subagent text and thinking\n  --include-partial-messages");
+        let with = CliFeatures::from_help(&help, None);
+        assert!(with.forward_subagent_text);
+        let l = lf(Mode::Ask, Path::new("/w"));
+        let plain = args(&plan_launch(Path::new("/opt/claude"), &without, &LaunchLimits::default(), &l));
+        let fwd = args(&plan_launch(Path::new("/opt/claude"), &with, &LaunchLimits::default(), &l));
+        assert!(!plain.iter().any(|a| a == "--forward-subagent-text"));
+        let at = fwd.iter().position(|a| a == "--forward-subagent-text").expect("passed");
+        assert_eq!(fwd[at - 1], "--include-partial-messages");
+        let mut rest = fwd.clone();
+        rest.remove(at);
+        assert_eq!(rest, plain, "the only difference");
+        // a mention in prose is not a definition
+        let prose = format!("{HELP}                                        see --forward-subagent-text\n");
+        assert!(!CliFeatures::from_help(&prose, None).forward_subagent_text);
     }
 
     #[test]

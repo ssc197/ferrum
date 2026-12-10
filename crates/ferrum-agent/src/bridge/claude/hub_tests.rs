@@ -114,12 +114,12 @@ fn is_control_error(out: &[ClaudeOut], rid: &str) -> bool {
 #[test]
 fn without_the_hub_the_initialize_line_is_unchanged() {
     let h = start(cfg());
-    assert_eq!(h.init["request"], json!({"subtype": "initialize"}));
+    assert_eq!(h.init["request"], json!({"subtype": "initialize", "perTaskStopAffordance": true}));
     assert_eq!(initialize_request(&[]), json!({"subtype": "initialize"}));
     // an empty cell is no hub
     let c = cfg();
     c.hub.set(Vec::new());
-    assert_eq!(start(c).init["request"], json!({"subtype": "initialize"}));
+    assert_eq!(start(c).init["request"], json!({"subtype": "initialize", "perTaskStopAffordance": true}));
 }
 
 #[test]
@@ -127,7 +127,7 @@ fn the_initialize_names_the_hub_and_its_timeout() {
     let h = start(hub_cfg());
     assert_eq!(
         h.init["request"],
-        json!({"subtype": "initialize", "sdkMcpServers": ["ferrum"], "sdkMcpServerConfigs": {"ferrum": {"timeout": 1_800_000}}})
+        json!({"subtype": "initialize", "perTaskStopAffordance": true, "sdkMcpServers": ["ferrum"], "sdkMcpServerConfigs": {"ferrum": {"timeout": 1_800_000}}})
     );
     assert_eq!(TOOL_TIMEOUT_MS, 1_800_000);
     // the cell is read at every spawn: emptied, the next process gets no hub
@@ -137,7 +137,7 @@ fn the_initialize_names_the_hub_and_its_timeout() {
     let mut out = h.b.on_client(json!({"jsonrpc":"2.0","id":9,"method":"session/close","params":{"sessionId":sid}}));
     out.extend(h.b.on_client(json!({"jsonrpc":"2.0","id":10,"method":"session/new","params":{"cwd":"/w"}})));
     let init = lines(&out).into_iter().rfind(|l| l["request"]["subtype"] == "initialize").unwrap();
-    assert_eq!(init["request"], json!({"subtype": "initialize"}));
+    assert_eq!(init["request"], json!({"subtype": "initialize", "perTaskStopAffordance": true}));
 }
 
 #[test]
@@ -146,12 +146,12 @@ fn without_the_safe_launch_nothing_is_attached() {
     let mut c = hub_cfg();
     c.limits.user_settings_only = false;
     let mut h = start(c);
-    assert_eq!(h.init["request"], json!({"subtype": "initialize"}));
+    assert_eq!(h.init["request"], json!({"subtype": "initialize", "perTaskStopAffordance": true}));
     assert!(is_control_error(&h.mcp("m1", "ferrum", json!({"jsonrpc":"2.0","id":0,"method":"initialize","params":{}})), "m1"));
     // no --mcp-config
     let mut c = hub_cfg();
     c.features.mcp_config = false;
-    assert_eq!(start(c).init["request"], json!({"subtype": "initialize"}));
+    assert_eq!(start(c).init["request"], json!({"subtype": "initialize", "perTaskStopAffordance": true}));
     // no --strict-mcp-config (the bridge refuses to start such a CLI with the safe launch,
     // so the rule is checked on its own)
     let f = CliFeatures { detected: true, ..Default::default() };
@@ -165,7 +165,7 @@ fn without_the_safe_launch_nothing_is_attached() {
 #[test]
 fn an_inline_session_is_not_told_the_hub() {
     let mut h = start_with(hub_cfg(), Some(json!({"ferrum": {"purpose": "inline"}})));
-    assert_eq!(h.init["request"], json!({"subtype": "initialize"}));
+    assert_eq!(h.init["request"], json!({"subtype": "initialize", "perTaskStopAffordance": true}));
     let out = h.mcp("m1", "ferrum", json!({"jsonrpc":"2.0","id":0,"method":"initialize","params":{}}));
     assert!(is_control_error(&out, "m1"), "{out:?}");
     h.ready();

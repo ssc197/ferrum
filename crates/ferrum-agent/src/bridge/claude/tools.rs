@@ -475,7 +475,7 @@ pub fn map_tool_use_with(id: &str, name: &str, input: &Value, cwd: &Path, parent
     }
     let mut title = one_line(&title, MAX_TITLE + 60);
     if parent.is_some() {
-        title = format!("↳ {title}");
+        title = format!("{SUB_MARK}{title}");
     }
     let mut fields = json!({
         "toolCallId": id,
@@ -496,6 +496,10 @@ pub fn map_tool_use_with(id: &str, name: &str, input: &Value, cwd: &Path, parent
     }
     Mapped::Call { fields, kind }
 }
+
+/// What starts the title of a call made by a subagent (or a forked command) when the call
+/// is shown as a row of its own.
+pub const SUB_MARK: &str = "\u{21b3} ";
 
 /// The source of one cell of a notebook (`.ipynb` JSON) by its id (or `cell-N` index form).
 fn notebook_cell_source(nb: &str, cell_id: Option<&str>) -> Option<String> {

@@ -854,19 +854,20 @@ impl Shared {
 fn coalesce(events: &mut VecDeque<AgentEvent>, ev: &AgentEvent) -> bool {
     let AgentEvent::Update { session_id, update } = ev else { return false };
     match update {
-        SessionUpdate::AgentMessageChunk { message_id, content: ContentBlock::Text { text, truncated } }
-        | SessionUpdate::AgentThoughtChunk { message_id, content: ContentBlock::Text { text, truncated } } => {
+        SessionUpdate::AgentMessageChunk { message_id, parent, content: ContentBlock::Text { text, truncated } }
+        | SessionUpdate::AgentThoughtChunk { message_id, parent, content: ContentBlock::Text { text, truncated } } => {
             let thought = matches!(update, SessionUpdate::AgentThoughtChunk { .. });
             let Some(AgentEvent::Update { session_id: s, update: last }) = events.back_mut() else { return false };
             if s != session_id {
                 return false;
             }
-            let (m, t, tr) = match last {
-                SessionUpdate::AgentMessageChunk { message_id: m, content: ContentBlock::Text { text: t, truncated: tr } } if !thought => (m, t, tr),
-                SessionUpdate::AgentThoughtChunk { message_id: m, content: ContentBlock::Text { text: t, truncated: tr } } if thought => (m, t, tr),
+            let (m, pa, t, tr) = match last {
+                SessionUpdate::AgentMessageChunk { message_id: m, parent: pa, content: ContentBlock::Text { text: t, truncated: tr } } if !thought => (m, pa, t, tr),
+                SessionUpdate::AgentThoughtChunk { message_id: m, parent: pa, content: ContentBlock::Text { text: t, truncated: tr } } if thought => (m, pa, t, tr),
                 _ => return false,
             };
-            if m != message_id || t.len() + text.len() > protocol::caps::TEXT * 4 {
+            // text of one agent only: a subagent's chunk never joins the main agent's
+            if m != message_id || pa != parent || t.len() + text.len() > protocol::caps::TEXT * 4 {
                 return false;
             }
             t.push_str(text);
@@ -890,6 +891,37 @@ fn coalesce(events: &mut VecDeque<AgentEvent>, ev: &AgentEvent) -> bool {
             false
         }
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod coalesce_tests {
+    use super::*;
+
+    fn chunk(parent: Option<&str>, text: &str) -> AgentEvent {
+        AgentEvent::Update {
+            session_id: "s".into(),
+            update: SessionUpdate::AgentMessageChunk { message_id: Some("m".into()), parent: parent.map(str::to_string), content: ContentBlock::Text { text: text.into(), truncated: false } },
+        }
+    }
+
+    /// Text chunks join only within one agent: a subagent's never joins the main agent's or
+    /// another subagent's, even under the same message id.
+    #[test]
+    fn chunks_of_different_agents_are_not_joined() {
+        let mut q = VecDeque::new();
+        q.push_back(chunk(None, "a"));
+        assert!(coalesce(&mut q, &chunk(None, "b")));
+        assert!(!coalesce(&mut q, &chunk(Some("task1"), "c")));
+        q.push_back(chunk(Some("task1"), "c"));
+        assert!(coalesce(&mut q, &chunk(Some("task1"), "d")));
+        assert!(!coalesce(&mut q, &chunk(Some("task2"), "e")));
+        assert!(!coalesce(&mut q, &chunk(None, "f")));
+        let texts: Vec<String> = q.iter().map(|e| match e {
+            AgentEvent::Update { update: SessionUpdate::AgentMessageChunk { content, .. }, .. } => content.text().to_string(),
+            _ => String::new(),
+        }).collect();
+        assert_eq!(texts, ["ab", "cd"]);
     }
 }
 
