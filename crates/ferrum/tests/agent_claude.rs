@@ -503,8 +503,10 @@ fn a_subagents_steps_and_answer_are_listed_under_its_row() {
         {"text": "Summary for you"}
     ]);
     let e = env_claude(json!({"turns": [turn]}));
-    let expand = "settle\nwait-for 10000 /agent/view/forge/tools/0/row != null\nclick-at /agent/view/forge/tools/0/row\nsettle\n";
-    let s = format!("{OPEN_CLAUDE}{SUBMIT}{}{}{expand}{}", turn_done(0), dump(&e, "a.json"), dump(&e, "b.json"));
+    // (the row is painted before the first dump: a remote agent's turn may end before a frame)
+    let painted = "settle\nwait-for 10000 /agent/view/forge/tools/0/row != null\n";
+    let expand = "click-at /agent/view/forge/tools/0/row\nsettle\n";
+    let s = format!("{OPEN_CLAUDE}{SUBMIT}{}{painted}{}{expand}{}", turn_done(0), dump(&e, "a.json"), dump(&e, "b.json"));
     let (code, out) = run(&e, &s, &[&p(&e.ws)]);
     assert_eq!(code, 0, "{out}");
     let a = state(&e, "a.json");
