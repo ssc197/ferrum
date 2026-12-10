@@ -813,7 +813,6 @@ fn opened_folder_under_a_trusted_parent_still_prompts() {
     assert_eq!(st["lsp"]["servers"], json!([]));
     assert!(!marker.exists(), "the workspace server command ran under a trusted parent");
     // The full explanation is behind Learn more.
-
     let more = st["modal"]["moreLines"].as_array().unwrap().iter().filter_map(Value::as_str).collect::<Vec<_>>().join(" ");
     assert!(more.contains("a parent folder you trusted does not trust it"), "{more}");
 }

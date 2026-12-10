@@ -1,6 +1,4 @@
 //! Real-time collaboration, the app side (sessions, the guest
-
-
 //! window, live read-only documents).
 //!
 //! * [`session`]: the host. A session shares the window's local folder: the listener
@@ -61,16 +59,12 @@ pub struct Counters {
 }
 
 /// Scripted collaboration tests (`FERRUM_TEST_COLLAB=1`): the link file of
-
-
 /// `ferrum.collab.start`, the marks side channel, the participant limit.
 pub fn test_mode() -> bool {
     std::env::var("FERRUM_TEST_COLLAB").is_ok_and(|v| v == "1")
 }
 
 /// A `ferrum.collab.*` setting: user layer only, in every folder (a workspace
-
-
 /// must not change who can reach the host or what is excluded).
 pub fn setting(wb: &Workbench, key: &str) -> Value {
     debug_assert!(crate::trust::USER_ONLY_KEYS.iter().any(|p| key.starts_with(p)));
@@ -78,11 +72,7 @@ pub fn setting(wb: &Workbench, key: &str) -> Value {
 }
 
 /// The refusals a guest window gives for commands that act on the host's side
-
-
 /// (Save As, Revert and the explorer's file operations refuse where they run).
-
-
 pub fn guest_refusal(id: &str) -> Option<&'static str> {
     Some(match id {
         "workbench.action.editor.changeEOL" | "workbench.action.editor.changeEncoding" | "workbench.action.editor.reopenWithEncoding" => "Only the host can change this.",
@@ -167,11 +157,7 @@ pub fn end_of_turn(wb: &mut Workbench, cx: &mut Cx) {
 }
 
 /// The status bar items (`status.collab`, `status.collab.participants`) and
-
-
 /// The `status.collab.save` for guests.
-
-
 pub fn update_status(wb: &mut Workbench) {
     use crate::statusbar::StatusItem;
     ui::sync_view(wb);
@@ -183,7 +169,6 @@ pub fn update_status(wb: &mut Workbench) {
         match g.phase {
             guest::Phase::Connected => {
                 // "Joined Alex's session", "(Read-Only)" appended for a read-only guest.
-
                 let t = format!("Joined {}'s session{}", g.host_name, if g.read_only { " (Read-Only)" } else { "" });
                 (t.to_string(), format!("Joined {}'s collaboration session", g.host_name), Some(th.tag_info_bg), Some(th.status_remote_fg), Some(th.state_info))
             }

@@ -10,7 +10,6 @@
 //!
 //! Symbols (Private Use Area characters) come from the font fallback chain of
 //! `TextSystem::font_for_pua`; a symbol no font has leaves its cell empty
-
 //! and shows a one-time hint per window.
 //!
 //! Rules kept: no pty is spawned until the panel is first shown; the model snapshot is
@@ -53,7 +52,6 @@ use surface::{StyleCache, Surface, SurfaceGeo};
 pub const ID: &str = "terminal";
 
 /// The hint shown the first time a symbol has no font.
-
 pub const SYMBOL_HINT: &str = "Your prompt uses symbols this font does not have. Install a Nerd Font or set terminal.integrated.fontFamily.";
 pub(crate) const SYMBOL_HINT_TOAST: &str = "terminal.symbolHint";
 /// `dont_show` key of the hint ("Don't show again").
@@ -976,7 +974,6 @@ impl PanelView for TerminalView {
         }
 
         // A symbol no font has: say so once per window.
-
         if !self.symbol_hint && self.tabs[active].surface.rows.iter().any(|r| r.valid && r.missing) {
             self.symbol_hint = true;
             if !wb.store.state.dont_show.iter().any(|k| k == DONT_SHOW_SYMBOL_HINT) {

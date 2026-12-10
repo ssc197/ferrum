@@ -36,12 +36,8 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 pub type GuestId = u8;
 
 /// Largest chunk of snapshot text.
-
-
 pub const SNAP_CHUNK: usize = 256 << 10;
 /// Largest `DocOps` / `DocRelay` message (sum of encoded ops).
-
-
 pub const MAX_OPS_MSG: usize = 8 << 20;
 /// Largest text of one wire op; a larger one is split into consecutive runs.
 pub const MAX_OP_TEXT: usize = 4 << 20;
@@ -78,8 +74,6 @@ impl ResyncReason {
 }
 
 /// Bounds. Tests lower the window.
-
-
 #[derive(Clone, Debug)]
 pub struct Limits {
     /// The host resyncs the guest holding the floor back once the graph has this many runs
@@ -161,8 +155,6 @@ pub fn decode_op(b: &Bytes) -> Result<Op, &'static str> {
 
 /// Split an op whose text is over `max` bytes into consecutive runs of the same group, each
 /// unit's parent the previous one. The forms: an insert's pieces follow
-
-
 /// each other; a forward delete's pieces all start at its position; a backward delete's
 /// first piece takes the last chars.
 pub fn split_op(op: &Op, max: usize) -> Vec<Op> {
@@ -256,8 +248,6 @@ fn chunks(rope: &Rope) -> Vec<String> {
 // ---------------------------------------------------------------- host
 
 /// A snapshot to stream to one guest: taken on the UI thread at one
-
-
 /// instant, sent by a worker as `DocSnap`* + `DocSnapEnd`.
 #[derive(Clone, Debug)]
 pub struct Snapshot {
@@ -687,8 +677,6 @@ impl HostDoc {
     }
 
     /// A reconnected guest's `DocResume`: continue where it was, or
-
-
     /// resync.
     fn resume(&mut self, buf: &mut Buffer, guest: GuestId, r: msg::DocResume) {
         self.stats.resumes += 1;

@@ -138,8 +138,6 @@ impl<'a> RefDoc<'a> {
     }
 
     /// The integration rule, over single chars. Returns the index the new
-
-
     /// char is inserted at.
     fn integrate(&self, new_id: Cid, left: isize, right: isize) -> usize {
         let n = self.chars.len() as isize;

@@ -666,8 +666,6 @@ mod tests {
     }
 
     /// The guest's `-W` stream and the host's `-R` meeting point.
-
-
     #[test]
     fn ssh_collab_argv() {
         let cp = PathBuf::from("/run/user/1/ferrum-ssh/%C");

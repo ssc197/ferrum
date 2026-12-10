@@ -2278,8 +2278,6 @@ impl Buffer {
     }
 
     /// A guest's start: `floor` and `floor_chars` (the document length at
-
-
     /// the floor) and `tail`, the wire ops after the floor in the host's storage order. The
     /// text must already be the snapshot text (floor + tail). The walker is built and
     /// checked against the text; on any error the buffer is not shared.
@@ -2314,8 +2312,6 @@ impl Buffer {
     /// does not have yet, so it is not the graph's state (a snapshot or a convergence hash
     /// taken now would be wrong) and [`Buffer::apply_remote`] would answer `Busy`. The
     /// collaboration layer waits for the end of the turn.
-
-
     pub fn collab_busy(&self) -> bool {
         !self.log.holds.is_empty() || self.history.depth > 0
     }

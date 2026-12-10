@@ -11,7 +11,6 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 /// Most images kept.
-
 pub const CAPACITY: usize = 256;
 
 /// Whether `ch` is drawn here rather than typeset.

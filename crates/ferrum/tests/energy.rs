@@ -241,7 +241,6 @@ fn a_save_costs_no_git_content_reads_for_other_documents() {
 }
 
 /// Energy budget: a window that hosts a session nobody has joined
-
 /// yet (the listener waiting in `accept`) costs no wake and no redraw while idle, also
 /// across a long wait.
 #[test]

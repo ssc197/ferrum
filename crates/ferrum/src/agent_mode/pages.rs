@@ -7,8 +7,6 @@
 //!   `SidebarView`) painted into the page's column. Rows that open a file run Open in
 //!   Editor first (`agent_mode::commands::gate`).
 //! * **Settings**: the Settings editor (`settings_ui`) painted into the page
-
-
 //!   rect: an instance of its own, so the IDE's Settings tab is untouched.
 //! * **Projects**: the projects of the chat index and the recent lists, local and remote
 //!   (`agent_mode::projects`).

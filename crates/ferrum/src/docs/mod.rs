@@ -164,8 +164,6 @@ pub struct Document {
     /// journaled, saved or prompted for on the guest.
     pub collab: bool,
     /// A guest's document: its dirty dot, from the host's word (`DocState`).
-
-
     /// Never "unsaved work" of the guest: no prompt, no journal ([`Document::is_dirty`]
     /// stays false).
     pub collab_dirty: bool,

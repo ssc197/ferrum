@@ -77,7 +77,6 @@ pub const COLLAPSED_LINES: usize = 3;
 pub const EXPANDED_LINES: usize = 12;
 
 /// The join request card's content.
-
 #[derive(Clone, Debug, PartialEq)]
 pub struct JoinCard {
     /// "Ravi wants to join".
@@ -447,7 +446,6 @@ impl Notifications {
         for t in self.list.iter().rev() {
             if t.card.is_some() {
                 // Width 400, the buttons in one row (the first grows with the
-
                 // second, the last is a ghost button sized to its label).
                 let cw = m.px(400.0).min(area.w - m.px(28.0));
                 let h = card_h(m);
@@ -671,7 +669,6 @@ fn needs_answer(t: &Toast) -> bool {
 }
 
 /// The join request card: attention border, elevation 2, the avatar and the
-
 /// request, the security code block, the buttons (primary, secondary, ghost).
 fn paint_card(scene: &mut Scene, cx: &mut Cx, b: &ToastBox, t: &Toast, card: &JoinCard, th: &UiTheme, m: &Metrics) {
     let r = b.rect;

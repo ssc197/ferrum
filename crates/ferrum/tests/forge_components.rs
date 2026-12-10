@@ -205,7 +205,6 @@ fn status_bar_items_keep_their_ids_and_order() {
 }
 
 /// Evidence for review: the explorer, two groups, the status bar.
-
 #[test]
 #[ignore]
 fn screenshots() {

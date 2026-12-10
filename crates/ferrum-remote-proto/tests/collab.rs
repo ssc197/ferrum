@@ -20,8 +20,6 @@ fn protocol_13_is_additive() {
 }
 
 /// Every collaboration type id, with its name (ids in this order).
-
-
 const COLLAB: &[(u16, &str)] = &[
     (0x0111, "OpenCollabSession"),
     (0x0112, "OpenCollabDocs"),

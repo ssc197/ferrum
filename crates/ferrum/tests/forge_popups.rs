@@ -456,7 +456,6 @@ fn dialog_box_and_buttons_follow_the_forge_sizes() {
 }
 
 /// "Show more" is reachable without the mouse: Focus Notification Toast,
-
 /// then Enter expands the toast; Escape gives the focus back.
 #[test]
 fn show_more_is_reachable_with_the_keyboard() {

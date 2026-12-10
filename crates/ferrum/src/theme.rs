@@ -210,8 +210,6 @@ pub struct UiTheme {
     pub agent_read_mark: Color,
     pub agent_write_mark: Color,
     /// `ferrum.collab.participant1..8` (fallback order).
-
-
     pub participants: [Color; 8],
     pub follow_bg: Color,
     pub follow_fg: Color,
@@ -238,8 +236,6 @@ pub const FILE_MARK_GROUPS: [&str; 11] =
     ["rust", "config", "script", "typed", "dynamic", "systems", "web", "docs", "data", "media", "other"];
 
 /// Participant colour `i` when the theme has no `ferrum.collab.participant*`.
-
-
 const PARTICIPANT_ANSI: [usize; 8] = [4, 5, 2, 3, 6, 1, 12, 13];
 
 /// `fg` alpha-composited over the opaque `bg`.
@@ -270,7 +266,6 @@ impl UiTheme {
         let fg = c("foreground", 0xccccccff, 0x3b3b3bff);
         let accent = c("focusBorder", 0x0078d4ff, 0x005fb8ff);
         // A `ferrum.*` key, else the resolved VS Code colour it falls back to.
-
         let fk = |k: &str, fallback: Color| col(&t, k, fallback.to_u8_hex());
         let editor_bg = c("editor.background", 0x1f1f1fff, 0xffffffff);
         let desc_fg = c("descriptionForeground", 0x9d9d9dff, 0x717171ff);
@@ -483,7 +478,6 @@ impl UiTheme {
     }
 
     /// `ferrum.fileMark.<group>`, else `icon.foreground`.
-
     pub fn file_mark(&self, group: &str) -> Color {
         self.get(&format!("ferrum.fileMark.{group}"), self.icon_fg)
     }
@@ -730,7 +724,6 @@ mod tests {
     }
 
     /// Every pair of 6.1, every syntax colour on the editor and inside a
-
     /// selection, and every person colour on the editor, for each built-in theme.
     #[test]
     fn theme_contrast() {

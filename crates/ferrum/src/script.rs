@@ -1644,7 +1644,6 @@ impl Workbench {
                 "summary": m.summary.as_ref().map(|s| s.dump()),
                 "focusOnDetailsToggle": m.summary.is_some() && m.toggle_slot() == Some(m.selected),
                 // The trust dialog's Learn more and safety notes.
-
                 "learnMore": m.learn_more.is_some(),
                 "expanded": m.expanded,
                 "notes": m.notes,
@@ -1677,7 +1676,6 @@ impl Workbench {
             "panelActive": self.panel.active_id(),
             "theme": self.theme.name,
             // The region rects as [x, y, w, h] and the density metrics.
-
             "layout": {
                 "title": rect_json(self.layout.titlebar),
                 "activity": rect_json(self.layout.activity),

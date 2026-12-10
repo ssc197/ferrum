@@ -992,8 +992,6 @@ record! {
 }
 record! {
     /// Where a participant is: the active document (host `DocId` and its
-
-
     /// virtual path), up to 64 selections as (anchor, head) char offsets in the sender's
     /// version, and the viewport.
     pub struct PresenceW { doc: Option<u32>, path: Option<RemotePath>, sels: Vec<(u64, u64)>, top_line: u32, lines: u32 }

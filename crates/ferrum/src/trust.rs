@@ -1176,7 +1176,6 @@ fn trust_modal(root: &Path) -> Modal {
     // "Don't Trust" (the cancel button) is the default; "Trust Folder" is irreversible: it
     // needs a click, or a deliberate focus move + Enter after the input guard (`modal.rs`).
     // One sentence; the full explanation behind "Learn more"; the safety
-
     // notes always visible.
     let notes: Vec<String> = broad_folder_note(root).into_iter().chain(weak_identity_note(root).map(str::to_string)).collect();
     Modal::new(
@@ -1533,7 +1532,6 @@ mod tests {
     }
 
     /// The trust prompt is one sentence, the full text behind Learn more,
-
     /// the safety notes on their own lines; Trust Folder stays irreversible, Don't Trust
     /// the default.
     #[test]

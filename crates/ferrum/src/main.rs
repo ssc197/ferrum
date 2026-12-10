@@ -129,8 +129,6 @@ fn main() {
     // `--remote wsl+<distro> <linux path>` (the `ferrum .` launcher inside WSL) and
     // `--folder-uri vscode-remote://wsl+<distro>/<path>`.
     // `--open-url <ferrum://...>` (the URL handler the installers register):
-
-
     // validated strictly; a command line that carries a URL anywhere else is ignored whole.
     let (open_url_raw, raw) = ferrum::collab::url::split_url_arg(std::env::args().skip(1).collect());
     let (remote, rest) = match ferrum::host::launch::take_remote_args(raw) {

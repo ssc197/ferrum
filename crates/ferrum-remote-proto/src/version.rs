@@ -64,8 +64,6 @@
 /// session store for the channel's folder, inside the distribution). Without it a WSL
 /// window lists only Ferrum's own index and Codex's threads and says to reconnect to update.
 /// 13 = real-time collaboration (additive, behind [`CAP_COLLAB`]): the
-
-
 /// collaboration session and documents channels (`OpenCollabSession`, `OpenCollabDocs`) and
 /// their messages. Spoken only between two Ferrum processes (a host and its guests);
 /// `ferrum-server` neither implements nor announces it, and a protocol 12 peer skips the new

@@ -1481,7 +1481,6 @@ fn next_form(wb: &mut Workbench) {
 /// `ferrum.activityBar.agentForeground`, else the agents' colour (participant 4, Brass in
 /// Forge: the agent avatar's) where it reads at least 3:1 on the frame, else the normal
 /// activity-bar foreground. Never Rust.
-
 pub fn agent_accent(th: &crate::theme::UiTheme) -> ferrum_gfx::Color {
     let brass = th.participants[3];
     let fallback = if crate::theme::contrast(brass, th.frame_bg) >= 3.0 { brass } else { th.activity_fg };

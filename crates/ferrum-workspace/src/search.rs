@@ -279,8 +279,6 @@ impl Search {
 
     /// [`Search::start`] where `deny` says which entries are never entered or read (a
     /// collaboration guest's search: the host's exclusions). An entry it denies
-
-
     /// is skipped before it is opened, whatever the query's include globs say.
     pub fn start_filtered(root: PathBuf, query: SearchQuery, deny: Option<EntryFilter>, waker: Waker) -> SearchHandle {
         let (tx, rx) = unbounded();

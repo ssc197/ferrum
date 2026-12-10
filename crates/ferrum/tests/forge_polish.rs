@@ -195,7 +195,6 @@ const TO_TITLE: &str = "settle\nkey f6\nkey f6\nsettle";
 fn cycles_the_parts_and_the_command_centre_takes_enter() {
     let e = env(None);
     // The cycle: title bar → activity bar → side bar → editor → (panel,
-
     // secondary side bar when shown) → status bar → title bar. From the editor: the status bar.
     let st = run(&e, "settle\nkey f6\nsettle", None);
     assert_eq!(st["chromeFocus"]["part"], "statusBar", "{}", st["chromeFocus"]);
@@ -294,7 +293,6 @@ fn back_and_forward_take_part_in_the_title_bar_focus_cycle() {
 }
 
 /// The keyboard-focused title bar and the panel's text tabs
-
 /// cost no wakes and no repaints while idle (4 s).
 #[test]
 fn chrome_focus_and_panel_tabs_stay_idle() {
@@ -417,7 +415,6 @@ fn screenshots() {
         shoot(&e, &d.join("welcome-full.png"), "settle", &[], false);
     }
     // clipping at other zoom levels and scale factors, in Forge
-
     for (slug, settings, args) in [
         ("zoom-minus-1", json!({ "window.zoomLevel": -1 }), vec![]),
         ("zoom-plus-2", json!({ "window.zoomLevel": 2 }), vec![]),

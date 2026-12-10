@@ -547,8 +547,6 @@ impl Workbench {
 
     /// Give `doc` a tab without activating it or moving the focus (a document a
     /// collaboration guest made dirty while the host had no tab for it).
-
-
     pub fn open_doc_background(&mut self, doc_id: DocId) {
         if self.groups.iter().any(|g| g.index_of_doc(doc_id).is_some()) || self.groups.is_empty() {
             return;
@@ -1293,8 +1291,6 @@ impl Workbench {
             return;
         }
         if self.docs.get(doc).is_some_and(|d| d.collab) {
-
-
             self.notify(Level::Info, "Only the host can revert a shared file.");
             return;
         }
@@ -1669,7 +1665,6 @@ impl Workbench {
     }
 
     /// A collaboration guest's save: the host saves; the guest's own
-
     /// auto-save is ignored for session documents; Save As is the host's only.
     fn collab_guest_save(&mut self, doc_id: DocId, kind: SaveKind) -> bool {
         if kind.silent() {
@@ -2827,8 +2822,6 @@ Raising the Linux limits (as root; lasts until reboot, put the same lines in\n\
     pub fn shutdown_services(&mut self) -> Duration {
         let t0 = Instant::now();
         // A collaboration session ends with the window (guests are told).
-
-
         crate::collab::window_closing(self);
         // Never waits: the dialog thread is detached and its helper / window is closed.
         crate::dialogs::cancel_open(self);
@@ -2980,7 +2973,6 @@ Raising the Linux limits (as root; lasts until reboot, put the same lines in\n\
             for (ti, t) in g.tabs.iter().enumerate() {
                 if let Some(kind) = t.pane_kind() {
                     // A pane (the Settings editor) is restored as its kind.
-
                     if gi == self.active_group && ti == g.active {
                         active = Some(tabs.len());
                     }

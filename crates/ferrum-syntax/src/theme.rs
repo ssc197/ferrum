@@ -718,7 +718,6 @@ mod ferrum_theme_tests {
     }
 
     /// The Forge palette, roles and syntax colours.
-
     #[test]
     fn forge_values() {
         let t = Theme::ferrum_forge();
@@ -753,7 +752,6 @@ mod ferrum_theme_tests {
     }
 
     /// Every built-in theme defines every `ferrum.*` key itself.
-
     #[test]
     fn every_builtin_theme_defines_every_ferrum_key() {
         for name in Theme::BUILTIN_NAMES {

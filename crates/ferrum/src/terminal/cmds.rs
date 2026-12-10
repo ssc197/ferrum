@@ -48,7 +48,6 @@ pub fn register_commands(r: &mut CommandRegistry) {
         .category("View"),
     );
     // "Don't show again" of the missing-symbol hint.
-
     r.register(
         Command::new("ferrum.terminal.dontShowSymbolHint", "Don't Show the Missing Symbol Hint Again", |wb, _cx, _| {
             wb.toasts.dismiss_key(super::SYMBOL_HINT_TOAST);

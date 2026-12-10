@@ -33,8 +33,6 @@ use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 /// The name-flag one-shot timer (the one timer of the feature).
-
-
 pub const TIMER_FLAG: u64 = crate::workbench::TIMER_USER_BASE + 0xC0F1;
 /// How long a name flag shows after its caret moved.
 pub const FLAG_FOR: Duration = Duration::from_secs(2);
@@ -42,7 +40,6 @@ pub const FLAG_FOR: Duration = Duration::from_secs(2);
 /// guests ids from 1 up to the participant limit).
 pub const AGENT_ID: u8 = 0xF0;
 /// Agents take participant colour 4 (Brass) when it is free.
-
 pub const AGENT_COLOR: u8 = 3;
 
 #[derive(Default)]
@@ -90,7 +87,6 @@ pub struct Part {
 }
 
 /// The host's running agent as a participant.
-
 #[derive(Clone, Debug)]
 pub struct AgentPart {
     pub name: String,
@@ -425,7 +421,6 @@ pub fn carets(wb: &Workbench, doc: DocId) -> Vec<RemoteCaret> {
 }
 
 /// The ids and colours of the participants whose active file is each tab's,
-
 /// in participant order.
 pub fn refresh_tab_dots(wb: &mut Workbench) {
     let parts = participants(wb);
@@ -555,7 +550,6 @@ mod tests {
     use ferrum_collab::presence::{FLAG_NAME_CHARS, sanitize_name};
 
     /// The flag text (and avatar initials) on every participant colour of every
-
     /// bundled theme is readable (≥ 4.5:1), and each colour shows on the editor (≥ 3:1).
     #[test]
     fn flag_text_contrast_in_every_bundled_theme() {

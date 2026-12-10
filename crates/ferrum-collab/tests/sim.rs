@@ -302,8 +302,6 @@ fn run(seed: u64, t: &mut Totals) -> Result<(), String> {
     }
     // `FERRUM_SIM_REPORT_MERGE`: name the seeds where the merge engine refused a guest's
     // ops (expected only on runs with op splitting).
-
-
     if std::env::var("FERRUM_SIM_REPORT_MERGE").is_ok() && w.stats.resyncs.keys().any(|(_, r)| *r == ResyncReason::MergeError as u8) {
         eprintln!("merge resync: seed {seed} {c:?}");
     }

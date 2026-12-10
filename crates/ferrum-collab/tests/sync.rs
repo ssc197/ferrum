@@ -191,8 +191,6 @@ fn disconnect_and_resume_with_unsent_ops() {
     b.edit(&[(at..at, "[unsent]")]);
     // The connection drops with "[sent]" in flight. A disconnected guest's documents are
     // read-only; the host and the other guest keep typing.
-
-
     w.disconnect(1);
     assert!(!w.guest_edit(1, type_text("[offline]")));
     w.host_edit(type_text("H"));
@@ -428,7 +426,6 @@ fn hostile_host_messages_never_break_a_guest() {
 }
 
 /// A host cannot make a guest hold more than the host's own largest
-
 /// document (1 GiB): a larger announced snapshot ends the document instead of loading it.
 #[test]
 fn a_snapshot_larger_than_a_gib_is_refused() {

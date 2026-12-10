@@ -85,7 +85,6 @@ pub fn items(wb: &Workbench, part: ChromePart) -> Vec<Item> {
                 .iter()
                 .filter(|i| i.command.is_some())
                 // The 22 px hover pill, not the full-height hit rect
-
                 .filter_map(|i| wb.status.rect_of(&i.id).map(|r| (Rect::new(r.x, (r.y + (r.h - m.px(22.0)) * 0.5).round(), r.w, m.px(22.0)), i.id.clone())))
                 .filter(|(r, _)| r.w > 0.0)
                 .collect();

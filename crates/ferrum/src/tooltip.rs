@@ -382,7 +382,6 @@ impl Workbench {
                         return Some(Target::new(r, t.title(&self.docs), Place::Below));
                     };
                     // The participants whose file it is.
-
                     let names = crate::collab::presence::tab_names(self, doc.id);
                     let tip = if names.is_empty() { doc.tab_tooltip() } else { format!("{}\n{}", doc.tab_tooltip(), names.join(", ")) };
                     return Some(Target::new(r, tip, Place::Below));

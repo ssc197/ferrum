@@ -38,7 +38,6 @@ pub fn is_pua(ch: char) -> bool {
 /// The installed families to try for a symbol, in order: "Symbols Nerd Font Mono",
 /// "Symbols Nerd Font", then any other family whose name contains "Nerd Font", by name
 /// .
-
 fn nerd_font_order<'a>(installed: impl Iterator<Item = &'a str>) -> Vec<String> {
     let mut rest: Vec<&str> = installed.filter(|f| f.contains("Nerd Font")).collect();
     rest.sort_unstable();
@@ -585,7 +584,6 @@ impl TextSystem {
 
     /// The font to draw the Private Use Area character `ch` with when the text asks for
     /// `preferred`: `preferred` itself when it has the glyph; then the
-
     /// installed "Symbols Nerd Font Mono" and "Symbols Nerd Font"; then any installed family
     /// whose name contains "Nerd Font"; then the bundled Symbols Nerd Font Mono. None when
     /// no font has it. Cached per (character, preferred), so the font database is searched

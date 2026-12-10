@@ -2,8 +2,6 @@
 //!
 //! 2 to 5 replicas, each a real `Buffer` in shared mode, and a simulated host that relays
 //! in its storage order: every guest sends its local ops with its
-
-
 //! acknowledgement, the host integrates and relays everyone else's ops, announces floors
 //! computed from the acknowledgements, and a replica may join late from a snapshot
 //! and the graph tail. Some guests ignore floor announcements, so replicas run at

@@ -19,7 +19,6 @@ pub const VIEW_ID: &str = "workbench.view.collab";
 #[derive(Default)]
 pub struct CollabUi {
     /// The session popover is open.
-
     pub popover: bool,
     /// "Copy link" was pressed since the popover opened (its label reads "Copied").
     pub copied: bool,
@@ -33,13 +32,11 @@ pub struct CollabUi {
 }
 
 /// The participant colour `i`.
-
 pub fn color(th: &UiTheme, i: u8) -> Color {
     th.participants[(i as usize) % 8]
 }
 
 /// Initials: the first letters of the first two words, upper case; one word:
-
 /// its first two letters.
 pub fn initials(name: &str) -> String {
     let words: Vec<&str> = name.split_whitespace().collect();
@@ -53,8 +50,6 @@ pub fn initials(name: &str) -> String {
 
 /// The text colour on a participant colour: the colour's own dark tint (≥ 6.3:1 for the
 /// Forge colours), or white, whichever contrasts more ("black or
-
-
 /// white by contrast"; the mid-tone colours of Ferrum Light need the tint).
 pub fn on_color(c: Color) -> Color {
     let tint = Color { r: c.r * 0.11, g: c.g * 0.11, b: c.b * 0.11, a: 1.0 };
@@ -63,7 +58,6 @@ pub fn on_color(c: Color) -> Color {
 }
 
 /// A circle with initials.
-
 pub fn avatar(scene: &mut Scene, cx: &mut Cx, r: Rect, c: Color, text: &str, fs: f32) {
     scene.fill_rounded(r, r.w * 0.5, c);
     let l = cx.text().shape(text, UI_SEMIBOLD, fs, on_color(c));
@@ -71,14 +65,12 @@ pub fn avatar(scene: &mut Scene, cx: &mut Cx, r: Rect, c: Color, text: &str, fs:
 }
 
 /// The local caret of a guest: not the accent caret, so it never looks like
-
 /// another person's (`None`: the theme's caret).
 pub fn local_caret(wb: &Workbench) -> Option<Color> {
     wb.collab.guest.as_ref().filter(|g| g.phase == GuestPhase::Connected).map(|_| wb.theme.fg)
 }
 
 // ---- avatar stack --------------------------------------------------------
-
 
 /// The participants the title bar stacks: a guest always, the host while others are present
 /// (host first, at most 5, then "+n").
@@ -128,7 +120,6 @@ pub fn avatars_tooltip(wb: &Workbench) -> String {
 
 // ---- Share button ------------------------------------------------------------
 
-
 /// The button is shown in a window that can host or is hosting; hidden in a guest window
 /// (the avatar stack replaces it) and in a window that cannot host (no local folder).
 pub fn share_visible(wb: &Workbench) -> bool {
@@ -177,7 +168,6 @@ pub fn share_clicked(wb: &mut Workbench, cx: &mut Cx) {
 }
 
 // ---- session popover ---------------------------------------------------------
-
 
 /// `ferrum.collab.showPopover` / the Share button.
 pub fn toggle_popover(wb: &mut Workbench, cx: &mut Cx, open: bool) {
@@ -328,8 +318,6 @@ pub fn paint_popover(wb: &mut Workbench, scene: &mut Scene, cx: &mut Cx) {
                 s.draw_text_line(&t1, Point::new(x + pad, ty), m.px(20.0));
                 s.draw_text_line(&t2, Point::new(x + pad, ty + m.px(20.0)), m.px(18.0));
                 // The switch.
-
-
                 let k = m.px(16.0);
                 if can_edit {
                     s.fill_rounded(sw, sw.h * 0.5, thc.switch_on_bg);
@@ -351,8 +339,6 @@ pub fn paint_popover(wb: &mut Workbench, scene: &mut Scene, cx: &mut Cx) {
     let rect = Rect::new(x, y, w, cy + pad - y);
     scene.push_layer();
     // Elevation 2: the ring-clipped square shadow.
-
-
     crate::view_kit::popup_box(scene, &th, &m, rect, m.px(14.0), th.surface_raised, th.popup_border, 2);
     for op in ops {
         op(scene, cx);
@@ -425,10 +411,7 @@ fn activate(wb: &mut Workbench, cx: &mut Cx, cmd: &str) {
 
 // ---- join card ---------------------------------------------------------------
 
-
-/// The join notification `key` is drawn as the join card
-
-
+/// The join notification `key` is drawn as the join card.
 pub fn attach_join_card(wb: &mut Workbench, key: &str, p: &Pending) {
     let th = &wb.theme;
     let card = JoinCard {
@@ -456,7 +439,6 @@ fn class_of(ip: std::net::IpAddr) -> &'static str {
 }
 
 // ---- participants panel ------------------------------------------------------
-
 
 /// `ferrum.collab.showParticipants`: reveal and focus the Session view (host: the primary
 /// side bar; guest: the secondary side bar, 260 wide).
@@ -526,8 +508,6 @@ struct Row {
 }
 
 /// The rows: `host · chars.rs:31`, `can edit`, `read-only`, `agent · editing
-
-
 /// buffer.rs`, "not in a shared file"; "· following" on the followed row.
 fn rows(wb: &Workbench) -> Vec<Row> {
     let following = wb.collab.presence.follow.as_ref().map(|f| f.id);
@@ -608,7 +588,6 @@ impl crate::workbench::views::SidebarView for SessionView {
             let pc = color(&th, r.color);
             if r.following {
                 // The followed row: its colour at 12 % over the panel.
-
                 scene.fill_rounded(Rect::new(rr.x - m.px(6.0), rr.y - m.px(6.0), rr.w + m.px(12.0), rr.h + m.px(12.0)), m.px(8.0), pc.with_alpha(0.12).over(th.sidebar_bg));
             }
             let a = Rect::new(rr.x, rr.y + (rr.h - m.px(26.0)) * 0.5, m.px(26.0), m.px(26.0));
@@ -656,11 +635,8 @@ impl crate::workbench::views::SidebarView for SessionView {
             return true;
         }
         // The Session Details view: a click on another participant's row follows
-
         // them (Live Share's view); the host's right click offers the role and Remove
         // (the row menu).
-
-
         if let Event::MouseDown { pos, button, .. } = ev
             && let Some(i) = self.row_rects.iter().position(|r| r.contains(*pos))
             && let Some(&(id, you, agent, read_only)) = self.row_ids.get(i)

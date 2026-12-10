@@ -112,8 +112,6 @@ impl CollabBackend {
     }
 
     /// Send this guest's presence (on the documents channel, after the turn's
-
-
     /// ops). False: not connected.
     pub fn send_presence(&mut self, presence: msg::PresenceW) -> bool {
         if self.detached {
@@ -163,7 +161,6 @@ impl CollabBackend {
     }
 
     /// A rejoin: the new connection's documents channel. `resumed`: the
-
     /// host took the resume token (the same participant): every document sends `DocResume`
     /// with the ops the host has not confirmed and continues where it was (or, when it
     /// cannot, is resynchronised by the host). Otherwise the host admitted a new

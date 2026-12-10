@@ -37,7 +37,6 @@ pub struct PaintInput<'a> {
     /// The document's fold ranges (sorted by start) when folding is on and they are known.
     pub fold_ranges: Option<&'a [FoldRange]>,
     /// Other participants' carets, selections and name flags.
-
     pub remote: &'a [crate::collab::presence::RemoteCaret],
     /// The local caret's colour when it is not `editorCursor.foreground` (a guest's).
     pub local_caret: Option<Color>,
@@ -523,7 +522,6 @@ pub fn paint_editor(
     }
     // Other participants' selections: their colour at 22 % over the editor, under the
     // local selection.
-
     for rc in inp.remote {
         let c = rc.color.with_alpha(0.22).over(th.editor_bg);
         for &(a, h) in &rc.sels {
@@ -784,7 +782,6 @@ pub fn paint_editor(
     }
     // Other participants' carets: 2 px, 20 px high, never blinking; the name flag above
     // (below on the first visible line) while shown.
-
     let first_vrow = lines.first().map(|l| l.vrow);
     for rc in inp.remote {
         for (k, &(_, head)) in rc.sels.iter().enumerate() {
@@ -901,7 +898,6 @@ pub fn paint_editor(
         scene.fill_rect(Rect::new(vbar.x + 1.0, y, vbar.w - 1.0, 2.0), th.fg.with_alpha(0.55));
     }
     // Other participants' carets: 3 px high, 6 px wide, in their colour.
-
     for rc in inp.remote {
         for &(_, head) in &rc.sels {
             let row = buf.row_of(head.min(buf.len_bytes()));
