@@ -187,3 +187,21 @@ fn the_settings_editor_offers_the_three_values_as_a_dropdown() {
     let vis: Vec<String> = st["settingsEditor"]["visible"].as_array().unwrap().iter().map(|v| v.as_str().unwrap().to_string()).collect();
     assert!(!vis.contains(&k.to_string()), "{vis:?}");
 }
+
+#[test]
+fn an_invalid_environment_value_leaves_the_setting_in_charge() {
+    let st = run_env(&env(Some(r#"{"ferrum.window.renderer": "gpu"}"#)), Some("metal"), "settle");
+    assert_eq!(st["renderer"], json!({"backend": "cpu", "decidedBy": "fallback"}));
+    assert_eq!(notes(&st), [FALLBACK]);
+}
+
+#[test]
+fn a_reload_that_does_not_touch_the_key_says_nothing() {
+    let e = env(Some(r#"{"ferrum.window.renderer": "cpu"}"#));
+    let f = e.cfg.join("settings.json").display().to_string();
+    let script = format!(
+        "settle\nwrite-file {f} {{\"ferrum.window.renderer\": \"cpu\", \"editor.tabSize\": 2}}\nwait 600\nwrite-file {f} {{\"ferrum.window.renderer\": \"cpu\", \"editor.tabSize\": 3}}\nwait 600\nsettle"
+    );
+    let st = run(&e, &script);
+    assert_eq!(notes(&st), Vec::<String>::new());
+}

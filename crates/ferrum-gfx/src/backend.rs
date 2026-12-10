@@ -197,30 +197,37 @@ impl RendererInfo {
     }
 }
 
-/// `reason` with every word that looks like a path replaced by `<path>` (log lines carry no
-/// paths).
+/// Does `w` start a path: after an optional opening quote or bracket, `/`, `\`, `~/`, `./`,
+/// `../`, or a drive letter with `:\` or `:/`?
+fn starts_path(w: &str) -> bool {
+    let w = w.trim_start_matches(['"', '\'', '(', '[', '<']);
+    let b = w.as_bytes();
+    w.starts_with(['/', '\\']) || w.starts_with("~/") || w.starts_with("./") || w.starts_with("../") || (b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'\\' | b'/'))
+}
+
+/// `reason` with its first path, and everything after it, replaced by one `<path>` (log lines
+/// carry no paths; a path may contain spaces, so no word after its start can be told apart, and
+/// the text that follows a path is lost too). A word with a slash in the middle ("Vulkan/GL")
+/// is not a path and stays; the whitespace before the path is kept as it is.
 pub fn redact_paths(reason: &str) -> String {
-    reason
-        .split_whitespace()
-        .map(|w| {
-            if w.contains('/') || w.contains('\\') {
-                let tail = w.chars().last().filter(|c| matches!(c, ':' | ';' | ',' | '.')).map(String::from).unwrap_or_default();
-                format!("<path>{tail}")
-            } else {
-                w.to_string()
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
+    let mut pos = 0;
+    for w in reason.split_whitespace() {
+        let start = pos + reason[pos..].find(w).unwrap_or(0);
+        if starts_path(w) {
+            return format!("{}<path>", &reason[..start]);
+        }
+        pos = start + w.len();
+    }
+    reason.to_string()
 }
 
 /// Tests only (debug builds): `FERRUM_TEST_GPU_FAIL=1` makes every GPU start fail before any
 /// driver is touched, so a test can reach the fallback on a machine that has a GPU.
-#[cfg(debug_assertions)]
+#[cfg(all(debug_assertions, feature = "gpu"))]
 pub(crate) fn test_gpu_failure() -> Option<&'static str> {
     std::env::var_os("FERRUM_TEST_GPU_FAIL").is_some_and(|v| v == "1").then_some("GPU start switched off for tests")
 }
-#[cfg(not(debug_assertions))]
+#[cfg(all(not(debug_assertions), feature = "gpu"))]
 pub(crate) fn test_gpu_failure() -> Option<&'static str> {
     None
 }
@@ -302,8 +309,19 @@ mod tests {
 
     #[test]
     fn logged_reasons_carry_no_paths() {
-        let r = redact_paths("dlopen failed: /usr/lib/x86_64-linux-gnu/libvulkan.so.1: no such file; C:\\Windows\\vulkan-1.dll");
-        assert!(!r.contains("/usr") && !r.contains("Windows") && r.contains("no such file"), "{r}");
+        let keep = "no Vulkan/GL adapter (wgpu/gles, n/a, and/or): failed";
+        assert_eq!(redact_paths(keep), keep);
+        assert_eq!(redact_paths("no adapter  found"), "no adapter  found", "whitespace kept");
+        let r = redact_paths("cannot open /home/Jane Q Doe/x now");
+        assert_eq!(r, "cannot open <path>");
+        let r = redact_paths("load error: C:\\Users\\John Smith\\x.dll failed");
+        assert!(!r.contains("John") && !r.contains("Smith") && !r.contains("Users") && r.starts_with("load error: "), "{r}");
+        let r = redact_paths("open \\\\wsl.localhost\\Ubuntu\\home\\a b\\c");
+        assert_eq!(r, "open <path>");
+        let r = redact_paths("\"/usr/lib/x.so\": not found");
+        assert_eq!(r, "<path>");
+        assert_eq!(redact_paths("see ~/lib and ./x and ../y"), "see <path>");
+        assert_eq!(redact_paths("d:/tmp/z"), "<path>");
     }
 
     #[test]

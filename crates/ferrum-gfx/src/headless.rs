@@ -110,19 +110,19 @@ impl Headless {
                 if let Some(why) = crate::backend::test_gpu_failure() {
                     log::warn!("GPU unavailable ({why}); using the CPU renderer");
                 } else {
-                renderer::prepare_env();
-                match renderer::create_gpu(None, None) {
-                    Ok((gpu, _)) => {
-                        let renderer = Renderer::new(
-                            &gpu.device,
-                            &gpu.queue,
-                            wgpu::TextureFormat::Rgba8Unorm,
-                        );
-                        info = gpu.info.clone();
-                        engine = Some(Engine::Gpu(Box::new(GpuEngine { renderer, gpu })));
+                    renderer::prepare_env();
+                    match renderer::create_gpu(None, None) {
+                        Ok((gpu, _)) => {
+                            let renderer = Renderer::new(
+                                &gpu.device,
+                                &gpu.queue,
+                                wgpu::TextureFormat::Rgba8Unorm,
+                            );
+                            info = gpu.info.clone();
+                            engine = Some(Engine::Gpu(Box::new(GpuEngine { renderer, gpu })));
+                        }
+                        Err(e) => log::warn!("GPU unavailable ({}); using the software renderer", crate::backend::redact_paths(&format!("{e:#}"))),
                     }
-                    Err(e) => log::warn!("GPU unavailable ({}); using the software renderer", crate::backend::redact_paths(&format!("{e:#}"))),
-                }
                 }
             }
             (engine, info)
