@@ -210,7 +210,7 @@ fn evict_one_leaf(b: &mut Buffer) {
 /// consistent, versions after the eviction are exact, and `version_at` of a frontier
 /// before the evicted edit honestly reports `Evicted` instead of keeping the text.
 #[test]
-fn f04a_evicting_an_undone_branch_keeps_the_undo_ops_text() {
+fn evicting_an_undone_branch_keeps_the_undo_ops_text() {
     let mut b = Buffer::from_str("base\n");
     let cfg = commands::EditConfig::default();
     let mut s = SelectionSet::cursor(5);
@@ -234,7 +234,7 @@ fn f04a_evicting_an_undone_branch_keeps_the_undo_ops_text() {
 /// the undone run's text, so the pending undo op had no text and was silently not
 /// delivered (replay of the delivered ops no longer matched the buffer).
 #[test]
-fn f04b_pending_undo_op_survives_clear_history() {
+fn pending_undo_op_survives_clear_history() {
     let sink = Collect::default();
     let mut b = Buffer::from_str("base\n");
     b.set_op_sink(Some(Box::new(sink.clone())));

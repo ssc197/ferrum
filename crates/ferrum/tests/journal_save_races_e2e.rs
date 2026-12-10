@@ -1,6 +1,7 @@
 //! End-to-end scenarios of saves racing with outside changes (the real
 //! `ferrum` binary in scripted headless mode, private config AND state folders): each
 //! asserts the correct behaviour. They failed on the
+//! tree before the fixes.
 //! `cargo test -p ferrum --test journal_save_races_e2e -- --test-threads=2`
 #![cfg(unix)]
 

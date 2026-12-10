@@ -1,6 +1,6 @@
-//! End-to-end scenarios (the real `ferrum` binary in scripted
+//! End-to-end scenarios, written inverted (the real `ferrum` binary in scripted
 //! headless mode, private state folders unless a test says otherwise): each `defect_*`
-//! scenario asserts the correct behaviour.
+//! scenario now asserts the fixed behaviour.
 
 #![cfg(unix)]
 
@@ -248,7 +248,7 @@ fn file_size_limit_is_a_write_error_not_a_kill() {
 
 // ----------------------------------------------------------------
 
-/// The project folder is renamed after a crash: the old file is UNREACHABLE (its folder
+/// (`defect_renamed_parent_work_is_kept_but_unreachable`) The project folder is renamed after a crash: the old file is UNREACHABLE (its folder
 /// is missing — not mounted looks the same), which says nothing about where the file is, so
 /// its work is never applied to an identical file elsewhere. It is kept, the user is told,
 /// and "Open Recovered Copy" opens it from the journal (nothing written).

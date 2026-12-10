@@ -1,6 +1,6 @@
-//! Add key and the one-row display. A key pasted into a box that wanted
-//! into a box that wanted a NAME (twice), asked "why do I see 2 entries here?" when a template
-//! and its connection showed as two rows, and said he does not want any model to read the keys.
+//! Add key and the one-row display (vault quick keys). A key pasted into a box that wanted
+//! a NAME must not be kept or shown, a template and its connection show as one row, and no
+//! model may read the keys.
 //! Every typed key holds `zq7canary`; [`no_canary`] checks that no dump, no painted dump, no
 //! file the run left and not the app's output holds it.
 
@@ -242,7 +242,7 @@ fn a_key_typed_into_address_moves_or_is_dropped() {
 }
 
 #[test]
-fn a_curl_line_in_address_is_emptied_in_slice_1() {
+fn a_curl_line_in_address_is_emptied() {
     let e = empty_vault();
     let s = format!(
         "{SHOWN}{OPEN}key tab\ntext curl -H \"Authorization: Bearer sk-{CANARY}-Q2xV9pLmN4t\" https://api.example.test/v1\nsettle\n{}{}key ctrl+z\nsettle\n{}",

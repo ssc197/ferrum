@@ -105,7 +105,7 @@ pub struct History {
     pick_live: Option<u64>,
     pub reads: u64,
     pub resumed: u64,
-    /// Writes of the index handed to the writer thread
+    /// Writes of the index handed to the writer thread (dump `/agent/history/writes`; a terminal chat's title is written on its exit, not on every change).
     pub writes: u64,
     /// Files handed to the writer thread, and those it has written (or failed to):
     /// equal when nothing waits in its queue (dump `/agent/history/writerIdle`, for tests).

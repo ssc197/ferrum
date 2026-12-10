@@ -12,7 +12,7 @@
 //! in scripted test mode of a debug build ([`test_commands_allowed`]): a release binary run
 //! with `--script` cannot answer a card or confirm settings.
 
-/// Test-only commands exist: scripted test mode (`--script`) in a debug build only
+/// Test-only commands exist: scripted test mode (`--script`) in a debug build only (the release scripts run `--script` with `dump-state` alone).
 pub fn test_commands_allowed(test_mode: bool, debug: bool) -> bool {
     test_mode && debug
 }

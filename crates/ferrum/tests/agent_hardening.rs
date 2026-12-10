@@ -1,5 +1,6 @@
-//! against the unfixed code and seen failing), plus failing-first tests for the findings
-//! The fake ACP agent and, where it matters, a tiny
+//! End-to-end probes of the AI agent integration, written inverted to assert the correct
+//! behaviour (each was run against the unfixed code and seen failing), plus failing-first
+//! tests for properties that could only be reasoned about. The fake ACP agent and, where it matters, a tiny
 //! hostile Python ACP agent written into the temp folder.
 
 #[path = "agent_env/mod.rs"]
@@ -396,7 +397,7 @@ fn a_long_command_is_classified_in_full_and_the_card_says_what_is_hidden() {
 /// Input fields the card does not render are named, the ones that
 /// change how the action runs are dangerous facts.
 #[test]
-fn m6b_other_inputs_are_listed_and_sandbox_flags_are_dangerous() {
+fn other_inputs_are_listed_and_sandbox_flags_are_dangerous() {
     let steps = json!([
         {"permission": {"tool_id": "t1", "no_wait": true, "tool_call": {"kind": "execute", "title": "Run", "rawInput": {"command": "ls", "dangerouslyDisableSandbox": true, "run_in_background": true, "timeout": 5}}}},
         {"sleep_ms": 2000}

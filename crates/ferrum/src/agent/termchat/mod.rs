@@ -115,7 +115,8 @@ pub const TURNED_OFF_TEXT: &str = "Terminal in chat was turned off.";
 /// server's `CHAT_NO_WATCHER`, never the raw error.
 pub const NO_WATCHER_TEXT: &str = "This system cannot make sure the shell stops when Ferrum stops (Linux 5.3 or later is needed), so it was not started. Use the terminal panel.";
 /// Windows: Ferrum's own environment holds a `FERRUM_` name, which a terminal agent must not
-/// get, and the Windows start cannot leave an inherited name out yet: nothing starts
+/// get, and the Windows start cannot leave an inherited name out yet: nothing starts (fail
+/// closed).
 pub const WINDOWS_ENV_TEXT: &str = "Ferrum was started with settings in its environment whose names start with FERRUM_. A terminal in a chat must not get them, and on Windows Ferrum cannot leave them out yet, so it was not started. Start Ferrum without them, or use the terminal panel.";
 /// Nothing of Ferrum's `PATH` can be given to the child: the ACP
 /// agents' sentence.
@@ -699,7 +700,7 @@ fn apply_results(t: &mut TermChats, results: Vec<(String, TermAvail)>) -> bool {
     true
 }
 
-/// The state of a terminal agent's row in the lists of agents (renamed from `row_state` in
+/// The state of a terminal agent's row in the lists of agents (not `row_state`,
 /// which is a chat row's state slot).
 pub fn agent_row_state(wb: &Workbench, agent_id: &str) -> RowState {
     match wb.agent.term.avail.get(agent_id) {

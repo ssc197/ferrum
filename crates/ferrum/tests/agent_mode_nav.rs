@@ -562,9 +562,9 @@ fn the_menu_follows_the_navs_new_chat_on_a_resize_and_closes_when_the_nav_is_hid
 }
 
 /// The + of ANOTHER project is unchanged: the window switches to it and an empty chat starts, no menu.
-/// (The brief also asked for the agent cards after the switch; they cannot be asserted: the switch restarts
+/// (The agent cards after the switch cannot be asserted: the switch restarts
 /// the detection, `available` is empty when `agent::new_chat` runs, so no cards are made and none appear
-/// when detection ends. That code is untouched by this task.)
+/// when detection ends.)
 #[test]
 fn another_projects_plus_switches_and_starts_an_empty_chat_without_a_menu() {
     let e = env_claude();

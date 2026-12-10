@@ -1,5 +1,5 @@
 //! End-to-end scenarios (the real `ferrum` binary in scripted headless
-//! mode). In the `defect_*` scenarios the work must survive and the
+//! mode). The `defect_*` scenarios are written inverted: the work must survive and the
 //! user must be told what happened. Windows run concurrently with the test through FIFOs
 //! (a `write-file` into a FIFO blocks until the test reads it): no sleeps.
 

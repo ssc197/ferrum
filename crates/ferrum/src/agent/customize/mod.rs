@@ -40,8 +40,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 pub const VIEW_ID: &str = "workbench.view.agentCustomizations";
-/// Its slot in the activity bar: directly under the Explorer
-/// Only the bar's order: the side bar's
+/// Its slot in the activity bar: directly under the Explorer. Only the bar's order: the side bar's
 /// views keep their registration order (`Workbench::activity_slot_view`).
 pub const ACTIVITY_SLOT: usize = 1;
 /// Output channel of every CLI command and test the view runs.

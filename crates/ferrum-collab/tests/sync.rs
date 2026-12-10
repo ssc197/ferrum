@@ -425,7 +425,6 @@ fn hostile_host_messages_never_break_a_guest() {
     let _ = (GuestEvent::Loaded, HostEvent::Unshared);
 }
 
-/// A host cannot make a guest hold more than the host's own largest
 /// document (1 GiB): a larger announced snapshot ends the document instead of loading it.
 #[test]
 fn a_snapshot_larger_than_a_gib_is_refused() {

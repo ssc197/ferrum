@@ -1,5 +1,5 @@
-//! End-to-end scenarios (the real `ferrum` binary in scripted
-//! headless mode, private state folders only): each `defect_*` scenario
+//! End-to-end scenarios, written inverted (the real `ferrum` binary in scripted
+//! headless mode, private state folders only): each `defect_*` scenario now
 //! asserts the fixed behaviour.
 
 #![cfg(unix)]

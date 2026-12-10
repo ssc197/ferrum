@@ -1167,7 +1167,7 @@ fn kill_harness_client_kills_while_editing_and_saving_remote_documents() {
             marker_u.display()
         );
         let mut child = spawn_app(&e, &script);
-        // Pseudo-random kill moment
+        // Pseudo-random kill moment (the app reaches the edit phase after ~50-150 ms; later kills, so more of them land after the unsaved tail is durable).
         let delay = 60 + rnd(900);
         let t0 = std::time::Instant::now();
         while t0.elapsed() < std::time::Duration::from_millis(delay) {

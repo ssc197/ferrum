@@ -24,7 +24,7 @@ const ONCE_ROW: &str = "Ferrum now protects these settings. Review and confirm t
 const REVIEW: &str = "cmd vault.confirmSettings {}\nwait-for 5000 /modal/message contains \"changed outside Ferrum:\"\nsettle\n"; // The message counts the rows
 /// The first-turn-on dialog or the review step answered with its first button (a focus move
 /// past the input guard, then Enter).
-/// A review list read to its end, then its first button clicked past its own guard
+/// A review list read to its end, then its first button clicked past its own guard (it is disabled until the end was shown, and answers nothing inside the guard after).
 const READ_AND_CONFIRM: &str = "wait-for 5000 /modal != null\nadvance 500\nkey pagedown\nsettle\nkey pagedown\nsettle\nkey pagedown\nsettle\nkey pagedown\nsettle\nkey pagedown\nsettle\nkey pagedown\nsettle\nkey pagedown\nsettle\nkey pagedown\nsettle\nkey pagedown\nsettle\nkey pagedown\nsettle\nkey pagedown\nsettle\nkey pagedown\nsettle\nkey pagedown\nsettle\nkey pagedown\nsettle\nkey pagedown\nsettle\nkey pagedown\nsettle\nkey pagedown\nsettle\nkey pagedown\nsettle\nkey pagedown\nsettle\nkey pagedown\nsettle\nadvance 500\nclick-at /modal/rects/0\n"; // Every row is paged through (End alone no longer enables Confirm)
 const FIRST_BUTTON: &str = "wait-for 5000 /modal != null\nadvance 500\nkey tab\nkey enter\n";
 /// Waits for the drift list of the open vault.
@@ -945,7 +945,7 @@ fn review_shows_the_dangerous_rows_first_and_confirms_only_after_its_end() {
     let c = state(&e, "c.json");
     assert_eq!((c["modal"]["summary"]["seenEnd"].clone(), c["modal"]["enabled"].clone()), (json!(true), json!([true, true, true]))); // (Restore is offered beside Confirm)
     // the keyboard path: Tab reaches the enabled Confirm, and Enter (after the guard) confirms
-    // (the coordinator's ruling: a keyboard-only user can confirm once the end was shown)
+    // (a keyboard-only user can confirm once the end was shown)
     let d = state(&e, "d.json");
     assert_eq!(d["modal"]["selected"], "Confirm", "Tab reaches the enabled Confirm");
 }

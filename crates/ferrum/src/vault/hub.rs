@@ -69,8 +69,7 @@ pub fn attachment_enabled(wb: &Workbench) -> bool {
     enabled(VAULT_HUB_VERIFIED, cfg!(debug_assertions), wb.commands.test_mode) && !hub_off_for_tests(wb)
 }
 
-/// The variable a scripted test sets (`1`) to run with the hub's server never attached
-/// the local door alone, end to end. Compiled in debug
+/// The variable a scripted test sets (`1`) to run with the hub's server never attached : the local door alone, end to end. Compiled in debug
 /// builds only (`#[cfg(debug_assertions)]`: a release binary holds neither the name nor the
 /// switch).
 #[cfg(debug_assertions)]
@@ -123,8 +122,7 @@ pub enum Door {
 
 /// Why `door` is closed in this window now (None: it is open). Each is a true sentence for the
 /// agent. `Door::Local` has the same conditions without the hub's attachment rule, plus, in a
-/// remote window, a server that relays the address
-/// Every condition of the local door lives here (the remote window's included),
+/// remote window, a server that relays the address (`vault-relay`:). Every condition of the local door lives here (the remote window's included),
 /// so the address of a local and of a remote window obey the same rules (hosting a
 /// collaboration session closes both).
 pub fn why_not(wb: &Workbench, door: Door) -> Option<&'static str> {
@@ -165,8 +163,7 @@ pub fn why_not(wb: &Workbench, door: Door) -> Option<&'static str> {
     }
     // The local address only: not while the folder loads the project's Claude settings
     // ("Load this project's skills": `--setting-sources user,project`), where a project file
-    // could pre-allow `curl` and set the environment of the agent's commands
-    // Judged at every request too, so turning it on mid-chat closes
+    // could pre-allow `curl` and set the environment of the agent's commands (fail closed). Judged at every request too, so turning it on mid-chat closes
     // the door for the next one. The hub's tools are not closed by it.
     if door == Door::Local && crate::agent::customize::launch_ctx(wb).loads_project_skills() {
         return Some(PROJECT_SETTINGS);
@@ -192,13 +189,13 @@ pub fn safe_launch(wb: &Workbench) -> bool {
 // The door refusals are `ferrum_vault::hub`'s constants, so the local endpoint passes them on
 // as they are.
 const NOT_AVAILABLE: &str = vhub::NOT_AVAILABLE;
-/// Why a remote window has no local address: its server is older than the relay.
+/// Why a remote window has no local address: its server is older than the relay .
 pub const OLD_SERVER: &str = vhub::OLD_SERVER;
 /// Why the local address is closed while the folder loads the project's Claude settings.
 pub const PROJECT_SETTINGS: &str = vhub::PROJECT_SETTINGS;
-/// Why Codex's local address is closed while the folder has its own Codex configuration
+/// Why Codex's local address is closed while the folder has its own Codex configuration.
 pub const CODEX_CONFIG: &str = vhub::CODEX_CONFIG;
-/// Why an Agent Mode window has no hub while Vault in Agent Mode is not on
+/// Why an Agent Mode window has no hub while Vault in Agent Mode is not on.
 pub const IN_AGENT_MODE: &str = vhub::IN_AGENT_MODE;
 /// Why a chat without a project (its scratch folder) has no hub.
 pub const IN_SCRATCH: &str = vhub::IN_SCRATCH;
@@ -959,7 +956,7 @@ fn claude_native(wb: &Workbench, conn: &str) -> bool {
 }
 
 /// The connection's agent is Codex through Ferrum's own bridge (`codex app-server`; never the
-/// `codex-acp` adapter, never a custom ACP agent): the local door's second kind
+/// `codex-acp` adapter, never a custom ACP agent): the local door's second kind.
 fn codex_native(wb: &Workbench, conn: &str) -> bool {
     use ferrum_agent::bridge::BridgeKind;
     use ferrum_agent::registry::AgentKind;

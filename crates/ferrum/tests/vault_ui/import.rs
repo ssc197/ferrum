@@ -325,7 +325,7 @@ fn rows_without_a_header_are_never_shown() {
     assert_eq!(bullets(&e, "a.json")[0], "150 key sets: 150 new, 0 replace, 0 unchanged, 0 errors");
 }
 
-/// Ruling (security): a project cell that is not a valid name (a secret column with `+`,
+/// A project cell that is not a valid name (a secret column with `+`,
 /// mapped by mistake) is never shown: the rows are errors shown by their line, and their
 /// reasons repeat no cell.
 #[test]
@@ -381,7 +381,7 @@ fn a_file_that_cannot_be_read_is_named_by_no_path() {
     assert_eq!(a["vault"]["error"], "The file does not exist.");
 }
 
-/// Ruling: JSON gets the automatic mapping step like CSV.
+/// JSON gets the automatic mapping step like CSV.
 #[test]
 fn a_json_key_that_does_not_match_is_mapped_by_a_pick() {
     let e = setup();

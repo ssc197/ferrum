@@ -51,7 +51,7 @@ enum Act {
     /// The header's `···`: a menu with Follow Agent, Review Changes, Start Fresh with
     /// Handoff (with a session) and Hide Chat.
     More,
-    /// The composer's context gauge: opens the context popover
+    /// The composer's context gauge: opens the context popover.
     Gauge,
     /// The context popover's "Start Fresh with Handoff" (the only way the gauge hands off).
     GaugeHandoff,

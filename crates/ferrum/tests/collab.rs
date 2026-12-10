@@ -2337,7 +2337,6 @@ fn url_handler_shows_the_join_prompt_first() {
     // unit tests of `collab::url` rather than here (it would open a real window).
 }
 
-/// A guest that said `Leave` cannot come back with its resume token.
 /// Otherwise a read-only guest could leave and resume at once: admitted without a join card,
 /// read-write (the session's default) and under the new request's name. The host is
 /// asked again (a card under the new name), and the host's answer decides.
@@ -2364,7 +2363,6 @@ fn leave_then_resume_needs_a_new_approval() {
     assert!(err.contains("did not accept"), "{err}");
 }
 
-/// A guest repeating Focus Participants cannot take the host's view:
 /// the host acts on one request every 5 s per guest, so its Stop Following holds while the
 /// guest keeps asking.
 #[test]
@@ -2392,7 +2390,6 @@ fn focus_requests_are_rate_limited() {
     check(&hr, "host");
 }
 
-/// A destination only the link names (`ssh=`) never gets an
 /// interactive sign-in by itself: the guest is asked first ("Sign in only if you expected
 /// this host"), and the sign-in forwards nothing (no agent, no X11, no forwardings).
 #[test]

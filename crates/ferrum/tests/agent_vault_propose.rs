@@ -1,4 +1,4 @@
-//! the answer, the row's state and the turn's limits in the app. The real `ferrum` in
+//! Vault: a key proposed by the agent, the answer, the row's state and the turn's limits in the app. The real `ferrum` in
 //! scripted headless mode, the fake `claude` (its `mcp_call` and `http` steps) and the fake
 //! `codex` (its `http` step). The row's state is read from the dump (`/vault/propose`); its
 //! buttons are clicked where the chat painted them (they replaced the scripted-test

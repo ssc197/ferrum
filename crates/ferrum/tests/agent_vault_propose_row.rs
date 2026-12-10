@@ -1,4 +1,4 @@
-//! the proposal's row in the chat. The real `ferrum` in scripted headless mode and the
+//! Vault: a key proposed by the agent, the proposal's row in the chat. The real `ferrum` in scripted headless mode and the
 //! fake `claude` (its `mcp_call` step). The row is painted from `vault::propose`'s state; its
 //! buttons are clicked where the dump says they were painted (`/agent/view/forge/proposals`),
 //! after the cards' input guard (`advance 500` on the virtual clock).

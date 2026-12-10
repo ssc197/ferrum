@@ -132,6 +132,7 @@ fn editing_keeps_unknown_fields_and_the_name_is_read_only() {
     j["templates"][0]["x_future"] = json!(1);
     write_connections_json(&e, &j);
     // Unlock first: saving a template changes the sealed copy, which needs the vault open
+    //.
     let mut s = format!("{REFRESH}{}{}", unlock(), cmd("vault.edit", json!({"key": "t:catalogs"})));
     s += &dump(&e, "a.json");
     s += &set("name", json!("other"));

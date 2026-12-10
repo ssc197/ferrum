@@ -1062,7 +1062,7 @@ mod tests {
     }
 
     /// The passphrase switch is offered with a test file store on every system, and otherwise
-    /// only on Windows where the build has a store and the run may use it: macOS
+    /// only on Windows where the build has a store and the run may use it : macOS
     /// with a backend is not offered in v1, nor is a run without a store.
     #[test]
     fn a_store_is_offered_on_windows_only_or_with_the_fake() {

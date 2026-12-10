@@ -1764,7 +1764,7 @@ impl World {
                 }
             }
             // (A file the user deleted through Ferrum a moment ago is gone by their choice —
-            // also under the name a rename of theirs had just given it, not yet delivered:
+            // also under the name a rename of theirs had just given it, not yet delivered).
             let deleted_by_user = names.iter().any(|n| self.deletes.iter().any(|d| n.starts_with(d)));
             // (... and one whose rename through Ferrum was done on disk but not yet
             // delivered when the user quit is at its new name.)
@@ -2183,6 +2183,7 @@ fn a_quit_stopped_by_a_failed_save_keeps_the_owed_re_read() {
     case_holds(3915135634170558664).unwrap();
 }
 
+/// Counterexamples found by the random run.
 #[test]
 fn failed_save_as_over_a_file_leaves_no_false_changed_on_disk() {
     case_holds(10105076977779503311).unwrap();

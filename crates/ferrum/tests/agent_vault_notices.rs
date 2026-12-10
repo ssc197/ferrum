@@ -636,7 +636,7 @@ fn a_session_ready_that_replaces_the_current_chat_ends_it() {
 
 /// An Agent Mode window on a TRUSTED project folder (`--agent <folder>`, the test switch on):
 /// no `ferrum` server is attached or told, the agent's calls are refused, and the fake server
-/// receives nothing
+/// receives nothing.
 #[test]
 fn an_agent_mode_window_on_a_trusted_folder_has_no_hub() {
     if agent_env::remote() {

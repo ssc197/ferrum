@@ -1678,7 +1678,10 @@ fn vault_on_registers_its_commands() {
     let st = dump("{}");
     assert_eq!(st["features"]["vault"]["on"], true);
     let registered = st["features"]["vault"]["registered"].as_u64().unwrap();
-    assert!(registered >= 49, "the 49 vault commands (and the test-only ones): {registered}"); // 41 -> 42 -> 46 -> 47 -> 48 (vault.restoreSettings) -> 49 (vault.setAgentMode)
+    // The pinned count follows commands.txt: it includes vault.confirmSettings, the test-only
+    // vault.test.* commands, the four vault.openApi.*, and the hidden vault.openRequest,
+    // vault.restoreSettings and vault.setAgentMode.
+    assert!(registered >= 49, "the 49 vault commands (and the test-only ones): {registered}");
     assert_eq!(st["features"]["vault"]["commands"], registered);
     let pinned = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/commands.txt")).unwrap();
     assert_eq!(pinned.lines().filter(|l| l.starts_with("vault.") && l.ends_with(" vault")).count(), 58); // 41 -> 42 -> 46 -> 47 -> 48 (vault.restoreSettings) -> 49 (vault.setAgentMode) -> 52 (vault.addKey, vault.changeKey, vault.removeKey) -> 54 (vault.test.propose; vault.test.proposalRow) -> 52 (both test-only commands removed, the row's buttons replace them) -> 54 (vault.requirePassphrase, vault.removeLeftoverKey) -> 57 (vault.stopRequiringPassphrase, vault.useKeyStoreVault, vault.recoverWithPassphrase) -> 58 (vault.lockWhenIdle)

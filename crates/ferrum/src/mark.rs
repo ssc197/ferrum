@@ -686,7 +686,7 @@ mod tests {
         v
     }
 
-    // the built-in marks are now the vendors' logos with
+    // the built-in marks are the vendors' logos with
     // Claude Code's letter tile and Codex's hexagon as their fallback, so the test pins the
     // logo shape AND both fallback shapes to the two ids
     #[test]
@@ -1158,7 +1158,6 @@ mod tests {
         g.iter().map(|row| Some((row.iter().position(|&c| c)?, row.iter().rposition(|&c| c)?))).collect()
     }
 
-    // replaces the earlier Codex shape test
     #[test]
     fn the_codex_mark_is_a_hexagon_with_the_prompt() {
         let k = mark_for(CODEX, None, None);
@@ -1231,7 +1230,6 @@ mod tests {
         assert_eq!(holes.len(), chevron.iter().map(|(_, xs)| xs.len()).sum::<usize>() + bar.len(), "\n{m}");
     }
 
-    // replaces the earlier Codex shape's `the_codex_and_terminal_marks_differ_by_outline`
     // the same question for the hexagon
     #[test]
     fn the_codex_and_terminal_marks_differ_by_outline() {
@@ -1291,8 +1289,8 @@ mod tests {
         themes
     }
 
-    // replaces the earlier Codex colour test: one fill now (Ferrum's green
-    // for Codex, no longer the earlier two-colour pair), and the prompt is the row showing
+    // one fill (Ferrum's green
+    // for Codex), and the prompt is the row showing
     // through, so each pair is the fill against a row
     #[test]
     fn the_codex_colours_hold_in_every_theme() {

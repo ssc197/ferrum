@@ -207,7 +207,7 @@ type ADDED-BY-USER\ncmd workbench.action.chat.continueHandoff\nwait-for 5000 /ch
 }
 
 
-/// The handoff crosses agents: a Claude Code chat handed off, three
+/// The handoff crosses agents : a Claude Code chat handed off, three
 /// agents available, the choice offered with Claude Code preselected, Codex picked: Codex
 /// receives exactly the reviewed document (plain Markdown, Facts and Notes fenced as
 /// written), the Claude chat becomes read-only.

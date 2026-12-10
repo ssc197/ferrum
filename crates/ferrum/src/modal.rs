@@ -111,8 +111,7 @@ pub struct Modal {
     more_rect: Rect,
     learn_rect: Rect,
     rect: Rect,
-    /// How many first buttons answer only once the details list was shown to its end
-    /// disabled until
+    /// How many first buttons answer only once the details list was shown to its end (Review and confirm; Confirm and Restore): disabled until
     /// then, and Enter never chooses one unless the user moved the focus to it. 0: none.
     read_first: usize,
     /// When the event loop first saw each of those buttons enabled: its own input guard runs

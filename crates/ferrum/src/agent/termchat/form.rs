@@ -41,7 +41,7 @@ pub const SETTINGS_LINE: &str = "Environment variables, the icon letter and what
 
 pub const TITLE: &str = "Add a terminal agent";
 
-/// The refusals of a name, in words (the brief's texts).
+/// The refusals of a name, in words.
 pub const NAME_RESERVED: &str = "This name is reserved for a built-in agent.";
 pub const NAME_TAKEN: &str = "Another agent already has this name.";
 pub const NAME_CHARS: &str = "Use letters, digits, spaces and . _ - + ( ) only.";

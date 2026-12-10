@@ -1,4 +1,4 @@
-//! The agents the user added to Ferrum
+//! The agents the user added to Ferrum.
 //!
 //! * The USER setting `ferrum.agent.addedAgents` lists the built-in agents (Claude Code,
 //!   Codex) the user added. An agent the user defined (`ferrum.agent.customAgents`) is

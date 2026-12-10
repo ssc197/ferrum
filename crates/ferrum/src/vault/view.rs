@@ -135,8 +135,7 @@ pub const PROJECT_SETTINGS_DETAILS: &str = "Off while this folder loads the proj
 /// closed there.
 pub const CODEX_CONFIG_DETAILS: &str = "Off while this folder has its own Codex configuration: it could start programs that inherit the address.";
 
-/// A template's details in an Agent Mode window while Vault in Agent Mode is off
-/// its switch is not for agents there until the user allows it.
+/// A template's details in an Agent Mode window while Vault in Agent Mode is off: its switch is not for agents there until the user allows it.
 pub const IN_AGENT_MODE: &str = "Agents in Agent Mode cannot use connections. Turn on Vault in Agent Mode at the top of this view to allow it.";
 /// How agents reach a connection in this window: both doors.
 pub const BOTH_DOORS: &str = "Claude Code uses this through Ferrum's tools. Its commands can use it through the local address (FERRUM_VAULT_URL) when the connection has one environment.";

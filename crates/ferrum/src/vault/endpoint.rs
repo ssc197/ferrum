@@ -103,8 +103,7 @@ const TOO_MANY: &str = "too many requests of this chat are waiting; nothing was 
 const NOT_ON: &str = "the local address is not switched on for this chat; nothing was sent";
 const NOT_RUNNING: &str = "the agent of this chat is not running in Ferrum; nothing was sent";
 const CANCELLED: &str = "the call was cancelled";
-/// A request on a Codex connection's address while two or more of its chats run a turn
-/// Ferrum cannot tell which one sent it, so it is refused.
+/// A request on a Codex connection's address while two or more of its chats run a turn (Ferrum cannot tell which one sent it, so it is refused.
 pub const TWO_CHATS: &str = "two chats of this agent are running, so Ferrum cannot tell which one sent this request; nothing was sent";
 
 /// A chat's slot: its connection, the extras id of the request it was made for, and the session

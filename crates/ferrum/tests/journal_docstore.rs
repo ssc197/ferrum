@@ -22,7 +22,7 @@ fn open_file(docs: &mut ferrum::docs::DocStore, p: &Path) -> ferrum::docs::DocId
 /// document's lane (here: the file renamed on disk and the store rebound directly; in the
 /// app a rename waits for the save). Its completion must NOT make the document —
 /// now bound to the NEW path — clean: the new path does not hold that text. The save
-/// the save also never recreates a file at the name its file was renamed away from: its
+/// also never recreates a file at the name its file was renamed away from: its
 /// text stays the document's (unsaved, in its recovery data; nothing is left in
 /// the folder) — unless the rename happened before the save's worker first looked (then it
 /// wrote the old name, reported as "saved elsewhere").
