@@ -2,7 +2,8 @@
 name = "ferrum-components"
 version = "0.1.0"
 edition = "2024"
-license = "MIT"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/ssc197/ferrum"
 description = "Ferrum optional components, headless: the compiled-in manifest (TSV), streaming SHA-256, download sources (release, mirror, folder)"
 
 # Every dependency below is already in Cargo.lock at a compatible version, so no new crate is

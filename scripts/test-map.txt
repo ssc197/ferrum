@@ -188,6 +188,10 @@ docs/TESTING.md                         -> none
 docs/*                                  -> none
 Summary.md                              -> none
 LICENSE                                 -> none
+LICENSE-MIT                             -> none
+LICENSE-APACHE                          -> none
+README.md                               -> none
+SECURITY.md                             -> none
 THIRD-PARTY-NOTICES.txt                 -> sh:scripts/test-release-components.sh
 .gitignore                              -> none
 .gitattributes                          -> none

@@ -39,7 +39,7 @@
     builds ferrum.exe with the grammars inside (its $GrammarsAsComponents switch is off) the app never
     reads these files: they are installed so the layout is ready. The licence notices
     (THIRD-PARTY-NOTICES.txt, ferrum-grammars-NOTICES.txt and, when the build passes -d LicenseFile=...,
-    LICENSE) are installed beside ferrum.exe.
+    LICENSE with LICENSE-MIT and LICENSE-APACHE) are installed beside ferrum.exe.
   * No services, no auto-start, no telemetry; nothing is written outside HKCU and the
     install folder. User settings (%APPDATA%\Ferrum or similar) are NOT touched by uninstall.
   * Signing: done by build-windows.ps1 after `wix build` when FERRUM_SIGN is set.
@@ -141,6 +141,8 @@
         <File Id="THIRD_PARTY_NOTICES.txt" Source="$(var.BinDir)\THIRD-PARTY-NOTICES.txt" KeyPath="no" />
         <?ifdef LicenseFile?>
         <File Id="LICENSE" Source="$(var.LicenseFile)" KeyPath="no" />
+        <File Id="LICENSE_MIT" Source="$(var.BinDir)\LICENSE-MIT" KeyPath="no" />
+        <File Id="LICENSE_APACHE" Source="$(var.BinDir)\LICENSE-APACHE" KeyPath="no" />
         <?endif?>
         <RegistryValue Root="HKCU" Key="Software\Ferrum" Name="ThirdPartyNotices" Type="integer" Value="1" KeyPath="yes" />
       </Component>

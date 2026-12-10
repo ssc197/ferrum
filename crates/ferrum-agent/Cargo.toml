@@ -2,7 +2,8 @@
 name = "ferrum-agent"
 version = "0.1.0"
 edition = "2024"
-license = "MIT"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/ssc197/ferrum"
 description = "Ferrum AI agent integration (headless): Agent Client Protocol client, agent registry, mediated client capabilities and policy, activity / follow / audit / replay data, deterministic review data"
 
 [features]
