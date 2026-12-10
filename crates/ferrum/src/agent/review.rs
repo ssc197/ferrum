@@ -689,6 +689,8 @@ pub struct ReviewView {
     acts: Vec<(Rect, Act)>,
     hover: Option<usize>,
     focus: Option<usize>,
+    /// The labels of the header tabs painted with the keyboard focus ring.
+    ring: Vec<&'static str>,
     focused: bool,
     scroll: f32,
     content_h: f32,
@@ -881,6 +883,7 @@ impl SidebarView for ReviewView {
             let hot = [self.hover == Some(kc), false, self.hover == Some(kh)];
             let foc = [self.focused && self.focus == Some(kc), false, self.focused && self.focus == Some(kh)];
             paint_header(wb, scene, cx, header, &tabs, Tab::Review, hot, foc);
+            self.ring = [(foc[0], "Agent"), (foc[2], "History")].into_iter().filter(|(f, _)| *f).map(|(_, l)| l).collect();
             rect
         };
         self.rect = rect;
@@ -1143,7 +1146,9 @@ impl SidebarView for ReviewView {
             }
             Event::MouseDown { button: MouseButton::Left, pos, .. } => {
                 if let Some(i) = self.acts.iter().rposition(|(r, _)| r.contains(*pos)) {
-                    self.focus = Some(i);
+                    // a press leaves no keyboard focus behind (a tab switches the page away, and
+                    // its index would show a ring on whichever item sits there next time)
+                    self.focus = None;
                     let a = self.acts[i].1.clone();
                     self.activate(wb, cx, a);
                 }
@@ -1183,7 +1188,7 @@ impl SidebarView for ReviewView {
     }
 
     fn dump_state(&self) -> Value {
-        let mut v = json!({ "acts": self.acts.iter().map(|(_, a)| format!("{a:?}")).collect::<Vec<_>>() });
+        let mut v = json!({ "acts": self.acts.iter().map(|(_, a)| format!("{a:?}")).collect::<Vec<_>>(), "ring": self.ring });
         if let Some(t) = &self.term_dump {
             v["terminal"] = t.clone();
         }

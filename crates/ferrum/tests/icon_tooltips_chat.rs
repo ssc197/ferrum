@@ -152,3 +152,27 @@ fn the_catch_up_banners_dismiss_says_dismiss() {
     let setup = format!("settle\n{OPEN}{}blur\n{}wait 300\nfocus\nwait 100\nsettle\n", submit("go"), turn_done(0));
     assert_eq!(hover_acp(&turns, &setup, "CatchupDismiss", "").as_deref(), Some("Dismiss"));
 }
+
+// ---------------------------------------------------------------- the focus ring and the mouse
+
+fn tool_turn() -> Value {
+    let row = |id: &str| json!({"tool": {"id": id, "kind": "read", "title": format!("Read {id}"), "status": "completed", "locations": [{"path": "$ROOT/a.txt"}]}});
+    json!([[row("t1"), row("t2"), row("t3"), {"text": "done"}]])
+}
+
+/// A press on a tool row leaves no keyboard ring on it; a key that moves the focus shows one.
+#[test]
+fn a_click_on_a_tool_row_shows_no_focus_ring_until_a_key_moves_the_focus() {
+    let setup = format!("{OPEN}{}{}settle\n", submit("go"), turn_done(0));
+    let st = acp_go(tool_turn(), &setup);
+    let i = act_index_of(&st, "ToggleTool", "t2");
+    let st = acp_go(tool_turn(), &format!("{setup}click-at /agent/view/acts/{i}/rect\nsettle\n"));
+    assert!(st["agent"]["view"]["ring"].is_null(), "a click left a ring: {}", st["agent"]["view"]["ring"]);
+    assert!(st["agent"]["view"]["focus"].is_string(), "the click still placed the focus: {}", st["agent"]["view"]);
+    let st = acp_go(tool_turn(), &format!("{setup}click-at /agent/view/acts/{i}/rect\nsettle\nkey tab\nsettle\n"));
+    assert!(st["agent"]["view"]["ring"].is_string(), "a key shows the ring: {}", st["agent"]["view"]);
+}
+
+fn act_index_of(st: &Value, starts: &str, has: &str) -> usize {
+    act_where(st, starts, has).unwrap_or_else(|| panic!("no act {starts} {has}: {}", st["agent"]["view"]["acts"]))
+}
