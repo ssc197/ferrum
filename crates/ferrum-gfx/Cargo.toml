@@ -41,6 +41,11 @@ arboard = { version = "3.7", default-features = false }
 [target.'cfg(not(all(unix, not(target_os = "macos"))))'.dependencies]
 arboard = { version = "3.7", default-features = false }
 
+# macOS has no Vulkan or GLES driver wgpu can use: the GPU renderer needs the Metal backend.
+# Same optional dependency as above, so `gpu` (`dep:wgpu`) turns this on too.
+[target.'cfg(target_os = "macos")'.dependencies]
+wgpu = { version = "30", default-features = false, features = ["metal"], optional = true }
+
 # Images on the clipboard (PNG / CF_DIB): the crate arboard already uses on Windows.
 [target.'cfg(windows)'.dependencies]
 clipboard-win = "5.4"
