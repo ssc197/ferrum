@@ -311,12 +311,19 @@ Two fixes were needed first: `crates/ferrum-gfx/Cargo.toml` now enables wgpu's `
 (before that the app panicked at launch with "No wgpu backend feature that is implemented for the target
 platform was enabled"), and `backend_plan()` in `crates/ferrum-gfx/src/renderer.rs` now picks Metal on macOS.
 
-Not tested: the app was only launched and closed. Editing, terminals, remote, WSL and SSH windows, the Vault
-and Keychain, file dialogs and file watching were not tried. Not done: no Developer ID signing or
-notarization (`scripts/package-macos.sh` signs ad-hoc only), no Intel (x86_64) build, and
-`cargo test --workspace` was not run.
-Known gaps (not investigated on the Mac): there is no file watcher on macOS, the file dialogs use Linux
-desktop services, grammar libraries cannot be loaded from files, and the Vault's Keychain code has never run.
+File watching: the editor's watcher (FSEvents, through `notify`) reported the wrong kind of change on macOS
+(a later write as "created", a replaced file as created or removed); it now decides the kind from the file's
+state, and `cargo test -p ferrum-workspace --lib` passes on the Mac (112 passed; three tests that create
+file names that are not UTF-8 are skipped on macOS, because APFS refuses such names).
+
+Not tested: editing, terminals, remote, WSL and SSH windows, the Vault and Keychain, and file dialogs were not
+tried by hand. Not done: no Developer ID signing or notarization (`scripts/package-macos.sh` signs ad-hoc
+only), no Intel (x86_64) build, and `cargo test --workspace` was not run.
+Known gaps: the agent's folder snapshots have no watcher on macOS (they walk the folder each turn, which is
+correct but slower on big folders); the file dialogs use Linux desktop services, so Ferrum's built-in dialog
+opens; grammar libraries cannot be loaded from files (the macOS build carries them inside); the Vault's
+Keychain code has never run. A build from source has no server download list (see "Build the remote
+server"); the release package has one.
 
 ### Build the remote server (optional)
 
@@ -340,9 +347,12 @@ Connecting with a server built this way was not tried again; the aarch64 server 
   (`dotnet tool install --global wix --version 5.0.2`). Without WiX it still makes the zip.
 - Linux: `scripts/release-components.sh`, then `scripts/package-linux.sh --components dist/components --check`
   writes a `tar.gz` and `.deb` packages to `dist/`. No AppImage or `.rpm`.
-- macOS: `scripts/package-macos.sh --check` writes `Ferrum.app` (with the Ferrum icon) and a zip to `dist/`;
-  `--dmg` adds a disk image. The app is signed ad-hoc only (no Developer ID, not notarized), so another Mac
-  blocks it until it is opened with right-click > Open. It is built for the Mac's own architecture only.
+- macOS: `scripts/package-macos.sh --components DIR --check` writes `Ferrum.app` (with the Ferrum icon) and a
+  zip to `dist/`; `--dmg` adds a disk image. DIR is the Linux `release-components.sh` output of the same
+  commit: its two server lines are built into the binary, so remote windows can download the server.
+  `--dev-no-components` makes a development package without them. The app is signed ad-hoc only (no
+  Developer ID, not notarized): on another Mac, macOS blocks the first start; allow it in System Settings >
+  Privacy & Security > Open Anyway. It is built for the Mac's own architecture only.
 
 Checked: the author builds the Windows zip and MSI on Windows 11. The Linux packages were built and checked on one
 machine earlier; `packaging/guides/INSTALL.md` describes the packages.

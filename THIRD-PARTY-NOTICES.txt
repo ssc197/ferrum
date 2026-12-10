@@ -3,7 +3,7 @@ Ferrum itself is distributed under its own licence (see the LICENSE file of the 
 It contains, or (the remote server and the grammar libraries, which are components) is delivered
 with, the third-party software below. Each crate is used under the licence named in its section;
 the licence texts follow. The fonts have their own notices (OFL-*.txt, SymbolsNerdFont-*.txt).
-426 crates, then musl libc and the Rust standard library. A licence text over 4 KB that repeats an earlier one is
+428 crates, then musl libc and the Rust standard library. A licence text over 4 KB that repeats an earlier one is
 not printed again; its section says where it is.
 
 ==============================================================================
@@ -2706,6 +2706,35 @@ Repository: https://github.com/madsmtm/objc2
 This crate ships no licence file. It declares the licence MIT; its standard text follows.
 
 Copyright (c) Steven Sheldon, Mads Marquart
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+==============================================================================
+block2 0.6.2
+Licence: MIT
+Source: https://crates.io/crates/block2/0.6.2
+Repository: https://github.com/madsmtm/objc2
+==============================================================================
+
+This crate ships no licence file. It declares the licence MIT; its standard text follows.
+
+Copyright (c) Mads Marquart
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
@@ -22627,6 +22656,41 @@ SOFTWARE.
 wgpu-core 30.0.2
 Licence: MIT OR Apache-2.0
 Source: https://crates.io/crates/wgpu-core/30.0.2
+Repository: https://github.com/gfx-rs/wgpu
+==============================================================================
+
+--- LICENSE.APACHE ---
+
+(the same text as LICENSE-APACHE of android-activity 0.6.1, above)
+
+--- LICENSE.MIT ---
+
+MIT License
+
+Copyright (c) 2025 The gfx-rs developers
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+==============================================================================
+wgpu-core-deps-apple 30.0.2
+Licence: MIT OR Apache-2.0
+Source: https://crates.io/crates/wgpu-core-deps-apple/30.0.2
 Repository: https://github.com/gfx-rs/wgpu
 ==============================================================================
 
