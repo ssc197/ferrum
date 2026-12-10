@@ -197,6 +197,7 @@ THIRD-PARTY-NOTICES.txt                 -> sh:scripts/test-release-components.sh
 .gitattributes                          -> none
 .work/*                                 -> none
 .claude/*                               -> none
+assets/screenshots/*                    -> none
 assets/*                                -> ferrum:brand_icons ferrum:forge_theme
 packaging/*                             -> @packaging
 build-windows.ps1                       -> @packaging
@@ -209,6 +210,7 @@ scripts/release-components.sh           -> @packaging ferrum-components:*
 scripts/test-release-components.sh      -> sh:scripts/test-release-components.sh
 scripts/check-feature-builds.sh         -> none
 scripts/build-*.sh                      -> none
+scripts/screenshots.sh                  -> none
 scripts/check-built-manifest.sh         -> none
 scripts/sync-to-windows.sh              -> none
 scripts/wsl-e2e/*                       -> none
