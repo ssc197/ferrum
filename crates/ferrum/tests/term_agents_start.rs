@@ -402,9 +402,12 @@ fn a_forged_approval_record_is_accepted_and_the_doc_says_so() {
     let st = run(&e, &format!("{}{}{GATE_START}wait-for 20000 /agent/terminal/chats/0/state == \"running\"\n", resolved(0), pick("term:fake")));
     assert_eq!(st["agent"]["terminal"]["confirm"]["shown"], 0, "a record written by anything that can write the state folder is accepted");
     assert_eq!(spawns(&st), 1);
+    // the stated limit, in the code's own documentation and, when the tree has the design document, there too
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let spec = std::fs::read_to_string(root.join("docs/TERMINAL_AGENTS.md")).unwrap().split_whitespace().collect::<Vec<_>>().join(" ");
-    assert!(spec.contains("whatever can write `settings.json` can write that record too"), "the spec states the limit");
+    if let Ok(spec) = std::fs::read_to_string(root.join("docs/TERMINAL_AGENTS.md")) {
+        let spec = spec.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(spec.contains("whatever can write `settings.json` can write that record too"), "the spec states the limit");
+    }
     let code = std::fs::read_to_string(root.join("crates/ferrum/src/agent/termchat/confirm.rs")).unwrap();
     assert!(code.contains("a forged record is accepted"), "the module states the limit");
 }

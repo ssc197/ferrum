@@ -1017,7 +1017,7 @@ pub fn code_of(r: &Response) -> String {
 
 /// The listener's counts the Vault view shows:
 /// callers whose user could not be told, where they are refused (Linux), and requests with an
-/// unknown address. Where an unknown caller is served the count is in the dump only
+/// unknown address. Where an unknown caller is served the count is in the dump only.
 pub fn view_lines(wb: &Workbench) -> Vec<String> {
     let Some(ep) = ui(wb).ep.as_ref() else { return Vec::new() };
     let n = ep.stats();

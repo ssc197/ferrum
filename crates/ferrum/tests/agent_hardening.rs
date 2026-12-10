@@ -355,7 +355,7 @@ fn more_paths_than_fit_are_counted_and_expand() {
     assert!(cb["notShown"].is_null() || !cb["notShown"].as_str().unwrap_or("").contains("more path"));
 }
 
-/// A writing tool call with a path the policy cannot
+/// Runtime half of the bridge check: a writing tool call with a path the policy cannot
 /// resolve (`<folder>/../outside.txt`) is refused like an outside path, never offered.
 #[test]
 fn an_unresolvable_write_path_is_refused() {
@@ -375,7 +375,7 @@ fn an_unresolvable_write_path_is_refused() {
     assert!(t.contains("reject"), "the agent got the reject answer: {t}");
 }
 
-/// The full command is classified, and the card says how
+/// Runtime half of the bridge check: the full command is classified, and the card says how
 /// much of it it does not show.
 #[test]
 fn a_long_command_is_classified_in_full_and_the_card_says_what_is_hidden() {

@@ -433,7 +433,7 @@ fn the_windows_script_has_the_grammar_switch_the_licence_gate_and_stages_the_lay
     assert_eq!(ps.matches("\n$GrammarsAsComponents = ").count(), 1, "exactly one switch line");
     assert!(ps.contains("\n$GrammarsAsComponents = $false\n") || ps.contains("\n$GrammarsAsComponents = $true\n"));
     assert!(at("\n$GrammarsAsComponents = ") < at("function Step"), "the switch sits at the top of the script");
-    assert!(ps.contains("THE SWITCH") && ps.contains("docs\\WINDOWS.md") && ps.contains("has never run on a real Windows machine"));
+    assert!(ps.contains("THE SWITCH") && ps.contains("packaging\\guides\\WINDOWS.md") && ps.contains("packaging\\guides\\INSTALL.md") && ps.contains("has never run on a real Windows machine"));
     assert!(ps.contains("$ferrumFeatures = if ($GrammarsAsComponents) { \"gpu\" } else { \"gpu,bundled-grammars\" }"));
     assert!(ps.contains("cargo build --release -p ferrum --no-default-features --features $ferrumFeatures"));
     // the DLLs are still built, hashed into the manifest and in the components zip, whatever the switch says
@@ -601,9 +601,44 @@ fn package_linux_installs_the_agent_launcher() {
 /// their line ends into CRLF (`core.autocrlf`): the attribute pins them.
 #[test]
 fn the_files_the_licence_check_compares_keep_lf_line_ends() {
+    // A copy of the tree without its git data (an exported copy) has no attributes to ask git about:
+    // the rules in `.gitattributes` are read instead.
+    if !repo().join(".git").exists() {
+        let attrs = std::fs::read_to_string(repo().join(".gitattributes")).expect(".gitattributes");
+        let rules: Vec<Vec<&str>> = attrs.lines().map(|l| l.split_whitespace().collect()).collect();
+        for pat in ["THIRD-PARTY-NOTICES.txt", "packaging/licenses/*.txt"] {
+            assert!(rules.iter().any(|r| r.first() == Some(&pat) && r.contains(&"text") && r.contains(&"eol=lf")), "{pat} needs `text eol=lf` in .gitattributes: {attrs}");
+        }
+        return;
+    }
     for f in ["THIRD-PARTY-NOTICES.txt", "packaging/licenses/SOURCES.txt", "packaging/licenses/musl-1.2.5-COPYRIGHT.txt"] {
         let o = Command::new("git").current_dir(repo()).args(["check-attr", "text", "eol", "--", f]).output().expect("git");
         let t = String::from_utf8_lossy(&o.stdout).to_string();
         assert!(t.contains("text: set") && t.contains("eol: lf"), "{f} needs `text eol=lf` in .gitattributes: {t}");
     }
+}
+
+/// The user guides that the packages ship live in `packaging/guides`, and both package scripts copy
+/// them from there (the Windows zip as `INSTALL.md` and `README-WINDOWS.md`, the Linux packages as
+/// `INSTALL.md`). A guide names no file that no package ships: no link into the source tree's
+/// documents and no other markdown file but the one shipped beside it.
+#[test]
+fn the_shipped_guides_come_from_packaging_guides_and_name_no_unshipped_file() {
+    let install = std::fs::read_to_string(repo().join("packaging/guides/INSTALL.md")).expect("packaging/guides/INSTALL.md");
+    let windows = std::fs::read_to_string(repo().join("packaging/guides/WINDOWS.md")).expect("packaging/guides/WINDOWS.md");
+    let linux = std::fs::read_to_string(repo().join("scripts/package-linux.sh")).unwrap();
+    assert!(linux.contains("\"$REPO/packaging/guides/INSTALL.md\" \"$T/INSTALL.md\""), "the tar.gz carries INSTALL.md");
+    assert!(linux.contains("\"$REPO/packaging/guides/INSTALL.md\" \"$D/usr/share/doc/ferrum/INSTALL.md\""), "the .deb carries INSTALL.md");
+    assert!(!linux.contains("[ -f \"$REPO/packaging/guides/INSTALL.md\" ]"), "a missing guide stops the packaging");
+    assert!(linux.contains("Full instructions: INSTALL.md (shipped beside this file)."));
+    let ps = std::fs::read_to_string(repo().join("build-windows.ps1")).unwrap().replace("\r\n", "\n");
+    assert!(ps.contains("(Join-Path $PSScriptRoot \"packaging\\guides\\INSTALL.md\") (Join-Path $stage \"INSTALL.md\")"));
+    assert!(ps.contains("(Join-Path $PSScriptRoot \"packaging\\guides\\WINDOWS.md\") (Join-Path $stage \"README-WINDOWS.md\")"));
+    for (name, text) in [("INSTALL.md", &install), ("WINDOWS.md", &windows)] {
+        for bad in ["docs/", "docs\\", "Summary.md", ".work/", "ROADMAP", "AGENT_MODE.md", "TERMINAL_AGENTS.md"] {
+            assert!(!text.contains(bad), "{name} mentions {bad}");
+        }
+    }
+    // the only other file a guide names is its sibling, which ships beside it
+    assert!(windows.contains("`INSTALL.md`") && install.contains("`README-WINDOWS.md`"));
 }

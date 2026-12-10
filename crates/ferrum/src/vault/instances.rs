@@ -71,7 +71,7 @@ struct Draft {
     vars_asked: usize,
     /// The instance as the flow first read it from the snapshot (None: there was none). The
     /// save starts from it, never from a later snapshot, and carries its digest
-    /// (`based_on`): the service refuses it unless it is the sealed copy's entry
+    /// (`based_on`): the service refuses it unless it is the sealed copy's entry.
     start: Option<Instance>,
     /// The plain values and variables were taken from the instance (or a former attempt).
     loaded: bool,
