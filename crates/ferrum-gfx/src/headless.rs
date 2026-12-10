@@ -3,7 +3,7 @@
 //! no GPU at all.
 
 use crate::app::Cx;
-use crate::backend::Backend;
+use crate::backend::{Backend, RendererInfo};
 use crate::geometry::Size;
 use crate::gpu_info::GpuInfo;
 #[cfg(feature = "gpu")]
@@ -100,24 +100,29 @@ impl Headless {
     /// Offscreen renderer with an explicit backend (`FERRUM_RENDERER` still overrides).
     /// A GPU that cannot be initialized falls back to the software renderer.
     pub fn with_backend(text: TextConfig, backend: Backend) -> Result<Self> {
-        let resolved = backend.resolve();
+        let mut renderer = RendererInfo::decide(backend, Backend::from_env());
+        let resolved = renderer.backend;
         #[cfg(feature = "gpu")]
         let (engine, info) = {
             let mut engine = None;
             let mut info = software_info();
             if resolved == Backend::Gpu {
-                renderer::prepare_env();
-                match renderer::create_gpu(None, None) {
-                    Ok((gpu, _)) => {
-                        let renderer = Renderer::new(
-                            &gpu.device,
-                            &gpu.queue,
-                            wgpu::TextureFormat::Rgba8Unorm,
-                        );
-                        info = gpu.info.clone();
-                        engine = Some(Engine::Gpu(Box::new(GpuEngine { renderer, gpu })));
+                if let Some(why) = crate::backend::test_gpu_failure() {
+                    log::warn!("GPU unavailable ({why}); using the CPU renderer");
+                } else {
+                    renderer::prepare_env();
+                    match renderer::create_gpu(None, None) {
+                        Ok((gpu, _)) => {
+                            let renderer = Renderer::new(
+                                &gpu.device,
+                                &gpu.queue,
+                                wgpu::TextureFormat::Rgba8Unorm,
+                            );
+                            info = gpu.info.clone();
+                            engine = Some(Engine::Gpu(Box::new(GpuEngine { renderer, gpu })));
+                        }
+                        Err(e) => log::warn!("GPU unavailable ({}); using the software renderer", crate::backend::redact_paths(&format!("{e:#}"))),
                     }
-                    Err(e) => log::warn!("GPU unavailable ({e:#}); using the software renderer"),
                 }
             }
             (engine, info)
@@ -139,10 +144,13 @@ impl Headless {
             Engine::Gpu(_) => Backend::Gpu,
             Engine::Software { .. } => Backend::Software,
         };
+        if backend != resolved {
+            renderer = renderer.gpu_failed();
+        }
         let ts = TextSystem::new(text);
         let mut cx = Cx::offscreen_with(ts, Size::new(800.0, 600.0), 1.0);
         cx.set_gpu_info(info.clone());
-        cx.set_backend(backend);
+        cx.set_renderer(RendererInfo { backend, ..renderer });
         Ok(Self {
             engine,
             scene: Scene::new(Size::new(800.0, 600.0), 1.0),

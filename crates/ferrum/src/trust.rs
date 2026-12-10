@@ -775,7 +775,7 @@ pub fn forget_to(store: &Path, path: &str) -> std::io::Result<()> {
 /// Settings read from the user layer only, in every folder, trusted or not:
 /// 3.9: a workspace must not change who can reach the host or what is excluded).
 /// `crate::collab::setting` is how they are read.
-pub const USER_ONLY_KEYS: &[&str] = &["ferrum.collab.", "ferrum.startupMode", "ferrum.agentMode.", "ferrum.components.", "ferrum.features.", "ferrum.vault."];
+pub const USER_ONLY_KEYS: &[&str] = &["ferrum.collab.", "ferrum.startupMode", "ferrum.agentMode.", "ferrum.components.", "ferrum.features.", "ferrum.vault.", "ferrum.window.renderer"];
 
 /// Settings whose workspace (`.vscode/settings.json`) value is ignored while the folder is
 /// untrusted: anything that selects a program, its arguments / environment, a resource
@@ -809,6 +809,9 @@ pub fn is_restricted_key(k: &str) -> bool {
         // user's choice only.
         "ferrum.startupMode",
         "ferrum.agentMode.",
+        // Whether Ferrum loads a graphics driver: the user's choice only
+        // (`ferrum_workspace::Settings::renderer_setting` reads the user layer in every folder).
+        "ferrum.window.renderer",
     ];
     if PREFIXES.iter().any(|p| k == p.trim_end_matches('.') || k.starts_with(p)) {
         return true;
@@ -1277,6 +1280,12 @@ pub fn decorate_status(wb: &mut Workbench) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_renderer_setting_is_user_only_and_restricted() {
+        assert!(super::USER_ONLY_KEYS.iter().any(|p| "ferrum.window.renderer".starts_with(p)));
+        assert!(super::is_restricted_key("ferrum.window.renderer"));
+    }
+
     use super::*;
 
     /// The decision function's rules: nearest recorded ancestor wins (nested untrusted inside

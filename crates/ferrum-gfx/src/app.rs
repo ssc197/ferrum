@@ -1,6 +1,6 @@
 //! App shell: window + event loop + redraw-on-demand + timers + waker.
 
-use crate::backend::Backend;
+use crate::backend::{Backend, RendererInfo};
 use crate::clipboard::Clipboard;
 use crate::geometry::{Color, Point, Rect, Size};
 use crate::input::{ClickTracker, CursorIcon, Event, Key, Modifiers, MouseButton};
@@ -160,6 +160,7 @@ pub struct Cx {
     gpu_info: Option<GpuInfo>,
     render_stats: RenderStats,
     backend: Backend,
+    renderer: RendererInfo,
     software_stats: Option<SoftwareStats>,
     verify_frame: bool,
     frame_check: Option<FrameCheck>,
@@ -233,6 +234,7 @@ impl Cx {
             gpu_info: None,
             render_stats: RenderStats::default(),
             backend: Backend::Software,
+            renderer: RendererInfo::default(),
             software_stats: None,
             verify_frame: false,
             frame_check: None,
@@ -248,8 +250,15 @@ impl Cx {
         self.gpu_info = Some(info);
     }
 
-    pub(crate) fn set_backend(&mut self, b: Backend) {
-        self.backend = b;
+    pub(crate) fn set_renderer(&mut self, r: RendererInfo) {
+        self.renderer = r;
+        self.backend = r.backend;
+    }
+
+    /// Which renderer is active and what decided it (`auto`, the setting, `FERRUM_RENDERER`,
+    /// or a fallback from the GPU renderer).
+    pub fn renderer(&self) -> RendererInfo {
+        self.renderer
     }
 
     /// Logical window size.
@@ -636,6 +645,8 @@ struct Runner<A: AppHandler> {
     settle_at: Option<Instant>,
     /// `FERRUM_SOFT_FULL_DAMAGE=1`: always present the whole surface.
     force_full_damage: bool,
+    /// The renderer decision; updated when the GPU renderer cannot start.
+    renderer: RendererInfo,
 }
 
 /// Open the window and run the event loop until `cx.quit()`.
@@ -647,7 +658,8 @@ pub fn run(config: WindowConfig, app: impl AppHandler + 'static) -> Result<()> {
     // The same check `ferrum` makes at start: a missing window library is an error here, not winit's panic.
     ferrum_platform::display::preflight().map_err(anyhow::Error::msg)?;
     let started = Instant::now();
-    let backend = config.backend.resolve();
+    let renderer = RendererInfo::decide(config.backend, Backend::from_env());
+    let backend = renderer.backend;
     // Must stay first: may set an environment variable, which is only sound before any
     // thread is spawned (this crate spawns the font thread right below).
     #[cfg(feature = "gpu")]
@@ -694,6 +706,7 @@ pub fn run(config: WindowConfig, app: impl AppHandler + 'static) -> Result<()> {
         full_present_frames: 0,
         settle_at: None,
         force_full_damage: std::env::var_os("FERRUM_SOFT_FULL_DAMAGE").is_some_and(|v| v != "0"),
+        renderer,
     };
     event_loop.run_app(&mut runner).context("event loop")?;
     // Drop renderer objects before the window.
@@ -856,11 +869,14 @@ impl<A: AppHandler> Runner<A> {
         let mut backend = self.config.backend;
         #[cfg(feature = "gpu")]
         let gfx = if backend == Backend::Gpu {
-            match create_gpu_gfx(el, &window) {
+            match crate::backend::test_gpu_failure().map_or_else(|| create_gpu_gfx(el, &window), |why| Err(anyhow::anyhow!(why))) {
                 Ok(g) => g,
                 Err(e) => {
-                    log::warn!("GPU renderer unavailable ({e:#}); falling back to software");
+                    // The window must come up: the CPU renderer takes over. The reason is
+                    // logged without paths; the user is told once, after the window is up.
+                    log::warn!("GPU renderer unavailable ({}); using the CPU renderer", crate::backend::redact_paths(&format!("{e:#}")));
                     backend = Backend::Software;
+                    self.renderer = self.renderer.gpu_failed();
                     create_soft_gfx(&window)?
                 }
             }
@@ -901,7 +917,7 @@ impl<A: AppHandler> Runner<A> {
         cx.window = Some(window.clone());
         cx.waker = waker;
         cx.gpu_info = Some(info);
-        cx.backend = backend;
+        cx.set_renderer(self.renderer);
         self.app.init(&mut cx);
         cx.redraw = true;
         log::info!("startup to init done in {:?}", self.started.elapsed());

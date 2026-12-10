@@ -25,7 +25,7 @@ pub mod text;
 pub mod ui;
 
 pub use app::{AppHandler, Cx, FrameCheck, FrameTimings, NativeWindow, PresentPlan, Waker, WindowConfig, present_plan, run};
-pub use backend::Backend;
+pub use backend::{Backend, RendererInfo, RendererSource, choose, redact_paths};
 pub use geometry::{Color, Point, Rect, Size};
 pub use headless::{Headless, RgbaImage, render_to_png};
 pub use input::{CursorIcon, Event, Key, Keystroke, KeystrokeParseError, Modifiers, MouseButton, key_press_text};
