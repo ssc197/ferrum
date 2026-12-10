@@ -1,0 +1,7 @@
+[package]
+name = "orbit"
+version = "0.1.0"
+edition = "2021"
+description = "Prints the services of a config file as a table"
+
+[dependencies]

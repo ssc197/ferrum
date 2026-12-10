@@ -1,8 +1,11 @@
-# Ferrum
+<p align="center"><img src="assets/brand/png/ferrum-128.png" width="96" height="96" alt="The Ferrum icon: a white letter F on a rust-coloured rounded square"></p>
+<h1 align="center">Ferrum</h1>
 
 Ferrum: a fast, native code editor written in Rust. VS Code's feel, no Electron, no GPU needed, near-zero idle CPU. Windows-first with WSL, Claude Code and Codex built in.
 
 Status: alpha. Expect bugs and missing pieces.
+
+<p align="center"><img src="assets/screenshots/editor.png" width="100%" alt="The Ferrum editor in the default Ferrum Forge theme with a small Rust project open: the Explorer, two tabs, a highlighted Rust file with the minimap, a terminal with git output and the status bar showing the branch main"></p>
 
 ## Why Ferrum
 
@@ -21,6 +24,9 @@ Status: alpha. Expect bugs and missing pieces.
   `settings.json` names for the commands Ferrum has. VS Code colour theme files load.
 - **WSL-first on Windows.** The editor runs on Windows. A small server runs inside your WSL distribution and
   does the file, git, language-server and terminal work there. Typing never crosses the link.
+- **Two modes, one window.** The editor with the agent chat beside it, and Agent Mode: a chat list and the
+  chat, with no editor on screen. Ctrl+Alt+E switches in both directions at any time, in the same window and
+  process, with no restart; the chat you are in, its agent session and a running turn carry on.
 
 Memory, measured for this README on 2026-12-09: a release build from source on Ubuntu 24.04 under WSL2, a
 real window drawn by the CPU renderer, idle for 20 seconds, the folder not trusted (so no language server and
@@ -52,6 +58,8 @@ Every line describes code that is in the tree today. The limits are in "What is 
 - Crash recovery: unsaved changes are journaled and offered again after a crash. On by default.
 - Workspace trust: an untrusted folder starts no language server and no agent.
 
+<p align="center"><img src="assets/screenshots/editor-light.png" width="80%" alt="The same editor window in the built-in Ferrum Light theme"></p>
+
 **AI agents** (more in "Built-in AI agents")
 - Claude Code and Codex in a chat. Any other agent that speaks the Agent Client Protocol (ACP) can be added
   in the user setting `ferrum.agent.customAgents`: an `id`, a `name` and the `command` that starts it.
@@ -74,10 +82,23 @@ Every line describes code that is in the tree today. The limits are in "What is 
   whether each is safe to delete, and cleans them up. When the worktrees of Claude Code and Codex pass 15 GB
   (a setting), the status bar and one notification say so.
 
+<p align="center"><img src="assets/screenshots/chat-review.png" width="100%" alt="Review beside the editor: the file an agent's turn changed, what Ferrum computed about the turn, and the added lines as a diff with Keep, Revert This Turn, Revert File, Mark Reviewed and Revert buttons; the editor shows the same lines marked"></p>
+
 **Agent Mode**
 - The same window as a chat list, the chat, and file changes as cards with a diff. No editor is on screen
   and none of its services run (language servers, git, file index).
 - A chat without a project gets a private scratch folder. Ctrl+Alt+E switches to the editor, keeping the chat.
+- Switch at any time: Ctrl+Alt+E in both directions, the "Agent mode" button in the editor's title bar and
+  "Open in editor" in Agent Mode's, or the commands "Switch to Agent Mode" and "Open in Editor" in the command
+  palette. `ferrum --agent` starts a window in Agent Mode, `ferrum --ide` in the editor. The window and the
+  process stay the same, and so do the folder, the chat, its agent session and a turn that is running. The
+  first switch to the editor starts the editor's services for the folder and restores its tabs; switching
+  back stops them again, keeps files with unsaved changes open and leaves terminals running. A window in a
+  collaboration session cannot switch to Agent Mode.
+
+| The editor, with the chat beside it | Agent Mode, the same chat |
+|---|---|
+| <img src="assets/screenshots/chat.png" alt="The editor with the agent chat at the right: the question, the agent's answer, its Read and Edit tool rows, an answered permission card and the Activity list; the editor shows the lines the agent added to src/table.rs"> | <img src="assets/screenshots/agent-mode.png" alt="Agent Mode with the same chat: a chat list with three chats at the left, the conversation with a file-change card in the middle, and the Changes pane with the diff of src/table.rs at the right"> |
 
 **Vault**
 - API keys are kept in one encrypted file. An agent names a key; Ferrum makes the HTTP request, adds the key,
@@ -87,11 +108,15 @@ Every line describes code that is in the tree today. The limits are in "What is 
 - Add a key with a name, an address (or a pasted `curl` line) and the key. An agent can propose the name
   and address of a new key; you type the key yourself.
 
+<p align="center"><img src="assets/screenshots/vault.png" width="100%" alt="The Vault view with four keys named staging-api, payments-test, maps and search-index; the first is expanded and shows its address, how the key is sent, the allowed methods and the switch for agents in this folder. No key value is shown anywhere"></p>
+
 **Terminal in chat**
 - "Terminal" in the chat's agent menu runs your own shell in the chat area. Each terminal chat is listed in
   History, and Review lists the files that changed in the folder while it ran.
 - An ended terminal chat keeps its screen and scrollback while Ferrum runs. The screen is never written to
   disk: after a restart the chat is still listed, without its screen.
+
+<p align="center"><img src="assets/screenshots/terminal-chat.png" width="100%" alt="The Terminal entry running a shell in the chat area beside the editor, with the output of two commands"></p>
 
 **Remote**
 - Open a folder in WSL, on an SSH host or in a running container. A small server does the file, git,
