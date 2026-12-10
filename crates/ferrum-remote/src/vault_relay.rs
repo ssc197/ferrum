@@ -1,4 +1,4 @@
-//! The editor's half of the Vault relay (protocol 17, capability `vault-relay`;
+//! The editor's half of the Vault relay (protocol 17, capability `vault-relay`):
 //! the server listens on a loopback port of its
 //! host and opens one channel per accepted connection; here each such channel becomes a
 //! [`VaultRelayStream`] (bytes both ways, `Read` + `Write`) for the editor's Vault endpoint,

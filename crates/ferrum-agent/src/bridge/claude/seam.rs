@@ -21,7 +21,7 @@
 //!   SPAWNING THREAD exits, so a child started from a short-lived thread (a closed child's
 //!   reader, which used to start the session that waited for its slot) is killed with it.
 //!   Lines for a child that is not started yet wait in order and are written first.
-//! * **The project-configuration gate before EVERY spawn**:
+//! * **The project-configuration gate before EVERY spawn** rule
 //!   7): [`crate::project_config::SpawnGate::check`] runs on `claude-spawn` right before
 //!   each `spawn_local` (a fresh bounded scan, no lock held: the other sessions carry on).
 //!   A refused spawn does not happen; the session's `session/new` / prompt fails with an

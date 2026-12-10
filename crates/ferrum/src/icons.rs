@@ -78,7 +78,9 @@ pub enum Icon {
     LayoutSidebarRight(bool),
     /// A person (`status.collab.participants`; codicon `person`).
     Person,
-    /// A person with a plus.
+    /// A person with a plus (the Share button and `status.collab`).
+
+
     LiveShare,
 }
 

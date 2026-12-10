@@ -119,7 +119,7 @@ impl RuntimeConfig {
     }
 }
 
-/// What the app gives ONE chat session when it asks for it:
+/// What the app gives ONE chat session when it asks for it and
 /// environment for the agent's process and a note for its system prompt. Passed as
 /// an argument of [`AgentRuntime::new_session_with`] / [`AgentRuntime::resume_session_with`]
 /// and sent with that request only; never kept for a later one. The session's event
@@ -312,7 +312,7 @@ pub enum RuntimeEvent {
     /// it, before Pause held it (the agent's own wait began then).
     /// `tool_use`: the `tool_use` id the Claude bridge paired the call with (`_ferrum/mcp`'s
     /// `toolUseId`); None when it has none (another agent, or no pairing).
-    /// `local`: a request that came to Ferrum's local endpoint ([`AgentRuntime::local_call`],
+    /// `local`: a request that came to Ferrum's local endpoint ([`AgentRuntime::local_call`]),
     /// not from the agent: `message` is a minimal `tools/call` with
     /// the endpoint's id, `tool_use` is `None`, and the answer reaches nobody here.
     McpRequest { req: McpReqId, session: String, received: u64, turn: TurnId, server: String, local: bool, tool_use: Option<String>, message: Value },

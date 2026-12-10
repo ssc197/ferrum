@@ -54,7 +54,7 @@ pub const CONTROL_DIRS: &[&str] = &[".claude", ".codex", ".agents"];
 /// Instruction files that also count when nested in sub-folders or in parent folders.
 pub const INSTRUCTION_FILES: &[&str] = &["AGENTS.md", "AGENTS.override.md", "CLAUDE.md", "CLAUDE.local.md"];
 
-/// What a terminal agent's scan also looks for at the top of the folder:
+/// What a terminal agent's scan also looks for at the top of the folder
 /// the configuration of common command-line agents that can run code or
 /// change behaviour from the folder. Best effort: Ferrum does not know which files a terminal
 /// agent loads. A name ending in `/` is a folder (all of it is read and hashed, bounded like the

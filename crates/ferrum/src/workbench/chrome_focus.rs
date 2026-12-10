@@ -1,5 +1,5 @@
 //! Keyboard focus for the chrome that has no `Focus` of its own: the title bar (menus,
-//! command centre, Share, Chat, layout controls), the activity bar and the status bar
+//! command centre, Share, Chat, layout controls), the activity bar and the status bar.
 //! `workbench.action.focusNextPart` / `focusPreviousPart` (F6 /
 //! Shift+F6, VS Code's) walk title bar → activity bar → side bar → editor → panel →
 //! secondary side bar → status bar; inside the title and status bars Left / Right move,
@@ -84,7 +84,8 @@ pub fn items(wb: &Workbench, part: ChromePart) -> Vec<Item> {
                 .items()
                 .iter()
                 .filter(|i| i.command.is_some())
-                // the 22 px hover pill, not the full-height hit rect
+                // The 22 px hover pill, not the full-height hit rect
+
                 .filter_map(|i| wb.status.rect_of(&i.id).map(|r| (Rect::new(r.x, (r.y + (r.h - m.px(22.0)) * 0.5).round(), r.w, m.px(22.0)), i.id.clone())))
                 .filter(|(r, _)| r.w > 0.0)
                 .collect();

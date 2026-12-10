@@ -1,4 +1,4 @@
-//! The effects seam under the document store and the workbench's file operations
+//! The effects seam under the document store and the workbench's file operations:
 //! the file system, and running work off the UI
 //! thread. Production: the operating system and `std::thread` ([`Os`]). The model test
 //! (`tests/lane_model.rs`): an in-memory file system and a queue of jobs the test runs in

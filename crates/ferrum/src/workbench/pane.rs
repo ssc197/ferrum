@@ -1,4 +1,4 @@
-//! Editor panes: tabs that are not text editors (the Settings editor).
+//! Editor panes: tabs that are not text editors: the Settings editor).
 //!
 //! A pane lives in an editor group's tab (`tabs::TabContent::Pane`) and is taken out of it
 //! while it runs ([`with_pane`]) so it can receive `&mut Workbench`, as side-bar views are.

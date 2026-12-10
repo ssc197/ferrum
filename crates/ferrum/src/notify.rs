@@ -44,7 +44,7 @@ pub struct Toast {
     /// A notice that sums up many per-item ones ("300 files have unsaved changes…"): kept
     /// in view while per-item notices come and go ([`Notifications::push_summary`]).
     pub summary: bool,
-    /// Drawn as a person's request card (a collaboration join
+    /// Drawn as a person's request card: a collaboration join
     /// request). The message stays the accessible name and the dump-state text.
     pub card: Option<Box<JoinCard>>,
     /// "Show more" was activated: the message shows up to [`EXPANDED_LINES`] lines (with
@@ -77,6 +77,7 @@ pub const COLLAPSED_LINES: usize = 3;
 pub const EXPANDED_LINES: usize = 12;
 
 /// The join request card's content.
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct JoinCard {
     /// "Ravi wants to join".
@@ -435,7 +436,7 @@ impl Notifications {
         }
     }
 
-    /// Positions of every toast, newest at the bottom right of `area`
+    /// Positions of every toast, newest at the bottom right of `area`:
     /// 14 px from the right edge and from the bottom, 8 px apart). Uses the wrapping of the
     /// last [`prepare`](Self::prepare) (one line until then).
     pub fn layout(&self, area: Rect, m: &Metrics) -> Vec<ToastBox> {
@@ -445,6 +446,8 @@ impl Notifications {
         let (pad_x, pad_y, lh) = (m.px(16.0), m.px(14.0), m.px(20.0));
         for t in self.list.iter().rev() {
             if t.card.is_some() {
+                // Width 400, the buttons in one row (the first grows with the
+
                 // second, the last is a ghost button sized to its label).
                 let cw = m.px(400.0).min(area.w - m.px(28.0));
                 let h = card_h(m);
@@ -668,6 +671,7 @@ fn needs_answer(t: &Toast) -> bool {
 }
 
 /// The join request card: attention border, elevation 2, the avatar and the
+
 /// request, the security code block, the buttons (primary, secondary, ghost).
 fn paint_card(scene: &mut Scene, cx: &mut Cx, b: &ToastBox, t: &Toast, card: &JoinCard, th: &UiTheme, m: &Metrics) {
     let r = b.rect;

@@ -137,6 +137,7 @@ impl Workbench {
         // The breadcrumb row sits between the strip and the body when shown.
         let crumbs: Vec<bool> = (0..self.groups.len()).map(|i| super::breadcrumbs::shown(self, i)).collect();
         // The follow bar pushes the strip and the body down.
+
         let bars: Vec<f32> = (0..self.groups.len()).map(|i| crate::collab::follow::bar_height(self, i)).collect();
         for (i, g) in self.groups.iter_mut().enumerate() {
             let r = l.groups.get(i).copied().unwrap_or(Rect::ZERO);
@@ -537,6 +538,7 @@ impl Workbench {
             out.push((Rect::new((right - cw).round(), (t.y + (t.h - ch) * 0.5).round(), cw.round(), ch), Hit::TitleChat));
         }
         // The Share button, 8 px left of Chat.
+
         let mut left = (right - cw).round();
         if self.features.on(crate::features::Feature::Collaboration) && crate::collab::ui::share_visible(self) {
             let sw = crate::collab::ui::share_width(self);
@@ -552,6 +554,7 @@ impl Workbench {
             }
         }
         // The avatar stack: where the Share button is (guest) or left of it.
+
         if let Some(aw) = crate::collab::ui::avatars_width(self).filter(|_| self.features.on(crate::features::Feature::Collaboration)) {
             let ah = m.px(24.0);
             out.push((Rect::new((left - m.px(8.0) - aw).round(), (t.y + (t.h - ah) * 0.5).round(), aw.round(), ah), Hit::TitleAvatars));
@@ -609,6 +612,7 @@ impl Workbench {
     fn command_center_text(&self) -> String {
         let folder = self.workspace.as_ref().and_then(|w| w.root.file_name()).map(|n| match self.host.remote() {
             // A collaboration guest: `proj — Alex's session`.
+
             Some(r) if r.is_collab() && !r.distro.is_empty() => format!("{n} — {}'s session", r.distro),
             Some(_) => format!("{n} [{}]", self.host.label()),
             None => n,
@@ -777,7 +781,7 @@ impl Workbench {
         }
     }
 
-    /// Back / Forward are an IDE control: shown while there is an editor area (Agent Mode,
+    /// Back / Forward are an IDE control: shown while there is an editor area (Agent Mode,,
     /// gives the editor area an empty rect).
     fn title_nav_shown(&self) -> bool {
         self.layout.editor_area.w > 0.0 && self.layout.editor_area.h > 0.0

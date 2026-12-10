@@ -74,6 +74,8 @@ pub fn register(r: &mut CommandRegistry) {
         })
         .category(CAT),
     );
+    // Scripts pass `{"participant": n}` or `{"name": s}`; otherwise the
+
     // Quick Pick of the other participants (with where each one is).
     for (id, title, side) in [("ferrum.collab.follow", "Follow Participant...", false), ("ferrum.collab.followToSide", "Follow Participant to the Side...", true)] {
         r.register(
@@ -96,6 +98,8 @@ pub fn register(r: &mut CommandRegistry) {
         })
         .category(CAT),
     );
+    // Scripts pass `{"participant": n}`; otherwise a pick of the guests
+
     // whose role would change.
     r.register(
         Command::new("ferrum.collab.makeReadOnly", "Make Participant Read-Only...", |wb, _cx, a| {
@@ -117,6 +121,7 @@ pub fn register(r: &mut CommandRegistry) {
     );
     r.register(Command::new("ferrum.collab.makeSessionReadOnly", "Make Session Read-Only", |wb, _cx, _| session::set_session_read_only(wb, true)).category(CAT).hidden());
     // The popover's "Guests can edit" switch.
+
     r.register(
         Command::new("ferrum.collab.toggleGuestsCanEdit", "Toggle Guests Can Edit", |wb, _cx, _| {
             if let Some(ro) = wb.collab.host.as_ref().map(|h| h.read_only) {
@@ -141,6 +146,7 @@ pub fn register(r: &mut CommandRegistry) {
         Command::new("ferrum.collab.accept", "Accept Join Request", |wb, _cx, a| {
             let ticket = a.get("ticket").or_else(|| a.get("participant")).and_then(Value::as_u64);
             // Accept: read-write, unless the session is read-only.
+
             let session_ro = wb.collab.host.as_ref().is_some_and(|h| h.read_only);
             let ro = a.get("readOnly").and_then(Value::as_bool).unwrap_or(session_ro);
             session::decide(wb, ticket, true, ro);
@@ -168,6 +174,8 @@ pub fn register(r: &mut CommandRegistry) {
     );
     r.register(Command::new("ferrum.collab.showPopover", "Show Session Popover", |wb, cx, _| super::ui::toggle_popover(wb, cx, true)).category(CAT).hidden());
     // Scripted tests (`FERRUM_TEST_COLLAB=1` only): the cross-process marks, and a signal to
+
+
     // a process (a host killed from the guest's script).
     r.register(
         Command::new("ferrum.collab.test.mark", "Collaboration Test Mark", |wb, _cx, a| {
@@ -243,12 +251,16 @@ pub fn read_marks() -> Value {
     Value::Object(out)
 }
 
+/// The link (prefilled from the clipboard when it holds one),
+
 /// then, the first time, the name.
 fn prompt_join(wb: &mut Workbench, cx: &mut ferrum_gfx::Cx) {
     prompt_join_with(wb, cx, None)
 }
 
-/// The join prompt prefilled with `link`, else
+/// The join prompt prefilled with `link` (the `ferrum://` URL handler), else
+
+
 /// with the clipboard's link. Nothing connects before the user presses Enter.
 pub fn prompt_join_with(wb: &mut Workbench, cx: &mut ferrum_gfx::Cx, link: Option<String>) {
     let clip = link.or_else(|| cx.clipboard_get()).filter(|c| ferrum_collab::invite::Invite::parse(c).is_ok()).unwrap_or_default();
@@ -273,6 +285,7 @@ pub fn prompt_join_with(wb: &mut Workbench, cx: &mut ferrum_gfx::Cx, link: Optio
 }
 
 /// `ferrum.collab.joinSsh` without arguments: the link, then the ssh
+
 /// destination of the host (prefilled from the link's `ssh` field).
 fn prompt_join_ssh(wb: &mut Workbench, cx: &mut ferrum_gfx::Cx) {
     let clip = cx.clipboard_get().filter(|c| ferrum_collab::invite::Invite::parse(c).is_ok()).unwrap_or_default();
@@ -287,6 +300,9 @@ fn prompt_join_ssh(wb: &mut Workbench, cx: &mut ferrum_gfx::Cx) {
         });
     });
 }
+
+/// `ferrum.collab.showMenu`: the Quick Pick
+
 
 pub fn show_menu(wb: &mut Workbench) {
     let mut items = Vec::new();
@@ -324,7 +340,9 @@ pub fn show_menu(wb: &mut Workbench) {
     });
 }
 
-/// `ferrum.collab.follow` / `followToSide` without a participant: the Quick Pick of COLLAB
+/// `ferrum.collab.follow` / `followToSide` without a participant: the Quick Pick
+
+
 /// 3.6 (the name, its role, where it is).
 fn pick_follow(wb: &mut Workbench, side: bool) {
     if !super::presence::in_session(wb) {

@@ -1,4 +1,4 @@
-//! The Review surface (the agent-change review layer;
+//! The Review surface "Agent-change review
 //! layer"; deterministic, no model calls): a second view of the Secondary Side Bar
 //! container ("REVIEW", next to "CHAT"), because in VS Code the changes of a chat editing
 //! session are reviewed in the chat's own container (changed-files list with Keep / Undo,

@@ -73,6 +73,7 @@ pub struct GuestSession {
     pub error: Option<String>,
     /// The host's resume token from the last admission (single use; never dumped or
     /// logged): a rejoin within the host's window needs no new approval.
+
     resume: Option<ResumeToken>,
     /// This attempt is a rejoin of a window that was connected (its documents stay).
     rejoining: bool,
@@ -80,6 +81,7 @@ pub struct GuestSession {
     /// instead of loading again.
     pub resumed: bool,
     /// Join through `ssh -W` to this destination
+
     pub ssh: Option<String>,
     /// The ssh sign-in in the terminal ran for this attempt (a second "needs the user" is a
     /// failure, as for an SSH remote).
@@ -275,6 +277,8 @@ pub fn poll_join(wb: &mut Workbench, cx: &mut Cx) -> bool {
         };
         let cfg = JoinConfig { addrs, session: g.invite.session, secret: g.invite.secret.clone(), request, connect_timeout: Duration::from_secs(5), bind: None };
         match g.ssh.clone() {
+            // The system ssh, `-W 127.0.0.1:<p> -- <dest>`.
+
             Some(dest) => match SshRoute::new(&dest, g.invite.port) {
                 Ok(route) => {
                     log::info!("collab: joining through ssh to {dest}");
@@ -459,6 +463,7 @@ pub fn retry(wb: &mut Workbench, cx: &mut Cx) {
 }
 
 /// `ferrum.collab.rejoin` after a disconnect: dial again presenting the
+
 /// resume token. The window, its tabs and its documents stay; within the host's window the
 /// host lets it in without asking and the documents resume where they were.
 fn rejoin(wb: &mut Workbench, cx: &mut Cx) {
@@ -547,6 +552,8 @@ pub fn on_wake(wb: &mut Workbench, cx: &mut Cx) -> bool {
                     super::presence::forget(wb, id);
                 }
                 if first {
+                    // A guest starts following the host on join.
+
                     super::follow::follow_host_on_join(wb, cx);
                 } else {
                     for n in joined {

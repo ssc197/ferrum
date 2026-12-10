@@ -1,4 +1,4 @@
-//! Network interface addresses and their classification
+//! Network interface addresses and their classification (collaboration invites).
 //!
 //! [`local_addresses`] lists the addresses of the interfaces that are up (`getifaddrs` on
 //! Unix, `GetAdaptersAddresses` on Windows). [`classify`] and [`invite_addresses`] are pure

@@ -1,8 +1,9 @@
 //! Fonts bundled into the binary: Inter (variable, weights 100–900 on
 //! the `wght` axis) for the UI and JetBrains Mono (regular, italic, bold, bold italic) for
 //! code, both under the SIL Open Font License 1.1 (`crates/ferrum-gfx/fonts/OFL-*.txt`);
-//! and Symbols Nerd Font Mono, the last step of the symbol fallback
-//! MIT, with icon sets under MIT, Apache-2.0,
+//! and Symbols Nerd Font Mono, the last step of the symbol fallback (
+
+//! [`crate::TextSystem::font_for_pua`]): MIT, with icon sets under MIT, Apache-2.0,
 //! CC-BY-4.0, OFL-1.1 and the Unlicense (`fonts/SymbolsNerdFont-NOTICE.txt` credits each).
 //!
 //! The data stays in the binary's read-only section: each face is handed to `fontdb` as a

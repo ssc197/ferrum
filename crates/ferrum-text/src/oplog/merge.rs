@@ -4,7 +4,9 @@
 //! inserts in its YATA formulation (Weidner and Kleppmann, "The Art of the Fugue", 2023;
 //! Nicolaescu et al., YATA, 2016). Written from the papers and the design document only.
 //!
-//! Two layers: the buffer's op log stays linear and
+//! Two layers (normative): the buffer's op log stays linear and
+
+
 //! single-replica (a wire op of another replica is applied as an *echo run* authored by
 //! [`Author::Remote`](super::Author::Remote)); the [`EventGraph`] here keeps the wire ops
 //! of all replicas since the floor. The [`Walker`] (a transient list-CRDT state) exists
@@ -20,13 +22,19 @@ use std::collections::{BinaryHeap, HashMap, VecDeque};
 use super::{GroupId, Op, OpId, OpKind, ReplicaId};
 
 /// Most runs the graph keeps since the floor.
+
+
 pub const GRAPH_MAX_RUNS: usize = 65_536;
 /// Most text bytes (inserts and deletes) the graph keeps since the floor.
 pub const GRAPH_MAX_TEXT: usize = 16 << 20;
 /// Remote `(replica, group)` pairs remembered per document.
+
+
 const GROUP_LRU: usize = 1024;
 
 /// Why a collaboration call refused. On every error the caller
+
+
 /// resynchronises the document.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MergeError {
@@ -87,6 +95,8 @@ struct WireRun {
 }
 
 /// The wire ops of all replicas since the floor, in storage order.
+
+
 #[derive(Debug, Default)]
 pub(crate) struct EventGraph {
     ops: VecDeque<WireRun>,
@@ -690,6 +700,8 @@ impl Merger {
     }
 
     /// A guest's start: the floor, the document length at the floor and
+
+
     /// the graph ops after it in the host's storage order; the document (`doc_chars`)
     /// already contains them. The walker is built and checked.
     pub fn from_tail(floor: Option<OpId>, floor_chars: u64, tail: &[Op], own: ReplicaId, doc_chars: u64) -> Result<Merger, MergeError> {

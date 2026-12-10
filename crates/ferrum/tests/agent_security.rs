@@ -720,6 +720,8 @@ fn a12_trust_prompt_mentions_agent_configuration() {
     std::fs::create_dir_all(&ws).unwrap();
     std::fs::create_dir_all(&cfg).unwrap();
     let script = root.join("s.txt");
+    // The one sentence names the agent configuration; the files are listed
+
     // behind Learn more.
     std::fs::write(&script, format!("wait-for 5000 /modal != null\nadvance 500\nclick-at /modal/learnMoreRect\ndump-state {}\n", root.join("t.json").display())).unwrap();
     let out = Command::new(env!("CARGO_BIN_EXE_ferrum"))

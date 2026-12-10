@@ -1,4 +1,4 @@
-//! The Vault relay (protocol 17, capability `vault-relay`).
+//! The Vault relay (protocol 17, capability `vault-relay`, quick keys
 //! A loopback port on this host whose connections are carried, byte for byte, to the
 //! editor's Vault endpoint over the link. An agent in a remote window reaches the endpoint
 //! through it as `http://127.0.0.1:<port>/k/<token>`.

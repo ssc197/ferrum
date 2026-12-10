@@ -397,7 +397,7 @@ fn the_menu_offers_require_a_passphrase_for_a_key_store_vault_only() {
     assert_eq!(o["contextMenu"], json!(["Add Key...", "Add Template with Projects...", p::REQUIRE_TITLE, "Lock", "Clear Log", "Refresh"]));
     let pp = state(&e, "pp-open.json");
     // a passphrase vault where a store is offered also gets Stop
-    // Requiring a Passphrase..., first,
+    // Requiring a Passphrase..., first's order)
     // and Lock When Idle... for the open passphrase vault, before Lock
     assert_eq!(pp["vault"]["protect"]["offered"], json!([p::STOP_TITLE, "Change Passphrase...", p::LOCK_IDLE_TITLE, "Lock"]));
     assert_eq!(pp["contextMenu"], json!(["Add Key...", "Add Template with Projects...", p::STOP_TITLE, "Change Passphrase...", p::LOCK_IDLE_TITLE, "Lock", "Clear Log", "Refresh"]));

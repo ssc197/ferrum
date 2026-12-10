@@ -123,6 +123,7 @@ fn line_height_and_density_settings() {
 }
 
 /// Evidence for review: the editor in each built-in theme.
+
 #[test]
 #[ignore]
 fn screenshots() {

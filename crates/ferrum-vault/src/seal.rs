@@ -1313,8 +1313,7 @@ pub fn covered_lists(sealed: &Sealed, folders: &Folders) -> BTreeMap<String, BTr
 /// `folders.json`. A vault written before the sealed copy existed (`old: None`) adopts it only when its row of
 /// `list` is ticked (its hash in `allow`); otherwise it is removed the same way. An entry
 /// over a bound of `model` keeps only what the copy has. A template whose sealed bases move
-/// loses its switches and grants in both. A kept grant keeps its covered list
-/// .
+/// loses its switches and grants in both. A kept grant keeps its covered list.
 pub fn of_files(files: &Connections, folders: &Folders, old: Option<&Sealed>, list: &DriftList, allow: &BTreeSet<String>, ca_bytes: &dyn Fn(&str) -> Option<Vec<u8>>) -> (Sealed, Folders) {
     // Vault in Agent Mode: copy AND file. Confirm takes the file's off and never its on.
     let mut s = Sealed { agent_mode: old.is_some_and(|o| o.agent_mode) && files.agent_mode, ..Sealed::default() };

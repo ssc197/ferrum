@@ -32,6 +32,7 @@ pub struct ScrollbarStyle {
     pub thumb_active: Color,
     pub min_thumb: f32,
     /// A pill-shaped slider: radius = half the bar's thickness.
+
     pub round: bool,
 }
 
@@ -352,6 +353,8 @@ mod tests {
         assert!(!s.is_animating());
         assert_eq!(s.value(), 3.0);
     }
+
+    /// The slider of a 10 px scroll bar has radius 5 (half its thickness).
 
     #[test]
     fn a_rounded_slider_has_half_its_thickness_as_radius() {

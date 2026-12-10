@@ -551,6 +551,7 @@ fn unfocused_window_flood_is_throttled() {
 }
 
 /// A Powerline prompt, one row:
+
 /// col 0 ' ', 1 U+F111 (Font Awesome circle), 2 ' ', 3-4 "ws", 5 ' ' on Ember;
 /// 6 U+E0B0 (Ember on blue); 7 ' ', 8 U+E0A0 (branch, JetBrains Mono has it), 9 ' ',
 /// 10-13 "main", 14 ' ' on blue; 15 U+E0B4 (blue half circle); 16 ' ', 17 U+F07B (folder),

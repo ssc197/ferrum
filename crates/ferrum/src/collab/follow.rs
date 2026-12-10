@@ -243,7 +243,10 @@ pub fn user_scrolled(wb: &mut Workbench, gi: usize, cx: &mut Cx) {
     }
 }
 
-/// The follow bar's height in group `gi`
+/// The follow bar's height in group `gi` (34; the tab strip and the body move
+
+
+/// down by it).
 pub fn bar_height(wb: &Workbench, gi: usize) -> f32 {
     if group(wb) == Some(gi) { wb.m.px(34.0) } else { 0.0 }
 }
@@ -264,6 +267,7 @@ fn followed(wb: &Workbench) -> Option<(String, Color, bool)> {
 }
 
 /// The follow bar above the tab strip: P's colour at 14 % over the editor, an
+
 /// 8 px dot, "Following <P> — your view moves with theirs", and "Stop following".
 pub fn paint_bar(wb: &mut Workbench, gi: usize, scene: &mut Scene, cx: &mut Cx) {
     let Some(bar) = bar_rect(wb, gi) else { return };

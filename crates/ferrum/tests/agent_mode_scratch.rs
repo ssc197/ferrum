@@ -99,7 +99,7 @@ fn configuration_written_during_the_chat_asks_and_claude_keeps_the_safe_launch()
         [{"text": "second"}]
     ]});
     std::fs::write(bin.join("claude.json"), turns.to_string()).unwrap();
-    // .claude/ must exist for the fake's plain write
+    // Claude/ must exist for the fake's plain write
     let s = format!(
         "{NEW}cmd workbench.action.chat.open\nwait-for 15000 /agent/availKind/claude-code == \"ready\"\n{SUBMIT}{}\
          cmd workbench.action.chat.submit {{\"text\": \"again\"}}\nwait-for 15000 /modal != null\n{}",

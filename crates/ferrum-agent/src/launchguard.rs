@@ -58,7 +58,7 @@ pub fn forbidden_in_with<S: AsRef<str>, C: AsRef<str>>(args: &[S], chosen: &[C])
 /// The environment variables a spawn request may set for an agent process.
 pub const ENV_ALLOWED: &[&str] = &["CLAUDE_CODE_EXECUTABLE", "CODEX_PATH"];
 
-/// The variable that gives an agent process the address of Ferrum's local Vault endpoint
+/// The variable that gives an agent process the address of Ferrum's local Vault endpoint:
 /// an address and a per-chat token, never a key. Never inherited:
 /// an agent process has it only when its launch sets it, in the shape [`vault_url_port`]
 /// accepts.

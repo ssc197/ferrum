@@ -1,4 +1,4 @@
-//! Terminal agents, the chat's body:
+//! Terminal agents, the chat's body
 //! sections 5 and 7): the body of a terminal chat is the program's terminal, keys and pastes go
 //! to the program, the strip says what Ferrum does not do, and the buttons of an exited chat
 //! start it again only after a focus move.

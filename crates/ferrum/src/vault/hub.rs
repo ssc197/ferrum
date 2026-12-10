@@ -111,7 +111,7 @@ const CODEX: &str = "codex";
 /// [`CODEX`], for the view's Codex line.
 pub const CODEX_ID: &str = CODEX;
 
-/// The two doors to the vault's call path.
+/// The two doors to the vault's call path rows 13 and 14).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Door {
     /// The `ferrum` MCP server attached to Claude Code.
@@ -1217,7 +1217,7 @@ fn one_line(s: &str, max: usize) -> String {
     out
 }
 
-/// Calls one prompt turn may send to `fetch` before a card asks the user to continue
+/// Calls one prompt turn may send to `fetch` before a card asks the user to continue:
 /// the 201st waits on the limit card, before it reaches the service.
 pub const TURN_LIMIT: u32 = 200;
 

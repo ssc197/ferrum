@@ -1,4 +1,4 @@
-//! The URL rules as tables: base URLs, placeholders, agent paths,
+//!  as tables: base URLs, placeholders, agent paths,
 //! queries, and the parse-back check.
 
 use std::collections::BTreeMap;

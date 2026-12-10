@@ -818,7 +818,7 @@ pub struct TerminalStart {
     pub path: String,
 }
 
-/// The agent rules of a terminal agent (`OpenTerminal` with `agent_host`;
+/// The agent rules of a terminal agent (`OpenTerminal` with `agent_host`),
 /// checked by the server itself, in this order, each
 /// refusal a fixed sentence (only an environment NAME is ever quoted, never a value):
 ///

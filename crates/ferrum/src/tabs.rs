@@ -8,7 +8,7 @@ use crate::theme::UiTheme;
 use crate::workbench::Metrics;
 use ferrum_gfx::{Cx, FontId, Point, Rect, Scene, TextStyle};
 
-/// What a tab shows: a text editor, or a pane (the Settings editor).
+/// What a tab shows: a text editor, or a pane: the Settings editor).
 pub enum TabContent {
     /// Boxed: an editor view is large and panes are rare.
     Editor(Box<EditorView>),
@@ -155,6 +155,7 @@ pub struct EditorGroup {
     pub drag: Option<(usize, f32)>,
     content_w: f32,
     /// Collaboration presence dots: per document, the participants whose
+
     /// active file it is, in participant order (`collab::presence::refresh_tab_dots`).
     pub presence: Vec<(crate::docs::DocId, Vec<(u8, ferrum_gfx::Color)>)>,
 }
@@ -459,6 +460,7 @@ impl EditorGroup {
 
     /// The width the dots take after the label: 6 px, then 6 px circles 2 px apart, then
     /// "+n".
+
     fn dots_width(&self, doc: crate::docs::DocId, cx: &mut Cx, th: &UiTheme, m: &Metrics) -> f32 {
         let (dots, more) = self.dots_of(doc);
         if dots.is_empty() {

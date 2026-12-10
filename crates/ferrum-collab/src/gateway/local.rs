@@ -1,4 +1,6 @@
 //! `LocalShare`: the gateway's own `ferrum_workspace` services rooted at
+
+
 //! the shared folder of a host whose folder is local. The code mirrors `ferrum-server`'s
 //! `tree.rs` and `services.rs` workers (inbox, outbox, coalescing) without sharing the
 //! binary, with the jail on every path in both directions:

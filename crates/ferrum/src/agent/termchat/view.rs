@@ -1,4 +1,4 @@
-//! The chat's body when it is a terminal chat.
+//! The chat's body when it is a terminal chat (plan
 //! The program's terminal fills the body, a one-line strip under it says where to type
 //! and what Ferrum does not do, and an exited chat shows a banner with **Start Again** and
 //! **Continue**. There is no composer: keys go to the program.

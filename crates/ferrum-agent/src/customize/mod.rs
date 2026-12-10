@@ -1,6 +1,6 @@
 //! Agent customizations: what Claude Code and Codex load besides the prompt (MCP servers,
 //! skills, plugins, slash commands, subagents, hooks, instruction files), found in every
-//! scope (User, Local, Project), with a STATE computed by Ferrum for the launch Ferrum uses
+//! scope (User, Local, Project), with a STATE computed by Ferrum for the launch Ferrum uses.
 //!
 //! * [`scan`]: a bounded read of the known files (nothing executed, no link followed out of
 //!   the project folder) into an [`Inventory`].

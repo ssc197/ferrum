@@ -163,7 +163,9 @@ pub struct Document {
     /// A collaboration guest's document (`crate::collab::docs`): the host's text, never
     /// journaled, saved or prompted for on the guest.
     pub collab: bool,
-    /// A guest's document: its dirty dot, from the host's word.
+    /// A guest's document: its dirty dot, from the host's word (`DocState`).
+
+
     /// Never "unsaved work" of the guest: no prompt, no journal ([`Document::is_dirty`]
     /// stays false).
     pub collab_dirty: bool,
@@ -2668,7 +2670,7 @@ impl DocStore {
     }
 
     /// A collaboration guest's documents: the end of a UI turn sends this turn's edits
-    /// What it integrated (ops that waited for an atomic hold) is reported at
+    ///. What it integrated (ops that waited for an atomic hold) is reported at
     /// the next poll.
     pub fn collab_end_of_turn(&mut self) {
         let Some(c) = self.collab.as_mut() else { return };

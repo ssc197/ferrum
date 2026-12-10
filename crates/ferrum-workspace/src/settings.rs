@@ -125,6 +125,7 @@ pub fn default_settings() -> Value {
         "editor.minimap.enabled": true,
         "editor.minimap.side": "right",
         // A quieter minimap: blocks, 80 columns.
+
         "editor.minimap.renderCharacters": false,
         "editor.minimap.maxColumn": 80,
         "editor.minimap.scale": 1,

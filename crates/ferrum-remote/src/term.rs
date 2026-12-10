@@ -43,7 +43,8 @@ pub struct RemoteTerminalConfig {
     pub osc52: Osc52Policy,
 }
 
-/// What makes a remote terminal a terminal agent
+/// What makes a remote terminal a terminal agent (`OpenTerminal.agent_host`, `expect`,
+/// `gate`).
 #[derive(Clone, Debug)]
 pub struct RemoteTermAgent {
     /// The agent host channel whose folder and trust the program gets.

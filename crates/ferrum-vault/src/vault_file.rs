@@ -700,7 +700,7 @@ impl VaultFile {
 
     /// [`VaultFile::create`] with `sealed` as the new vault's copy, in its first write.
     pub fn create_sealed(dir: &Path, key: NewKey, sealed: Sealed) -> Result<VaultFile, VaultFileError> {
-        // Never made here: a directory that is gone was moved by another process
+        // Never made here: a directory that is gone was moved by another process,
         // and a vault made in its place would take the key's item.
         // Checked with a call that cannot make it.
         match std::fs::symlink_metadata(dir) {
@@ -712,7 +712,7 @@ impl VaultFile {
         if dir.join(VAULT_FILE).exists() {
             return Err(VaultFileError::Refused("a vault file exists already".into()));
         }
-        // A pending or kept passphrase file may be the only copy that opens:
+        // A pending or kept passphrase file may be the only copy that opens
         // 5.6): no new vault beside it; a new vault's first open would remove it.
         let u = Self::unfinished(dir)?;
         if u.pending_passphrase || u.kept {
@@ -956,7 +956,7 @@ impl VaultFile {
     /// Start Over...: move `vault.bin`, and a pending (`vault.bin.rekey`) or kept
     /// (`vault.bin.passphrase-kept`) file of an unfinished switch, aside as
     /// `<name>.damaged-<date>` (one counter for all, added when a name exists). None of them is
-    /// deleted or read: a pending or kept file may be the only copy the passphrase opens
+    /// deleted or read: a pending or kept file may be the only copy the passphrase opens,
     /// and the caller offers recovery first ([`VaultFile::unfinished`]).
     /// Works when only a pending or kept file is there. Returns the new path of `vault.bin`, or
     /// of the first file moved when there was none.

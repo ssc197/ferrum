@@ -1,4 +1,4 @@
-//! The fake HTTP server as a program, for manual checks and other crates' tests
+//! The fake HTTP server as a program, for manual checks and other crates' tests.
 //! Prints the origin on the first line, then serves until stdin
 //! closes.
 //!

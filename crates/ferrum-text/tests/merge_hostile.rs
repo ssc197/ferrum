@@ -408,6 +408,8 @@ fn journal_of_a_shared_buffer_recovers_its_text() {
     assert_eq!(r.text.as_deref(), Some(t.as_str()));
 }
 
+/// In a shared buffer a paste over 4 MiB is sealed into runs of at most
+
 /// 4 MiB in the log itself, so every replica's graph has the same run boundaries as the
 /// wire ops (no op of another replica can then name a unit inside a split run), and the
 /// guest integrates them with an undo that still removes the whole paste.

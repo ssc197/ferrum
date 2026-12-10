@@ -286,6 +286,8 @@ fn hosting_a_collaboration_session_takes_the_hub_and_gives_it_back() {
         dump(&e, "a.json")
     );
     let (code, out) = run_vault_env(&e, &s, &[("FERRUM_TEST_COLLAB", "1")]);
+
+
     assert_eq!(code, 0, "{out}");
     ok_answer(&e, 41);
     let r = mcp_response(&e, &json!(44)).unwrap_or_else(|| panic!("no answer to 44"));

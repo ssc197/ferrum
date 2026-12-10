@@ -772,7 +772,7 @@ pub fn forget_to(store: &Path, path: &str) -> std::io::Result<()> {
     write_lists(store, &t, &u)
 }
 
-/// Settings read from the user layer only, in every folder, trusted or not:
+/// Settings read from the user layer only, in every folder, trusted or not
 /// 3.9: a workspace must not change who can reach the host or what is excluded).
 /// `crate::collab::setting` is how they are read.
 pub const USER_ONLY_KEYS: &[&str] = &["ferrum.collab.", "ferrum.startupMode", "ferrum.agentMode.", "ferrum.components.", "ferrum.features.", "ferrum.vault."];
@@ -1175,6 +1175,8 @@ fn trust_modal(root: &Path) -> Modal {
     let r2 = root.to_path_buf();
     // "Don't Trust" (the cancel button) is the default; "Trust Folder" is irreversible: it
     // needs a click, or a deliberate focus move + Enter after the input guard (`modal.rs`).
+    // One sentence; the full explanation behind "Learn more"; the safety
+
     // notes always visible.
     let notes: Vec<String> = broad_folder_note(root).into_iter().chain(weak_identity_note(root).map(str::to_string)).collect();
     Modal::new(
@@ -1529,6 +1531,8 @@ mod tests {
         assert!(trust_refusal(&dl).is_none(), "a warning, not a refusal");
         assert_eq!(broad_folder_note_in(&base, &special), None);
     }
+
+    /// The trust prompt is one sentence, the full text behind Learn more,
 
     /// the safety notes on their own lines; Trust Folder stays irreversible, Don't Trust
     /// the default.

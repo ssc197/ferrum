@@ -323,7 +323,7 @@ pub fn before_send(wb: &mut Workbench, cx: &mut Cx, text: &str) -> Result<bool, 
     }
 }
 
-/// A terminal chat without a project starts
+///  A terminal chat without a project starts
 /// (`termchat::new_chat`, before the first step of its start and before the chat exists: opening
 /// the folder ends every chat of the window's old one): its scratch folder is made now, as the
 /// first message of a chat makes it ([`before_send`]: two `mkdir` on the UI thread, then the

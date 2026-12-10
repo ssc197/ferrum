@@ -1,4 +1,4 @@
-//! The startup
+//! Agent Mode: the startup
 //! choice and the first-run page, the Customize and Settings pages, the title bar, the
 //! command filter and the Agent Mode keys.
 //!

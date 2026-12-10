@@ -1,4 +1,4 @@
-//! The guest's documents (`CollabBackend`): a document of
+//! The guest's documents `CollabBackend`, 6.1 to 6.7): a document of
 //! a guest window loads from the host's snapshot and is edited together through
 //! `ferrum_collab::sync::GuestDoc`. No journal and no file on the guest's disk; a save is
 //! the host's (`DocSave`); the dirty dot is the host's word (`DocState`).
@@ -111,8 +111,10 @@ impl CollabBackend {
         self.docs.get(&id).map(|g| g.path().clone())
     }
 
-    /// Send this guest's presence
-    /// False: not connected.
+    /// Send this guest's presence (on the documents channel, after the turn's
+
+
+    /// ops). False: not connected.
     pub fn send_presence(&mut self, presence: msg::PresenceW) -> bool {
         if self.detached {
             return false;
@@ -161,6 +163,7 @@ impl CollabBackend {
     }
 
     /// A rejoin: the new connection's documents channel. `resumed`: the
+
     /// host took the resume token (the same participant): every document sends `DocResume`
     /// with the ops the host has not confirmed and continues where it was (or, when it
     /// cannot, is resynchronised by the host). Otherwise the host admitted a new

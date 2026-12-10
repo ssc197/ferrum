@@ -91,10 +91,11 @@ pub enum SpawnTarget {
     Local,
     /// On a remote host (WSL distro) through `ferrum-server`, in that host's login
     /// environment. Not implemented yet: the spec is carried so the app can
+    /// route it.
     Remote { host: String },
 }
 
-/// The agent's environment. `set` may hold a per-chat secret (the Vault address of
+/// The agent's environment. `set` may hold a per-chat secret (the Vault address).
 /// `Debug` prints the names of `set`, never a value.
 #[derive(Clone, PartialEq, Eq, Default)]
 pub struct EnvSpec {

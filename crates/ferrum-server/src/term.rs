@@ -6,7 +6,7 @@
 //! under a flood (`yes`) the grid absorbs everything in between, so nothing queues and
 //! the client gets the newest screen as fast as it can paint, never a backlog.
 //!
-//! A terminal agent (`OpenTerminal.agent_host`, capability `terminal-agents`;
+//! A terminal agent (`OpenTerminal.agent_host`, capability `terminal-agents`)
 //! starts only after the server's own checks
 //! (`agent::check_terminal_agent`): its real program in the agent host channel's folder,
 //! the client's arguments and environment as sent, the login `PATH` without empty, relative

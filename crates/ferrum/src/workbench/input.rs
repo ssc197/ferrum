@@ -39,6 +39,7 @@ impl Workbench {
                 return;
             }
             // The collaboration popover holds keyboard focus while it is open.
+
             _ if self.modal.is_none() && self.quick.is_none() && crate::collab::ui::popover_event(self, &ev, cx) => {
                 self.after_event(cx);
                 return;

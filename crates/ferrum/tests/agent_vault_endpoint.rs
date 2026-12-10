@@ -240,7 +240,7 @@ fn the_agent_reads_through_a_quick_key_and_never_holds_the_key() {
     nothing_leaked(&e, &out);
 }
 
-/// The hub's MCP server attached or not makes no difference to the local door:
+/// The hub's MCP server attached or not makes no difference to the local door
 /// its refusal for `Door::Local` never reads `Attached.told` or
 /// `Attached.on`. This build attaches the hub in every window where the local door is open (the
 /// attachment is verified and the local door's conditions are the hub's and more), and it has no
@@ -1654,7 +1654,7 @@ fn a_client_that_gave_up_ends_the_card_and_an_allow_sends_nothing() {
 /// Stop, the end of the turn and a chat that leaves the Chat tab each end the held request with
 /// the hub's answer, and nothing is sent: Stop is the user's `denied` with its sentence; the
 /// turn's end and the closed chat are the runtime's / Ferrum's end of the call, `cancelled`
-/// (`499` when the call was ended). A chat that
+/// (: `499` when the call was ended). A chat that
 /// leaves the tab ends its held request cleanly (the card ends, nothing is sent).
 #[test]
 fn stop_the_end_of_the_turn_and_a_closed_chat_end_the_held_request() {

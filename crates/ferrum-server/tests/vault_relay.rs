@@ -1,4 +1,4 @@
-//! The Vault relay (protocol 17, capability `vault-relay`).
+//! The Vault relay (protocol 17, capability `vault-relay`, quick keys
 //! The server listens on a loopback port of its host and carries each accepted
 //! connection's bytes to the editor, parsing and logging none of them; and the server's own
 //! launch guard on the Vault address (`FERRUM_VAULT_URL`). The server under test is the real

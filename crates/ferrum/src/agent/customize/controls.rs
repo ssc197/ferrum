@@ -1,4 +1,4 @@
-//! ON / OFF, EDIT and UPDATE for every kind of agent customization,
+//! ON / OFF, EDIT and UPDATE for every kind of agent customization section
 //! 19, "Turning things on and off, editing, updating"), Extensions-view style.
 //!
 //! * Every switch is the user's choice in the USER settings layer (`ferrum.agent.mcp`, a

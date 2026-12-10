@@ -1,4 +1,4 @@
-//! The visible ways between the IDE and Agent Mode:
+//! The visible ways between the IDE and Agent Mode
 //! 3.2): the IDE title bar's "Agent mode" button (the mirror of Agent Mode's "Open in
 //! editor"), the Chat button's context menu entry, the Welcome page's Start row and its
 //! "Start in" control. All of them belong to the Agents feature and come and go with it.

@@ -13,7 +13,7 @@
 //! `nav`: the navigation and the chat list.
 //! `pane`: the side pane and the sign-in task sheet.
 //! `firstrun`: the startup choice and the first-run page; `pages`: Customize and Settings in
-//! the centre; `commands`: the command and keybinding filter.
+//! the centre; `commands`: the command and keybinding filter .
 
 pub mod attach;
 pub mod commands;
@@ -149,7 +149,7 @@ pub fn start(wb: &mut Workbench, cx: &mut Cx) {
 }
 
 /// A start without a path: the chat an Agent Mode window last showed (`Index::last`), its
-/// project opened light and its transcript read from the agent's store; nothing is started
+/// project opened light and its transcript read from the agent's store; nothing is started.
 /// None, or its folder is gone: a new chat.
 fn restore_last(wb: &mut Workbench, cx: &mut Cx) {
     let Some((key, agent, id)) = crate::agent::history::index(wb).last.clone() else { return };

@@ -180,7 +180,7 @@ pub enum Extra {
     /// Vault's notice rows: never a command named by an agent).
     Link { text: String, label: &'static str, command: &'static str },
     /// A Vault call's record that no tool row took (the call had no `tool_use`, no row of the
-    /// chat has its id, or that id holds a record already): a row of its own, Ferrum's
+    /// chat has its id, or that id holds a record already): a row of its own, Ferrum's.
     /// Shared, so a paint copies no record.
     VaultCall(std::sync::Arc<crate::vault::hub::Record>),
     /// A key an agent proposed: an id into `vault::propose`'s rows, which
@@ -641,7 +641,7 @@ pub fn unavailable(wb: &Workbench) -> Option<Unavailable> {
 
 /// The agent settings that apply in the open folder: the user's, except that in a scratch
 /// folder Claude Code always gets Ferrum's safe launch (`ferrum.agent.claude.projectSettings`
-/// is not honoured there: nothing in a scratch folder is the user's configuration,
+/// is not honoured there: nothing in a scratch folder is the user's configuration,.
 pub fn settings_here(wb: &Workbench) -> std::borrow::Cow<'_, AgentSettings> {
     if wb.workspace.is_some() && wb.trust.scratch && wb.agent.settings.claude_project_settings {
         let mut s = wb.agent.settings.clone();

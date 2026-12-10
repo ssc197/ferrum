@@ -280,7 +280,9 @@ fn undo_redo_with_foreign_ops_interleaved_converges_and_restores_what_has_a_plac
 
     // 2. A delete CONCURRENT with the undo of the same chars: in the undoer's log the undo
     //    removed them first and the delete changed nothing, so the redo restores them
-    //   Both replicas agree.
+    //    (the documented behaviour). Both replicas agree.
+
+
     let mut p = Pair::new("[]\n");
     type_at(&mut p.h, 1, "hello");
     p.h.break_undo_group();

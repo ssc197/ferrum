@@ -33,7 +33,9 @@ use std::any::Any;
 
 pub const PANE_ID: &str = "settings";
 
-/// Which part of the editor has the keyboard.
+/// Which part of the editor has the keyboard (its Tab order).
+
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Part {
     Search,
@@ -136,6 +138,7 @@ pub struct SettingsEditor {
     search: TextInput,
     part: Part,
     /// The focus ring is drawn only for keyboard focus.
+
     key_focus: bool,
     nav_focus: usize,
     /// The focused row (index into the listing).
@@ -443,6 +446,7 @@ impl SettingsEditor {
         };
         let (key, mods) = (*key, *mods);
         // Tab order: search -> scope -> Edit as JSON -> navigation -> list.
+
         if key == Key::Tab && self.part != Part::Field {
             let order = [Part::Search, Part::Scope, Part::EditAsJson, Part::Nav, Part::List];
             let i = order.iter().position(|p| *p == self.part).unwrap_or(0);
@@ -943,6 +947,7 @@ pub fn register(r: &mut CommandRegistry) {
 // ------------------------------------------------------------------ dump-state
 
 /// dump-state `/settingsEditor`: `null` while no Settings tab exists.
+
 pub fn dump(wb: &mut Workbench) -> Value {
     pane::with_pane_of::<SettingsEditor, _>(wb, PANE_ID, |s, wb| s.dump(wb)).unwrap_or(Value::Null)
 }

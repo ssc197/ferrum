@@ -1,4 +1,4 @@
-//! The secure transport, over loopback TCP.
+//! the secure transport, over loopback TCP.
 //!
 //! Handshake and a `Link` echo over it (and a remote `Connection` over it); wrong secret,
 //! wrong session id, a flipped bit in a record, truncated and oversized handshake

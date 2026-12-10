@@ -1,4 +1,4 @@
-//! The Vault address of a chat's Claude Code process:
+//! The Vault address of a chat's Claude Code process
 //! `_meta.ferrum.vaultEnv` of `session/new` becomes the environment of every `claude`
 //! of that session, only in its exact shape and only with the safe launch; the seam passes
 //! no value of its template (inherited or set) and none to a remote host yet; a `Bash`

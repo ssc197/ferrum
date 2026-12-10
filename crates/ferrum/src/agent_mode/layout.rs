@@ -1,4 +1,4 @@
-//! The Agent Mode branch of `compute_layout` and its title bar:
+//! The Agent Mode branch of `compute_layout` and its title bar,
 //! the chat is the centre panel (no navigation yet); the activity bar, editor
 //! area, editor groups, bottom panel and status bar get empty rects.
 

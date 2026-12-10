@@ -282,6 +282,8 @@ impl Host {
 
     /// The short form of the label for the explorer's root row: `Collaboration` in a guest
     /// window (`PROJ [COLLABORATION]`), else the label.
+
+
     pub fn short_label(&self) -> String {
         if self.is_collab() { "Collaboration".into() } else { self.label() }
     }

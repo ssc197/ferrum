@@ -34,7 +34,7 @@ pub enum EditOrigin {
     Reload,
     /// Refresh of a virtual (non-file) document.
     Virtual,
-    /// Ops of another collaboration participant integrated into a shared document
+    /// Ops of another collaboration participant integrated into a shared document:
     /// on the host they are edits like any other (journal, language
     /// servers, autosave); never through `apply_edits`.
     Remote,

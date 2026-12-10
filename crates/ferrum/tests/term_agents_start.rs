@@ -1,4 +1,4 @@
-//! Terminal agents, the start:
+//! Terminal agents, the start
 //! the first-run dialog shows the real program and every value and is read to its
 //! end before Start answers; the approval is remembered per host and definition; the folder's
 //! gate asks on the first start in a folder; what starts is what was shown.

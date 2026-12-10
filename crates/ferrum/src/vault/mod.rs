@@ -248,7 +248,7 @@ pub fn keystore_choice(test_mode: bool, headless: bool, debug: bool) -> KeyStore
 /// ([`keystore_choice`]). The OS item is service `Ferrum Vault`, account `vault-key-v1`, or a
 /// per-directory account when `FERRUM_CONFIG_DIR` overrides it, hashed from the variable's
 /// bytes as given so development builds never touch the real vault's key. The item the builds
-/// before the rename kept under `Ferrum Connections` is moved to it when it opens the vault
+/// before the rename kept under `Ferrum Connections` is moved to it when it opens the vault.
 /// Also: no key store can answer in this run ([`VaultUi::no_store`]).
 fn config(test_mode: bool, headless: bool) -> (ServiceConfig, KeyStoreChoice, bool) {
     let overridden = std::env::var_os("FERRUM_CONFIG_DIR").map(PathBuf::from);

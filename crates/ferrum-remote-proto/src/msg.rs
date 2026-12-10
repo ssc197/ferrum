@@ -363,7 +363,7 @@ record! {
     ext {
         /// Capability `terminal-agents`: the agent host channel of this connection whose
         /// folder and trust a terminal agent gets; non-zero makes this terminal a terminal
-        /// agent, started only under the server's agent rules.
+        /// agent, started only under the server's agent rules
         /// A client sends it only to a server with the capability: an older one
         /// ignores the field and would start a plain terminal.
         agent_host: u32 = 0,
@@ -992,6 +992,8 @@ record! {
 }
 record! {
     /// Where a participant is: the active document (host `DocId` and its
+
+
     /// virtual path), up to 64 selections as (anchor, head) char offsets in the sender's
     /// version, and the viewport.
     pub struct PresenceW { doc: Option<u32>, path: Option<RemotePath>, sels: Vec<(u64, u64)>, top_line: u32, lines: u32 }

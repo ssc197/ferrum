@@ -1072,7 +1072,7 @@ fn a_relayed_stream_has_the_head_deadline_and_ends_with_its_chat_and_with_stop()
 
 /// A request held on a card (`Endpoint::hold`) is watched by one thread blocked in a
 /// one-byte read with no deadline: nothing returns while it waits (`watch_reads` stays 0, the
-/// waker is not called), and it leaves the count of 8 (eight more requests are taken beside it:
+/// waker is not called), and it leaves the count of 8 (eight more requests are taken beside it).
 /// When the client closes, the read returns once, the
 /// request is reported `Gone`, and an answer after that reaches nobody.
 #[test]

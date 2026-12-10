@@ -533,7 +533,7 @@ fn package_linux_installs_the_agent_launcher() {
     let find = |suffix: &str| {
         std::fs::read_dir(out_dir.path()).unwrap().flatten().map(|e| e.path()).find(|p| p.to_string_lossy().ends_with(suffix)).unwrap_or_else(|| panic!("no {suffix}"))
     };
-    // .deb
+    // Deb
     let deb = find(".deb");
     let list = Command::new("dpkg-deb").arg("-c").arg(&deb).output().expect("dpkg-deb -c");
     let list = String::from_utf8_lossy(&list.stdout);

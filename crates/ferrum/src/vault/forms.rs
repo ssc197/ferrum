@@ -1948,7 +1948,7 @@ mod tests {
     }
 
     /// Each auth name box says it is a name, what a name looks like and where the key goes;
-    /// each scheme prefills its defaults.
+    /// like and where the key goes; each scheme prefills's defaults.
     #[test]
     fn the_auth_boxes_say_they_are_names_and_where_the_key_goes() {
         let rows = |scheme: &str| -> Vec<(String, String, String, String)> {

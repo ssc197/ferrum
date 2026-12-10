@@ -199,7 +199,7 @@ pub fn ssh_args(dest: &str, control: Option<&Path>, mode: SshMode, remote: Optio
     a
 }
 
-/// The options every connection of a collaboration transport shares with the launcher's
+/// The options every connection of a collaboration transport shares with the launcher's:
 /// no configured remote command or tty, the connect timeout, and
 /// never a prompt.
 fn collab_options(a: &mut Vec<OsString>) {
@@ -664,6 +664,9 @@ mod tests {
         assert_eq!(&a[dash..], ["--", "box", "'/home/u/.ferrum-server/0.1.0-abc/ferrum-server' '--stdio'"]);
         assert_eq!(remote_command(&["sh", "-c", "echo \"$1\"", "sh", "a'b"]), r#"'sh' '-c' 'echo "$1"' 'sh' 'a'\''b'"#);
     }
+
+    /// The guest's `-W` stream and the host's `-R` meeting point.
+
 
     #[test]
     fn ssh_collab_argv() {

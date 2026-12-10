@@ -661,8 +661,8 @@ pub fn json_rows(t: &Template, src: &Source, mapping: Option<&Mapping>) -> Resul
     Ok((shape, m, rows))
 }
 
-// ---------------------------------------------------------------------------------------
-// .env
+// ---------------------------------------------------------------------------------------.
+// env
 
 /// One `NAME=value` line; the value is wiped on drop and never printed.
 pub struct EnvEntry {

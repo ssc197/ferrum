@@ -26,8 +26,7 @@ pub enum CHit {
     /// A row (its key).
     Row(String),
     Twistie(String),
-    /// The Vault in Agent Mode row at the top of the view (it selects it), and its switch
-    /// .
+    /// The Vault in Agent Mode row at the top of the view (it selects it), and its switch.
     AgentModeRow,
     AgentModeSwitch,
     Act(String, CAct),

@@ -1,6 +1,7 @@
 //! Crash-recovery journal, format v3: an append-only file of salted, sequenced frames.
 //!
-//! The authoritative description (precise enough to write a reader from) is in
+//! The authoritative description (precise enough to write a reader from) is in.
+//! In short:
 //!
 //! ```text
 //! frame   = magic:u8 0xF7  type:u8  flags:u8  len:u32le  seq:u32le  hcrc:u32le

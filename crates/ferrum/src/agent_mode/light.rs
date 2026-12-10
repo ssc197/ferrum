@@ -63,7 +63,7 @@ pub fn wake(wb: &mut Workbench, cx: &mut Cx) {
     crate::lsp::trust_changed(wb, false);
 }
 
-/// Back to Agent Mode: the language servers stop, the
+/// Back to Agent Mode step 3): the language servers stop, the
 /// services become dormant (threads end, watches are released), the workspace settings
 /// layer is dropped, syntax threads and the folding worker end, clean documents without a
 /// tab that the agent service does not keep are closed.
@@ -95,7 +95,7 @@ pub fn sleep(wb: &mut Workbench, cx: &mut Cx) {
     }
 }
 
-/// Agent Mode's light open of a local folder as the window's project:
+/// Agent Mode's light open of a local folder as the window's project
 /// the agents of the previous folder stop, the trust decision and its prompt,
 /// dormant services, the user settings layer only. Documents stay as they are (none is on
 /// screen; a dirty one keeps its journal).

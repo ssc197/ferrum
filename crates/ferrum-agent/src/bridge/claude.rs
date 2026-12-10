@@ -417,7 +417,7 @@ impl std::fmt::Debug for VaultEnv {
     }
 }
 
-/// The environment a session's `claude` gets from its `session/new` `_meta`:
+/// The environment a session's `claude` gets from its `session/new` `_meta`
 /// `ferrum.vaultEnv`, a list of `[name, value]` pairs, taken only when it is exactly
 /// one pair named `FERRUM_VAULT_URL` whose value has the shape of
 /// [`crate::launchguard::vault_url_port`], and the session is not an inline one. Anything

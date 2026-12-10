@@ -796,7 +796,7 @@ fn resume_waiting(wb: &mut Workbench) {
     }
 }
 
-/// A terminal agent's first-start question about this folder:
+/// A terminal agent's first-start question about this folder section
 /// 4, "The gate"): asked also when the scan found nothing; the files Ferrum knows are listed,
 /// each with what a terminal agent may do with it. The answer goes to `termchat::gate_answered`.
 pub fn terminal_message(name: &str) -> String {

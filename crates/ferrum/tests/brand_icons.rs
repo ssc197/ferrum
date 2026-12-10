@@ -118,6 +118,7 @@ fn package_linux_installs_every_icon() {
     assert!(list.contains("usr/share/icons/hicolor/scalable/apps/ferrum.svg"), "{list}");
     assert!(list.contains("usr/share/doc/ferrum/OFL-Inter.txt"), "{list}");
     // The symbols font's licences and attribution notice.
+
     for f in SYMBOLS_LICENCE_FILES {
         assert!(list.contains(&format!("usr/share/doc/ferrum/{f}")), "{f} missing:\n{list}");
     }

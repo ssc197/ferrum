@@ -1,5 +1,5 @@
 //! A tiny TCP pipe for Ferrum's integration tests (not shipped functionality): what the fake
-//! `ssh` of `tests/remote_fakes` runs for the collaboration transport's `-W` and `-R`
+//! `ssh` of `tests/remote_fakes` runs for the collaboration transport's `-W` and `-R`,
 //! standing in for sshd's forwarding on this machine.
 //!
 //! * `ferrum-fake-netcat connect <host:port>`: connect, then copy stdin to the socket and the

@@ -1,7 +1,9 @@
-//! Sessions, the guest window and live read-only documents, end to
+//! sessions, the guest window and live read-only documents, end to
 //! end with **two Ferrum processes in `--script` mode** over loopback. The harness starts
 //! the host's script, waits for the invite link file (`ferrum.collab.start
-//! {"linkFile": ..}`, honoured only with `FERRUM_TEST_COLLAB=1`), starts the guest with
+//! {"linkFile":..}`, honoured only with `FERRUM_TEST_COLLAB=1`), starts the guest with
+
+
 //! `--join <link>`; the scripts synchronise with `wait-for` on their own dumped state.
 //!
 //! Dump-state fields (`/collab`, `crates/ferrum/src/collab/mod.rs`):
@@ -27,13 +29,19 @@
 //!   remote; `null` otherwise), `sshLink` (`{destination, link: "<redacted>"}` once
 //!   `copyLinkSsh` made one), `forward` (`{destination, pid}` of the `ssh -R` meeting point).
 //!   Test hooks (`FERRUM_TEST_COLLAB=1` only): `ferrum.collab.test.dropGuest
+
+
 //!   {"participant": n}`, `FERRUM_TEST_COLLAB_RESUME_MS` (the resume window).
+
+
 //!
 //! Scenarios: `join_browse_and_watch` (explorer, Ctrl+P, search, the host's typing and an
 //! agent turn seen live, the guest's edit refused, leave), `reject_and_full`,
 //! `host_ends_session`, `guest_killed`, `host_killed`, `excluded_and_escaping_paths` (a raw
 //! client built on `ferrum-collab`), `guest_window_is_restricted`,
 //! `idle_shared_session_does_not_wake`; screenshots with `FERRUM_COLLAB_SHOTS=<dir>`
+
+
 //! (ignored test `screenshots`). Editing together: `concurrent_typing_converges`,
 //! `undo_on_each_side_touches_only_its_own_edits`, `host_crash_keeps_guest_edits`,
 //! `guest_crash_loses_nothing_on_host`, `guest_save_writes_on_host`, `guest_role_changes`,
@@ -64,6 +72,8 @@ struct Env {
     guest_cfg: PathBuf,
     link_file: PathBuf,
     /// Where the host's window is (a remote window shares its folder too).
+
+
     kind: HostKind,
     _turn: Turn,
 }
@@ -389,6 +399,9 @@ fn join_browse_and_watch() {
     let hr = h.finish();
     check(&gr, "guest");
     check(&hr, "host");
+    // The request as the host saw it: the text of the join request, with the security code.
+
+
     let pend: Value = serde_json::from_str(&std::fs::read_to_string(&hs).unwrap()).unwrap();
     let req = &pend["collab"]["pending"][0];
     let msg = req["message"].as_str().unwrap();
@@ -744,6 +757,7 @@ fn idle_shared_session_does_not_wake() {
 }
 
 /// The same with the host's window on a remote (its folder
+
 /// relayed through its server): nothing wakes either side while idle.
 #[test]
 fn remote_host_idle_session_does_not_wake() {
@@ -811,6 +825,8 @@ fn print_idle_changes(who: &str, a: &Value, b: &Value) {
 }
 
 /// Evidence for review (`FERRUM_COLLAB_SHOTS=<dir>`): the host's status bar and Share
+
+
 /// popover, the join card, the session menu; the guest's explorer header, status and
 /// participants panel.
 #[test]
@@ -906,6 +922,7 @@ fn guest_only_text(original: &str, g1: &[String], g2: &[String]) -> String {
 }
 
 /// Both sides type 500 keys at once, at the same
+
 /// position (the end of the file) and at different ones (the start of the file / its
 /// second line); both texts end equal, no convergence failure, words whole; then each side's
 /// undo removes only its own text (the host's first, then the guest's: the original comes
@@ -1009,6 +1026,8 @@ fn concurrent_typing_converges_on(kind: HostKind) {
     assert_eq!(read_json(&d("host-final.json"))["active"]["text"].as_str().unwrap(), original);
 }
 
+/// End to end: edits of both sides interleaved on one line; each side's undo
+
 /// removes exactly its own edits and never the other's, on both sides.
 #[test]
 fn undo_on_each_side_touches_only_its_own_edits() {
@@ -1067,6 +1086,7 @@ fn undo_on_each_side_touches_only_its_own_edits() {
 }
 
 /// The guest types, the host's journal has it,
+
 /// the host is killed; the restarted host restores the guest's text from its journal.
 #[test]
 fn host_crash_keeps_guest_edits() {
@@ -1110,6 +1130,7 @@ fn host_crash_keeps_guest_edits() {
 }
 
 /// The guest types and is killed; the
+
 /// host keeps the text (dirty, unsaved) and saves it.
 #[test]
 fn guest_crash_loses_nothing_on_host() {
@@ -1139,6 +1160,8 @@ fn guest_crash_loses_nothing_on_host() {
     check(&hr, "host");
     assert_eq!(std::fs::read_to_string(e.ws.join("notes.txt")).unwrap(), "a needle\nb\nGUESTFIRST GUESTLAST");
 }
+
+/// The guest's Ctrl+S is the host's save; the guest's document is clean from
 
 /// the host's word; a file the host cannot write gives the guest the host's failure text.
 #[test]
@@ -1183,6 +1206,7 @@ fn guest_save_writes_on_host_on(kind: HostKind) {
 }
 
 /// Roles: a read-write guest edits; the host makes it read-only (its
+
 /// edits are refused, the status says so), then read-write again.
 #[test]
 fn guest_role_changes() {
@@ -1321,12 +1345,14 @@ impl RawGuest {
     }
 }
 
-/// A raw read-write guest sends ops as fast as the link
+/// `flooding_guest`: a raw read-write guest sends ops as fast as the link
+
 /// lets it (16 MiB in 2 000 `DocOps`) into the document the host types in. The host's
 /// typing latency stays low (p95 under 50 ms: the 4 ms integration budget per turn and the
 /// 4 MiB input bound), the bounds hold, and everything converges. 16 MiB typed concurrently
 /// with the host leaves no stable version for a floor, so the host restarts the document's
 /// graph at 3/4 of `GRAPH_MAX` and resynchronises the guest: its changes
+
 /// in flight then are lost and counted, and everything else arrived.
 #[test]
 fn flooding_guest() {
@@ -1417,9 +1443,12 @@ fn flooding_guest() {
     assert_eq!(flood["active"]["bytes"].as_u64().unwrap() as usize, text.len(), "the host has the same text");
 }
 
-/// A guest that stops reading is
+/// `slow_guest_is_disconnected`: a guest that stops reading is
+
 /// disconnected once its outbox passes the bound ("connection too slow"; lowered to 2 MiB
 /// by `FERRUM_TEST_COLLAB_OUTBOX`); the host never waits for it.
+
+
 #[test]
 fn slow_guest_is_disconnected() {
     let e = env_alone();
@@ -1458,6 +1487,7 @@ fn slow_guest_is_disconnected() {
 }
 
 /// A 64 MiB file: the guest joins and loads it (with progress),
+
 /// both sides edit at both ends, and a resync loads it again with progress.
 #[test]
 fn large_file() {
@@ -1541,6 +1571,7 @@ fn remote_of(state: &Value, id: u64) -> &Value {
 }
 
 /// Carets are exact after concurrent typing settles. Both sides type at once (at
+
 /// different lines, then at the same position); at quiescence each side holds the other's
 /// caret exactly where the other's own caret is, and the name flags are hidden again.
 #[test]
@@ -1634,6 +1665,7 @@ fn carets_exact_after_concurrent_typing() {
 }
 
 /// A guest follows the host on join; the follow opens the
+
 /// host's file as a preview tab and scrolls to its top line; a key stops it; Follow to the
 /// Side keeps the user's group byte-identical while the side group follows; the host's
 /// Focus Participants makes the guest follow again.
@@ -1727,6 +1759,7 @@ fn presence_and_follow() {
 }
 
 /// An agent turn on the host makes the agent a
+
 /// participant ("agent of Sam") that guests see in the roster and can follow.
 #[test]
 fn agent_presence_in_session() {
@@ -1781,6 +1814,8 @@ fn agent_presence_in_session() {
 }
 
 /// Screenshots of following (`FERRUM_COLLAB_SHOTS=<dir>`, ignored like `screenshots`): the guest
+
+
 /// following the host (follow bar, outline, the host's caret and name flag, tab dots, the
 /// avatar stack, the status item), the guest's Session view with Follow buttons, Follow to
 /// the Side, and the host with the guest's caret.
@@ -1839,6 +1874,7 @@ fn follow_screenshots() {
 }
 
 /// With both carets on screen and the guest following the
+
 /// host, nothing is sent, nothing wakes and nothing repaints while nobody does anything; the
 /// name-flag timer is not armed when idle.
 #[test]
@@ -1893,11 +1929,14 @@ fn presence_idle_energy() {
 
 // ------------------------------------------------------------------------------------ remote hosts
 
-/// The host drops the guest's link
+/// `rejoin_within_and_after_window`: the host drops the guest's link
+
 /// (`ferrum.collab.test.dropGuest`); the guest's banner offers Rejoin; within the window its
 /// resume token admits it again WITHOUT a join card, as the same participant, and its
 /// document resumes without a snapshot (no reset) and stays editable. Dropped again and
 /// rejoining after the window (lowered to 1.5 s by `FERRUM_TEST_COLLAB_RESUME_MS`), the
+
+
 /// host is asked again; the guest comes back as a new participant and its document is
 /// reloaded from the host.
 #[test]
@@ -1959,6 +1998,7 @@ fn rejoin_within_and_after_window_on(kind: HostKind) {
 }
 
 /// A participant the host removed while it was disconnected presents its token:
+
 /// `Rejected { removed }`, no join card, and the guest is told.
 #[test]
 fn removed_participant_token_refused() {
@@ -2049,7 +2089,8 @@ fn link_at(f: &Path, h: &mut Proc) -> String {
     }
 }
 
-/// The host listens on loopback only; the guest
+/// `join_through_fake_ssh`: the host listens on loopback only; the guest
+
 /// runs *Join Collaboration Session through SSH...* with the destination `devbox`. The first
 /// (batch) ssh needs a password, so the sign-in runs in the guest's integrated terminal
 /// (the password typed there, never on a command line); then `ssh -W 127.0.0.1:<port> --
@@ -2104,6 +2145,7 @@ fn join_through_fake_ssh() {
 }
 
 /// The `-R` meeting point. The host invites through ssh to `devbox`, answers that
+
 /// it is another machine, and runs `ssh -N -R 127.0.0.1:0:127.0.0.1:<port> -- devbox`; the
 /// link names the port the fake server allocated, the guest joins through `ssh -W` to that
 /// port (the fake forwards to the host's listener), and ending the session ends that ssh.
@@ -2154,8 +2196,10 @@ fn join_through_ssh_meeting_point() {
     assert!(st.is_empty() || st.contains("State:\tZ"), "the meeting point's ssh ended with the session: {st}");
 }
 
+// ---------------------------------------------------- a remote window hosts
 
 /// The host's window is a remote (`kind`); it shares its folder. The guest's
+
 /// explorer, Ctrl+P and search are relayed to the host window's server (jail on the server's
 /// paths: no `.env`, no `.git`); the shared document is the host's remote document: the
 /// host's typing reaches the guest, the guest's reaches the host, and the guest's Ctrl+S is
@@ -2256,6 +2300,7 @@ fn remote_host_rejoin_within_and_after_window() {
 }
 
 /// The host's remote is killed mid-session. The guest's search answers "The host
+
 /// is not connected to WSL: Ubuntu." while the shared document keeps working (it lives in
 /// the host's process); after the host reconnects, the guest's search runs again.
 #[test]
@@ -2306,6 +2351,8 @@ fn host_remote_killed_mid_session() {
     assert!(d["active"]["text"].as_str().unwrap().contains("WHILEDOWN"), "the shared document kept working");
 }
 
+/// The `ferrum://` URL handler: `ferrum --open-url <link>` (what the installers
+
 /// register) opens the join prompt prefilled with the link and joins nothing by itself: the
 /// host sees no request until the user presses Enter. A command line with an injected
 /// argument after the URL is ignored whole (the window says so and joins nothing).
@@ -2337,6 +2384,8 @@ fn url_handler_shows_the_join_prompt_first() {
     // unit tests of `collab::url` rather than here (it would open a real window).
 }
 
+/// A guest that said `Leave` cannot come back with its resume token.
+
 /// Otherwise a read-only guest could leave and resume at once: admitted without a join card,
 /// read-write (the session's default) and under the new request's name. The host is
 /// asked again (a card under the new name), and the host's answer decides.
@@ -2362,6 +2411,8 @@ fn leave_then_resume_needs_a_new_approval() {
     let err = again.expect_err("a guest that left must not be admitted again without the host");
     assert!(err.contains("did not accept"), "{err}");
 }
+
+/// A guest repeating Focus Participants cannot take the host's view:
 
 /// the host acts on one request every 5 s per guest, so its Stop Following holds while the
 /// guest keeps asking.
@@ -2389,6 +2440,8 @@ fn focus_requests_are_rate_limited() {
     let hr = h.finish();
     check(&hr, "host");
 }
+
+/// A destination only the link names (`ssh=`) never gets an
 
 /// interactive sign-in by itself: the guest is asked first ("Sign in only if you expected
 /// this host"), and the sign-in forwards nothing (no agent, no X11, no forwardings).
@@ -2448,6 +2501,9 @@ fn ssh_guest_signs_in(remote_off: bool) {
     }
 }
 
+/// ("8 invalid collaboration messages from one guest: disconnect"; the
+
+
 /// left the counting to the app): a raw guest that sends host-to-guest messages on its
 /// collaboration channels is disconnected at the eighth ("protocol error"), and its resume
 /// token is revoked: coming back needs a new approval.
@@ -2483,6 +2539,7 @@ fn eight_invalid_messages_disconnect() {
 }
 
 /// With the host's
+
 /// window on a remote, a file created in the shared folder on the server appears in the
 /// guest's explorer (the relayed watcher), and an excluded one does not.
 #[test]
@@ -2511,6 +2568,7 @@ fn remote_host_relays_watcher_events() {
 }
 
 /// An agent turn on a host whose window is a remote
+
 /// edits the shared document through the host's buffers, and the guest sees it live.
 #[test]
 fn remote_host_agent_turn_reaches_the_guest() {
@@ -2542,7 +2600,9 @@ fn remote_host_agent_turn_reaches_the_guest() {
     check(&hr, "host");
 }
 
-/// One row per
+/// The Session Details view (Live Share's view): one row per
+
+
 /// participant with its colour and where it is; a click on a row follows that participant;
 /// the host's right click offers Follow, the role and Remove, and they act.
 #[test]
@@ -2567,6 +2627,8 @@ fn session_details_view() {
     check(&gr, "guest");
     check(&hr, "host");
 }
+
+/// Energy budgets for the session states that wait on a person: a
 
 /// guest whose connection broke (the "Disconnected" banner with Rejoin, no retry by itself)
 /// and a host showing a join card nobody has answered: no wake and no redraw on either side

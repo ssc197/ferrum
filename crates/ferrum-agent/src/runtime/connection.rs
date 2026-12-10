@@ -11,7 +11,7 @@
 //! the call, its exit, the connection dropping and switching the server off end the call
 //! and its card; an answer after that reaches nobody.
 //!
-//! A **local call** ([`AgentRuntime::local_call`]) is a
+//! A **local call** ([`AgentRuntime::local_call`], quick keys) is a
 //! request that came to Ferrum's local endpoint with a chat's token: it enters here as a
 //! `tools/call` of that chat would, through the same checks and the same run control, and
 //! reaches the app as [`RuntimeEvent::McpRequest`] with `local: true`. Nothing of it is ever
@@ -224,7 +224,7 @@ impl AgentRuntime {
     }
 
     /// A request of Ferrum's local endpoint for `session`, carrying that chat's token: a
-    /// `tools/call` of the hub's server `server` with the endpoint's id `rpc_id`.
+    /// `tools/call` of the hub's server `server` with the endpoint's id `rpc_id`
     /// Accepted only while a prompt turn of the session runs (from the user's send to
     /// the turn's end, a waiting card included; not while idle, not after Stop), for a server
     /// the app switched on ([`super::RuntimeConfig::local_servers`]) and within the bounds of a

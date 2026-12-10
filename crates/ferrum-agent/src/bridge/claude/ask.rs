@@ -7,7 +7,7 @@
 //! with `", "`), or the user's own text for "Other". The Agent SDK types fix only the
 //! `annotations[question].unanswered` side of this (`'skipped' | 'replied_in_chat' |
 //! 'dismissed'`, behind the `ask_user_question_unanswered_v1` capability); the input and
-//! `answers` shapes are taken from Claude Code's behaviour and changelog (see
+//! `answers` shapes are taken from Claude Code's behaviour and changelog.
 //! A declined question is a deny, which needs no capability.
 
 use serde_json::Value;

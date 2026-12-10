@@ -1,5 +1,4 @@
-//! Terminal agents in Agent Mode
-//! a terminal chat is a row of the nav with its
+//! Terminal agents in Agent Mode: a terminal chat is a row of the nav with its
 //! mark and its state, its terminal fills the centre, a chat without a project gets its scratch
 //! folder when it starts and goes through the same first-run dialog and folder's question there,
 //! the project switch asks while terminal chats run and stops them on "Stop and Switch", the row

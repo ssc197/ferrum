@@ -7,6 +7,7 @@
 //!   server sees Noise ciphertext only. The end of the ssh process is the disconnect. Ferrum
 //!   never handles ssh credentials: when ssh needs the user, the join fails with
 //!   [`super::dialer::JoinError::SshSignIn`] and the app runs the sign-in in its terminal
+//!   .
 //! * **Host side, through a common server** ([`ReverseForward`]): `ssh -N -R
 //!   127.0.0.1:0:127.0.0.1:<port> -- <dest>` as a supervised child; the port the server
 //!   allocated is read from ssh's "Allocated port <n> for remote forward" line and goes into

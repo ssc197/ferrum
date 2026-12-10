@@ -354,7 +354,7 @@ impl Theme {
             .expect("built-in Ferrum Light theme is valid")
     }
 
-    /// The built-in default theme, \"Ferrum Forge\": warm darks, Rust
+    /// The built-in default theme, "Ferrum Forge"–2): warm darks, Rust
     /// for the brand and marks, Spark for text accents.
     pub fn ferrum_forge() -> Theme {
         Self::from_json_str(include_str!("themes/ferrum-forge.json"))
@@ -717,6 +717,8 @@ mod ferrum_theme_tests {
         assert_eq!(Theme::BUILTIN_NAMES, ["Ferrum Forge", "Ferrum Light", "Ferrum Oxide", "Ferrum Dark"]);
     }
 
+    /// The Forge palette, roles and syntax colours.
+
     #[test]
     fn forge_values() {
         let t = Theme::ferrum_forge();
@@ -749,6 +751,8 @@ mod ferrum_theme_tests {
         let ls = l.style_for_scopes(&["source.rust".into(), "keyword".into()]);
         assert_eq!(ls.fg, [0x9a, 0x36, 0x0b, 0xff]);
     }
+
+    /// Every built-in theme defines every `ferrum.*` key itself.
 
     #[test]
     fn every_builtin_theme_defines_every_ferrum_key() {

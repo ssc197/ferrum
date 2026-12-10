@@ -1,5 +1,5 @@
 //! The ways into the Vault: `workbench.view.vault` (the activity bar icon, "View: Show Vault"),
-//! `vault.open` (the palette's "Vault: Open Vault") and the status bar's `status.vault` item
+//! `vault.open` (the palette's "Vault: Open Vault") and the status bar's `status.vault` item.
 //! All exist only with the Vault feature (with Agents on or
 //! off) and come and go with it; a collaboration guest window has none of them.
 

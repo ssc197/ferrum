@@ -1,7 +1,7 @@
 //! The app with Claude Code through Ferrum's native bridge: the fake `claude`
 //! (`ferrum-agent/src/bin/fake_claude.rs`, the stream-JSON fake) on PATH is detected by the
 //! program policy, probed (`--help`, `--version`), started once per session and its reply
-//! reaches the chat. Native-path coverage of the security invariants:
+//! reaches the chat. Native-path coverage of the security invariants sections
 //! 14 and 16): trust revoked / folder switch / quit / Ferrum crash leave no child (a
 //! stalled CLI and a detached grandchild included), Review lists an unannounced write, a
 //! write outside the folder through `..` is refused, the project gate with the limits on.

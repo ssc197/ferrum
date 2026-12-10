@@ -1,4 +1,4 @@
-//! Forge polish pass: the bottom panel's text tabs,
+//! Forge polish pass: the bottom panel's text tabs
 //! sentence case and the one-rust rule over what the window paints,
 //! keyboard focus for the title bar, activity bar and status bar (F6 / Shift+F6, the
 //! command centre's Enter / Space), and the terminal find bar's popup shadow.
@@ -195,6 +195,7 @@ const TO_TITLE: &str = "settle\nkey f6\nkey f6\nsettle";
 fn cycles_the_parts_and_the_command_centre_takes_enter() {
     let e = env(None);
     // The cycle: title bar → activity bar → side bar → editor → (panel,
+
     // secondary side bar when shown) → status bar → title bar. From the editor: the status bar.
     let st = run(&e, "settle\nkey f6\nsettle", None);
     assert_eq!(st["chromeFocus"]["part"], "statusBar", "{}", st["chromeFocus"]);
@@ -291,6 +292,8 @@ fn back_and_forward_take_part_in_the_title_bar_focus_cycle() {
     let st = run(&e, &format!("{both}\nkey f6\nkey f6\nkey left\nkey left\nkey right\nsettle"), None);
     assert_eq!(st["chromeFocus"]["item"], "forward", "{}", st["chromeFocus"]);
 }
+
+/// The keyboard-focused title bar and the panel's text tabs
 
 /// cost no wakes and no repaints while idle (4 s).
 #[test]
@@ -414,6 +417,7 @@ fn screenshots() {
         shoot(&e, &d.join("welcome-full.png"), "settle", &[], false);
     }
     // clipping at other zoom levels and scale factors, in Forge
+
     for (slug, settings, args) in [
         ("zoom-minus-1", json!({ "window.zoomLevel": -1 }), vec![]),
         ("zoom-plus-2", json!({ "window.zoomLevel": 2 }), vec![]),

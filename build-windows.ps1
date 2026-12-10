@@ -15,7 +15,7 @@
 #                                       # packaging a release."); prints a loud warning, the result is not to be released
 #                                       # <version> is read from crates\ferrum\Cargo.toml.
 #
-# Prerequisites (see docs\WINDOWS.md): rustup with the stable-x86_64-pc-windows-msvc
+# Prerequisites: rustup with the stable-x86_64-pc-windows-msvc
 # toolchain, Visual Studio Build Tools with the "Desktop development with C++" workload
 # (MSVC + Windows SDK), Git for Windows (tests). Optional, for the MSI: the WiX Toolset
 # `wix` on PATH. User-level install, no admin: `dotnet tool install --global wix --version 5.0.2`

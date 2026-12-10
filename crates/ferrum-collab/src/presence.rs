@@ -79,6 +79,8 @@ pub fn nowhere() -> PresenceW {
 
 /// A name as shown: control and bidirectional-control characters removed, at most `max`
 /// chars. Names are claims typed by guests.
+
+
 pub fn sanitize_name(s: &str, max: usize) -> String {
     // Bidirectional controls, and invisible format characters and line /
     // paragraph separators.
