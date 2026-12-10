@@ -1473,7 +1473,6 @@ fn a_failed_restore_says_why_beside_the_list() {
     assert_eq!(connections_json(&e)["templates"][0]["base_url"], "http://127.0.0.1:8/p/{project}/{env}");
 }
 
-// ------------------------------------------------------------------ The Agent Mode question
 
 /// With `folders.json` unreadable, the unreadable row and each grant row say what
 /// Restore does, and it does it: the grant is written back, the switch is left off.

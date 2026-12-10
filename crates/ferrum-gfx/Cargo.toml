@@ -3,7 +3,7 @@ name = "ferrum-gfx"
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
-description = "Ferrum window, GPU renderer, text shaping, input events, clipboard and UI primitives"
+description = "Ferrum window, CPU and GPU renderer, text shaping, input events, clipboard and UI primitives"
 
 [features]
 # The wgpu renderer. Without it the GPU backend falls back to the CPU renderer and wgpu is not linked.

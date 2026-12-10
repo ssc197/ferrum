@@ -907,7 +907,7 @@ pub fn dump(wb: &Workbench) -> Value {
 mod tests {
     use super::*;
 
-    /// The address and variable lines pass the import file's text revealed and
+    /// the address and variable lines pass the import file's text revealed and
     /// bounded, as every other file- or agent-supplied text in the view.
     #[test]
     fn a_base_url_change_is_revealed_and_bounded() {

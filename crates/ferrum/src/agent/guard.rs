@@ -1861,7 +1861,7 @@ mod tests {
         Finding { file: file.into(), kind, outside: false, lines: vec!["present".into()] }
     }
 
-    /// Only an after-snapshot refused for another host's "before", with a message
+    /// only an after-snapshot refused for another host's "before", with a message
     /// waiting, takes a fresh "before" (a host that did not answer still refuses the message).
     #[test]
     fn a_message_behind_a_snapshot_of_another_host_takes_a_fresh_one() {

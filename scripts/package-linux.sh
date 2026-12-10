@@ -629,7 +629,7 @@ install -m 644 "$REPO"/crates/ferrum-gfx/fonts/OFL-*.txt "$D/usr/share/doc/ferru
 # Ferrum can download the symbols font into an install that has only this package: its licences travel with it.
 install -m 644 "$REPO"/crates/ferrum-gfx/fonts/SymbolsNerdFont-*.txt "$D/usr/share/doc/ferrum/"
 cat > "$D/usr/share/doc/ferrum/copyright" <<EOF
-Ferrum $VERSION. MIT licence (see the source repository).
+Ferrum $VERSION. MIT OR Apache-2.0 (see the source repository).
 
 Bundled fonts (compiled into the binary), SIL Open Font License 1.1:
   Inter (InterVariable.ttf), Copyright (c) 2016 The Inter Project Authors
@@ -738,7 +738,7 @@ EOF
   mkdir -p "$SD/DEBIAN" "$SD/usr/share/doc/ferrum-server"
   put_component server-x86_64 "$SD/usr/lib/ferrum/components"
   cat > "$SD/usr/share/doc/ferrum-server/copyright" <<EOF
-ferrum-server $VERSION. MIT licence (see the source repository).
+ferrum-server $VERSION. MIT OR Apache-2.0 (see the source repository).
 The licences of the third-party software inside it: /usr/share/doc/ferrum-server/THIRD-PARTY-NOTICES.txt
 EOF
   chmod 644 "$SD/usr/share/doc/ferrum-server/copyright"

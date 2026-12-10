@@ -510,7 +510,7 @@ fn live_slots(snaps: &[Snapshot]) -> Vec<u32> {
     live.into_iter().collect()
 }
 
-/// Chat turns whose after-snapshots no message uses leave nothing behind on the
+/// chat turns whose after-snapshots no message uses leave nothing behind on the
 /// host: each is released with the next snapshot message (only the last one is held).
 #[test]
 fn chat_turns_leave_no_snapshot_behind_on_the_host() {

@@ -42,8 +42,7 @@ pub const DROPPED_TEXT: &str = "The snapshot for this chat was dropped to save m
 /// The same before any comparison: the cap, or
 /// a remote host that bounds its snapshots, dropped it.
 pub const DROPPED_EARLY_TEXT: &str = "The snapshot for this chat was dropped to save memory before the folder was compared, so it cannot be compared now.";
-/// The chat's "before" snapshot is an earlier connection's
-/// over its last list, without Refresh.
+/// The chat's "before" snapshot is an earlier connection's: over its last list, without Refresh.
 pub const STALE_TEXT: &str = "The connection to the remote host was replaced, so this folder can no longer be compared with the snapshot taken when this chat started. This list is the last comparison; it cannot be refreshed.";
 /// The same when it was never compared (it was running when the connection dropped).
 pub const STALE_EARLY_TEXT: &str = "The connection to the remote host was replaced before this chat's folder was compared, so it cannot be compared now.";
