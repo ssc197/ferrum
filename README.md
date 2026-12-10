@@ -11,7 +11,12 @@ Status: alpha. Expect bugs and missing pieces.
   is the caret blink, which stops after 10 seconds.
 - **No GPU needed.** Ferrum has its own CPU renderer. It is the default on Windows and inside WSL. On Linux with
   a native GPU driver the GPU renderer is used; `FERRUM_RENDERER=software` forces the CPU one.
-- **Native and small.** One Rust program with its own GUI: no Electron, no Node, no browser engine. The Linux
+- **Its own GUI, in Rust.** No framework underneath. Ferrum uses no GUI toolkit and no web technology: no
+  Electron, Qt, GTK, egui or web view. Layout, widgets, text, menus and rendering are Ferrum's own Rust code,
+  on top of small libraries for the window (winit), fonts (cosmic-text) and the terminal
+  (alacritty_terminal). All of Ferrum's own code is Rust. Two dependencies bring C: the tree-sitter grammars
+  and the TLS crypto.
+- **Native and small.** One program: no Node, no browser engine. The Linux release binary is 39.3 MB without
 - **Familiar to VS Code users.** VS Code-style layout, the same default keybindings, command palette and
   `settings.json` names for the commands Ferrum has. VS Code colour theme files load.
 - **WSL-first on Windows.** The editor runs on Windows. A small server runs inside your WSL distribution and
