@@ -3132,6 +3132,7 @@ pub fn dump(wb: &Workbench) -> Value {
                     "label": r.label(),
                     "background": r.background,
                     "endUnknown": r.end_unknown,
+                    "stoppable": r.can_stop(),
                     "description": r.description,
                     "subagentType": r.subagent_type,
                     "steps": r.steps.iter().collect::<Vec<_>>(),

@@ -3953,7 +3953,7 @@ impl ChatView {
                         if self.expanded_tools.contains(id) {
                             // the record of a live chat's call (a chat from History has none)
                             let rec = rto.and_then(|_| crate::vault::hub::claim(wb, &sel, &sid, id, *i));
-                            h += expanded_count(rec.as_deref(), sess.tool_calls.get(id), &subagent_lines(sess, id)) as f32 * m.px(18.0) + m.px(20.0);
+                            h += expanded_count(rec.as_deref(), sess.tool_calls.get(id), &subagent_lines(sess, id, &|step, name| crate::vault::hub::account(wb, &sel, &sid, step, name))) as f32 * m.px(18.0) + m.px(20.0);
                         }
                         h
                     }
@@ -4178,7 +4178,7 @@ impl ChatView {
                             // the first row of the id takes the chat's record of the call; a live
                             // chat only (a chat from History has none)
                             let rec = rto.and_then(|_| crate::vault::hub::claim(wb, &sel, &sid, id, *i));
-                            let sub = if self.expanded_tools.contains(id) { subagent_lines(sess, id) } else { Vec::new() };
+                            let sub = if self.expanded_tools.contains(id) { subagent_lines(sess, id, &|step, name| crate::vault::hub::account(wb, &sel, &sid, step, name)) } else { Vec::new() };
                             self.paint_tool_row(wb, scene, cx, Rect::new(x, y, cw, h), id, Some(&tc), rec.as_deref(), &sub);
                         }
                     },
@@ -5473,7 +5473,10 @@ fn card_height(cx: &mut Cx, wb: &Workbench, c: &super::Card, cw: f32) -> f32 {
 }
 /// What the expanded row of a call that started a subagent lists before the call's own
 /// details: the subagent's state, the titles of its last steps, the first lines of its answer.
-fn subagent_lines(sess: &ferrum_agent::runtime::SessionState, id: &str) -> Vec<(String, char)> {
+/// `account`: a step's account when it is a Vault call (`vault::hub::account` by step id and
+/// tool name), shown as every other surface shows it.
+type StepAccount<'a> = dyn Fn(&str, Option<&str>) -> Option<crate::vault::hub::Account> + 'a;
+fn subagent_lines(sess: &ferrum_agent::runtime::SessionState, id: &str, account: &StepAccount) -> Vec<(String, char)> {
     const STEPS: usize = 10;
     const ANSWER: usize = 6;
     let Some(run) = sess.subagents.get(id) else { return vec![] };
@@ -5483,8 +5486,14 @@ fn subagent_lines(sess: &ferrum_agent::runtime::SessionState, id: &str) -> Vec<(
         out.push((format!("\u{2026} {skipped} earlier steps"), 'h'));
     }
     for step in run.steps.iter().skip(run.steps.len().saturating_sub(STEPS)) {
-        let title = sess.tool_calls.get(step).and_then(|t| t.title.as_deref()).unwrap_or("Tool");
-        out.push((ferrum_agent::policy::reveal(&crate::vault::cards::one_line(title)).chars().take(200).collect(), ' '));
+        let tc = sess.tool_calls.get(step);
+        let title = tc.and_then(|t| t.title.as_deref()).unwrap_or("Tool");
+        // a Vault call: Ferrum's record of it, or the agent's claim, never its title as fact
+        let text = match account(step, tc.and_then(|t| t.name.as_deref())) {
+            Some(a) => crate::vault::hub::account_text(&a, title),
+            None => ferrum_agent::policy::reveal(&crate::vault::cards::one_line(title)),
+        };
+        out.push((text.chars().take(200).collect(), ' '));
     }
     for l in run.answer.lines().filter(|l| !l.trim().is_empty()).take(ANSWER) {
         out.push((ferrum_agent::policy::reveal(l).chars().take(200).collect(), ' '));
@@ -6271,5 +6280,35 @@ mod icon_tip_tests {
         for n in ["Follow", "NewChat", "More", "Attach", "Queue", "GaugeClose", "CatchupDismiss", "Copy"] {
             assert!(seen.iter().any(|s| s == n), "the scan did not see {n}: {seen:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod subagent_line_tests {
+    use super::*;
+    use ferrum_agent::runtime::{SessionState, TranscriptItem};
+
+    fn step(id: &str, name: &str, title: &str) -> ferrum_agent::protocol::ToolCallFields {
+        let mut f = ferrum_agent::protocol::ToolCallFields::parse(&json!({"toolCallId": id, "title": title, "status": "completed"})).unwrap();
+        f.name = Some(name.into());
+        f
+    }
+
+    /// A step that is a Vault call is shown by its account (the agent's claim here), like the
+    /// tool row, the Activity list and Review show it; any other step by its title.
+    #[test]
+    fn a_vault_step_of_a_subagent_is_shown_by_its_account() {
+        let mut s = SessionState::default();
+        s.transcript.push(TranscriptItem::Tool("task1".into()));
+        s.tool_calls.insert("v1".into(), step("v1", "mcp__ferrum__fetch", "Fetch stage"));
+        s.tool_calls.insert("r1".into(), step("r1", "Read", "Read a.txt"));
+        let mut run = ferrum_agent::subagent::SubagentRun::default();
+        run.steps.extend(["v1".to_string(), "r1".to_string()]);
+        s.subagents.insert("task1".into(), run);
+        let acct = |_: &str, name: Option<&str>| name.is_some_and(|n| n.starts_with("mcp__ferrum__")).then_some(crate::vault::hub::Account::Claim);
+        let lines: Vec<String> = subagent_lines(&s, "task1", &acct).into_iter().map(|l| l.0).collect();
+        assert!(lines.contains(&format!("{REPORTED}: Fetch stage")), "{lines:?}");
+        assert!(lines.contains(&"Read a.txt".to_string()), "{lines:?}");
+        assert!(!lines.contains(&"Fetch stage".to_string()), "{lines:?}");
     }
 }

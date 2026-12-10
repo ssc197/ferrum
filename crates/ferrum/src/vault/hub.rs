@@ -806,7 +806,7 @@ fn store_record(wb: &mut Workbench, conn: &str, session: &str, tool_use: Option<
     let rec = Arc::new(rec);
     // a tool row of the chat now: in its transcript (an id the transcript dropped has no row,
     // whatever the runtime still keeps of it)
-    let row = |id: &str| wb.agent.rt(conn).and_then(|rt| rt.session(session)).is_some_and(|s| in_transcript(s, id));
+    let row = |id: &str| wb.agent.rt(conn).and_then(|rt| rt.session(session)).is_some_and(|s| has_row(s, id));
     let held = |id: &str| super::ui(wb).hub.records.get(conn).and_then(|c| c.get(session)).is_some_and(|c| c.by_id.contains_key(id));
     let mut dropped = false;
     match tool_use.filter(|id| row(id) && !held(id)) {
@@ -865,9 +865,16 @@ fn drop_choice(writes: impl Iterator<Item = bool>) -> Option<usize> {
     first
 }
 
-/// Tool `id` has a row in the session's transcript.
-fn in_transcript(s: &ferrum_agent::runtime::SessionState, id: &str) -> bool {
-    s.transcript.iter().any(|t| matches!(t, ferrum_agent::runtime::TranscriptItem::Tool(k) if k == id))
+/// Tool `id` has a row in the session's chat: a row of the transcript, or a step of a
+/// subagent's run (shown under the row of the call that started it).
+fn has_row(s: &ferrum_agent::runtime::SessionState, id: &str) -> bool {
+    s.transcript.iter().any(|t| matches!(t, ferrum_agent::runtime::TranscriptItem::Tool(k) if k == id)) || s.subagents.values().any(|r| r.steps.iter().any(|k| k == id))
+}
+
+/// The tool ids that have a row in the session's chat ([`has_row`]).
+fn shown_ids(s: &ferrum_agent::runtime::SessionState) -> std::collections::HashSet<&str> {
+    let rows = s.transcript.iter().filter_map(|t| if let ferrum_agent::runtime::TranscriptItem::Tool(k) = t { Some(k.as_str()) } else { None });
+    rows.chain(s.subagents.values().flat_map(|r| r.steps.iter().map(String::as_str))).collect()
 }
 
 /// The records held in chat `<conn>/<session>`.
@@ -885,7 +892,7 @@ pub fn unshown(wb: &Workbench, conn: &str, s: &ferrum_agent::runtime::SessionSta
     let Some(c) = super::ui(wb).hub.records.get(conn).and_then(|c| c.get(&s.id)) else { return Vec::new() };
     // one pass over the transcript, then one lookup per record: O(items + records), never
     // items × records
-    let ids: std::collections::HashSet<&str> = s.transcript.iter().filter_map(|t| if let ferrum_agent::runtime::TranscriptItem::Tool(k) = t { Some(k.as_str()) } else { None }).collect();
+    let ids = shown_ids(s);
     c.order.iter().filter(|id| !ids.contains(id.as_str())).filter_map(|id| c.by_id.get(id)).map(|h| h.record.clone()).collect()
 }
 
@@ -2313,6 +2320,21 @@ mod tests {
         assert!(enabled(verified, false, false), "a release build, interactive");
         assert!(enabled(verified, true, false), "an interactive debug window");
         assert!(enabled(verified, true, true), "a debug build in scripted test mode, no variable");
+    }
+
+    /// A subagent's tool call is shown as a step under its launching row: a record of it
+    /// belongs there, not on a row of its own.
+    #[test]
+    fn a_subagents_step_is_a_row_of_the_chat() {
+        use ferrum_agent::runtime::{SessionState, TranscriptItem};
+        let mut s = SessionState::default();
+        s.transcript.push(TranscriptItem::Tool("task1".into()));
+        let mut run = ferrum_agent::subagent::SubagentRun::default();
+        run.steps.push_back("step1".into());
+        s.subagents.insert("task1".into(), run);
+        assert!(has_row(&s, "task1") && has_row(&s, "step1"));
+        assert!(!has_row(&s, "other"));
+        assert!(shown_ids(&s).contains("step1"));
     }
 
     #[test]
