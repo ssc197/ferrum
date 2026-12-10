@@ -27,7 +27,9 @@ latency to stderr), `FERRUM_EXIT_AFTER=<secs>` (quit after N seconds; for measur
 | `workbench/files.rs` | Save pipeline (`save_doc` + `SaveKind`), close / folder-switch / quit flows, Save As merge, file move / delete rebinding, split groups, session save/restore |
 | `lsp/limits.rs`, `lsp/supervision.rs` | Language-server resource limits from settings (live) and everything the user sees about them (status badges, toasts, tooltip, menus, commands); see "Language-server resource supervision" |
 | `trust.rs` | Workspace trust service (decision store, restricted settings keys, prompt, status item) |
+| `host/` | The window's host (`Host::Local` / `Host::Remote`): `mod.rs` connection manager + WSL bootstrap, `connect.rs` SSH / container bootstrap and the ssh sign-in terminal, `hosts.rs` Connect to Host / Add New SSH Host / Attach to Running Container / Recent Remotes, `ui.rs` remote indicator + menu, `launch.rs` `--remote` / `--folder-uri` |
 | `workbench/views.rs` | `SidebarView`, `PanelView`, `ViewHost`, `FileDecorationProvider` |
+| `editor/` | `EditorView` (selections, scroll, mouse), `layout.rs` (tabs, long lines, wrapped rows, x mapping), `paint.rs` (per visual row), `find.rs` (find/replace widget; a document over 16 MB is searched whole on a worker, matches streamed, progress in the count), `ext.rs` (extension seam), `display.rs` (display map: folds + word wrap, incremental / progressive), `wrap.rs` (VS Code's line breaker), `nav.rs` (visual Up / Down / Home / End, offset <-> screen point), `fold.rs` (fold ranges: indentation + region markers, LSP replies; collapsed folds), `minimap.rs` (row colour runs, band images, slider) |
 | `workbench/folding.rs` | Per-document fold ranges (worker thread / language server, on demand), fold commands, chevron / `⋯` clicks, fold persistence in `state.json` |
 | `docs/` | `DocStore` / `Document` (shared by all views of a file; file or virtual), background load/save, `bus.rs` (document event bus), `syntax.rs` (per-document parse thread), `diff.rs` (recovers `TextEdit`s, minimal replacements) |
 | `commands/` | `CommandRegistry` + built-in workbench / editor commands |
@@ -36,6 +38,7 @@ latency to stderr), `FERRUM_EXIT_AFTER=<secs>` (quit after N seconds; for measur
 | `dialogs/` | File > Open Folder / Open File / Save As through the system dialog service (`ferrum_platform::dialog`), start folder, answer validation and routing, Save As double-confirmation rule; `simple.rs` is the built-in dialog (fallback, or `files.simpleDialog.enable`) |
 | `explorer.rs`, `output.rs`, `tabs.rs`, `statusbar.rs`, `menu.rs`, `modal.rs`, `notify.rs` | the respective UI parts |
 | `tooltip.rs` | Hover tooltips (see "Tooltips") |
+| `view_kit.rs`, `brand.rs`, `filemark.rs` | The Forge look: panels, popup box and shadow, focus ring, switch, segmented control; the logo mark; file-type marks |
 | `workbench/welcome.rs`, `workbench/breadcrumbs.rs`, `workbench/pane.rs`, `settings_ui/` | Welcome page; breadcrumbs row; non-editor tabs (`EditorPane`) and the Settings editor |
 | `workbench/chrome_focus.rs` | Keyboard focus for the title bar, activity bar and status bar (F6 / Shift+F6) |
 | `terminal/powerline.rs` | Powerline separators drawn to fill the cell |
@@ -162,6 +165,7 @@ it on for the folder in the Agent Customizations view; user settings
 `ferrum.agent.claude.transport: "acp-adapter"` (hidden fallback) uses the Node adapter
 `claude-agent-acp` instead.
 
+Modes (`agent/modes.rs`): the chat's mode picker offers Claude
 Code's Ask, Auto-edit, Auto (Claude Code's auto mode: its safety check approves what it
 judges safe and asks about the rest; a one-time confirmation, remembered as the user
 setting `ferrum.agent.autoModeAccepted`) and Plan, and Codex's Read-only, Ask, Auto-edit
@@ -175,17 +179,20 @@ that you did not choose (bypass permissions, don't ask, auto without your choice
 a DANGER: Ferrum asks for Ask back and holds prompts. Bypass permissions is not offered.
 Inline chat (Ctrl+I) always uses the restrictive mode.
 
+Sending while the agent works (`agent/send.rs`): Enter queues the
 message (a bubble with Edit, Remove, Send Now); queued messages go one by one as each turn
 ends normally, and wait (saying why) after an error or Stop. Send Now / Ctrl+Enter steers
 the message into the running turn (Claude Code: `priority: "next"`; Codex: `turn/steer`),
 or, for an agent without steering, stops the turn and sends it right after.
 
+Attaching (`agent/attach.rs`): drag files and folders from the
 Explorer (Ctrl+click selects several) or drop them from the system's file manager onto the
 chat; paste an image with Ctrl+V or drop an image file (PNG, JPEG, GIF, WebP, up to 5 MB,
 kept in memory only). Files that look like secrets are refused; files outside the folder
 are marked; in a WSL window `\\wsl.localhost\<distro>\…` paths become the distribution's.
 
-Agent Customizations (Activity Bar, `workbench.view.agentCustomizations`, `agent/customize/`,
+Agent Customizations (Activity Bar, `workbench.view.agentCustomizations`, `agent/customize/`):
+MCP servers, skills, plugins, commands, subagents, hooks and
 instruction files of Claude Code and Codex in every scope (User, Local, Project) with the
 state Ferrum computes for its own launch (Active; Off with the exact reason; Disabled by
 you; Error) and the actions a developer needs without editing a config file:
@@ -217,6 +224,7 @@ inside the folder and passes them with `--append-system-prompt-file` (a private 
 because the safe launch's `--setting-sources user` keeps Claude Code from reading them;
 the gate dialog says "Loads: CLAUDE.md (instructions)". Codex reads `AGENTS.md` itself.
 
+Context handoff (`agent/handoff.rs`, `ferrum_agent::handoff`): the
 chat header shows the context meter (used / window and %, as the agent reported it at the
 end of a turn). "Start Fresh with Handoff" (title action, `workbench.action.chat.handoff`)
 asks the agent ONE notes request in Plan / Read-only mode at a turn boundary, writes a
@@ -226,6 +234,7 @@ sends it as the first message of a new chat; the old chat stays read-only in the
 User settings `ferrum.agent.handoff.auto` (off | 30-95: offer it at that percentage) and
 `ferrum.agent.handoff.confirm` (default true; false starts it without asking).
 
+Chat history (`agent/history.rs`): "Chat: Show Chats..." (the
 chat's clock icon) lists the folder's past chats from Claude Code's own store
 (`ferrum_agent::history::claude`, bounded, read-only), Codex's `thread/list` (while Codex
 runs) and Ferrum's index (`<state dir>/chat-history.json`, 0600), grouped Today / Yesterday
@@ -235,6 +244,7 @@ runs) and Ferrum's index (`<state dir>/chat-history.json`, 0600), grouped Today 
 Rename Chat..., Delete Chat from History..., Clear Chat History.... State:
 `wb.agent.history`.
 
+Terminal agents (`agent/termchat/`, `mark.rs`, `terminal/surface.rs`):
 a command-line program named in the USER setting `ferrum.agent.terminalAgents` (a list of at
 most 32 `{id, name, command, args, resumeArgs, env, icon, bell}`; never read from a workspace
 file, and read only while the feature Terminal agents, `ferrum.features.terminalAgents`, and
@@ -248,6 +258,7 @@ dialog showed. The user setting `ferrum.agent.vendorLogos` (default true) choose
 logos or Ferrum's drawn marks for Claude Code and Codex. Tests use the fake
 `ferrum-fake-term-agent` through `tests/term_env/`, never a real agent.
 
+Routines (`routines/`): the ROUTINES, CODEX CLOUD TASKS and CLAUDE
 CODE (CLAUDE.AI) sections of the same view (the two cloud sections only when the user
 settings `ferrum.routines.codexCloud.enabled` / `ferrum.routines.claudeCloud.enabled` turn
 them on and they have something to show: `cloud_ui::codex_visible`, `cloud_ui::claude_vis`;
@@ -264,7 +275,7 @@ Test seams: `FERRUM_ROUTINES_NOW` (a fixed clock, Unix ms; the timer is then arm
 waited for), `TZ`, `FERRUM_ROUTINES_OS_LOG` (OS-scheduler commands are logged, not run),
 the hidden command `routines.test.put` (a routine as JSON).
 
-Claude Code bridge). The service
+The service
 is `wb.agent` (`agent::AgentService`); `agent/guard.rs` holds the project-configuration
 gate (a fresh bounded scan, SHA-256 keyed, before every start of an agent process; the
 same `project_config::SpawnGate` goes to the bridges as `BridgeOptions::gate`, and the
@@ -310,6 +321,7 @@ is laid out in the chat's own frames (`agent::chat_frame_due`: at most every 50 
 card at once) by `agent::chat_layout::MdLayout` (prefix-stable units, equal to a one-shot
 layout for any delta chunking). Dump-state `/agent/{chatBehind,chatCatchUpMs,rssKb,gate}`.
 First run, sign-in, the configuration dialog's short form and the chat's send state
+`agent/welcome.rs` decides what the chat shows instead of the
 transcript (`welcome::screen`: the agent list while `ferrum.agent.defaultAgent` is unset, an
 agent's sign-in / install / unusable step, or why agents cannot run here) and runs the
 agent's OWN sign-in command (`registry::setup`) through `terminal::run_task` (a tab that
@@ -428,6 +440,7 @@ thread's CPU time too; `bench-scroll N x y dy` measures scrolling frames.
 `syntax`, `read_only`, disk state, `conflict`, `deleted_on_disk`) — local files, and in a WSL
 window remote files (`Document::remote`, the server's canonical path; such a buffer has NO
 local path: `Document::path()` is local-only, `Document::host_path()` is the identity, look
+documents up with `docs.by_host_path`) — plus virtual documents
 (`docs.open_virtual(key, title, read_only_reason)`: no path, never dirty, never saved;
 LSP, search, session and reopen-closed skip them; e.g. the SCM diff view, Save's Compare).
 Never edit `doc.buffer` directly. Every mutation that is not typing in the focused editor goes
@@ -457,6 +470,7 @@ call and 32 per KB of the replacement (merging across the shortest equal runs); 
 budget is checked every few thousand units of work and, once spent, the rest is emitted as
 trimmed per-line / block replacements; no piece boundary inside a grapheme cluster. All of
 it runs synchronously on the UI thread (bounded: the budget plus linear passes).
+**Attribution** (`ferrum_text::oplog`): each call records its ops
 with the author mapped from `origin` (`User` / `Command` -> `Human`, `Lsp` -> `Tool(LspOther)`,
 `Search`, `Scm`, `SaveHook`, `Reload`, `Virtual` -> the matching `Tool`) and a fresh `GroupId`;
 wrap calls in `wb.with_edit_context(EditContext::new(author, group), |wb| ..)` to choose both —
@@ -513,7 +527,7 @@ identical gets `Workbench::notify_version` (a `Changed` without edits: the LSP r
 version and sends no didChange) instead of a delete + re-insert.
 
 ### Save pipeline and file lifecycle
-operation lane"): every operation that reads or writes a document's file or changes which
+**One operation at a time per document** (`docs/lane.rs`): every operation that reads or writes a document's file or changes which
 file it is bound to — load, re-read after an external change, Revert File (and the Reload
 button), every kind of save, a rename / move through Ferrum — is a request on that
 document's lane: `wb.docs.request(doc, lane::Req::..)` then `wb.pump_lanes(cx)`. A request
@@ -573,10 +587,12 @@ callback runs with the cancel choice).
 
 ### Crash recovery (`journal/`)
 Unsaved changes of every file and untitled document survive a crash or kill (VS Code's "hot
+exit" restore).
 On by default (`ferrum.journal.enabled`, default `true`; user layer, or a trusted
 workspace): for local files, Untitled documents and WSL documents. The first recovery shows
 one note (`journal::ui::first_recovery_message`, key `recovery.firstNote` in the state's
 `dont_show`, so once per state folder) with Learn More (`ferrum.journal.learnMore`); no
+prompt is added to ordinary use.
 Not yet verified on Windows (harnesses run on Linux only).
 
 - **Edit path**: `notify_edit` calls `wb.journal.note_edit(doc)` (a `Vec` check). The first
@@ -621,6 +637,7 @@ Not yet verified on Windows (harnesses run on Linux only).
   at all. Protection = `Journal::protected` (the writer confirmed the current segment, no
   failure since; Retry stays "off" until confirmed); dump-state lists only those segments and
   `journal.invariant` (protected ⇒ a present, locked, never-shrinking segment).
+- **Asynchronous results** (the operation lane, see "Save pipeline" above): one
   operation per document at a time, so a result always belongs to the head of its lane
   (its token; an answer for a cancelled operation is dropped). A revert the user typed over
   is `StoreEvent::RevertStale` ("'X' was edited while it was being reverted; your changes are
@@ -633,6 +650,7 @@ Not yet verified on Windows (harnesses run on Linux only).
   its journal while `buffer.can_undo()` and is restored quietly. Script steps (tests):
   `explorer-move <from> <to>` (a rename through the move book, as the explorer does),
   `fs-rename <from> <to>` (another program renames), `bench-save <n>` (Ctrl+S to clean).
+- **Copies**: every copy derived from one original holds it, reference-counted
   (`Journal::originals`: copy notifications and opened copies); an opened copy's journal
   carries `copy_of` / `copy_kind`, so a copy open at a crash (or opened before a WSL host
   connected) is recognised and the same work is offered once.
@@ -911,6 +929,7 @@ the branch item and the git commands; the repository state comes from the host's
 WSL). User operations (stage / commit / checkout / ...) go through `scm::run_op`.
 
 **Worktrees section** (`scm/worktrees.rs` state, queue and dump; `scm/worktrees_view.rs` rows and
+painting). A collapsible section under the
 changes lists `git worktree list` with size, creator, safety badge and last activity. All git,
 directory walks and `/proc` reads run on a worker (`ferrum_workspace::git::worktrees::ops::handle`
 locally, `GitWorktrees` / `GitWorktreesDone` to `ferrum-server` in remote windows); the UI thread
@@ -951,6 +970,7 @@ Operations run in `ferrum_workspace::git::net` (module docs: trusted only, hooks
 every trusted user operation, no timeout, Cancel kills the process group / Job Object, URL
 credentials stripped from every message and log line), one at a time; a progress
 notification with **Cancel** appears after 2 s. In a WSL window the server runs them
+(`GitNetReq`, protocol 7). Dump-state `/scm/sync` (`running`, `started`,
 `autofetches`, `autofetchArmedMs`, `last`: op, ok, error kind, message, url). Tests:
 `tests/git_sync.rs` (local bare repositories as origin, a loopback 401 server for
 authentication, a fake ssh for cancellation; the same flows through the local server
@@ -973,6 +993,7 @@ full wake (`on_wake` of every view and extension), so poll your state there.
 
 ### Hosts: local or WSL (`host/`)
 A window has ONE host: `wb.host` is `Host::Local` or `Host::Remote` (a WSL distribution
+through `ferrum-server`). Workspace services are host
 enums with the local services' shape: `ws.tree: HostTree`, `ws.finder: HostFinder`,
 `ws.git: HostGit` (state `HostRepoState`), `HostSearchHandle`, terminals `HostTerminal`. Paths
 in views are `host::HostPath` (`Local(PathBuf)` | `Remote(RemotePath)`): reach the local disk

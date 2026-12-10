@@ -183,6 +183,9 @@ crates/ferrum/windows/*                 -> ferrum:brand_icons ferrum:agent_mode_
 crates/ferrum/README.md                 -> none
 docs/VAULT.md                           -> ferrum-vault:hub
 docs/AGENT_MODE.md                      -> none
+# docs/INSTALL.md and docs/WINDOWS.md are the development notes; the guides the packages ship are
+# packaging/guides/INSTALL.md and packaging/guides/WINDOWS.md (covered by `packaging/*` below).
+docs/INSTALL.md                         -> none
 docs/WINDOWS.md                         -> none
 docs/TESTING.md                         -> none
 docs/*                                  -> none
@@ -211,6 +214,7 @@ scripts/check-feature-builds.sh         -> none
 scripts/build-*.sh                      -> none
 scripts/check-built-manifest.sh         -> none
 scripts/sync-to-windows.sh              -> none
+scripts/export-public.sh                -> none
 scripts/wsl-e2e/*                       -> none
 scripts/test-changed.sh                 -> none
 scripts/test-windows.sh                 -> none

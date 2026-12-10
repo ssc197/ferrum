@@ -530,8 +530,8 @@ if ($Package) {
     }
     Copy-Item -LiteralPath (Join-Path $bin "THIRD-PARTY-NOTICES.txt"), (Join-Path $bin "ferrum-grammars-NOTICES.txt") -Destination $stage
     if (Test-Path -LiteralPath (Join-Path $bin "LICENSE")) { foreach ($t in (@("LICENSE") + $licenceTexts)) { Copy-Item -LiteralPath (Join-Path $bin $t) -Destination $stage } }
-    Copy-Item (Join-Path $PSScriptRoot "docs\INSTALL.md") (Join-Path $stage "INSTALL.md")
-    Copy-Item (Join-Path $PSScriptRoot "docs\WINDOWS.md") (Join-Path $stage "README-WINDOWS.md")
+    Copy-Item (Join-Path $PSScriptRoot "packaging\guides\INSTALL.md") (Join-Path $stage "INSTALL.md")
+    Copy-Item (Join-Path $PSScriptRoot "packaging\guides\WINDOWS.md") (Join-Path $stage "README-WINDOWS.md")
     $zip = Join-Path $dist "Ferrum-$Version-x64$nameSuffix.zip"
     # Forward-slash entry names (Write-ZipFromDirectory, above).
     Write-ZipFromDirectory $stage $zip

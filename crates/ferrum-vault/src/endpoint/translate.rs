@@ -63,7 +63,7 @@ const MAX_DROPPED: usize = 17;
 
 /// The service's response headers that reach the agent (the fixed list, masked by the engine),
 /// by name as written: `content-type` goes to [`Response::content_type`]; `content-length`
-/// is never one. A name the
+/// is never one (the writer writes the one length, of the body sent). A name the
 /// engine passes under a prefix (`x-ratelimit-`, `ratelimit-`, `x-total-`, `x-page`, `x-next-`,
 /// `x-per-page`) reaches the agent only when it is one of these.
 const PASSED: [&str; 24] = [
