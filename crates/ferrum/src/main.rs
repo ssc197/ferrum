@@ -245,7 +245,9 @@ fn main() {
     let store = ferrum_workspace::StateStore::load_default();
     let win = store.state.window.clone().unwrap_or_default();
     let size = size.unwrap_or(Size::new(win.width.max(400) as f32, win.height.max(300) as f32));
-    let theme0 = theme::load_theme(&ferrum_workspace::Settings::load_default(None).color_theme());
+    // The one read of the user's settings before the window exists: the theme and the renderer.
+    let user_settings = ferrum_workspace::Settings::load_default(None);
+    let theme0 = theme::load_theme(&user_settings.color_theme());
     let bg = theme0.color("editor.background").map(Color::from_u8).unwrap_or(Color::rgb(0x1e1e1e));
     let dark = theme::UiTheme::new(theme0).dark;
     let config = WindowConfig {
@@ -254,6 +256,7 @@ fn main() {
         background: bg,
         maximized: win.maximized,
         dark_decorations: Some(dark),
+        backend: ferrum::renderer::configured(&user_settings),
         // The full mark; 64 px is what X11 and Windows scale from.
         // Windows taskbar / Alt-Tab: the exe's own multi-size icon (ordinal 1 in ferrum.rc),
         // else a 256 px rasterization (debug builds without rc.exe).

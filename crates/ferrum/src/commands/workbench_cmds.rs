@@ -507,7 +507,8 @@ pub fn register(r: &mut CommandRegistry) {
     r.register(c("workbench.action.quit", "Quit", "File", |wb, cx, _| wb.request_quit(cx)));
     r.register(c("workbench.action.newWindow", "New Window", "File", |wb, _, _| new_window(wb)));
     r.register(c("workbench.action.showAboutDialog", "About", "Help", |wb, _, _| {
-        wb.notify(Level::Info, &format!("Ferrum {} - a native code editor.", env!("CARGO_PKG_VERSION")));
+        let line = crate::renderer::about_line(wb.renderer.info);
+        wb.notify(Level::Info, &format!("Ferrum {} - a native code editor. {line}", env!("CARGO_PKG_VERSION")));
     }));
     r.register(c("notifications.clearAll", "Clear All Notifications", "Notifications", |wb, _, _| wb.toasts.clear()));
     r.register(c("notifications.hideToasts", "Hide Notification Toasts", "Notifications", |wb, _, _| wb.toasts.clear()));

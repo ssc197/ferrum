@@ -1303,7 +1303,9 @@ fn report_hang(st: &StepState, cap: Duration) {
 
 /// Run the scripted headless mode. Returns the process exit code.
 pub fn run(opts: ScriptOptions, mut start: StartOptions) -> Result<i32> {
-    let mut h = Headless::new(TextConfig::default()).context("creating the offscreen renderer")?;
+    // The user's renderer setting reaches the offscreen renderer like it reaches the window.
+    let backend = crate::renderer::configured(&ferrum_workspace::Settings::load_default(None));
+    let mut h = Headless::with_backend(TextConfig::default(), backend).context("creating the offscreen renderer")?;
     let signal = Arc::new(Signal { flag: Mutex::new(false), cv: Condvar::new() });
     let s2 = signal.clone();
     let waker: crate::workbench::Waker = Arc::new(move || {
@@ -1713,6 +1715,7 @@ impl Workbench {
             "zoom": self.zoom_level,
             "editorFontSize": self.m.editor_font,
             "workspace": self.workspace.as_ref().map(|w| w.root.display()),
+            "renderer": crate::renderer::dump(self.renderer.info),
             "notifications": self.toasts.list.iter().map(|t| t.message.clone()).collect::<Vec<_>>(),
             "status": self.status.items().iter().map(|i| i.text.clone()).collect::<Vec<_>>(),
             "statusById": self.status.items().iter().map(|i| (i.id.clone(), Value::from(i.text.clone()))).collect::<serde_json::Map<String, Value>>(),
