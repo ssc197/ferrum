@@ -28,7 +28,6 @@ FORBIDDEN_WORDS=()
 # Reference scan (b): files that may name docs/<NAME>.md, docs/plans or Summary.md without it being a broken
 # reference. "path-glob|reason", matched against the path relative to the copy.
 REFERENCE_EXCEPTIONS=(
-  "scripts/export-public.sh|this script: the patterns and the lists above"
   "scripts/test-map.txt|rules for paths that exist only in the development repository (a rule that matches nothing is harmless)"
   "crates/ferrum-vault/tests/hub.rs|a test that checks the Vault document only when the file exists"
   "crates/ferrum/tests/term_agents_start.rs|a test that checks the Terminal agents document only when the file exists"
@@ -44,7 +43,7 @@ EMAIL_EXCEPTIONS=(
   "assets/*|licence and notice files that travel with bundled assets"
 )
 # Address forms that are always fine.
-EMAIL_OK_REGEX='(noreply@|@example\.|@users\.noreply\.github\.com)'
+EMAIL_OK_REGEX='(noreply@|@users\.noreply\.github\.com|@([A-Za-z0-9-]+\.)*(example|invalid|test|localhost)([^A-Za-z0-9-]|$)|name@file\.txt)'
 # Names after C:\Users\ or /mnt/c/Users/ that are placeholders, not people.
 PLACEHOLDER_USERS='(<[^>]*>|%[A-Za-z]+%|\$[A-Za-z{(]|you|me|user|username|name|yourname|your-name|someone|Public|Default|All Users|Administrator|X|x)'
 
@@ -112,7 +111,8 @@ excepted() { # excepted <relative path> <exception-array-name>; prints nothing, 
   return 1
 }
 # scan <description of the pattern> <grep options...> -- ...: prints "file:line:text" hits of the copy
-scan() { (cd "$DEST" && grep -rIn "$@" . 2>/dev/null | sed 's|^\./||') || true; }
+# This script is left out: it holds the patterns and word lists it searches for.
+scan() { (cd "$DEST" && grep -rIn --exclude=export-public.sh "$@" . 2>/dev/null | sed 's|^\./||') || true; }
 
 echo
 echo "== (b) references to docs/, Summary.md, .work/"
@@ -154,7 +154,10 @@ report_hits "/mnt/c/Users/ followed by a name" "$(scan -E '/mnt/[a-z]/Users/' | 
 report_hits 'C:\Users\ followed by a name' "$(scan -E '[A-Za-z]:\\{1,4}Users\\{1,4}' | grep -Ev "[A-Za-z]:\\\\{1,4}Users\\\\{1,4}${PLACEHOLDER_USERS}([^A-Za-z0-9_ -]|$)" || true)"
 
 # e-mail addresses
-MAILHITS="$(scan -E '[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}' | grep -Ev "$EMAIL_OK_REGEX" || true)"
+# Every match is looked at on its own. The user and password part of a URL (https://user:pw@host) is not an
+# address: such a match starts with :// and is dropped.
+MAIL_RE='[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}'
+MAILHITS="$(scan -o -E "(://[^/@ \"']*)?$MAIL_RE" | grep -Fv '://' | grep -Ev "$EMAIL_OK_REGEX" || true)"
 MAILBAD=""
 while IFS= read -r line; do
   [ -n "$line" ] || continue
@@ -162,7 +165,7 @@ while IFS= read -r line; do
   MAILBAD+="$line"$'\n'
 done <<<"$MAILHITS"
 report_hits "e-mail addresses" "${MAILBAD%$'\n'}"
-echo "  allowed: noreply@, @example.*, @users.noreply.github.com, and the files:"
+echo "  allowed: noreply@, hosts under .example/.invalid/.test/.localhost, URL user parts, and the files:"
 for e in "${EMAIL_EXCEPTIONS[@]}"; do echo "    ${e%%|*}  (${e#*|})"; done
 
 if [ "${#FORBIDDEN_WORDS[@]}" -gt 0 ]; then
