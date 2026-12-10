@@ -1230,7 +1230,6 @@ fn no_passphrase_key_or_fingerprint_in_any_event_or_log() {
     }
 }
 
-
 /// Window B held the key-store vault, A turned the passphrase on, B saw
 /// it and never unlocked. A key-store copy of the same id at a higher generation is put back
 /// with its old key: B opens nothing and writes no key into it.
@@ -1864,7 +1863,6 @@ fn the_load_rule_runs_at_every_command() {
     assert!(f.ks.raw().as_deref() == Some(&item[..]), "the item is not this vault's: left as it is");
 }
 
-
 /// A copy of vault.bin saved earlier in this run is put
 /// back as the pending file (and, the same, as the kept file) after vault.bin is deleted. The
 /// passphrase opens it, but it is below the floor of this run: refused, the folder byte for byte
@@ -1962,7 +1960,6 @@ fn a_new_run_has_no_floor_for_recovery() {
     assert!(f.vault_bytes() == saved, "the older copy is vault.bin now");
     intact(&f.open_pass(PASS));
 }
-
 
 /// "Off" in this run, its genuine kept file saved by someone. Returns the saved bytes.
 fn off_and_save_kept(f: &mut Fx) -> Vec<u8> {

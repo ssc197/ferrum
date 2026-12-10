@@ -712,8 +712,8 @@ impl VaultFile {
         if dir.join(VAULT_FILE).exists() {
             return Err(VaultFileError::Refused("a vault file exists already".into()));
         }
-        // A pending or kept passphrase file may be the only copy that opens
-        // 5.6): no new vault beside it; a new vault's first open would remove it.
+        // A pending or kept passphrase file may be the only copy that opens:
+        // no new vault beside it; a new vault's first open would remove it.
         let u = Self::unfinished(dir)?;
         if u.pending_passphrase || u.kept {
             return Err(VaultFileError::Refused(protect::UNFINISHED.into()));

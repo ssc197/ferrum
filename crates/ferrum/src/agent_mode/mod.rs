@@ -13,7 +13,7 @@
 //! `nav`: the navigation and the chat list.
 //! `pane`: the side pane and the sign-in task sheet.
 //! `firstrun`: the startup choice and the first-run page; `pages`: Customize and Settings in
-//! the centre; `commands`: the command and keybinding filter .
+//! the centre; `commands`: the command and keybinding filter.
 
 pub mod attach;
 pub mod commands;

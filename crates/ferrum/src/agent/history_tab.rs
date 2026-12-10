@@ -1068,7 +1068,7 @@ pub fn action(wb: &mut Workbench, _cx: &mut Cx, a: &Value) {
 mod tests {
     use super::{empty_text, relative};
 
-    /// the empty list: "No chats match" under a search, "No chats of <name>." under a
+    /// The empty list: "No chats match" under a search, "No chats of <name>." under a
     /// filter (its agent's chats are not listed yet), else "No chats yet".
     #[test]
     fn the_empty_texts() {

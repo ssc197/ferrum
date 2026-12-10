@@ -324,7 +324,7 @@ pub struct Row {
     /// At most 50.
     pub ignored_other: Vec<String>,
     pub ignored_other_count: usize,
-    /// max mtime (ms) of the worktree's git `index` and `logs/HEAD`: the sizing cache's stamp
+    /// Max mtime (ms) of the worktree's git `index` and `logs/HEAD`: the sizing cache's stamp
     pub stamp_ms: Option<u64>,
     pub last_activity_ms: Option<u64>,
     pub note: Option<String>,

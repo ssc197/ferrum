@@ -592,7 +592,7 @@ impl World {
                 return Verdict::Crash;
             }
             // Another program acts before this operation — except in the one window the save
-            // cannot close: between its last look at the target and the
+            // cannot close (between its last look at the target and the
             // rename over it / the truncation in place there is no compare-and-replace
             // primitive): there it acts right AFTER, i.e. before the next operation.
             if let Some((when, kind)) = plan.ext

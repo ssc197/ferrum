@@ -396,8 +396,8 @@ fn the_menu_offers_require_a_passphrase_for_a_key_store_vault_only() {
     assert_eq!(o["vault"]["protect"]["offered"], json!([p::REQUIRE_TITLE, "Lock"]));
     assert_eq!(o["contextMenu"], json!(["Add Key...", "Add Template with Projects...", p::REQUIRE_TITLE, "Lock", "Clear Log", "Refresh"]));
     let pp = state(&e, "pp-open.json");
-    // a passphrase vault where a store is offered also gets Stop
-    // Requiring a Passphrase..., first's order)
+    // A passphrase vault where a store is offered also gets Stop
+    // Requiring a Passphrase..., first,
     // and Lock When Idle... for the open passphrase vault, before Lock
     assert_eq!(pp["vault"]["protect"]["offered"], json!([p::STOP_TITLE, "Change Passphrase...", p::LOCK_IDLE_TITLE, "Lock"]));
     assert_eq!(pp["contextMenu"], json!(["Add Key...", "Add Template with Projects...", p::STOP_TITLE, "Change Passphrase...", p::LOCK_IDLE_TITLE, "Lock", "Clear Log", "Refresh"]));
@@ -1449,7 +1449,6 @@ fn on_off_on_through_the_ui_keeps_every_key() {
     assert_eq!(the_key(&e, Some(PASSPHRASE)).as_deref(), Some(SECRET), "every key kept");
     assert!(!out.contains(CANARY));
 }
-
 
 /// Start Over in a replaced vault where no store is offered: the next vault's first key replaces
 /// the other vault's store item, so the dialog says that vault can then never be opened (where a store is offered the next vault is a passphrase vault and the other one stays

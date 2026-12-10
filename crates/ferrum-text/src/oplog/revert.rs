@@ -385,8 +385,8 @@ pub(crate) fn plan(log: &OpLog, in_set: &[bool], current_chars: u64) -> Result<R
     plan_with(log, in_set, current_chars, false)
 }
 
-/// [`plan`] in the **lenient** mode of an undo in a shared buffer
-/// 5.10), which never reports a conflict. Where the strict mode would:
+/// [`plan`] in the **lenient** mode of an undo in a shared buffer,
+/// which never reports a conflict. Where the strict mode would:
 ///
 /// * a later op outside the set deleted a char the set inserted: that char is already
 ///   gone and is skipped;

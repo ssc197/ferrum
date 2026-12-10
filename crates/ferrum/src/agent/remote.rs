@@ -909,7 +909,7 @@ fn put_back(released: &Mutex<Vec<u32>>, forget: Vec<u32>, slot: Option<u32>) {
 mod tests {
     use super::*;
 
-    /// what a failed message was to release is released with the next one.
+    /// What a failed message was to release is released with the next one.
     #[test]
     fn slots_a_failed_message_was_to_release_are_kept_for_the_next() {
         let r = Mutex::new(vec![9]);

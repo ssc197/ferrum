@@ -739,7 +739,6 @@ fn pictures_of_add_key_when_asked() {
     }
 }
 
-
 /// An address with a key in its path (not key-shaped as a whole: it starts with `https://`).
 const KEY_PATH_ADDRESS: &str = "https://api.example.test/bot7-zq7canary-Q2xV9pLmN4tR8sWkY1zB6cH3dF7/getMe";
 const PATH_KEY_SENTENCE: &str = "This address holds a key in its path. Ferrum cannot keep that path; type the address without it.";
@@ -1239,7 +1238,6 @@ fn a_refused_paste_leaves_nothing_in_any_box() {
     }
 }
 
-
 const LATCHED: &str = "Paste the whole command in one go, or type the address only.";
 const NOTES_KEY: &str = "That looked like a key, so the notes were cleared. Notes must not hold a key.";
 const SCROLL_FIRST: &str = "Scroll down to see everything agents can see.";
@@ -1502,7 +1500,6 @@ fn review_pins_for_the_paste_rules() {
     assert_eq!(q["notes"]["value"], "my notes", "the example never overwrites the user's notes: {q}");
     no_canary(&e, &out);
 }
-
 
 /// The parts of [`KEY`] of 6 characters: none may be in a plain box, a dump or a painted frame
 /// once the key was found.

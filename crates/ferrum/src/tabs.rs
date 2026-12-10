@@ -8,7 +8,7 @@ use crate::theme::UiTheme;
 use crate::workbench::Metrics;
 use ferrum_gfx::{Cx, FontId, Point, Rect, Scene, TextStyle};
 
-/// What a tab shows: a text editor, or a pane: the Settings editor).
+/// What a tab shows: a text editor, or a pane (the Settings editor).
 pub enum TabContent {
     /// Boxed: an editor view is large and panes are rare.
     Editor(Box<EditorView>),

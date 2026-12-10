@@ -54,7 +54,7 @@ pub const CONTROL_DIRS: &[&str] = &[".claude", ".codex", ".agents"];
 /// Instruction files that also count when nested in sub-folders or in parent folders.
 pub const INSTRUCTION_FILES: &[&str] = &["AGENTS.md", "AGENTS.override.md", "CLAUDE.md", "CLAUDE.local.md"];
 
-/// What a terminal agent's scan also looks for at the top of the folder
+/// What a terminal agent's scan also looks for at the top of the folder:
 /// the configuration of common command-line agents that can run code or
 /// change behaviour from the folder. Best effort: Ferrum does not know which files a terminal
 /// agent loads. A name ending in `/` is a folder (all of it is read and hashed, bounded like the
@@ -2456,7 +2456,7 @@ mod tests {
         assert!(timed.walk_stopped.is_some());
         assert_eq!(timed.key, None, "a walk stopped by time fails closed");
         let counted = scan_with(&dir, &p, 5, MAX_TIME);
-        assert!((counted.walk_stopped.is_some() || !counted.too_large.is_empty()) && counted.key.is_some()); // a folder over the entry count is skipped and stated by path, not the end of the walk : the limit is still stated
+        assert!((counted.walk_stopped.is_some() || !counted.too_large.is_empty()) && counted.key.is_some()); // a folder over the entry count is skipped and stated by path, not the end of the walk: the limit is still stated
         assert_eq!(scan_with(&dir, &p, 5, MAX_TIME).key, counted.key, "count-limited: the same key every time");
         let full = scan_with(&dir, &p, MAX_WALK, MAX_TIME);
         assert_eq!(scan_with(&dir, &p, MAX_WALK, MAX_TIME).key, full.key);
@@ -2546,7 +2546,6 @@ mod tests {
         assert_ne!(scan(&dir).key, k);
         let _ = std::fs::remove_dir_all(&dir);
     }
-
 
     fn terminal_profile() -> LaunchProfile {
         LaunchProfile { tag: format!("term:gem terminal {}", "ab".repeat(32)) }

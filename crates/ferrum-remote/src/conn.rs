@@ -938,7 +938,7 @@ mod tests {
 
     fn assert_send_sync<T: Send + Sync>() {}
 
-    ///  asks whether channels can be opened from any thread (the
+    /// Whether channels can be opened from any thread (the
     /// collaboration gateway's relay workers): `Connection` and `Chan` are `Send + Sync`,
     /// ids come from an atomic counter, the sink map and the link are behind mutexes.
     #[test]

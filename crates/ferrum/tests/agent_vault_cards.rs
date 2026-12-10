@@ -1228,7 +1228,6 @@ fn no_click_target_overlaps_agent_text() {
     assert!(!v["facts"].as_array().unwrap().iter().any(|x| x.as_str().is_some_and(|s| s.contains("no\\u{000a}"))));
 }
 
-
 /// A POST with a path of about 2 KiB. The card's request line is bounded
 /// (its start and end shown, the middle cut, a warning fact outside the block saying how much
 /// and pointing to Open Request), so the card fits the window with its header in view; an
@@ -1283,7 +1282,6 @@ fn allows_are_disabled_while_the_cards_header_is_out_of_view() {
     assert_eq!((v["headInView"].clone(), v["guarded"].clone()), (json!(true), json!(true)), "in view: the guard starts again: {v}");
     assert!(srv.requests().is_empty());
 }
-
 
 const SCROLL_UP: &str = "Scroll up to see the whole request before allowing.";
 
@@ -1685,7 +1683,6 @@ fn a_write_that_may_have_been_sent_never_reads_failed() {
     assert_eq!((t["source"].clone(), t["end"].clone()), (json!("ferrum"), json!("unsure")), "{t}");
     assert!(t["texts"][1].as_str().unwrap_or("").starts_with("\u{b7} Ferrum could not confirm whether it was sent or applied (connection_lost)"), "{t}");
 }
-
 
 /// The Activity rows as the chat painted them (`/agent/view/forge/activity`).
 fn activity_rows(a: &Value) -> Vec<Value> {

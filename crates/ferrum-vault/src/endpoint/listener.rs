@@ -19,8 +19,8 @@
 //!   client closes (or sends a byte, which no honest client does after its request), and the
 //!   request is then reported [`Incoming::Gone`]; or when the answer has been written and the
 //!   handler shuts the connection down ([`Conn::shutdown`]). No thread wakes while a card
-//!   waits ([`Stats::watch_reads`] counts the read's returns). A watcher is **never joined**
-//!   : where a shutdown does not wake a blocked read (Windows, UNVERIFIED), it
+//!   waits ([`Stats::watch_reads`] counts the read's returns). A watcher is **never joined**:
+//!   where a shutdown does not wake a blocked read (Windows, UNVERIFIED), it
 //!   outlives its request until the client closes, one parked thread each. [`MAX_HELD`] bounds
 //!   them only while their requests are held at once; over time only the clients' closing does
 //!   (accepted). `stop` and the drop never wait for it.

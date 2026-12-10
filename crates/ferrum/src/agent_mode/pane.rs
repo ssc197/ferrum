@@ -200,7 +200,7 @@ pub fn sheet_content(wb: &Workbench, sheet: Rect) -> Rect {
 /// The pane on the review of `turn` (`None`: the last turn that changed files), with `file`
 /// scrolled to and expanded. `focus`: opened by the keyboard (the pane takes it).
 pub fn open_review(wb: &mut Workbench, cx: &mut Cx, turn: Option<ferrum_agent::activity::TurnId>, file: Option<PathBuf>, focus: bool) {
-    //  a terminal chat on screen: opening its
+    // A terminal chat on screen: opening its
     // Changes compares the folder with the chat's snapshot, as opening the Review view does
     if let Some(id) = crate::agent::termchat::shown(wb).map(|c| c.id.clone()) {
         crate::agent::termchat::review::refresh(wb, &id);

@@ -1,4 +1,4 @@
-//! Between an HTTP request of the local endpoint and the hub's tool call
+//! Between an HTTP request of the local endpoint and the hub's tool call.
 //!
 //! Pure and total: no thread, no socket, no clock, no log, no panic for any input (the app is
 //! built with `panic = "abort"`, and every input here comes from a local program or from the

@@ -1,5 +1,5 @@
-//! The host's side of the transport: accept, handshake, admission to
-//! 9.4). Headless: the host's decision comes through [`Listener::decide`]; the UI that asks
+//! The host's side of the transport: accept, handshake, admission.
+//! Headless: the host's decision comes through [`Listener::decide`]; the UI that asks
 //! the user is the app's.
 //!
 //! Threads, all blocking, none with a timer:

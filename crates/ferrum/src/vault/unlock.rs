@@ -137,7 +137,7 @@ const START_OVER_NONE: &str = "The vault is not set up yet; there is nothing to 
 const MIN_CHARS: usize = 12;
 
 /// What Lock does not protect on Windows with the vault's key in Credential Manager: said where the lock state is described, for that vault only. Its last
-/// sentence names where the passphrase is offered: the only hint of it).
+/// sentence names where the passphrase is offered (the only hint of it).
 pub const LOCK_NOTE: &str = "Lock stops Ferrum's agents and commands from using the keys. It does not protect them from other programs running as you: Windows Credential Manager gives them the vault's key without asking. To change that, choose Require a Passphrase in the Vault view's menu.";
 
 /// [`LOCK_NOTE`] for a vault of `kind` on Windows (`windows`), else none.

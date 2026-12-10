@@ -1,4 +1,4 @@
-//! The budgets as tests , on the real binary with
+//! The budgets as tests, on the real binary with
 //! `--script` and `/process`. Each test runs the IDE and Agent Mode on the same
 //! project in one interleaved series and compares them, so machine load moves both sides;
 //! the absolute bounds (threads, processes, wakes) do not depend on load, and the few

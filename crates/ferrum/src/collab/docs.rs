@@ -1,4 +1,4 @@
-//! The guest's documents `CollabBackend`, 6.1 to 6.7): a document of
+//! The guest's documents (`CollabBackend`): a document of
 //! a guest window loads from the host's snapshot and is edited together through
 //! `ferrum_collab::sync::GuestDoc`. No journal and no file on the guest's disk; a save is
 //! the host's (`DocSave`); the dirty dot is the host's word (`DocState`).

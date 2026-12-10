@@ -1170,7 +1170,6 @@ fn answering_a_held_request_ends_its_watcher() {
     f.finish();
 }
 
-
 /// A relayed connection whose watch never wakes on its own (as a Windows socket whose shutdown
 /// does not end a blocked read): its clone's read waits until the test lets it go.
 struct StuckWatch {

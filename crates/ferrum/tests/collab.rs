@@ -1,7 +1,7 @@
-//! sessions, the guest window and live read-only documents, end to
+//! Sessions, the guest window and live read-only documents, end to
 //! end with **two Ferrum processes in `--script` mode** over loopback. The harness starts
 //! the host's script, waits for the invite link file (`ferrum.collab.start
-//! {"linkFile":..}`, honoured only with `FERRUM_TEST_COLLAB=1`), starts the guest with
+//! {"linkFile": ..}`, honoured only with `FERRUM_TEST_COLLAB=1`), starts the guest with
 //! `--join <link>`; the scripts synchronise with `wait-for` on their own dumped state.
 //!
 //! Dump-state fields (`/collab`, `crates/ferrum/src/collab/mod.rs`):
@@ -2456,8 +2456,8 @@ fn ssh_guest_signs_in(remote_off: bool) {
     }
 }
 
-/// ("8 invalid collaboration messages from one guest: disconnect"; the
-/// left the counting to the app): a raw guest that sends host-to-guest messages on its
+/// A guest that sends 8 invalid collaboration messages is disconnected (the app does the
+/// counting): a raw guest that sends host-to-guest messages on its
 /// collaboration channels is disconnected at the eighth ("protocol error"), and its resume
 /// token is revoked: coming back needs a new approval.
 #[test]

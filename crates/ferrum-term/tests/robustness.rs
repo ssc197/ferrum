@@ -430,7 +430,7 @@ fn a_long_title_pushed_on_the_title_stack_stays_bounded() {
     assert!(grown < 48 * 1024, "the title stack grew the process by {grown} kB");
 }
 
-/// one cell with endless combining characters: what a snapshot takes of it
+/// One cell with endless combining characters: what a snapshot takes of it
 /// (and a remote frame carries) is at most `MAX_ZEROWIDTH` characters (each snapshot copied all
 /// 200 000, 800 KB, and a frame carried them). (The emulator's own cell keeps them all: its memory grows with
 /// what the program writes into that one cell.)

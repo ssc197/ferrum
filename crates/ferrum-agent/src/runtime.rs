@@ -119,7 +119,7 @@ impl RuntimeConfig {
     }
 }
 
-/// What the app gives ONE chat session when it asks for it and
+/// What the app gives ONE chat session when it asks for it:
 /// environment for the agent's process and a note for its system prompt. Passed as
 /// an argument of [`AgentRuntime::new_session_with`] / [`AgentRuntime::resume_session_with`]
 /// and sent with that request only; never kept for a later one. The session's event

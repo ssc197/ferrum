@@ -391,7 +391,7 @@ impl KeyStore for MemoryKeyStore {
     }
 }
 
-/// How a new vault will be protected fallback order).
+/// How a new vault will be protected (fallback order).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Setup {
     /// The store answers: its item holds the vault key.

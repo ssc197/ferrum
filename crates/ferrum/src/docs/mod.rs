@@ -2667,8 +2667,8 @@ impl DocStore {
         }
     }
 
-    /// A collaboration guest's documents: the end of a UI turn sends this turn's edits
-    ///. What it integrated (ops that waited for an atomic hold) is reported at
+    /// A collaboration guest's documents: the end of a UI turn sends this turn's edits.
+    /// What it integrated (ops that waited for an atomic hold) is reported at
     /// the next poll.
     pub fn collab_end_of_turn(&mut self) {
         let Some(c) = self.collab.as_mut() else { return };

@@ -1,4 +1,4 @@
-//! Terminal agents, the start
+//! Terminal agents, the start:
 //! the first-run dialog shows the real program and every value and is read to its
 //! end before Start answers; the approval is remembered per host and definition; the folder's
 //! gate asks on the first start in a folder; what starts is what was shown.
@@ -474,7 +474,6 @@ fn the_ninth_running_chat_is_refused() {
     assert_eq!(chats(&st)[8]["error"], "Stop one of the running terminal chats first.");
     assert_eq!(st["agent"]["terminal"]["counts"]["refusedLimit"], 1);
 }
-
 
 /// The folder's question for a terminal agent is up (and settled).
 const GATE_UP: &str = "wait-for 20000 /modal/message contains \"Ferrum does not know which files\"\nsettle\n";

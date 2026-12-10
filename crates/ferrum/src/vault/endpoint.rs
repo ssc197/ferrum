@@ -103,7 +103,7 @@ const TOO_MANY: &str = "too many requests of this chat are waiting; nothing was 
 const NOT_ON: &str = "the local address is not switched on for this chat; nothing was sent";
 const NOT_RUNNING: &str = "the agent of this chat is not running in Ferrum; nothing was sent";
 const CANCELLED: &str = "the call was cancelled";
-/// A request on a Codex connection's address while two or more of its chats run a turn (Ferrum cannot tell which one sent it, so it is refused.
+/// A request on a Codex connection's address while two or more of its chats run a turn: Ferrum cannot tell which one sent it, so it is refused.
 pub const TWO_CHATS: &str = "two chats of this agent are running, so Ferrum cannot tell which one sent this request; nothing was sent";
 
 /// A chat's slot: its connection, the extras id of the request it was made for, and the session
@@ -292,8 +292,7 @@ pub fn extras_for(wb: &mut Workbench, conn: &str) -> Option<SessionExtras> {
     Some(SessionExtras { id: extras, env: vec![(VARIABLE.to_string(), url)], note: Some(note) })
 }
 
-/// The address of Codex connection `conn`, whose one process is about to start (quick keys Task
-/// 13): its value goes into that spawn's environment (`EnvSpec.set`) and nowhere else. Only when
+/// The address of Codex connection `conn`, whose one process is about to start: its value goes into that spawn's environment (`EnvSpec.set`) and nowhere else. Only when
 /// the local door's rules allow it now (`hub::codex_door_refusal`); else None and the process
 /// gets no address (a later change of those rules reaches it only when it is started again).
 /// Starts the listener when it does not run. A slot of an earlier process of `conn` goes.

@@ -122,7 +122,6 @@ fn repo(ws: &Path) {
     git(ws, &["config", "commit.gpgsign", "false"]);
 }
 
-
 /// Switching folders with a dirty buffer goes through the unsaved-changes prompt:
 /// Cancel keeps everything, Don't Save switches, Save All saves then switches.
 #[test]
@@ -158,7 +157,6 @@ fn open_folder_with_dirty_buffer_prompts_and_never_force_closes() {
     let (code, err, _) = run(&e, &script, &[&p(&e.ws), &p(&a)]);
     assert_eq!(code, 0, "{err}");
 }
-
 
 /// A buffer whose file changed on disk is never written by autosave or Save All; nothing
 /// asks until the user saves (a notification, never a dialog that swallows
@@ -237,7 +235,6 @@ fn autosave_skips_lossy_files_without_a_dialog() {
     assert_eq!(std::fs::read(&a).unwrap(), b"ok \xff\xfe bytes\n");
 }
 
-
 /// Replace All in a preview tab's document un-previews the tab; a dirty preview tab is
 /// never replaced by the next preview.
 #[test]
@@ -258,7 +255,6 @@ fn dirty_preview_tab_is_never_replaced() {
     assert_eq!(tabs.len(), 2, "{tabs:?}");
     assert!(tabs.iter().any(|t| t["title"] == "a.txt" && t["dirty"] == true));
 }
-
 
 /// Renaming an open (dirty) file or its folder in the explorer rebinds the document: a
 /// later save writes the new path and never resurrects the old one.
@@ -308,7 +304,6 @@ fn deleting_an_open_dirty_file_keeps_the_buffer() {
     assert!(!a.exists());
     assert_eq!(st["tabs"].as_array().map(|t| t.len()), Some(1));
 }
-
 
 /// Save As onto an existing file confirms the overwrite and merges with the document that
 /// was open there (one path <=> one document).
@@ -373,7 +368,6 @@ fn quit_with_multiple_dirty_documents() {
     assert_eq!((read(&a), read(&b)), ("a\nAA".into(), "b\nBB".into()), "Don't Save must not write");
 }
 
-
 /// "Changes" discard restores the working tree from the index: a staged-new-then-edited
 /// file keeps its staged content, an MM file keeps its staged edit;
 /// untracked files go to the trash.
@@ -409,7 +403,6 @@ fn scm_discard_keeps_staged_content() {
     let status = git(&e.ws, &["status", "--porcelain"]);
     assert!(status.contains("M  a.txt") && status.contains("A  new.txt"), "{status}");
 }
-
 
 /// Save As onto a document that is open AND dirty says so and
 /// defaults to Cancel: the repro's Enter keeps the other document's unsaved edits.
@@ -491,7 +484,6 @@ fn autosave_of_a_read_only_file_shows_a_status_hint() {
     assert_eq!(read(&a), "ro\n");
 }
 
-
 /// Keys typed in the editor just as a BACKGROUND dialog
 /// pops up never answer it. (The only "changed on disk" dialog is the
 /// question of a Save — raised in the background when the save's worker finds the change:
@@ -568,7 +560,6 @@ fn dialog_buttons_activate_on_release_of_a_press_made_after_the_guard() {
     assert_eq!(code, 0, "{err}\n{}", st["modal"]);
     assert_eq!(read(&a), "orig\n", "Don't Save");
 }
-
 
 /// Ctrl+W, Enter typed immediately saves and closes (the dialog was raised by
 /// the user's own command; Enter targets the safe default "Save"); Ctrl+W, Tab, Enter

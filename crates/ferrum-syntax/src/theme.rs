@@ -354,7 +354,7 @@ impl Theme {
             .expect("built-in Ferrum Light theme is valid")
     }
 
-    /// The built-in default theme, "Ferrum Forge"–2): warm darks, Rust
+    /// The built-in default theme, \"Ferrum Forge\": warm darks, Rust
     /// for the brand and marks, Spark for text accents.
     pub fn ferrum_forge() -> Theme {
         Self::from_json_str(include_str!("themes/ferrum-forge.json"))

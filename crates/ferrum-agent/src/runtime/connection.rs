@@ -224,7 +224,7 @@ impl AgentRuntime {
     }
 
     /// A request of Ferrum's local endpoint for `session`, carrying that chat's token: a
-    /// `tools/call` of the hub's server `server` with the endpoint's id `rpc_id`
+    /// `tools/call` of the hub's server `server` with the endpoint's id `rpc_id`.
     /// Accepted only while a prompt turn of the session runs (from the user's send to
     /// the turn's end, a waiting card included; not while idle, not after Stop), for a server
     /// the app switched on ([`super::RuntimeConfig::local_servers`]) and within the bounds of a

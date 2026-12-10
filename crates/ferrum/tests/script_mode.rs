@@ -330,7 +330,6 @@ fn binary_and_missing_files_do_not_crash() {
     assert_eq!(st["active"]["dirty"], Value::Bool(false));
 }
 
-
 #[test]
 fn a_dialog_appearing_mid_drag_clears_the_drag_and_the_autoscroll_timer() {
     let e = env();
@@ -424,7 +423,6 @@ fn the_app_owns_a_single_inotify_instance() {
     let _ = child.wait();
     assert_eq!(inotify, 1, "expected one inotify instance");
 }
-
 
 /// Like `run`, with a hard deadline (a hang is a failure, not a stuck test run).
 fn run_deadline(e: &Env, script: &str, args: &[&str], secs: u64) -> (i32, String, Value) {

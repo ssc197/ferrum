@@ -118,7 +118,7 @@ fn typing_in_the_filter_stays_under_the_frame_budget() {
     assert_eq!(n(&tb["shown"]), INSTANCES as u64, "the typed text matches every instance: {tb}");
     assert!(n(&tb["rows"]) > INSTANCES as u64, "every project open under a filter: {}", tb["rows"]);
     // The CPU budgets are wall-clock measures: they fail on a busy machine,
-    // release checklist), so they run only with `FERRUM_PERF=1`, alone, on a quiet machine.
+    // so they run only with `FERRUM_PERF=1`, alone, on a quiet machine.
     // They run on Unix only: thread CPU time is not measured on Windows.
     #[cfg(unix)]
     if std::env::var("FERRUM_PERF").is_ok_and(|v| v == "1") {

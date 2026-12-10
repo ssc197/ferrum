@@ -363,7 +363,7 @@ record! {
     ext {
         /// Capability `terminal-agents`: the agent host channel of this connection whose
         /// folder and trust a terminal agent gets; non-zero makes this terminal a terminal
-        /// agent, started only under the server's agent rules
+        /// agent, started only under the server's agent rules.
         /// A client sends it only to a server with the capability: an older one
         /// ignores the field and would start a plain terminal.
         agent_host: u32 = 0,

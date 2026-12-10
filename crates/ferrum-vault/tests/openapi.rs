@@ -380,7 +380,6 @@ fn load_reads_only_a_regular_file_of_at_most_16_mib() {
     }
 }
 
-
 fn spec(paths: Value, components: Value) -> Vec<u8> {
     doc(json!({"openapi": "3.0.0", "paths": paths, "components": components}))
 }

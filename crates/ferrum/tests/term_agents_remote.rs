@@ -717,7 +717,7 @@ const STALE_EARLY: &str = "The connection to the remote host was replaced before
 /// 16 snapshots on the host that nobody keeps: the server's bound drops its oldest.
 const FILL: &str = "cmd agent.test.fillSnapshots {\"n\": 16}\nwait 3000\nsettle\n";
 
-/// the host dropped a compared chat's "before" snapshot (its slot bound): the
+/// The host dropped a compared chat's "before" snapshot (its slot bound): the
 /// next comparison comes back not compared; the last list stays, the pane says the snapshot was
 /// dropped, no Refresh (never "not compared yet").
 #[test]
@@ -740,7 +740,7 @@ fn a_snapshot_the_host_dropped_keeps_the_last_list() {
     assert_eq!(pane(&st)["refresh"], Value::Null, "{}", pane(&st));
 }
 
-/// the feature Terminal agents off (Agents stays on, the host channel stays): the
+/// The feature Terminal agents off (Agents stays on, the host channel stays): the
 /// chats' snapshots are released on the host with its next snapshot message.
 #[test]
 fn terminal_agents_off_releases_the_chats_snapshots() {
@@ -762,7 +762,7 @@ fn terminal_agents_off_releases_the_chats_snapshots() {
     assert!(next.2.contains(&before.0) && next.2.contains(&cmp.0), "the chat's snapshots were not released: {snaps:?}");
 }
 
-/// dropped before the first comparison (the program's end): the pane says so.
+/// Dropped before the first comparison (the program's end): the pane says so.
 #[test]
 fn a_snapshot_the_host_dropped_before_any_comparison_is_said_so() {
     let e = env();

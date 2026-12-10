@@ -89,7 +89,7 @@ pub const NO_ENVIRONMENT: &str = "Add at least one environment.";
 pub const HTTP_DETAIL: &str = "Keys are sent unencrypted. Use only on a network you trust.";
 /// The field id of a failure the service gave on Save.
 pub const SAVE_FIELD: &str = "save";
-/// The hint of a security row while the vault is locked : the sealed
+/// The hint of a security row while the vault is locked: the sealed
 /// copy changes only with the vault open (Save asks to unlock).
 pub const LOCKED_HINT: &str = "Changing this needs the vault unlocked.";
 

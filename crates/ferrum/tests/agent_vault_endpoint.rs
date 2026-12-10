@@ -240,7 +240,7 @@ fn the_agent_reads_through_a_quick_key_and_never_holds_the_key() {
     nothing_leaked(&e, &out);
 }
 
-/// The hub's MCP server attached or not makes no difference to the local door
+/// The hub's MCP server attached or not makes no difference to the local door:
 /// its refusal for `Door::Local` never reads `Attached.told` or
 /// `Attached.on`. This build attaches the hub in every window where the local door is open (the
 /// attachment is verified and the local door's conditions are the hub's and more), and it has no
@@ -519,7 +519,7 @@ fn an_echoed_key_is_masked_in_body_and_headers() {
     nothing_leaked(&e, &out);
 }
 
-/// Every header reaches the service's secret check : a stored key in a
+/// Every header reaches the service's secret check: a stored key in a
 /// query value, in a header the service drops (`User-Agent`), and in a header of an index address
 /// is refused and spends the turn; nothing is sent.
 #[test]
@@ -793,7 +793,6 @@ fn the_app_is_idle_with_the_listener_open() {
     assert_eq!(a["timers"], b["timers"], "no timer armed while idle: {}", b["timers"]);
     assert_eq!(endpoint_of(&a)["acceptReturns"], endpoint_of(&b)["acceptReturns"], "accept did not return while idle");
 }
-
 
 /// A collaboration session hosted AFTER the chat got its address. Only the local
 /// door's own refusal stands here (the service knows nothing of hosting, and hosting stops no
@@ -1315,7 +1314,6 @@ fn drifted_files_give_no_names_line() {
     nothing_leaked(&e, &out);
 }
 
-
 /// A connection to the relay's port that sends nothing is closed with `408` at the
 /// head deadline (the app's relayed connection takes the listener's read deadline), and frees
 /// its slot. The list address with a trailing slash works through the relay too.
@@ -1654,7 +1652,7 @@ fn a_client_that_gave_up_ends_the_card_and_an_allow_sends_nothing() {
 /// Stop, the end of the turn and a chat that leaves the Chat tab each end the held request with
 /// the hub's answer, and nothing is sent: Stop is the user's `denied` with its sentence; the
 /// turn's end and the closed chat are the runtime's / Ferrum's end of the call, `cancelled`
-/// (: `499` when the call was ended). A chat that
+/// (`499` when the call was ended). A chat that
 /// leaves the tab ends its held request cleanly (the card ends, nothing is sent).
 #[test]
 fn stop_the_end_of_the_turn_and_a_closed_chat_end_the_held_request() {
@@ -2096,7 +2094,6 @@ fn turning_the_safe_launch_off_mid_chat_closes_the_local_door() {
     assert_eq!(hub_of(&a)["whyLocal"], ferrum_vault::hub::NOT_AVAILABLE, "{}", hub_of(&a));
     nothing_leaked(&e, &out);
 }
-
 
 /// Holds the client's going away back from the UI thread (debug scripted runs only).
 const HOLD_GONE: &str = "FERRUM_TEST_VAULT_HOLD_GONE";

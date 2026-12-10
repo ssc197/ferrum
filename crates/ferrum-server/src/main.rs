@@ -97,7 +97,7 @@ fn main() {
         }
         Some("--stdio") => {
             // No spelling of the Vault address (ASCII case ignored) is inherited by anything
-            // this server starts: terminals, language servers, probes, agents
+            // this server starts: terminals, language servers, probes, agents.
             // An agent gets one only from its spawn request,
             // for this server's own relay port. Before the logger and before any thread.
             let names: Vec<std::ffi::OsString> = std::env::vars_os().map(|(k, _)| k).filter(|k| ferrum_agent::launchguard::is_vault_url_var(k)).collect();

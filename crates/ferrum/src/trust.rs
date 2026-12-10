@@ -772,8 +772,8 @@ pub fn forget_to(store: &Path, path: &str) -> std::io::Result<()> {
     write_lists(store, &t, &u)
 }
 
-/// Settings read from the user layer only, in every folder, trusted or not
-/// 3.9: a workspace must not change who can reach the host or what is excluded).
+/// Settings read from the user layer only, in every folder, trusted or not:
+/// a workspace must not change who can reach the host or what is excluded.
 /// `crate::collab::setting` is how they are read.
 pub const USER_ONLY_KEYS: &[&str] = &["ferrum.collab.", "ferrum.startupMode", "ferrum.agentMode.", "ferrum.components.", "ferrum.features.", "ferrum.vault.", "ferrum.window.renderer"];
 
@@ -1615,7 +1615,7 @@ mod tests {
     }
 
     /// A folder opened through `\\wsl.localhost\Ubuntu\...` as a Windows folder was
-    /// "restricted" again): through the WSL share Windows reports the Linux directory's
+    /// \"restricted\" again: through the WSL share Windows reports the Linux directory's
     /// change time as its "creation time" (measured: 1796115794 for a folder whose Linux
     /// birth time is 1784293378 and whose mtime/ctime is 1796115794), so it changes whenever
     /// an entry is added to the folder. It is not a birth time there and is not recorded.

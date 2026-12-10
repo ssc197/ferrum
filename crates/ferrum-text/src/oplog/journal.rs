@@ -1,6 +1,5 @@
 //! Crash-recovery journal, format v3: an append-only file of salted, sequenced frames.
 //!
-//! The authoritative description (precise enough to write a reader from) is in.
 //! In short:
 //!
 //! ```text

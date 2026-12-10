@@ -889,7 +889,6 @@ fn the_template_details_say_agent_mode_cannot_use_connections() {
     assert!(d.iter().any(|l| l == IN_AGENT_MODE), "Agent Mode: {d:?}");
 }
 
-
 /// Nine harmless edits (descriptions) and a base URL edit of the template
 /// that sorts last. The base URL row is painted first (rows by danger), the message counts what
 /// changed and what matters, Confirm is disabled until the list was scrolled to its end, Enter
@@ -1033,7 +1032,6 @@ fn a_stale_quick_input_save_says_to_start_again() {
     assert!(!notes.iter().any(|n| n == FORM_STALE), "never the form's: {notes:?}");
     assert_eq!(a["modal"], Value::Null, "no Close Form question: there is no form");
 }
-
 
 /// 20 templates, each base URL edited in the file: 20 dangerous rows, more than one screen.
 fn twenty_edited_bases(e: &Env) {
@@ -1472,7 +1470,6 @@ fn a_failed_restore_says_why_beside_the_list() {
     assert_eq!(a["modal"]["buttons"], json!(["Restore", "Cancel"]));
     assert_eq!(connections_json(&e)["templates"][0]["base_url"], "http://127.0.0.1:8/p/{project}/{env}");
 }
-
 
 /// With `folders.json` unreadable, the unreadable row and each grant row say what
 /// Restore does, and it does it: the grant is written back, the switch is left off.

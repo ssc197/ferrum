@@ -919,7 +919,7 @@ mod tests {
         assert_eq!(t.authority, Authority::Test("Ubuntu".into()));
     }
 
-    /// the distribution learned from the environment reply (the bootstrap named none) is
+    /// The distribution learned from the environment reply (the bootstrap named none) is
     /// pinned at once; one the bootstrap named is not replaced.
     #[test]
     fn a_distribution_learned_from_the_environment_is_pinned_at_once() {

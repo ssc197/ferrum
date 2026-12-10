@@ -1,6 +1,6 @@
 //! A single-line input for a secret value (a passphrase, an API key): the Quick Input's
 //! secret step uses it in place of the text input: never shown, never
-//! copied, never logged, never kept for undo).
+//! copied, never logged, never kept for undo.
 //!
 //! * The value lives in a [`Zeroizing`] buffer: it is wiped when dropped, by [`SecretInput::wipe`]
 //!   and when it grows (the old buffer is wiped before it is freed); a removed character is

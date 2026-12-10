@@ -1,5 +1,5 @@
 //! Review-layer data, deterministic part
-//! "Agent-change review layer"): from a finished turn, using only editor-side facts,
+//! (the agent-change review layer): from a finished turn, using only editor-side facts,
 //! compute per-file change groups with exact hunks, PROVABLE classifications, risk facts,
 //! a risk ordering with its reasons, content-keyed reviewed / unread state, and whether
 //! the turn can be reverted alone. Plain data + pure functions; no model calls.
@@ -325,7 +325,6 @@ fn is_comment_line(t: &str) -> bool {
     let t = t.trim_start();
     t.starts_with("//") || t.starts_with('#') || t.starts_with("/*") || t.starts_with('*') || t.starts_with("--")
 }
-
 
 /// Compute the review of one turn.
 pub fn review(input: &ReviewInput) -> TurnReview {

@@ -299,7 +299,7 @@ fn a_custom_agent_named_like_a_builtin_says_custom() {
     assert!(desc(&format!("claude-code\n{CLAUDE_CHAT}")).starts_with("Claude Code \u{b7} "), "{pick:?}");
 }
 
-/// the History tab's tooltip answers only while the tab is what is on screen:
+/// The History tab's tooltip answers only while the tab is what is on screen:
 /// the tab stays open under Agent Mode, which paints another view, and a hover there is not a row's.
 #[test]
 fn the_history_tabs_tooltip_answers_only_while_shown() {
@@ -665,13 +665,12 @@ fn search_and_filter_combine() {
     assert_eq!(history_rows(&st).iter().map(|r| r["agent"].as_str().unwrap()).collect::<Vec<_>>(), ["term:gem"]);
 }
 
-
 /// Writes the fixture index with `entries` (and nothing else).
 fn write_index(e: &Env, entries: Value) {
     std::fs::write(e.state.join("chat-history.json"), json!({"version": 1, "entries": entries, "hidden": [], "cleared": {}, "open": {}}).to_string()).unwrap();
 }
 
-/// an index entry is untrusted: a removed agent whose id reads as a built-in's
+/// An index entry is untrusted: a removed agent whose id reads as a built-in's
 /// ("Claude Code", a Cyrillic look-alike, "codex ") never prints as the built-in, in its row or in the
 /// delete dialog; the real built-in's row is unchanged.
 #[test]
@@ -706,7 +705,7 @@ fn a_removed_agents_id_never_reads_as_a_builtin() {
     }
 }
 
-/// the filter's dropdown belongs to the History tab: when the tab is no longer
+/// The filter's dropdown belongs to the History tab: when the tab is no longer
 /// what is painted (Agent Mode paints another view) the dropdown closes, nothing applied.
 #[test]
 fn the_filter_dropdown_closes_with_its_tab() {
@@ -716,7 +715,7 @@ fn the_filter_dropdown_closes_with_its_tab() {
     assert_eq!(ui_state(&e)["agentMode"]["historyAgentFilter"], Value::Null, "nothing was chosen");
 }
 
-/// the keyboard: Down and Enter choose; Escape closes with no change.
+/// The keyboard: Down and Enter choose; Escape closes with no change.
 #[test]
 fn the_filter_dropdown_works_from_the_keyboard() {
     let e = plain();
@@ -734,7 +733,7 @@ fn the_filter_dropdown_works_from_the_keyboard() {
     assert_eq!(ui_state(&e)["agentMode"]["historyAgentFilter"], Value::Null);
 }
 
-/// grouped by day, a filter keeps only its agent's chats under the day headers.
+/// Grouped by day, a filter keeps only its agent's chats under the day headers.
 #[test]
 fn grouping_by_day_under_a_filter() {
     let e = plain();
@@ -747,7 +746,7 @@ fn grouping_by_day_under_a_filter() {
     assert!(["Today", "Yesterday"].contains(&headers[0]), "{headers:?}");
 }
 
-/// with Terminal agents off the filter still lists the past terminal chats' agents
+/// With Terminal agents off the filter still lists the past terminal chats' agents
 /// (by their stored names, "(terminal)"), and chooses them.
 #[test]
 fn the_filter_lists_a_past_terminal_chat_while_terminal_agents_is_off() {
@@ -781,7 +780,7 @@ fn a_remembered_filter_survives_an_unavailable_store() {
     assert_eq!(ui_state(&e)["agentMode"]["historyAgentFilter"], Value::Null, "{}", ui_state(&e));
 }
 
-/// two agents shown with the same label are told apart by their ids (revealed),
+/// Two agents shown with the same label are told apart by their ids (revealed),
 /// in the dropdown and in the palette's Quick Pick.
 #[test]
 fn agents_with_the_same_label_show_their_ids() {

@@ -806,7 +806,7 @@ pub const RESTORE_VALUE: &str = "Restore: the confirmed value (left of the arrow
 /// A value row whose confirmed side is `(none)`: the confirmed settings did not have it.
 pub const RESTORE_VALUE_NEW: &str = "Restore: removed from the files (the confirmed settings do not have it).";
 /// What each answer does to the Vault in Agent Mode row: both end with it off
-/// 7.5; the row exists only while the file says on).
+/// (the row exists only while the file says on).
 pub const CONFIRM_TURNED_OFF: &str = "Confirm: turned off.";
 pub const RESTORE_TURNED_OFF: &str = "Restore: turned off.";
 

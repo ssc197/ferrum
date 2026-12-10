@@ -1,5 +1,5 @@
-//! Terminal agents, the chat's body
-//! sections 5 and 7): the body of a terminal chat is the program's terminal, keys and pastes go
+//! Terminal agents, the chat's body:
+//! the body of a terminal chat is the program's terminal, keys and pastes go
 //! to the program, the strip says what Ferrum does not do, and the buttons of an exited chat
 //! start it again only after a focus move.
 //!
@@ -1018,7 +1018,6 @@ fn a_silent_program_shows_no_state_and_the_tooltip_says_so() {
     assert!(term_toasts(&st).is_empty());
 }
 
-
 /// A click in the chat's terminal ends its waiting episode: the mark and the toast go.
 #[test]
 fn clicking_in_the_chat_clears_waiting() {
@@ -1186,7 +1185,6 @@ fn the_status_item_of_a_waiting_chat_shows_that_chat() {
     assert_eq!(chats(&st)[0]["shown"], true);
     assert!(chat_toast(&st).is_none(), "{}", st["toasts"]);
 }
-
 
 /// m-A: a banner button armed before the window lost the focus does not take an Enter within the
 /// guard of the window's return; after the guard it does.
@@ -1827,7 +1825,6 @@ fn a_skipped_custom_agent_is_told_once() {
     assert_eq!(st["active"]["path"].as_str().map(std::path::Path::new), Some(e.user.as_path()), "{}", st["active"]);
     assert_eq!(st["active"]["cursors"][0]["line"], 3, "at the key: {}", st["active"]["cursors"]);
 }
-
 
 /// The key warning is in view whenever Add is: in the pinned footer, above
 /// Add, inside the panel, at small window sizes too.

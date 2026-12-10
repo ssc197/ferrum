@@ -147,7 +147,7 @@ pub struct Snapshot {
     /// write that succeeds.
     pub log_error: Option<String>,
     /// The vault directory in use (`<config>/vault`, or the legacy one for a run whose
-    /// move failed:). None until it was opened.
+    /// move failed). None until it was opened.
     pub dir: Option<PathBuf>,
     /// Messages for the user, each once per run, in the order they arose (the vault's
     /// folder or key of before the rename), except the Start Over
@@ -446,7 +446,7 @@ const WAIT_FOR_ATTACH: &str = "Wait for the OpenAPI document to finish attaching
 pub const RESTORED: &str = "Restored the confirmed settings.";
 
 /// The notice after a Restore: [`RESTORED`], or how many rows are left (a CA file's content, an
-/// OpenAPI document, a file it could not write:).
+/// OpenAPI document, a file it could not write).
 pub fn restored_notice(left: usize) -> String {
     if left == 0 { RESTORED.to_string() } else { format!("{RESTORED} {left} settings still differ; review them.") }
 }
@@ -481,7 +481,7 @@ pub const QUICK_PLAIN: &str = "Give the user name, and only the user name, as pl
 pub const ONE_ENVIRONMENT_ONLY: &str = "{name} has more than one environment; the local address reaches connections that have one";
 
 /// A save whose form was opened on settings the copy no longer holds, with no drift left to
-/// The form must be opened again
+/// review (an outside edit put back, another window's save): the form must be opened again
 /// (the drift refusal CHANGED runs first while the files differ).
 pub const FORM_STALE: &str = "This form was opened on settings that have changed since. Close it and open it again.";
 const CA_CHANGED: &str = "The CA file changed since the form showed it. Check it and save again.";
@@ -657,8 +657,8 @@ pub enum RecordTool {
     Fetch,
 }
 
-/// The service's own account of one hub call it answered
-/// 11.5), sent to the app as [`Event::HubRecord`]: nothing in it comes from the agent's report
+/// The service's own account of one hub call it answered,
+/// sent to the app as [`Event::HubRecord`]: nothing in it comes from the agent's report
 /// of the call. A `fetch`'s facts are its call-log line's (`LogEntry`: the reference, the method
 /// and the path as sent, query values elided and masked as the log holds them, or no path for a
 /// request refused for holding a key; status, elapsed ms, the masked count, the outcome), built
@@ -776,7 +776,7 @@ pub struct CardFacts {
     pub treated_as_read: bool,
     /// "Ferrum adds the Basic credentials of catalogs/catalog/tst".
     pub auth_fact: String,
-    /// The template's mark when it was set up from an agent's proposal
+    /// The template's mark when it was set up from an agent's proposal,
     /// copied from the template the request was prepared with: the agent's kind, the
     /// day and whether a request of the key was sent. None for a key the user added himself.
     pub proposed: Option<model::Proposed>,
@@ -3784,7 +3784,7 @@ impl State {
         }
         self.close_vault();
         // A vault.bin already gone (removed while open) has nothing to move aside, unless a
-        // file of an unfinished switch is there: moved aside, never deleted).
+        // file of an unfinished switch is there (moved aside, never deleted).
         let unfinished = VaultFile::unfinished(&root).map_or(true, |u| u.pending_passphrase || u.pending_key_store || u.kept);
         if std::fs::symlink_metadata(root.join(VAULT_FILE)).is_ok() || unfinished {
             VaultFile::start_new(&root, &crate::today_utc()).map_err(|e| fail(FailureCode::Io, e.to_string()))?;
@@ -5229,7 +5229,7 @@ impl State {
         }
         // 6. Everything but a read the sealed rule allows waits for the user's card; so does
         // every request of a key set up from an agent's proposal until one of it was sent
-        // (: the first card is the second look, whatever the rule says).
+        // (the first card is the second look, whatever the rule says).
         let first_of_proposed = t.proposed.as_ref().is_some_and(|m| !m.used);
         if first_of_proposed || !read_by_rule(&prepared, folders, folder, &r) {
             if self.cards.len() >= MAX_CARDS {

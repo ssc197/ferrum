@@ -996,8 +996,7 @@ impl Journal {
             }
             return true;
         };
-        // Collaboration guest documents: the host's text is never persisted on the guest
-        //.
+        // Collaboration guest documents: the host's text is never persisted on the guest.
         if d.is_virtual() || d.collab {
             let _ = d.buffer.take_committed().count();
             return true;

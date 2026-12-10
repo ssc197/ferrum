@@ -618,7 +618,6 @@ fn the_nav_rows_hover_goes_when_the_pointer_leaves() {
 }
 
 
-
 /// The folders of the scratch root when `marker` appears (a step of the editor's script writes
 /// it); `drop`: a file is written into each of them first (a user's or a program's file).
 fn folders_when(e: &Env, marker: PathBuf, drop: bool) -> std::thread::JoinHandle<Vec<PathBuf>> {

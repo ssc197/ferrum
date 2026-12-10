@@ -796,8 +796,8 @@ fn resume_waiting(wb: &mut Workbench) {
     }
 }
 
-/// A terminal agent's first-start question about this folder section
-/// 4, "The gate"): asked also when the scan found nothing; the files Ferrum knows are listed,
+/// A terminal agent's first-start question about this folder:
+/// asked also when the scan found nothing; the files Ferrum knows are listed,
 /// each with what a terminal agent may do with it. The answer goes to `termchat::gate_answered`.
 pub fn terminal_message(name: &str) -> String {
     format!("Ferrum does not know which files {name} loads from this folder. Start it only if you trust this folder's contents.")
@@ -1861,7 +1861,7 @@ mod tests {
         Finding { file: file.into(), kind, outside: false, lines: vec!["present".into()] }
     }
 
-    /// only an after-snapshot refused for another host's "before", with a message
+    /// Only an after-snapshot refused for another host's "before", with a message
     /// waiting, takes a fresh "before" (a host that did not answer still refuses the message).
     #[test]
     fn a_message_behind_a_snapshot_of_another_host_takes_a_fresh_one() {

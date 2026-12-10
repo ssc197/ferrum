@@ -661,8 +661,8 @@ pub fn json_rows(t: &Template, src: &Source, mapping: Option<&Mapping>) -> Resul
     Ok((shape, m, rows))
 }
 
-// ---------------------------------------------------------------------------------------.
-// env
+// ---------------------------------------------------------------------------------------
+// .env
 
 /// One `NAME=value` line; the value is wiped on drop and never printed.
 pub struct EnvEntry {
@@ -1003,7 +1003,7 @@ pub struct PreviewRow {
     /// and read grants off, as a manual change does.
     pub base_url: Option<(String, String)>,
     /// The row moves the sealed address of an instance the copy holds: the service's own test
-    /// ([`Preview::moves_a_base`], the one Apply uses), against the copy, never the files).
+    /// ([`Preview::moves_a_base`], the one Apply uses), against the copy, never the files.
     /// These rows are listed first.
     pub moves: bool,
     /// The variables the row changes that the base URL holds ("port: 8080 → 9090"), shown

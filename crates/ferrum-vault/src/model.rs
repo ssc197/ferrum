@@ -515,7 +515,8 @@ impl Default for Limits {
     }
 }
 
-/// The stored OpenAPI document's source (the document itself is).
+/// The stored OpenAPI document's source, digest and operation count (the document itself
+/// is a separate file).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct OpenApiRef {
     pub source: String,

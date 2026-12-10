@@ -787,9 +787,8 @@ fn bare_names(v: &Value) -> Vec<String> {
     // title "<name> · <date>"); the form's typed values; the built-in agents'
     // detection results (the built-in Codex's own hint says "Install Codex CLI": not a name);
     // Agent Mode's title bar, which shows the chat's title, and a chat's default title is
-    // "<name> · <date>" (the
-    // title bar carries no mark), and the OS window title made of it (`/title`)
-    // of the stored chats only their `name`, `title` and
+    // "<name> · <date>" (the title bar carries no mark), and the OS window title made of it
+    // (`/title`): of the stored chats only their `name`, `title` and
     // `agentName`; of the form only its fields' typed `value`
     const DATA: [&str; 4] = ["/agent/terminal/agents/", "/agent/avail/", "/agentMode/titleBar/title", "/title = "];
     fn data(p: &str) -> bool {
@@ -1420,7 +1419,6 @@ fn mouse_reporting_in_a_chat_pairs_press_and_release() {
     assert!(events[0].starts_with("[<0;6;4") && events[0].ends_with('M'), "the press: {text:?}");
     assert!(events[1].starts_with("[<0;") && events[1].ends_with('m'), "the release: {text:?}");
 }
-
 
 /// A synchronized update left open (`CSI ? 2026 h`), then an OSC 9, then the
 /// exit: one notification, and the screen shows what was printed inside the update.

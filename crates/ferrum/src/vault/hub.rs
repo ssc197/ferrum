@@ -69,7 +69,7 @@ pub fn attachment_enabled(wb: &Workbench) -> bool {
     enabled(VAULT_HUB_VERIFIED, cfg!(debug_assertions), wb.commands.test_mode) && !hub_off_for_tests(wb)
 }
 
-/// The variable a scripted test sets (`1`) to run with the hub's server never attached : the local door alone, end to end. Compiled in debug
+/// The variable a scripted test sets (`1`) to run with the hub's server never attached: the local door alone, end to end. Compiled in debug
 /// builds only (`#[cfg(debug_assertions)]`: a release binary holds neither the name nor the
 /// switch).
 #[cfg(debug_assertions)]
@@ -111,7 +111,7 @@ const CODEX: &str = "codex";
 /// [`CODEX`], for the view's Codex line.
 pub const CODEX_ID: &str = CODEX;
 
-/// The two doors to the vault's call path rows 13 and 14).
+/// The two doors to the vault's call path.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Door {
     /// The `ferrum` MCP server attached to Claude Code.
@@ -189,7 +189,7 @@ pub fn safe_launch(wb: &Workbench) -> bool {
 // The door refusals are `ferrum_vault::hub`'s constants, so the local endpoint passes them on
 // as they are.
 const NOT_AVAILABLE: &str = vhub::NOT_AVAILABLE;
-/// Why a remote window has no local address: its server is older than the relay .
+/// Why a remote window has no local address: its server is older than the relay.
 pub const OLD_SERVER: &str = vhub::OLD_SERVER;
 /// Why the local address is closed while the folder loads the project's Claude settings.
 pub const PROJECT_SETTINGS: &str = vhub::PROJECT_SETTINGS;

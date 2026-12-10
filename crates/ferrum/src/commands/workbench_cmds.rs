@@ -123,7 +123,7 @@ fn indentation_picker(wb: &mut Workbench) {
 }
 
 /// A folder of the recent list: what the Open Recent picker and the welcome page
-///  show. Local folders first, then remote ones, each newest first
+/// show. Local folders first, then remote ones, each newest first
 /// (the state keeps the two lists apart, with no time to merge them by).
 #[derive(Clone, Debug, PartialEq)]
 pub struct RecentEntry {

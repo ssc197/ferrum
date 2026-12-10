@@ -810,7 +810,7 @@ fi
 
 # ---- .rpm / AppImage --------------------------------------------------------------------------
 if command -v rpmbuild >/dev/null 2>&1; then
-  echo "rpmbuild found, but no .spec is maintained yet: .rpm not built "
+  echo "rpmbuild found, but no .spec is maintained yet: .rpm not built"
 else
   echo "rpm: skipped (rpmbuild not installed)"
 fi

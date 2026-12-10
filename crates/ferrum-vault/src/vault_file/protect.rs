@@ -105,7 +105,7 @@
 //! ## Notes for callers
 //!
 //! * Recovery:
-//!   * Recovery is the user's command only, never an agent's. Offer it when `vault.bin`
+//!   * It is the user's command only, never an agent's. Offer it when `vault.bin`
 //!     is absent, damaged, or failed with `NoKey` or `WrongKey`, and [`VaultFile::unfinished`]
 //!     shows a passphrase pending file or a kept file. Before running it, say which copy will
 //!     be restored; afterwards [`Recovered`] says which (`from`, `generation`) and where the
@@ -146,7 +146,7 @@
 //!   opens is what a crash in steps 1 and 2 leaves: the store open removes it, and passphrase
 //!   recovery never promotes it. Recovery from a kind-2 pending file applies only when no
 //!   store item opens `vault.bin`, or `vault.bin` is absent.
-//! * `store_key_item_for` is wired into `store::secure_the_key` .
+//! * `store_key_item_for` is wired into `store::secure_the_key`.
 //!
 //! `vault.lock`: the functions that run under it take `&WriteLock` (proof the caller holds
 //! it); [`VaultFile::settle_leftover`] takes it itself, so it must not be called while it is

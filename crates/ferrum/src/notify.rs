@@ -44,7 +44,7 @@ pub struct Toast {
     /// A notice that sums up many per-item ones ("300 files have unsaved changes…"): kept
     /// in view while per-item notices come and go ([`Notifications::push_summary`]).
     pub summary: bool,
-    /// Drawn as a person's request card: a collaboration join
+    /// Drawn as a person's request card (a collaboration join
     /// request). The message stays the accessible name and the dump-state text.
     pub card: Option<Box<JoinCard>>,
     /// "Show more" was activated: the message shows up to [`EXPANDED_LINES`] lines (with
@@ -435,8 +435,8 @@ impl Notifications {
         }
     }
 
-    /// Positions of every toast, newest at the bottom right of `area`:
-    /// 14 px from the right edge and from the bottom, 8 px apart). Uses the wrapping of the
+    /// Positions of every toast, newest at the bottom right of `area`
+    /// (14 px from the right edge and from the bottom, 8 px apart). Uses the wrapping of the
     /// last [`prepare`](Self::prepare) (one line until then).
     pub fn layout(&self, area: Rect, m: &Metrics) -> Vec<ToastBox> {
         let right = area.right() - m.px(14.0);

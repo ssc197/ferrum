@@ -1,4 +1,4 @@
-//! A pasted `curl` command, read for its address, its scheme and its key
+//! A pasted `curl` command, read for its address, its scheme and its key.
 //!
 //! **The rule: nothing of the pasted text leaves [`parse`] as plain text unless the parser
 //! is sure it is not a secret; when in doubt the whole paste is refused

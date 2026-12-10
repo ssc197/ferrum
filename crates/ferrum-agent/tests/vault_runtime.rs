@@ -918,7 +918,6 @@ fn the_signature_covers_the_whole_request() {
     assert_ne!(sig(&mut w, c), a);
 }
 
-
 /// A pending call and a parked card of a turn end with the turn (normal end and error):
 /// one cancelled response each, the card closed, a late allow does nothing.
 #[test]
@@ -1163,7 +1162,6 @@ fn a_late_allow_after_the_turn_does_nothing() {
     w.barrier();
     assert!(!w.mcp_events().iter().any(|e| matches!(e, RuntimeEvent::ConnectionAnswered { .. })), "{:?}", w.events);
 }
-
 
 /// The agent answers a second `session/new` with the id of a session already open: the
 /// new session is refused, the open one (its turn, its card) is untouched.
@@ -1699,7 +1697,6 @@ fn a_local_call_for_a_server_not_switched_on_is_refused() {
     w.rt.set_mcp_servers(Vec::new());
     assert!(w.rt.local_call(&s, "ferrum", 5).is_ok());
 }
-
 
 #[test]
 fn the_two_doors_never_cancel_each_other() {

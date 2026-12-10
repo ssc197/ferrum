@@ -718,7 +718,6 @@ fn quick_add_with_a_test_writes_only_after_it_passes() {
     assert_eq!(f.bytes(), before);
 }
 
-
 /// Make `p` unreadable (Unix permissions); false when it stays readable (run as root).
 #[cfg(unix)]
 fn unreadable(p: &Path, on: bool) -> bool {

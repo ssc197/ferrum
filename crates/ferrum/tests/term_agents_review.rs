@@ -184,7 +184,6 @@ fn a_partial_snapshot_says_so_in_the_first_row() {
     assert_eq!(v["rows"][0]["text"], PARTIAL, "{v}");
 }
 
-
 /// The chat's state line while the start waits for the folder's "before" snapshot.
 const WAIT_TEXT: &str = "Comparing the folder before the start\u{2026}";
 /// A terminal chat's Review sentence for a "before" snapshot that is the folder's last complete
@@ -476,7 +475,6 @@ fn keep_and_revert_of_a_turn_do_nothing_while_a_terminal_chat_is_shown() {
     assert_eq!(chat(&st, 0)["shown"], true);
     assert!(st["agent"]["review"]["lastAction"].is_null(), "{}", st["agent"]["review"]["lastAction"]);
 }
-
 
 /// The first-run dialog read and started (the folder's gate not reached yet).
 fn approve() -> String {
