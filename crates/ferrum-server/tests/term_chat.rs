@@ -812,7 +812,7 @@ fn after_a_failed_pty_write_the_watcher_does_not_scan_the_shells_session() {
     t.finish();
 }
 
-/// (m-1) A close after the shell exited on its own does not search its session
+/// A close after the shell exited on its own does not search its session
 /// either (the documented limit): the job it left behind stays alive.
 #[test]
 fn after_the_shell_exited_a_close_does_not_scan_its_session() {

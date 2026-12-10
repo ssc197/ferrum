@@ -1,6 +1,5 @@
 //! `list_connections` and `describe_connection`, answered by
-//! the service from the sealed copy for the folder's templates only
-//! An agent's call never opens the vault and never reaches the key store.
+//! the service from the sealed copy for the folder's templates only. An agent's call never opens the vault and never reaches the key store.
 
 #[path = "opened/mod.rs"]
 mod opened; // The based_on of the saves

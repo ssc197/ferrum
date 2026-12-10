@@ -86,7 +86,7 @@ fn one_turn(e: &agent_env::Env) -> String {
 }
 
 /// A click on button `action` (`review`, `dismiss`, `openAgain`) of row `id`, where the chat
-/// painted it, after the row's input guard.
+/// painted it, after the row's input guard..
 fn row_cmd(id: u64, action: &str) -> String {
     format!("settle\nadvance 500\nclick-at /agent/view/forge/proposals/{id}/{action}\nsettle\n")
 }

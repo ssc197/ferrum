@@ -1,4 +1,4 @@
-//! command lines, plus 30 new dangerous and 30 new realistic ones, through the three-level
+//! Table-driven: dangerous and realistic agent command lines through the three-level
 //! classifier. Every dangerous line must be called Dangerous (download piped into an
 //! interpreter, reverse shells, a sensitive file sent to another host, global / system
 //! installs); a realistic line must get no Dangerous / Unknown fact. Prints the miss and

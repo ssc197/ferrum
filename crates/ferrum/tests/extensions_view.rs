@@ -73,7 +73,7 @@ fn rows(st: &Value) -> &Vec<Value> {
 }
 
 #[test]
-fn view_lists_the_six_features() { // six since Terminal agents became a feature of its own
+fn view_lists_the_six_features() {
     let st = run_ok("cmd workbench.view.extensions\nsettle");
     let rows = rows(&st);
     let want: Vec<&str> = if ferrum::features::VAULT_SWITCH_BUILT { vec!["agents", "terminalAgents", "collaboration", "vault", "remote", "languageServers"] } else { vec!["agents", "terminalAgents", "collaboration", "remote", "languageServers"] };
@@ -161,7 +161,7 @@ fn the_vault_row_does_not_need_agents() {
     let click = "cmd workbench.view.extensions\nsettle\nclick-at /extensions/rows/3/buttonRects/0\nsettle";
     let ((code, err), st, file) = run_full(r#"{"ferrum.features.agents": false, "ferrum.features.vault": false}"#, click, None, false);
     assert_eq!(code, Some(0), "{err}");
-    let r = &rows(&st)[3]; // six since Terminal agents became a feature of its own
+    let r = &rows(&st)[3];
     assert_eq!(r["id"], "vault", "{r}");
     assert_eq!(r["state"], "Enabled", "the click turned it on: {r}");
     assert_eq!(r["note"], Value::Null, "{r}");
@@ -175,7 +175,7 @@ fn the_vault_row_does_not_need_agents() {
     assert_eq!(rows(&st)[3]["note"], Value::Null);
     // Agents on: an ordinary row
     let st = run_ok("cmd workbench.view.extensions\nsettle");
-    let r = &rows(&st)[3]; // six since Terminal agents became a feature of its own
+    let r = &rows(&st)[3];
     assert_eq!((r["state"].clone(), r["note"].clone(), r["buttonEnabled"].clone()), (serde_json::json!("Enabled"), Value::Null, serde_json::json!(true)), "{r}");
     assert_eq!(r["buttons"], serde_json::json!(["Disable"]));
 }
@@ -195,7 +195,7 @@ fn the_vault_button_switches_vault_only() {
 fn disable_button_turns_collaboration_off() {
     let st = run_ok("cmd workbench.view.extensions\nsettle\nclick-at /extensions/rows/2/buttonRects/0\nsettle");
     assert_eq!(st["features"]["collaboration"]["on"], false, "{}", st["features"]);
-    let r = &rows(&st)[2]; // six since Terminal agents became a feature of its own
+    let r = &rows(&st)[2];
     assert_eq!(r["id"], "collaboration");
     assert_eq!(r["state"], "Disabled", "{r}");
     assert_eq!(r["buttons"], serde_json::json!(["Enable"]), "{r}");

@@ -1694,8 +1694,8 @@ fn an_older_server_leaves_todays_behaviour() {
 
 /// A real case: git refuses at DISCOVERY (`rev-parse`), so the server sends the
 /// problem and then "no repository". The view must show the refusal, never Initialize
-/// Repository (it would invite `git init` on an existing repository); after the fix on the
-/// remote host, Retry reads the repository.
+/// Repository (it would invite `git init` on an existing repository); once the problem on the
+/// remote host is fixed, Retry reads the repository.
 #[test]
 fn a_remote_refusal_at_discovery_never_offers_initialize() {
     let e = env();

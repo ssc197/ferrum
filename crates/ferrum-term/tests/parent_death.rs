@@ -668,7 +668,7 @@ fn ppid_or_none(pid: i32) -> Option<i32> {
     stat[stat.rfind(')')? + 2..].split_whitespace().nth(1)?.parse().ok()
 }
 
-/// (m-1) A Stop (`Terminal::end`, the drop path) after the child exited on its
+/// A Stop (`Terminal::end`, the drop path) after the child exited on its
 /// own does not search the child's session: once the child is reaped its session id may name
 /// another session. The job a job-control shell left behind (its own group, the shell's
 /// session) stays alive (the documented limit); the test kills it through its pidfd.

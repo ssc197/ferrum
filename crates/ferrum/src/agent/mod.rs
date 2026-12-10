@@ -1788,7 +1788,7 @@ pub fn push_extra(wb: &mut Workbench, conn: &str, e: Extra) {
     let sid = wb.agent.conns.get(conn).and_then(|c| c.session.clone()).unwrap_or_else(|| format!("~{conn}"));
     let at = wb.agent.rt(conn).and_then(|rt| rt.session(&sid)).map(|s| s.transcript.len()).unwrap_or(0);
     let list = wb.agent.extras.entry(extras_key(conn, &sid)).or_default();
-    // The same notice twice in a row at the same place says nothing new (Windows report
+    // The same notice twice in a row at the same place says nothing new (a refused start and
     // the check before the prompt both said it).
     if let (Extra::Notice(n), Some((a, Extra::Notice(last)))) = (&e, list.last())
         && *a == at

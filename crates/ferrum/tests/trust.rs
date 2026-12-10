@@ -881,8 +881,8 @@ fn manage_trusted_folders_lists_and_removes_decisions() {
 /// "Right Enter" arriving as the trust prompt appears does not
 /// trust (the hostile command does not run); after the guard, a deliberate Right + Enter
 /// does, and the focused button is the filled one. Right does not wrap onto
-/// wraps onto "Trust Folder", and after the guard a bare Enter answers the highlighted safe
-/// default "Don't Trust" — see `trust_prompt_enter_after_the_guard_does_not_trust`.)
+/// "Trust Folder", and after the guard a bare Enter answers the highlighted safe default
+/// "Don't Trust" (see `trust_prompt_enter_after_the_guard_does_not_trust`).
 #[test]
 fn trust_prompt_ignores_keys_inside_the_guard() {
     let dir = tempfile::tempdir().unwrap();

@@ -1,7 +1,7 @@
 //! App-level recovery decisions
 //! (`ferrum::journal::restore::recover_dir`) on journal directories in states the writer can
 //! leave behind. Each `defect_*` test builds a state that once lost work:
-//! here the same scenario is INVERTED: the work must be recovered (in place or as a copy)
+//! the work must be recovered (in place or as a copy)
 //! or kept — never declared void or scheduled for deletion.
 
 use ferrum::journal::restore::{Restored, rebuild, recover_dir};

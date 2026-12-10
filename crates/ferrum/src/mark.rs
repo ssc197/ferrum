@@ -974,7 +974,7 @@ mod tests {
     }
 
     /// Everything [`paint`] paints for `k` in `r` with its drawn mark (the
-    /// the built-in agents' drawn marks are their logos' fallback; these tests are about the
+    /// built-in agents' drawn marks are their logos' fallback; these tests are about the
     /// drawn marks), at scale 1, zoom 1.
     fn painted(th: &UiTheme, r: Rect, k: &Mark, _agent: &str) -> Vec<Painted> {
         painted_at(th, r, k, None, 1.0)
@@ -1023,7 +1023,7 @@ mod tests {
         let k = mark_for("term:g", None, Some(("Gemini CLI", Some('G'))));
         let (shapes, text) = colours(&painted(&ok, rect(), &k, "term:g"));
         assert!(!shapes.is_empty() && shapes.iter().chain(&text).all(|c| *c == ok.participants[7]), "{shapes:?} {text:?}");
-        // Restored from 10b794b1: a built-in
+        // A built-in
         // square at 3:1 or more keeps its colour, its letter cut out in the side bar's
         let c = mark_for(CLAUDE, None, None);
         let (shapes, text) = colours(&painted(&ok, rect(), &c, CLAUDE));

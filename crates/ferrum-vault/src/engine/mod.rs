@@ -569,7 +569,7 @@ impl Engine {
         (result, entry)
     }
 
-    /// 6.2, the secret check and the sealed-base-URL and CA check, with no network: the
+    /// The request rules, the secret check and the sealed-base-URL and CA check, with no network: the
     /// binding (`bad_base_url` when the keys are not bound to the target's base), the request
     /// built from the agent's (one grammar with [`Engine::call`]: `call` runs the same checks
     /// again on its worker), `vault_locked` when the masks cannot be built, `secret_in_request`

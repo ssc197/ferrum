@@ -1,7 +1,7 @@
 //! The gateway with `LocalShare`, driven by a raw client on
 //! a loopback TCP pair (the secure layer is tested elsewhere).
 //!
-//! What a guest can reach: the capabilities of 4.2; listings, finder and search results,
+//! What a guest can reach: the capabilities; listings, finder and search results,
 //! watcher events and `PathQuery` answers go through the jail (excluded files, `.git`,
 //! links out of the folder, `..` forms, other roots: all "not found", never a real path);
 //! file operations, git, terminals, language servers, agents, replace and the remote
@@ -502,6 +502,7 @@ fn per_guest_service_bounds() {
     assert_eq!(e.client.channel_error(79).code, code::BUSY);
 }
 
+/// A guest that stops reading
 /// its documents channel leaves the host's sender thread waiting in `send_blocking`; that
 /// wait must not hold the gateway's channel map, or every other call (the UI thread's
 /// `consumed` and `send`, the link reader's handling of the guest's messages) waits too

@@ -61,7 +61,7 @@
 //! error or an MCP error) or did not come in time. `"mcp_handshake_id": x` gives that
 //! `initialize` the JSON-RPC id `x` (a test breaks the handshake with an id Ferrum refuses).
 //!
-//! The local Vault address (quick keys): a real HTTP/1.1 request to the
+//! The local Vault address: a real HTTP/1.1 request to the
 //! address in this process's OWN `FERRUM_VAULT_URL` (so a test proves the variable reached
 //! it), only ever to `127.0.0.1`; the log gets `{"http": {"status", "headers", "body"}}` or
 //! `{"http": {"error": "no variable" | "refused" | "closed"}}` and never the address; the

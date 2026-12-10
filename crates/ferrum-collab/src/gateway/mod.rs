@@ -5,7 +5,7 @@
 //! thread and never uses the workbench's own service instances:
 //!
 //! * the control channel is answered on the link's reader thread (`Hello` -> `Welcome` with
-//!   the capabilities of 4.2, `Ping`, `EnvQuery` with a fixed minimal answer, `PathQuery`
+//!   the capabilities, `Ping`, `EnvQuery` with a fixed minimal answer, `PathQuery`
 //!   answered from the [`Jail`]); everything else is `Error { UNSUPPORTED }`;
 //! * `OpenTree`, `OpenWatcher`, `OpenFinder` and `OpenSearch` each get one worker thread
 //!   with an inbox ([`local`]: the `LocalShare` services, rooted at the shared folder, every

@@ -1,5 +1,5 @@
 //! Each `defect_*` test
-//! asserts the fixed behaviour.
+//! asserts the correct behaviour.
 
 use std::path::Path;
 

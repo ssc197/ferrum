@@ -1,6 +1,6 @@
-//! End-to-end scenarios, written inverted (the real `ferrum` binary in scripted
-//! headless mode, private state folders only): each `defect_*` scenario now
-//! asserts the fixed behaviour; the `probe_*` scenarios are kept (ignored) as measurements:
+//! End-to-end scenarios (the real `ferrum` binary in scripted
+//! headless mode, private state folders only): each `defect_*` scenario
+//! asserts the correct behaviour; the `probe_*` scenarios are kept (ignored) as measurements:
 //! `cargo test --release -p ferrum --test journal_ordering_e2e -- --ignored --nocapture --test-threads=1`
 #![cfg(unix)]
 

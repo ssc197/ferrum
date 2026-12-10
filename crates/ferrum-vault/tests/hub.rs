@@ -751,7 +751,7 @@ fn results_are_one_compact_text_item() {
 
 /// The schemas served are the ones
 /// print, read from the document itself (not only from the fixture copy). The one difference
-/// the document states: the `fetch` description's last sentence names `propose_plan`, added in
+/// the document states: the `fetch` description's last sentence names `propose_plan`, which is not
 /// served yet.
 #[test]
 fn tools_list_is_the_document_verbatim() {

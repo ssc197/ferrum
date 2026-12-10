@@ -642,7 +642,7 @@ fn live_conformance_with_the_installed_claude() {
     // `cap_dir` (and the capture) is deleted here, and on a panic while unwinding
 }
 
-/// L7: the capture of a live check never holds account fields (the seam removes them as it
+/// The capture of a live check never holds account fields (the seam removes them as it
 /// writes; checked here with the fake CLI, whose initialize answer carries an account).
 #[test]
 fn captures_never_hold_account_fields() {

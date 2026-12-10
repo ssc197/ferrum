@@ -396,7 +396,7 @@ pub struct ChatView {
     card_frame: HashMap<CardId, u64>,
     /// Per Vault request card: (its header row, its whole request line) each fully painted
     /// inside the transcript at some paint since the card was last armed (it appeared, its
-    /// content changed, it came back after frames without it). Its allows wait for both
+    /// content changed, it came back after frames without it). Its allows wait for both;
     /// a move still re-arms the input guard.
     card_seen: HashMap<CardId, (bool, bool)>,
     /// Per key proposal row on screen (its id): when its buttons' input guard started, what it

@@ -774,7 +774,7 @@ pub fn close_open(wb: &mut Workbench, cx: &mut Cx) {
 
 /// Does the command's `confirmed` argument answer its question? Only under
 /// `vault.test.confirmed`, a test-only command (a normal run has no such id): a keybinding,
-/// the palette or any other caller that passes `"confirmed": true` still gets the question
+/// the palette or any other caller that passes `"confirmed": true` still gets the question.
 pub fn pre_confirmed(wb: &Workbench, a: &Value) -> bool {
     wb.agent.custom.vault.test_confirmed && a.get("confirmed").and_then(Value::as_bool) == Some(true)
 }

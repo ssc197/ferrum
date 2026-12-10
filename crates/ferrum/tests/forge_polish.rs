@@ -1,4 +1,4 @@
-//! Forge polish pass: the bottom panel's text tabs
+//! Forge polish pass: the bottom panel's text tabs,
 //! sentence case and the one-rust rule over what the window paints,
 //! keyboard focus for the title bar, activity bar and status bar (F6 / Shift+F6, the
 //! command centre's Enter / Space), and the terminal find bar's popup shadow.

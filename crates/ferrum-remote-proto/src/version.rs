@@ -100,8 +100,7 @@
 /// `expect` / `gate` / `notify`, `AgentProgramW.terminal`, `TermEventW` kinds 6 (notification,
 /// with `TermEventW.title`) and 7 (progress), `TermVisibility` values 3 / 4 (hidden with /
 /// without title wakes). Nothing branches on this number: the client checks the capability,
-/// the server the fields. (It was 17, then 18, on its branch until the Vault relay took 17 and
-/// whichever merges second renumbers here, in this one constant.) A protocol 18 server (git
+/// the server the fields. (The number is set in this one constant.) A protocol 18 server (git
 /// problem, no terminal agents) does not list the capability: the client sends none of these
 /// fields and a terminal agent cannot start in that window (reconnect to update).
 /// 20 = terminal in chat (additive, behind [`CAP_TERMINAL_CHAT`]): `OpenTerminal.chat`, one

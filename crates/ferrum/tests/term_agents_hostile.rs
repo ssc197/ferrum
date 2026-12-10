@@ -274,7 +274,7 @@ fn a_clipboard_read_request_gets_no_answer() {
     no_canary(&st);
 }
 
-/// a title report (XTWINOPS 21), a setting report (DECRQSS) and a terminfo
+/// A title report (XTWINOPS 21), a setting report (DECRQSS) and a terminfo
 /// report (XTGETTCAP) get no answer: after them a status query, and the first bytes back are its
 /// answer (ESC [ 0 n). (The title, set first, would otherwise come back to the program.)
 #[test]
@@ -443,6 +443,7 @@ fn bidi_and_control_characters_are_visible_everywhere() {
     // the ended chat's banner and everything else of the dump
     let banner = st["chat"]["terminal"]["banner"]["text"].as_str().unwrap_or_default();
     assert_eq!(banner, format!("{NAME} exited with code 3."));
+    // (the definitions as data, `/agent/terminal/agents`, hold the characters as given; they are not printed)
     for v in [&s, &st] {
         let mut all = Vec::new();
         strings(v, String::new(), &mut all);

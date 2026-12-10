@@ -120,9 +120,8 @@ pub fn take_select_request(wb: &mut Workbench) -> Option<String> {
     super::st(wb).tree.select_request.take()
 }
 
-/// A template's details while Claude Code's attachment is off in the whole run: since the
-/// attachment was verified only a scripted run of a release build.
-/// Claude Code's attachment is not verified.", no longer true of any build.)
+/// A template's details while Claude Code's attachment is off in the whole run: only a scripted
+/// run of a release build, because the attachment is verified.
 pub const NOT_ATTACHED_IN_RUN: &str = "Agents cannot use connections in a scripted run of a release build.";
 /// A template's details while Claude Code's safe launch is off.
 pub const NEEDS_SAFE_LAUNCH: &str = "Agents can use connections only with Claude Code's safe launch (Settings: Claude Code project settings off).";

@@ -1,6 +1,6 @@
 //! Regression tests for the op log: op text and run metadata bounded by the live document
 //! and the undo budget, stable frontiers mid-burst, multi-cursor typing cost, line-break
-//! normalisation. The `defect_*` / bad-number tests are written here inverted.
+//! normalisation. Each `defect_*` / bad-number test asserts the correct behaviour.
 
 use ferrum_text::oplog::*;
 use ferrum_text::*;

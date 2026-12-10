@@ -1005,7 +1005,7 @@ mod tests {
         }
     }
 
-    /// (requirement 1) A terminal in a chat is never sent to a server without
+    /// A terminal in a chat is never sent to a server without
     /// `terminal-chat`, whatever else it lists: such a server (protocol 19) would not read the
     /// trailing field and would start a plain terminal, with `FERRUM_REMOTE` and its own
     /// `FERRUM_` names. The check is `open`'s own (the message as given), not only `spawn`'s.
@@ -1027,7 +1027,7 @@ mod tests {
         assert_eq!(got(&p, 0), Vec::<Msg>::new());
     }
 
-    /// (requirement 2) `chat` is its own check, not folded into `terminal-agents`'s:
+    /// `chat` is its own check, not folded into `terminal-agents`'s:
     /// with `notify` both capabilities are needed; without `notify`, `terminal-chat` alone.
     #[test]
     fn a_chat_terminal_with_notify_needs_both_capabilities() {

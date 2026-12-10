@@ -801,7 +801,7 @@ fn missing(fs: &dyn Vfs, p: &Path) -> bool {
     matches!(fs.symlink_metadata(p), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
 }
 
-/// Do two local paths name the same file now (F7: a case-only rename on a case-insensitive
+/// Do two local paths name the same file now (a case-only rename on a case-insensitive
 /// file system)?
 fn same_file_on_disk(fs: &dyn Vfs, a: &Path, b: &Path) -> bool {
     matches!((fs.metadata(a).map(|m| m.id), fs.metadata(b).map(|m| m.id)), (Ok(Some(x)), Ok(Some(y))) if x == y)

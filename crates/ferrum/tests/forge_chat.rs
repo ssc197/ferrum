@@ -244,7 +244,7 @@ fn new_chat_with_two_agents_offers_the_choice_and_remembers_it() {
 }
 
 /// One agent can start a chat: New Chat naming it starts with it, no question (the script names the agent;
-/// 3b): the script names the agent; New Chat with no argument now opens the menu, see the next test.)
+/// New Chat with no argument opens the menu, see the next test).
 #[test]
 fn new_chat_with_one_agent_starts_directly() {
     let e = env(true, "claude", json!([]));

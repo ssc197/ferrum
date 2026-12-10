@@ -4,7 +4,7 @@
 //!
 //! Threads, all blocking, none with a timer:
 //!
-//! * `collab-accept` (one): blocks in `accept`; refuses at once what the [`Gate`] refuses
+//! * `collab-accept` (one): blocks in `accept`; refuses at once what the [`Gate`] refuses,
 //!   else hands the socket to an admit thread.
 //! * `collab-admit` (one per connection until admitted or closed): the handshake and the
 //!   `JoinRequest` under the 5 s socket timeout, then a `recv` on its decision channel with

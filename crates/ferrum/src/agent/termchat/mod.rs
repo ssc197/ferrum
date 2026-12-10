@@ -2358,7 +2358,7 @@ pub fn start_line(wb: &Workbench, chat: &str) -> Option<&'static str> {
 
 /// The state line of the tooltip of terminal chat `id`'s row.
 pub fn state_text(wb: &Workbench, id: &str) -> Option<&'static str> {
-    // the start waits for the folder's snapshot (G2: or its program)
+    // the start waits for the folder's snapshot (or its program)
     if let Some(line) = start_line(wb, id) {
         return Some(line);
     }
@@ -2973,7 +2973,7 @@ mod tests {
         assert_eq!((windows.shell.as_deref(), windows.argv0), (Some("/bin/sh"), None));
     }
 
-    /// (requirement 4) The Terminal entry's terminal on a host: exactly a terminal in a
+    /// The Terminal entry's terminal on a host: exactly a terminal in a
     /// chat: the user's program or none, the user's arguments, the folder on the host, no
     /// variable, notifications, OSC 52 refused, no terminal agent field.
     #[test]

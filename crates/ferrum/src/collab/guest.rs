@@ -79,7 +79,7 @@ pub struct GuestSession {
     /// The rejoin came back as the same participant: documents resume (`DocResume`)
     /// instead of loading again.
     pub resumed: bool,
-    /// Join through `ssh -W` to this destination
+    /// Join through `ssh -W` to this destination (the link's `ssh`, or `joinSsh`'s answer).
     pub ssh: Option<String>,
     /// The ssh sign-in in the terminal ran for this attempt (a second "needs the user" is a
     /// failure, as for an SSH remote).

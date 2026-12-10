@@ -1,4 +1,4 @@
-//! The chat's body when it is a terminal chat (plan
+//! The chat's body when it is a terminal chat.
 //! The program's terminal fills the body, a one-line strip under it says where to type
 //! and what Ferrum does not do, and an exited chat shows a banner with **Start Again** and
 //! **Continue**. There is no composer: keys go to the program.
@@ -100,7 +100,7 @@ pub fn banner_text(c: &TermChat) -> Option<String> {
 /// The line in the banner's slot: [`banner_text`], or, over a kept screen, the line of a start that
 /// waits for the folder's snapshot (no buttons then).
 fn banner_line(wb: &Workbench, c: &TermChat) -> Option<String> {
-    // (G2: or the line of a start that resolves its program)
+    // (or the line of a start that resolves its program)
     banner_text(c).or_else(|| c.surface.as_ref().and(super::start_line(wb, &c.id)).map(str::to_string))
 }
 
@@ -132,7 +132,7 @@ pub fn page(wb: &Workbench, c: &TermChat) -> Option<Page> {
     } else if let Some(line) = super::start_line(wb, &c.id) {
         // Start Again or Continue waits for the folder's snapshot: its line
         // stands where the buttons were
-        // (G2: or the program's resolution)
+        // (or the program's resolution)
         (Some(line.to_string()), false)
     } else {
         (c.error.as_deref().map(ferrum_agent::policy::reveal), matches!(c.state, State::Ended | State::Exited(_) | State::Lost(_)))

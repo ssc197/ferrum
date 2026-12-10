@@ -793,7 +793,7 @@ fn bound_keys_never_answer_a_vault_question() {
 }
 
 /// The selected template's details say why agents cannot use it.
-/// cannot use connections in this build; was: they said so always.) While Claude Code's safe
+/// While Claude Code's safe
 /// launch is off (`ferrum.agent.claude.projectSettings`) they still say that agents need it.
 #[test]
 fn the_template_details_say_why_agents_cannot_use_connections() {

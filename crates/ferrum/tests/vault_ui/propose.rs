@@ -343,7 +343,7 @@ fn a_touched_proposed_form_of_another_row_asks_before_it_is_replaced() {
 fn the_banner_names_the_agent_and_never_the_chats_title() {
     // (the form opens from a real row, so the agent is the chat's own:
     // Claude Code and Codex each propose in a run of their own, in a chat titled with the needle
-    // (the chat's title an agent could have chosen); a kind Ferrum does not know has no row
+    // (the chat's title an agent could have chosen); a kind Ferrum does not know has no row, so
     // its banner is a unit test of `vault::quick`)
     for (i, agent) in ["claude-code", "codex"].iter().enumerate() {
         let e = vault_with(&[]);

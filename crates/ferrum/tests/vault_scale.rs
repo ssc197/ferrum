@@ -212,7 +212,7 @@ fn scrolling_ten_thousand_rows_paints_a_window() {
     assert_eq!(n(&t["shown"]), INSTANCES as u64, "\"p\" matches every instance: {}", t["shown"]);
     assert!(n(&t["rows"]) > INSTANCES as u64, "every project open under a filter: {}", t["rows"]);
     assert!(n(&t["painted"]) > 0 && n(&t["painted"]) < 60, "a window of rows is painted: {}", t["painted"]);
-    // X13: the dump lists the first 400 rows and every painted one; the largest index painted
+    // The dump lists the first 400 rows and every painted one; the largest index painted
     let last = painted.iter().max_by_key(|r| n(&r["i"])).expect("a painted row");
     assert_eq!(n(&last["i"]), n(&t["rows"]) - 1, "scrolled to the section's last row: {last}");
     let lr = rect(&view(&e, "a.json")["listRect"]);

@@ -321,8 +321,7 @@ pub fn with_form(text: &str, form: Option<String>) -> String {
 
 /// The app on the workspace (`--no-render --script`) with the test key store of this config
 /// directory ([`test_keystore_dir`]) on every system: `FERRUM_TEST_KEYSTORE` names it, so a
-/// key-store vault and the passphrase switch are offered as on Windows
-/// Never the OS store.
+/// key-store vault and the passphrase switch are offered as on Windows. Never the OS store.
 pub fn run_with_store(e: &Env, script: &str) -> (i32, String) {
     let dir = test_keystore_dir(e).to_string_lossy().into_owned();
     run_in(e, script, false, true, &[("FERRUM_TEST_KEYSTORE", &dir)])

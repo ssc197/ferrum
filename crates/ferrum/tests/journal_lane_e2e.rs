@@ -1,7 +1,7 @@
-//! End-to-end scenarios, written inverted (the real `ferrum` binary in scripted
+//! End-to-end scenarios (the real `ferrum` binary in scripted
 //! headless mode, private state folders only): each `defect_*` / `probe_*` scenario of a
-//! race between two operations on one document's file now asserts the
-//! behaviour of the per-document operation lane ("Document operation
+//! race between two operations on one document's file asserts the
+//! behaviour of the per-document operation lane.
 //! `cargo test -p ferrum --test journal_lane_e2e -- --test-threads=2`
 #![cfg(unix)]
 

@@ -260,7 +260,7 @@ impl Lane {
     }
 
     /// The next operation, when the lane is idle: it becomes the head (phase Prepare) and is
-    /// returned. An explicit save has priority over plain re-reads queued before it (F8: a
+    /// returned. An explicit save has priority over plain re-reads queued before it (a
     /// file rewritten faster than it can be read never starves a save — the save's own
     /// conflict check then asks the user in the normal "changed on disk" way).
     pub fn next(&mut self, version: u64) -> Option<(Token, Req)> {

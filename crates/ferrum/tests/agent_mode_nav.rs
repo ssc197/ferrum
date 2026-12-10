@@ -354,7 +354,7 @@ fn new_chat_keeps_the_project_and_without_a_project_does_not() {
 }
 
 /// Agent Mode's "New chat" in a project opens the agent menu at its own button and starts nothing
-/// by itself (terminal-simple 3b).
+/// by itself.
 #[test]
 fn agent_modes_new_chat_in_a_project_opens_the_menu_at_its_button() {
     let e = env_claude();
@@ -381,8 +381,7 @@ fn agent_modes_new_chat_in_a_project_opens_the_menu_at_its_button() {
 }
 
 /// Agent Mode's own New chat command (the key Ctrl+N, a script, the palette) opens the agent menu at the
-/// nav's New chat and starts nothing; the agent used last is highlighted (terminal-simple 3b fixes).
-/// It used to start an empty chat by itself and open no menu.
+/// nav's New chat and starts nothing; the agent used last is highlighted.
 #[test]
 fn agent_modes_new_chat_command_opens_the_menu_and_starts_nothing() {
     let e = env_claude();

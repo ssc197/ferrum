@@ -141,7 +141,7 @@ mod tests {
         assert!(resolve_program("plain", Some(&path), d.path()).is_err());
     }
 
-    /// The "also noted" finding: `.` in PATH must not make a repository-controlled file the
+    /// A `.` in PATH must not make a repository-controlled file the
     /// language server (the server's cwd is the repository).
     #[test]
     fn relative_path_entries_are_refused_not_followed() {

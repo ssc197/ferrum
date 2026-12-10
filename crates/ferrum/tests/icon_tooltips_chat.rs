@@ -1,5 +1,5 @@
 //! The chat's icon-only buttons name themselves on hover: the copy button of an agent
-//! message ("I think it is copy the output": it drew the Open File page and said nothing),
+//! message (it once drew the Open File page and said nothing),
 //! the copy button of a code block, and the picture each one is painted with. The real
 //! `ferrum` in scripted headless mode with the fake `claude`.
 #![cfg(unix)]

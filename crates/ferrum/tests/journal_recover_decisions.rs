@@ -1,4 +1,4 @@
-//! Recovery decisions at the unit level (no binary),
+//! Recovery decisions at the unit level (no binary):
 //! each `defect_*` test asserts the correct behaviour.
 
 use ferrum::journal::restore::{CopyWhy, recover_dir};

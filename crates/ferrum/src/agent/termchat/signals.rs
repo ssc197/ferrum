@@ -1,4 +1,4 @@
-//! "Waiting for you" and "done" from the terminal's own signals
+//! "Waiting for you" and "done" from the terminal's own signals.
 //! Ferrum learns about a terminal chat only from what its program
 //! sends: a bell, a notification (OSC 9, 777, 99), a progress state (OSC 9;4), its title and its
 //! exit. Nothing here reads the screen, polls or watches for silence.

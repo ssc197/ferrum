@@ -24,7 +24,7 @@ use serde_json::{Map, Value, json};
 pub const SERVER_NAME: &str = "ferrum";
 pub const TOOLS: [&str; 4] = ["list_connections", "describe_connection", "fetch", "propose_connection"];
 /// The instructions the server gives the agent, without the sentence about `propose_plan`
-/// does not exist yet, so the agent is not told to call it).
+/// (that tool does not exist yet, so the agent is not told to call it).
 pub const INSTRUCTIONS: &str = "These tools reach HTTP APIs the user connected in Ferrum. You never see or need \
 credentials: name a connection and Ferrum adds them. Use `list_connections` with filters \
 to find a connection; do not list everything. Read `describe_connection` before the first \

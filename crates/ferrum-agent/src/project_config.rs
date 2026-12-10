@@ -2495,8 +2495,8 @@ mod tests {
 
     /// A search kept to the part a first search covered lists exactly that part, the same
     /// every time, in name order, and states what it did not search. Bounded walks have a hard
-    /// Bounded walks have a hard cap now, given by the cache, instead of
-    /// no time budget; the note says exactly how deep it searched, one level less than before)
+    /// cap, given by the cache, instead of a time budget; the note says exactly how deep it
+    /// searched.
     #[test]
     fn a_bounded_walk_lists_exactly_its_part() {
         let dir = std::env::temp_dir().join(format!("ferrum-projcfg-levels-{}", std::process::id()));

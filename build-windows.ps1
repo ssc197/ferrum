@@ -51,8 +51,7 @@ Set-Location -Path $PSScriptRoot
 #     four DLLs are still built, checked, hashed, written into components.tsv and the components zip, and staged in the
 #     MSI and the portable zip (components\grammars-<group>\), so the layout is ready, but nothing reads them.
 #   $true: ferrum.exe is built with `--features gpu` only (about 11.5 MB smaller) and loads the grammars from those DLLs.
-# Flip it only when the owed Windows loader run has passed: see "Windows grammars: the switch, and everything to run on Windows" in
-# docs\WINDOWS.md. The Windows grammar loader has never run on a real Windows machine.
+# Flip it only when the Windows loader run has passed. The Windows grammar loader has never run on a real Windows machine.
 $GrammarsAsComponents = $false
 $ferrumFeatures = if ($GrammarsAsComponents) { "gpu" } else { "gpu,bundled-grammars" }
 

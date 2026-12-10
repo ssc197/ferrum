@@ -57,8 +57,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 
-/// The rule, pure: verified, and never in a scripted run of a release build.
-/// `|| (debug && test_mode && env == Some("1"))`.)
+/// The rule, pure: verified, and never in a scripted run of a release build. No variable or
+/// test switch can turn it on.
 pub fn enabled(verified: bool, debug: bool, test_mode: bool) -> bool {
     verified && (debug || !test_mode)
 }
@@ -2287,7 +2287,7 @@ mod tests {
         assert!(!crate::vault::os_keystore_allowed(true, true));
     }
 
-    /// is removed.) Unverified never attaches, in any build or mode; verified attaches except in
+    /// Unverified never attaches, in any build or mode; verified attaches except in
     /// a scripted run of a release build.
     #[test]
     fn only_verification_turns_it_on_and_a_scripted_release_run_never() {
@@ -2300,11 +2300,11 @@ mod tests {
                 }
             }
         }
-        // any variable can now: an unverified build never attaches)
+        // No value of any variable can turn it on: an unverified build never attaches
         assert!(!enabled(false, true, true) && !enabled(false, true, false) && !enabled(false, false, false));
     }
 
-    /// flag false and the switch needed.)
+    /// The live check (claude 2.1.337) passed: the attachment is verified.
     #[test]
     fn verified_attaches_in_every_window_except_a_scripted_release_run() {
         let verified = std::hint::black_box(VAULT_HUB_VERIFIED);

@@ -58,7 +58,7 @@ pub(crate) fn socket_closer(s: &TcpStream) -> std::io::Result<record::Closer> {
 }
 
 /// The host's socket during admission: reads end at an absolute deadline (the handshake
-/// time"), not after each read's own timeout, so a peer that trickles a byte at a time
+/// time), not after each read's own timeout, so a peer that trickles a byte at a time
 /// (or empty records) cannot hold an admission slot past it. The deadline
 /// is cleared once the request has been read; then the socket blocks as any other.
 pub struct DeadlineStream {

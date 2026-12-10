@@ -64,8 +64,7 @@ fn lower_alnum(b: u8) -> bool {
     b.is_ascii_lowercase() || b.is_ascii_digit()
 }
 
-// No message of this module repeats what was typed into a name box
-// a key pasted into the wrong box is never shown back, logged or dumped. A
+// No message of this module repeats what was typed into a name box: a key pasted into the wrong box is never shown back, logged or dumped. A
 // message says what is wrong and what a name may hold; a value is shown only when it is one
 // of a fixed set of words (`GET`, `env`).
 

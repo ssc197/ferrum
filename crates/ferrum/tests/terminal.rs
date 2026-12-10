@@ -638,6 +638,7 @@ fn without_a_symbol_font_the_cell_is_empty_and_the_hint_shows_once() {
 // ---------------------------------------------------------------------------------------
 // Pins of the view's behaviour before its grid, input and resize code moved into
 // `terminal::surface::Surface`. Each one passed on the code before
+// the move and fails when the behaviour it pins is broken, before and after it.
 
 /// The JSON keys of an object, sorted.
 fn keys(v: &Value) -> Vec<String> {

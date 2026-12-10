@@ -197,7 +197,7 @@ mod tests {
         }
         assert!(is_vault_url_var("FERRUM_VAULT_URL".as_ref()) && is_vault_url_var("ferrum_vault_url".as_ref()));
         assert!(!is_vault_url_var("FERRUM_VAULT_URL_X".as_ref()) && !is_vault_url_var("FERRUM_VAULT".as_ref()));
-        // the allow list of a remote spawn is not changed in this task
+        // the allow list of a remote spawn does not take the address
         assert!(!env_allowed(VAULT_URL_VAR));
     }
 
@@ -220,7 +220,7 @@ mod tests {
         assert!(env_allowed_value("CLAUDE_CODE_EXECUTABLE", "x", Some(1)));
         assert!(!env_allowed_value("LD_PRELOAD", &url("49731"), Some(49731)));
         assert!(!env_allowed_value("ANTHROPIC_BASE_URL", &url("49731"), Some(49731)));
-        // the names-only rule is unchanged: the address is never allowed by its name alone
+        // the names-only rule: the address is never allowed by its name alone
         assert!(!env_allowed(VAULT_URL_VAR));
     }
 }

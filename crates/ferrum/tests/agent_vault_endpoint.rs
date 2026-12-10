@@ -436,8 +436,8 @@ fn the_turn_s_201st_call_is_refused() {
 // ------------------------------------------------------------------ the hub's rules, through the door
 
 /// The template is on for another folder only: the window's folder (the connection's, never the
-/// request's) decides. The service answers a connection that is off as a missing one (decision
-/// so this is `404 unknown_connection` (not "403 off_in_this_folder", which is not
+/// request's) decides. The service answers a connection that is off as a missing one, so this is
+/// `404 unknown_connection` (not "403 off_in_this_folder", which is not
 /// what the service says for a `fetch`).
 #[test]
 fn a_connection_off_for_the_folder_is_refused() {

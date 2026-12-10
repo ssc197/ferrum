@@ -237,8 +237,7 @@ pub fn load_state(wb: &mut Workbench, v: &Value) {
 }
 
 /// An agent id the History filter remembers: not empty, at most the agent-id bound
-/// (`registry::CUSTOM_ID_MAX`, 64 bytes: no agent id is longer; changed: was the
-/// chat-id bound), the same bound when it is chosen and when it is read back.
+/// (`registry::CUSTOM_ID_MAX`, 64 bytes: no agent id is longer), the same bound when it is chosen and when it is read back.
 pub(crate) fn filter_id_ok(id: &str) -> bool {
     !id.is_empty() && id.len() <= ferrum_agent::registry::CUSTOM_ID_MAX
 }
@@ -602,7 +601,7 @@ fn row_state(wb: &Workbench, cur: &Option<(String, String, String)>, r: &Row) ->
     if is_current(cur, r) { live_state(wb) } else { "idle" }
 }
 
-/// This window's agent works: a turn runs, a message is held or queued, a card waits
+/// This window's agent works: a turn runs, a message is held or queued, a card waits,
 /// or a terminal chat's program runs (the switch stops it).
 pub fn busy(wb: &Workbench) -> bool {
     acp_busy(wb) || crate::agent::termchat::running(wb) > 0

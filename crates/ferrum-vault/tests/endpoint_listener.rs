@@ -149,7 +149,9 @@ impl Fx {
         let ep = self.ep.take().unwrap_or_else(|| panic!("stopped twice"));
         let handles = ep.stop();
         join_all(handles, Duration::from_secs(10));
-        // still counted here. Waited for, bounded, rather than read once.)
+        // A held request's watcher is detached, never joined, and counts itself out after it
+        // reported the request; seen once in 320 loaded runs still counted here. Waited for,
+        // bounded, rather than read once.
         let until = Instant::now() + Duration::from_secs(10);
         while ep.stats().threads_live != 0 && Instant::now() < until {
             std::thread::sleep(Duration::from_millis(5));

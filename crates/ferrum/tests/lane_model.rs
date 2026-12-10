@@ -2164,7 +2164,7 @@ fn a_plain_save_lands_and_the_document_agrees_with_its_file() {
 #[test]
 fn overwrite_of_a_deleted_file_never_replaces_a_file_that_appeared() {
     case_holds(17271224588000578750).unwrap();
-    // (Found after the fix: a re-read landed between the question and the answer; the answer
+    // (A re-read landed between the question and the answer; the answer
     // is bound to what the question said.)
     case_holds(3731198599727706701).unwrap();
 }

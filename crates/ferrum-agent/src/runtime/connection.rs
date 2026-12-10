@@ -11,7 +11,7 @@
 //! the call, its exit, the connection dropping and switching the server off end the call
 //! and its card; an answer after that reaches nobody.
 //!
-//! A **local call** ([`AgentRuntime::local_call`], quick keys) is a
+//! A **local call** ([`AgentRuntime::local_call`]) is a
 //! request that came to Ferrum's local endpoint with a chat's token: it enters here as a
 //! `tools/call` of that chat would, through the same checks and the same run control, and
 //! reaches the app as [`RuntimeEvent::McpRequest`] with `local: true`. Nothing of it is ever

@@ -1,5 +1,5 @@
 //! The host's side of a collaboration session, in
-//! the host-to-guest direction, 6.4, 9).
+//! the host-to-guest direction.
 //!
 //! The listener and the admit threads run in `ferrum_collab::net`; the host decides with
 //! the join card ([`super::ui`]). Each admitted guest gets a gateway (its link: the

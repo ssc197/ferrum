@@ -1,4 +1,4 @@
-//! The first-run dialog of a terminal agent and the approval store
+//! The first-run dialog of a terminal agent and the approval store.
 //!
 //! * **The dialog shows what starts, whole.** Where it runs, the folder, every environment
 //!   variable with its value (revealed, whole: the one place a value is shown, by design) and the
@@ -29,7 +29,7 @@ use crate::workbench::Workbench;
 /// The tag of the first-run dialog.
 pub const CONFIRM_DIALOG: &str = "agent-terminal-confirm";
 
-/// What a terminal agent is, in the dialog. changed: the form's
+/// What a terminal agent is, in the dialog: the form's
 /// statement, the one text of it.
 pub const STATEMENT: &str = super::form::STATEMENT;
 

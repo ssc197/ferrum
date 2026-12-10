@@ -416,7 +416,7 @@ fn first_run_with_agents_off_skips_the_mode_question() {
 // ---------------------------------------------------------------- the startup choice
 
 /// A scripted run is the IDE and never shows the page, whatever the setting says (existing
-/// existing tests and scripts are unaffected).
+/// tests and scripts are unaffected).
 #[test]
 fn a_scripted_run_never_asks_and_starts_in_the_ide() {
     let e = env(true, "generic", json!([]));

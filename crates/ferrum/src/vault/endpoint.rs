@@ -114,7 +114,7 @@ struct SlotOf {
     /// Where its token is served: this machine's listener, or the relay of this window's
     /// remote host (the door number of the relay that listened when the token was made).
     door: Door,
-    /// The connection's one address (Codex: its one process serves every chat of it; quick keys
+    /// The connection's one address (Codex: its one process serves every chat of it).
     /// Bound to no session, a request goes to the chat whose turn runs.
     shared: bool,
     extras: u64,
