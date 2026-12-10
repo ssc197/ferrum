@@ -571,7 +571,7 @@ pub fn tools_list() -> Value {
          "description": "Propose a new API key setup to the user: a name, the API's address and how the key is sent. Never include the key: the user checks the proposal in Ferrum and types the key there. You are not told whether it was shown or saved. Use it only when the user asks you to set up a key.",
          "annotations": {"readOnlyHint": false, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false},
          "inputSchema": {"type": "object", "additionalProperties": false, "required": ["name", "address", "sent_as"], "properties": {
-            "name":           {"type": "string", "pattern": "^[a-z][a-z0-9-]{0,31}$", "description": "The name the user will say, like stage-azure"},
+            "name":           {"type": "string", "pattern": "^[a-z][a-z0-9-]{0,31}$", "description": "The name the user will say, like staging-api"},
             "address":        {"type": "string", "maxLength": 200, "description": "https://host[/prefix]: where every request of this key goes"},
             "sent_as":        {"type": "string", "enum": ["bearer", "basic", "basic_user", "header", "query"]},
             "header_name":    {"type": "string", "maxLength": 40, "description": "With sent_as header"},

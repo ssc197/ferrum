@@ -394,7 +394,7 @@ fn instances_say_ready_or_why_not() {
 #[test]
 fn an_exact_project_never_fuzzes() {
     let mut f = Fx::new();
-    let (code, message) = err(f.list(json!({"project": "councl"})));
+    let (code, message) = err(f.list(json!({"project": "catalg"})));
     assert_eq!(code, "unknown_connection");
     assert!(message.contains("catalog"), "{message}");
     // Nearest names only from templates on for the folder.
@@ -668,7 +668,7 @@ fn tool_answers_hold_no_secret() {
     let mut f = Fx::new();
     f.attach(&fixture());
     let mut answers = Vec::new();
-    for args in [json!({}), json!({"project": "*"}), json!({"template": "catalogs"}), json!({"query": "har"}), json!({"project": "councl"}), json!({"template": "orders"})] {
+    for args in [json!({}), json!({"project": "*"}), json!({"template": "catalogs"}), json!({"query": "har"}), json!({"project": "catalg"}), json!({"template": "orders"})] {
         answers.push(f.list(args));
     }
     for args in [json!({"template": "catalogs"}), json!({"template": "catalogs", "operation": "POST /prompts"}), json!({"template": "orders"})] {
@@ -882,7 +882,7 @@ fn hub_calls_write_nothing() {
         v
     };
     let listing = names(&root);
-    for args in [json!({}), json!({"project": "*"}), json!({"template": "catalogs"}), json!({"project": "councl"})] {
+    for args in [json!({}), json!({"project": "*"}), json!({"template": "catalogs"}), json!({"project": "catalg"})] {
         f.list(args);
     }
     for args in [json!({"template": "catalogs"}), json!({"template": "catalogs", "operation": "GET /prompts"}), json!({"template": "nope"})] {

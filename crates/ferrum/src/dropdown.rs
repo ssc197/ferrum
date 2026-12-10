@@ -128,9 +128,11 @@ impl Dropdown {
     fn point_at(&mut self, p: Point) -> bool {
         match self.pointer_row(p) {
             Some((pos, _)) => {
+                // true only when the highlight moved (a pointer inside one row asks for no frame)
+                let changed = self.selected != pos || self.unselected;
                 self.selected = pos;
                 self.unselected = false;
-                true
+                changed
             }
             None => false,
         }

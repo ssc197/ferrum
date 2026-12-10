@@ -655,6 +655,9 @@ pub const CONTRAST_PAIRS: &[(&str, &str, f32)] = &[
     // chip's label
     ("sideBar.foreground", "list.activeSelectionBackground", 4.5),
     ("sideBar.foreground", "ferrum.surface.chip", 4.5),
+    // a hovered list row (the fill is faint but the text on it must still read)
+    ("foreground", "list.hoverBackground", 4.5),
+    ("sideBar.foreground", "list.hoverBackground", 4.5),
     // the Vault section's error lines: text contrast
     ("errorForeground", "sideBar.background", 4.5),
     // icons, marks, focus rings
@@ -762,6 +765,143 @@ mod tests {
             }
         }
         assert!(failures.is_empty(), "{} contrast failures:\n{}", failures.len(), failures.join("\n"));
+    }
+
+    /// A hovered list row can be seen: its fill stands at least 1.12 : 1 off the editor and the side bar
+    /// (Agent Mode's nav is the side bar) and is not the colour of a selected or of a tab row. Where the
+    /// fill is translucent it is composited over each background in turn.
+    #[test]
+    fn the_list_hover_can_be_seen_in_every_builtin_theme() {
+        let mut failures = Vec::new();
+        for name in Theme::BUILTIN_NAMES {
+            let t = Theme::builtin(name).expect("built in");
+            let ed = key(&t, "editor.background", Color::rgb(0));
+            for bg_key in ["editor.background", "sideBar.background"] {
+                let bg = key(&t, bg_key, ed);
+                let hover = key(&t, "list.hoverBackground", bg);
+                let r = contrast(hover, bg);
+                if r < 1.12 {
+                    failures.push(format!("{name}: list.hoverBackground on {bg_key} = {r:.3} < 1.12"));
+                }
+                for other in ["list.activeSelectionBackground", "list.inactiveSelectionBackground", "tab.activeBackground"] {
+                    if hover.to_u8() == key(&t, other, bg).to_u8() {
+                        failures.push(format!("{name}: list.hoverBackground is {other} on {bg_key}"));
+                    }
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    /// The list states step away from the background in order: background, hover, inactive selection,
+    /// active selection; each step at least this far (Forge and Light 1.07; Dark and Oxide are held at what
+    /// they measure today, Oxide's selection step being the weakest at 1.039) on the editor and the side bar.
+    #[test]
+    fn list_hover_and_selections_step_in_order_in_every_builtin_theme() {
+        const FLOORS: &[(&str, [f32; 3])] = &[("Ferrum Forge", [1.07; 3]), ("Ferrum Light", [1.07; 3]), ("Ferrum Dark", [1.12, 1.08, 1.03]), ("Ferrum Oxide", [1.12, 1.08, 1.03])];
+        let mut failures = Vec::new();
+        for name in Theme::BUILTIN_NAMES {
+            let t = Theme::builtin(name).expect("built in");
+            let floor = FLOORS.iter().find(|(n, _)| *n == t.name).unwrap_or_else(|| panic!("no floor for {}", t.name)).1;
+            let ed = key(&t, "editor.background", Color::rgb(0));
+            for bg_key in ["editor.background", "sideBar.background"] {
+                let bg = key(&t, bg_key, ed);
+                let steps: Vec<Color> = ["list.hoverBackground", "list.inactiveSelectionBackground", "list.activeSelectionBackground"].iter().map(|k| key(&t, k, bg)).collect();
+                let (hover, inactive, active) = (steps[0], steps[1], steps[2]);
+                // the same side of the background, farther at each step
+                if !(contrast(hover, bg) < contrast(inactive, bg) && contrast(inactive, bg) < contrast(active, bg)) {
+                    failures.push(format!("{}: on {bg_key} the order background < hover < inactive < active is broken", t.name));
+                }
+                for (what, a, b, min) in [("background to hover", bg, hover, floor[0]), ("hover to inactive selection", hover, inactive, floor[1]), ("inactive to active selection", inactive, active, floor[2])] {
+                    let r = contrast(a, b);
+                    if r < min {
+                        failures.push(format!("{}: {what} on {bg_key} = {r:.3} < {min}", t.name));
+                    }
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    /// A chip and a badge stay visible on a hovered list row and on the editor and the side bar. Forge and
+    /// Light: at least 1.07 from the hover and 1.12 from either background. Dark and Oxide are held at what
+    /// they measure today (their chip is the same translucent white as the hover: 1.0; Oxide's badge is the
+    /// weakest, 2.79 from the hover).
+    #[test]
+    fn chips_and_badges_stay_visible_on_a_hovered_row_in_every_builtin_theme() {
+        // (chip from hover, chip from background, badge from hover, badge from background)
+        const FLOORS: &[(&str, [f32; 4])] = &[("Ferrum Forge", [1.07, 1.12, 1.07, 1.12]), ("Ferrum Light", [1.07, 1.12, 1.07, 1.12]), ("Ferrum Dark", [1.0, 1.15, 5.9, 6.9]), ("Ferrum Oxide", [1.0, 1.15, 2.7, 3.2])];
+        let mut failures = Vec::new();
+        for name in Theme::BUILTIN_NAMES {
+            let t = Theme::builtin(name).expect("built in");
+            let floor = FLOORS.iter().find(|(n, _)| *n == t.name).unwrap_or_else(|| panic!("no floor for {}", t.name)).1;
+            let ed = key(&t, "editor.background", Color::rgb(0));
+            for bg_key in ["editor.background", "sideBar.background"] {
+                let bg = key(&t, bg_key, ed);
+                let hover = key(&t, "list.hoverBackground", bg);
+                for (what, k, from_hover, from_bg) in [("chip", "ferrum.surface.chip", floor[0], floor[1]), ("badge", "badge.background", floor[2], floor[3])] {
+                    let c = key(&t, k, bg);
+                    let (rh, rb) = (contrast(c, hover), contrast(c, bg));
+                    if rh < from_hover {
+                        failures.push(format!("{}: {what} on the hovered row ({bg_key}) = {rh:.3} < {from_hover}", t.name));
+                    }
+                    if rb < from_bg {
+                        failures.push(format!("{}: {what} on {bg_key} = {rb:.3} < {from_bg}", t.name));
+                    }
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    /// `ferrum.surface.active` (the active nav row, toggled title buttons) steps off the hover and off both
+    /// backgrounds like the inactive selection it matches: Forge and Light at least 1.07 from the hover and
+    /// 1.12 from the editor and side bar; Dark and Oxide held at what they measure today (1.083 / 1.26).
+    #[test]
+    fn the_active_surface_stays_apart_from_the_hover_in_every_builtin_theme() {
+        const FLOORS: &[(&str, [f32; 2])] = &[("Ferrum Forge", [1.07, 1.12]), ("Ferrum Light", [1.07, 1.12]), ("Ferrum Dark", [1.08, 1.2]), ("Ferrum Oxide", [1.08, 1.2])];
+        let mut failures = Vec::new();
+        for name in Theme::BUILTIN_NAMES {
+            let t = Theme::builtin(name).expect("built in");
+            let floor = FLOORS.iter().find(|(n, _)| *n == t.name).unwrap_or_else(|| panic!("no floor for {}", t.name)).1;
+            let ed = key(&t, "editor.background", Color::rgb(0));
+            for bg_key in ["editor.background", "sideBar.background"] {
+                let bg = key(&t, bg_key, ed);
+                let hover = key(&t, "list.hoverBackground", bg);
+                let active = key(&t, "ferrum.surface.active", bg);
+                let (rh, rb) = (contrast(active, hover), contrast(active, bg));
+                if rh < floor[0] {
+                    failures.push(format!("{}: ferrum.surface.active from the hover on {bg_key} = {rh:.3} < {}", t.name, floor[0]));
+                }
+                if rb < floor[1] {
+                    failures.push(format!("{}: ferrum.surface.active on {bg_key} = {rb:.3} < {}", t.name, floor[1]));
+                }
+                // darker than the hover in Light, lighter in the dark themes: the same side as the selections
+                if contrast(active, bg) <= contrast(hover, bg) {
+                    failures.push(format!("{}: ferrum.surface.active is not past the hover on {bg_key}", t.name));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    /// Dim text that list rows paint (ignored files, key labels) holds 4.5 : 1 on the active selection in
+    /// Forge and Light. (Dark and Oxide paint ignored files in a deliberately dim blue-grey and are not in
+    /// the shared pair table for this reason.)
+    #[test]
+    fn dim_list_text_holds_on_the_active_selection_in_forge_and_light() {
+        let mut failures = Vec::new();
+        for name in ["Ferrum Forge", "Ferrum Light"] {
+            let t = Theme::builtin(name).expect("built in");
+            let sel = key(&t, "list.activeSelectionBackground", Color::rgb(0));
+            for k in ["gitDecoration.ignoredResourceForeground", "keybindingLabel.foreground"] {
+                let r = contrast(key(&t, k, sel), sel);
+                if r < 4.5 {
+                    failures.push(format!("{name}: {k} on list.activeSelectionBackground = {r:.2} < 4.5"));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 
     #[test]

@@ -1,5 +1,5 @@
 //! Add key: one small form at the top of the Vault view, for a user who
-//! wants "a name, an address and a key, Save, one row, then `use stage-azure` in a chat".
+//! wants "a name, an address and a key, Save, one row, then `use staging-api` in a chat".
 //!
 //! * The form is [`QuickForm`], held in `VaultUi::quick` and painted by the Vault view where the
 //!   template form is (one of the two is open, never both). Its boxes are the toolkit's
@@ -162,7 +162,7 @@ pub fn mark_line(p: &Proposed) -> String {
 }
 
 /// The first box of the form, what the Name box is for.
-const NAME_HINT: &str = "A short name you will say to the agent, like stage-azure.";
+const NAME_HINT: &str = "A short name you will say to the agent, like staging-api.";
 const ADDRESS_HINT: &str = "The base address, like https://api.example.com/v1. Requests go only there.";
 const KEY_HINT: &str = "Kept in the vault. Agents never see it.";
 const ADDRESS_PLACEHOLDER: &str = "https://api.example.com/v1";
@@ -365,7 +365,7 @@ impl QuickForm {
     pub fn new() -> QuickForm {
         let mut f = QuickForm {
             id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
-            name: TextInput::new().with_placeholder("stage-azure"),
+            name: TextInput::new().with_placeholder("staging-api"),
             address: TextInput::new().with_placeholder(ADDRESS_PLACEHOLDER),
             extra: TextInput::new(),
             key: SecretInput::new(),

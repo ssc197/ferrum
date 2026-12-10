@@ -38,8 +38,8 @@ const SECRET: &str = "sk-zq7canary-1-0123456789";
 const OTHER_SECRET: &str = "sk-zq7canary-2-9876543210";
 const PLANTED_SECRET: &str = "sk-zq7canary-planted-55555";
 const KDF: KdfParams = KdfParams { m_kib: 64, t: 1, p: 1 };
-const NAME: &str = "stage-azure";
-const REF: &str = "stage-azure/default";
+const NAME: &str = "staging-api";
+const REF: &str = "staging-api/default";
 const NOT_OFFERED: &str = "not available on this system";
 const STOPPED: &str = "stopped by the test";
 const ITEM_A: &[u8] = b"QUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUE=";
@@ -248,7 +248,7 @@ impl Fx {
         Fx::bare(ks.clone(), ks, switch)
     }
 
-    /// The template `stage-azure` with its key, on for "/w".
+    /// The template `staging-api` with its key, on for "/w".
     fn content(&mut self) {
         let t = template(NAME, &self.server.origin());
         self.run(Command::SaveTemplate { template: t, based_on: None, ca_seen: None, seen: None, replaces: None }).unwrap();
@@ -2449,7 +2449,7 @@ impl Fx {
         }
     }
 
-    /// A passphrase vault with the template `stage-azure` set up from Claude Code's proposal and
+    /// A passphrase vault with the template `staging-api` set up from Claude Code's proposal and
     /// not used yet, with its key, on for "/w".
     fn proposed() -> Fx {
         let mut f = Fx::with_store(true);

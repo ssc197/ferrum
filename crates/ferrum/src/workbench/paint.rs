@@ -335,6 +335,7 @@ impl Workbench {
                 }
             }
         }
+        super::welcome::end_frame(self, cx);
         // Editor groups are separate panels (no `editorGroup.border` line between them).
         for g in self.groups.iter().take(painted_groups) {
             crate::view_kit::panel_finish(scene, g.rect, radius, th.frame_bg, th.panel_outline);

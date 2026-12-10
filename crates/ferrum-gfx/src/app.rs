@@ -332,6 +332,11 @@ impl Cx {
         })
     }
 
+    /// The cursor shape last asked for (scripted runs read it).
+    pub fn cursor_icon(&self) -> CursorIcon {
+        self.cursor
+    }
+
     pub fn set_cursor(&mut self, icon: CursorIcon) {
         if icon == self.cursor {
             return;

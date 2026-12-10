@@ -21,8 +21,8 @@ use ferrum_vault::fake_http::{FakeServer, Script};
 use ferrum_vault::model::{Auth, Template};
 use serde_json::{Value, json};
 
-const NAME: &str = "stage-azure";
-const SUBMIT: &str = "cmd workbench.action.chat.submit {\"text\": \"use stage-azure\"}\n";
+const NAME: &str = "staging-api";
+const SUBMIT: &str = "cmd workbench.action.chat.submit {\"text\": \"use staging-api\"}\n";
 const NEW_CHAT: &str = "cmd workbench.action.chat.newChat {\"agent\": \"claude-code\"}\n"; // Names the agent it gets
 
 fn submit(text: &str) -> String {
@@ -42,7 +42,7 @@ fn server() -> FakeServer {
     FakeServer::start(Script::default()).expect("the fake server")
 }
 
-/// The quick key `stage-azure` at `<origin>/api` (Bearer), reads allowed or asking; limits high
+/// The quick key `staging-api` at `<origin>/api` (Bearer), reads allowed or asking; limits high
 /// enough for a turn of 201 requests.
 fn quick(origin: &str, reads_allow: bool) -> Template {
     let mut t = ferrum_vault::model::quick_template(NAME, &format!("{origin}/api"), Auth::Bearer { token: "token".into() }, reads_allow).expect("a quick template");
@@ -57,7 +57,7 @@ fn setup(turns: Value, origin: &str, reads_allow: bool, on: Option<&str>) -> age
     let e = env_claude(json!({ "turns": turns, "unique_rids": true }));
     let k = key();
     let f = on.map(str::to_string).unwrap_or_else(|| folder(&e));
-    let keys: &[(&str, &[(&str, &str)])] = &[("stage-azure/default", &[("token", k.as_str())])];
+    let keys: &[(&str, &[(&str, &str)])] = &[("staging-api/default", &[("token", k.as_str())])];
     seed_vault(&e.cfg, &[quick(origin, reads_allow)], keys, &[(f.as_str(), NAME)]);
     e
 }
@@ -212,7 +212,7 @@ fn notes(e: &agent_env::Env) -> Vec<String> {
 #[test]
 fn the_agent_reads_through_a_quick_key_and_never_holds_the_key() {
     let srv = server();
-    let e = setup(json!([[quiet("GET", "/stage-azure/echo?limit=10"), {"text": "done"}]]), &srv.origin(), true, None);
+    let e = setup(json!([[quiet("GET", "/staging-api/echo?limit=10"), {"text": "done"}]]), &srv.origin(), true, None);
     let (code, out) = run(&e, &one_turn(&e));
     assert_eq!(code, 0, "{out}");
     let got = srv.requests();
@@ -230,8 +230,8 @@ fn the_agent_reads_through_a_quick_key_and_never_holds_the_key() {
     let rows = vault_rows(&a);
     assert_eq!(rows.len(), 1, "Ferrum's row in the chat: {:?}", tool_rows(&a));
     assert_eq!((rows[0]["source"].clone(), rows[0]["mark"].clone(), rows[0]["end"].clone()), (json!("ferrum"), json!("vault"), json!("check")), "{}", rows[0]);
-    assert_eq!(rows[0]["texts"][0], "GET stage-azure/default /echo?limit=\u{2026}", "{}", rows[0]);
-    let log = std::fs::read_to_string(e.cfg.join("vault/log/stage-azure.jsonl")).unwrap_or_default();
+    assert_eq!(rows[0]["texts"][0], "GET staging-api/default /echo?limit=\u{2026}", "{}", rows[0]);
+    let log = std::fs::read_to_string(e.cfg.join("vault/log/staging-api.jsonl")).unwrap_or_default();
     assert_eq!(log.lines().count(), 1, "the call log: {log}");
     assert!(log.contains("allowed by rule"), "the call log: {log}");
     let ep = endpoint_of(&a);
@@ -273,7 +273,7 @@ fn the_endpoint_works_with_the_hub_gate_off() {
     assert!(why.contains("door == Door::Sdk && !attachment_enabled(wb)"), "{why}");
     // end to end, the hub taken away by the test-only switch
     let srv = server();
-    let e = setup(json!([[quiet("GET", "/stage-azure/echo"), {"text": "done"}]]), &srv.origin(), true, None);
+    let e = setup(json!([[quiet("GET", "/staging-api/echo"), {"text": "done"}]]), &srv.origin(), true, None);
     let out_file = url_out(&e);
     let (code, out) = run_vault_env(&e, &one_turn(&e), &[("FAKE_CLAUDE_VAULT_URL_OUT", &out_file), ("FERRUM_TEST_VAULT_HUB_OFF", "1")]);
     assert_eq!(code, 0, "{out}");
@@ -296,7 +296,7 @@ fn the_endpoint_works_with_the_hub_gate_off() {
 fn the_endpoint_works_with_the_hub_attached_too() {
     let srv = server();
     let mcp = json!({"mcp_call": {"name": "fetch", "arguments": {"connection": NAME, "method": "GET", "path": "/list", "query": {"n": "1"}}}, "id": 41, "quiet": true});
-    let e = setup(json!([[mcp, quiet("GET", "/stage-azure/list?n=1"), {"text": "done"}]]), &srv.origin(), true, None);
+    let e = setup(json!([[mcp, quiet("GET", "/staging-api/list?n=1"), {"text": "done"}]]), &srv.origin(), true, None);
     let (code, out) = run(&e, &one_turn(&e));
     assert_eq!(code, 0, "{out}");
     let inits = initializes(&e);
@@ -325,7 +325,7 @@ fn the_note_holds_both_shell_forms_and_no_token() {
     let k = key();
     let mut keyish = quick(&srv.origin(), true);
     keyish.name = "sk-proj-abc".into();
-    let keys: &[(&str, &[(&str, &str)])] = &[("stage-azure/default", &[("token", k.as_str())]), ("sk-proj-abc/default", &[("token", k.as_str())])];
+    let keys: &[(&str, &[(&str, &str)])] = &[("staging-api/default", &[("token", k.as_str())]), ("sk-proj-abc/default", &[("token", k.as_str())])];
     let f = folder(&e);
     seed_vault(&e.cfg, &[quick(&srv.origin(), true), keyish, catalogs(&srv.origin())], keys, &[(f.as_str(), NAME), (f.as_str(), "sk-proj-abc"), (f.as_str(), "catalogs")]);
     let (code, out) = run(&e, &one_turn(&e));
@@ -337,7 +337,7 @@ fn the_note_holds_both_shell_forms_and_no_token() {
     assert!(note.contains("curl.exe -sS --noproxy '*' \"$env:FERRUM_VAULT_URL/"), "{note}");
     assert!(note.contains("curl -sS --noproxy '*' \"$FERRUM_VAULT_URL/"), "{note}");
     assert!(note.contains("stays open until the user approves it in Ferrum"), "{note}");
-    assert!(note.contains("Connections on for this folder: stage-azure."), "the names line names the quick key alone: {note}");
+    assert!(note.contains("Connections on for this folder: staging-api."), "the names line names the quick key alone: {note}");
     assert!(!note.contains("sk-proj-abc") && !note.contains("catalogs"), "{note}");
     assert!(!note.contains("127.0.0.1") && !note.contains("/k/"), "{note}");
     let t = tokens(&e);
@@ -375,7 +375,7 @@ fn an_inherited_address_is_removed_at_start() {
 #[test]
 fn a_write_is_refused_in_slice_1_and_nothing_is_sent() {
     let srv = server();
-    let post = http_with("POST", "/stage-azure/items", json!([["Content-Type", "application/json"]]), Some("{\"a\":1}"));
+    let post = http_with("POST", "/staging-api/items", json!([["Content-Type", "application/json"]]), Some("{\"a\":1}"));
     let e = setup(json!([[post, {"text": "done"}]]), &srv.origin(), true, None);
     let (code, out) = run(&e, &format!("{}{}{}{}", until_cards(1), deny(1), turn_done(0), dump(&e, "a.json"))); // (the write waits on its card; the user denies it)
     assert_eq!(code, 0, "{out}");
@@ -392,7 +392,7 @@ fn a_write_is_refused_in_slice_1_and_nothing_is_sent() {
 #[test]
 fn a_get_with_a_method_parameter_is_refused_in_slice_1() {
     let srv = server();
-    let e = setup(json!([[http("GET", "/stage-azure/items?_method=DELETE"), {"text": "done"}]]), &srv.origin(), true, None);
+    let e = setup(json!([[http("GET", "/staging-api/items?_method=DELETE"), {"text": "done"}]]), &srv.origin(), true, None);
     let (code, out) = run(&e, &format!("{}{}{}", until_cards(1), deny(1), turn_done(0))); // (a write by its parameter waits on its card; the user denies it)
     assert_eq!(code, 0, "{out}");
     let r = answers(&e);
@@ -404,7 +404,7 @@ fn a_get_with_a_method_parameter_is_refused_in_slice_1() {
 #[test]
 fn a_read_set_to_ask_is_refused_in_slice_1() {
     let srv = server();
-    let e = setup(json!([[http("GET", "/stage-azure/echo"), {"text": "done"}]]), &srv.origin(), false, None);
+    let e = setup(json!([[http("GET", "/staging-api/echo"), {"text": "done"}]]), &srv.origin(), false, None);
     let (code, out) = run(&e, &format!("{}{}{}", until_cards(1), deny(1), turn_done(0))); // (the ask-read waits on its card; the user denies it)
     assert_eq!(code, 0, "{out}");
     let r = answers(&e);
@@ -416,7 +416,7 @@ fn a_read_set_to_ask_is_refused_in_slice_1() {
 #[test]
 fn the_turn_s_201st_call_is_refused_in_slice_1() {
     let srv = server();
-    let mut steps: Vec<Value> = (0..201).map(|_| json!({"http": {"method": "GET", "path": "/stage-azure/list?n=1"}, "quiet": true})).collect();
+    let mut steps: Vec<Value> = (0..201).map(|_| json!({"http": {"method": "GET", "path": "/staging-api/list?n=1"}, "quiet": true})).collect();
     steps.push(json!({"text": "done"}));
     let e = setup(json!([steps]), &srv.origin(), true, None);
     let s = format!("{}{OPEN_CLAUDE}{SUBMIT}wait-for 60000 /vault/hub/limitWaiting == 1\nwait-for 20000 /agent/cards >= 1\nsettle\n{}{}{}", unlock_lines(), deny(1), turn_done(0), dump(&e, "a.json")); // (the 201st waits on the limit card; the user picks Stop)
@@ -441,7 +441,7 @@ fn the_turn_s_201st_call_is_refused_in_slice_1() {
 #[test]
 fn a_connection_off_for_the_folder_is_refused() {
     let srv = server();
-    let e = setup(json!([[http("GET", "/stage-azure/echo"), {"text": "done"}]]), &srv.origin(), true, Some("/somewhere/else"));
+    let e = setup(json!([[http("GET", "/staging-api/echo"), {"text": "done"}]]), &srv.origin(), true, Some("/somewhere/else"));
     let (code, out) = run(&e, &one_turn(&e));
     assert_eq!(code, 0, "{out}");
     let r = answers(&e);
@@ -453,7 +453,7 @@ fn a_connection_off_for_the_folder_is_refused() {
 #[test]
 fn a_locked_vault_answers_423_and_the_chat_gets_the_notice_row() {
     let srv = server();
-    let e = setup(json!([[http("GET", "/stage-azure/echo"), {"text": "done"}]]), &srv.origin(), true, None);
+    let e = setup(json!([[http("GET", "/staging-api/echo"), {"text": "done"}]]), &srv.origin(), true, None);
     let s = format!("cmd vault.refresh\nwait-for 15000 /vault/loaded == true\n{OPEN_CLAUDE}{SUBMIT}{}settle\n{}", turn_done(0), dump(&e, "a.json"));
     let (code, out) = run(&e, &s);
     assert_eq!(code, 0, "{out}");
@@ -470,7 +470,7 @@ fn a_locked_vault_answers_423_and_the_chat_gets_the_notice_row() {
 #[test]
 fn the_path_rule_of_the_engine_applies() {
     let srv = server();
-    let paths = ["/stage-azure/a/../b", "/stage-azure/a%2Fb", "/stage-azure//x", "/stage-azure/http://evil.example/x"];
+    let paths = ["/staging-api/a/../b", "/staging-api/a%2Fb", "/staging-api//x", "/staging-api/http://evil.example/x"];
     let mut steps: Vec<Value> = paths.iter().map(|p| http("GET", p)).collect();
     steps.push(json!({"text": "done"}));
     let e = setup(json!([steps]), &srv.origin(), true, None);
@@ -489,8 +489,8 @@ fn the_path_rule_of_the_engine_applies() {
 fn the_host_cannot_be_changed_and_a_redirect_is_not_followed() {
     let other = server();
     let srv = FakeServer::start(Script { other_origin: Some(other.origin()), ..Default::default() }).expect("the fake server");
-    let raw = "GET {URLPATH}/stage-azure/echo HTTP/1.1\r\nHost: evil.example\r\n\r\n";
-    let e = setup(json!([[{"http_raw": raw}, http("GET", "/stage-azure/redirect/other"), {"text": "done"}]]), &srv.origin(), true, None);
+    let raw = "GET {URLPATH}/staging-api/echo HTTP/1.1\r\nHost: evil.example\r\n\r\n";
+    let e = setup(json!([[{"http_raw": raw}, http("GET", "/staging-api/redirect/other"), {"text": "done"}]]), &srv.origin(), true, None);
     let (code, out) = run(&e, &one_turn(&e));
     assert_eq!(code, 0, "{out}");
     let r = answers(&e);
@@ -503,7 +503,7 @@ fn the_host_cannot_be_changed_and_a_redirect_is_not_followed() {
 #[test]
 fn an_echoed_key_is_masked_in_body_and_headers() {
     let srv = server();
-    let steps = json!([http("GET", "/stage-azure/echo"), http("GET", "/stage-azure/headers"), http("GET", "/stage-azure/echo-escaped"), {"text": "done"}]);
+    let steps = json!([http("GET", "/staging-api/echo"), http("GET", "/staging-api/headers"), http("GET", "/staging-api/echo-escaped"), {"text": "done"}]);
     let e = setup(json!([steps]), &srv.origin(), true, None);
     let (code, out) = run(&e, &one_turn(&e));
     assert_eq!(code, 0, "{out}");
@@ -525,11 +525,11 @@ fn an_echoed_key_is_masked_in_body_and_headers() {
 fn a_stored_key_in_the_request_is_refused_and_spends_the_turn() {
     let srv = server();
     let enc: String = key().bytes().map(|b| format!("%{b:02X}")).collect();
-    let t0 = json!([http("GET", &format!("/stage-azure/echo?q={enc}")), http("GET", "/stage-azure/echo"), {"text": "a"}]);
-    let t1 = json!([http_with("GET", "/stage-azure/echo", json!([["User-Agent", key()]]), None), http("GET", "/stage-azure/echo"), {"text": "b"}]);
-    let t2 = json!([http_with("GET", "", json!([["X-Trace", key()]]), None), http("GET", "/stage-azure/echo"), {"text": "c"}]);
+    let t0 = json!([http("GET", &format!("/staging-api/echo?q={enc}")), http("GET", "/staging-api/echo"), {"text": "a"}]);
+    let t1 = json!([http_with("GET", "/staging-api/echo", json!([["User-Agent", key()]]), None), http("GET", "/staging-api/echo"), {"text": "b"}]);
+    let t2 = json!([http_with("GET", "", json!([["X-Trace", key()]]), None), http("GET", "/staging-api/echo"), {"text": "c"}]);
     // and in a header of the describe address
-    let t3 = json!([http_with("GET", "/stage-azure", json!([["X-Trace", key()]]), None), http("GET", "/stage-azure/echo"), {"text": "d"}]);
+    let t3 = json!([http_with("GET", "/staging-api", json!([["X-Trace", key()]]), None), http("GET", "/staging-api/echo"), {"text": "d"}]);
     let e = setup(json!([t0, t1, t2, t3]), &srv.origin(), true, None);
     let s = format!(
         "{}{OPEN_CLAUDE}{}{}{}{}{}{}{}{}settle\n{}",
@@ -565,7 +565,7 @@ fn a_stored_key_in_the_request_is_refused_and_spends_the_turn() {
 fn a_request_between_turns_is_refused() {
     let srv = server();
     let result = json!({"emit": {"type": "result", "subtype": "success", "is_error": false, "result": "", "session_id": "$SID"}});
-    let e = setup(json!([[{"text": "a"}, result, {"sleep_ms": 1500}, {"http": {"method": "GET", "path": "/stage-azure/echo"}, "quiet": true}]]), &srv.origin(), true, None);
+    let e = setup(json!([[{"text": "a"}, result, {"sleep_ms": 1500}, {"http": {"method": "GET", "path": "/staging-api/echo"}, "quiet": true}]]), &srv.origin(), true, None);
     let s = format!("{}{OPEN_CLAUDE}{SUBMIT}{}wait 4000\nsettle\n{}", unlock_lines(), turn_done(0), dump(&e, "a.json"));
     let (code, out) = run(&e, &s);
     assert_eq!(code, 0, "{out}");
@@ -583,7 +583,7 @@ fn a_request_between_turns_is_refused() {
 #[test]
 fn the_token_of_a_closed_chat_is_404() {
     let srv = server();
-    let steps = json!([http("GET", "/stage-azure/echo"), {"sleep_ms": 3000}, {"http": {"method": "GET", "path": "/stage-azure/echo"}, "quiet": true}, {"text": "a"}]);
+    let steps = json!([http("GET", "/staging-api/echo"), {"sleep_ms": 3000}, {"http": {"method": "GET", "path": "/staging-api/echo"}, "quiet": true}, {"text": "a"}]);
     let e = setup(json!([steps]), &srv.origin(), true, None);
     let s = format!("{}{OPEN_CLAUDE}{SUBMIT}wait-for 20000 /vault/endpoint/answered == 1\n{NEW_CHAT}wait 6000\nsettle\n{}", unlock_lines(), dump(&e, "a.json"));
     let (code, out) = run(&e, &s);
@@ -600,7 +600,7 @@ fn the_token_of_a_closed_chat_is_404() {
 #[test]
 fn one_chat_s_token_shows_the_row_in_that_chat_only() {
     let srv = server();
-    let e = setup(json!([[quiet("GET", "/stage-azure/echo?chat=1"), {"text": "a"}]]), &srv.origin(), true, None);
+    let e = setup(json!([[quiet("GET", "/staging-api/echo?chat=1"), {"text": "a"}]]), &srv.origin(), true, None);
     let p1 = e.root.join("p1.json");
     let s = format!(
         "{}{OPEN_CLAUDE}{}{}settle\ndump-painted {}\n{}{NEW_CHAT}{}wait-for 120000 /agent/conns/0/turns/1/running == false\nsettle\n{}",
@@ -640,9 +640,9 @@ fn an_untrusted_folder_a_scratch_chat_and_an_agent_mode_window_get_no_variable()
     let e = agent_env::env_with(false, "generic", json!([]), json!({"ferrum.agent.defaultAgent": "claude-code"}));
     claude_with(&e, json!({"turns": [[{"text": "hi"}]]}));
     let k = key();
-    let keys: &[(&str, &[(&str, &str)])] = &[("stage-azure/default", &[("token", k.as_str())])];
+    let keys: &[(&str, &[(&str, &str)])] = &[("staging-api/default", &[("token", k.as_str())])];
     seed_vault(&e.cfg, &[quick(&srv.origin(), true)], keys, &[]);
-    let select = "cmd workbench.view.vault\nwait-for 15000 /vault/tree/painted > 0\ncmd vault.test.select {\"key\": \"t:stage-azure\"}\nwait-for 5000 /vault/tree/selected == \"t:stage-azure\"\nsettle\n";
+    let select = "cmd workbench.view.vault\nwait-for 15000 /vault/tree/painted > 0\ncmd vault.test.select {\"key\": \"t:staging-api\"}\nwait-for 5000 /vault/tree/selected == \"t:staging-api\"\nsettle\n";
     let s = format!("{}{select}{}", unlock_lines(), dump(&e, "a.json"));
     let (code, out) = run(&e, &s);
     assert_eq!(code, 0, "{out}");
@@ -748,8 +748,8 @@ fn an_inline_session_and_a_routine_get_no_variable() {
 #[test]
 fn turning_vault_off_closes_the_port() {
     let srv = server();
-    let t0 = json!([http("GET", "/stage-azure/echo"), {"text": "a"}]);
-    let t1 = json!([{"http": {"method": "GET", "path": "/stage-azure/echo"}, "quiet": true}, {"text": "b"}]);
+    let t0 = json!([http("GET", "/staging-api/echo"), {"text": "a"}]);
+    let t1 = json!([{"http": {"method": "GET", "path": "/staging-api/echo"}, "quiet": true}, {"text": "b"}]);
     let e = setup(json!([t0, t1]), &srv.origin(), true, None);
     let off = format!("write-file {} {}\nwait-state 10000 /features/vault/on false\n", e.cfg.join("settings.json").display(), json!({"ferrum.agent.defaultAgent": "claude-code", "ferrum.features.vault": false}));
     let s = format!("{}{OPEN_CLAUDE}{}{}{}{off}settle\n{}{}{}", unlock_lines(), submit("one"), turn_done(0), dump(&e, "b.json"), dump(&e, "c.json"), submit("two"), turn_done(1));
@@ -767,7 +767,7 @@ fn turning_vault_off_closes_the_port() {
 #[test]
 fn the_app_is_idle_with_the_listener_open() {
     let srv = server();
-    let e = setup(json!([[http("GET", "/stage-azure/echo"), {"text": "a"}]]), &srv.origin(), true, None);
+    let e = setup(json!([[http("GET", "/staging-api/echo"), {"text": "a"}]]), &srv.origin(), true, None);
     // (The listener calls the waker after the
     // request is on the channel, so that wake may come after the UI took the request; the
     // window starts once it was counted, `wakerCalls == 1`, settled rather than slept)
@@ -801,8 +801,8 @@ fn the_app_is_idle_with_the_listener_open() {
 #[test]
 fn hosting_a_collaboration_session_closes_the_local_door() {
     let srv = server();
-    let t0 = json!([quiet("GET", "/stage-azure/echo"), {"text": "a"}]);
-    let t1 = json!([quiet("GET", "/stage-azure/echo"), quiet("GET", "/stage-azure/echo?verbose"), {"text": "b"}]);
+    let t0 = json!([quiet("GET", "/staging-api/echo"), {"text": "a"}]);
+    let t1 = json!([quiet("GET", "/staging-api/echo"), quiet("GET", "/staging-api/echo?verbose"), {"text": "b"}]);
     let e = setup(json!([t0, t1]), &srv.origin(), true, None);
     let link = e.root.join("link.txt");
     let start = format!("cmd ferrum.collab.start {{\"linkFile\": \"{}\"}}\nwait-for 20000 /collab/role == \"host\"\n", link.display());
@@ -829,9 +829,9 @@ fn hosting_a_collaboration_session_closes_the_local_door() {
 #[test]
 fn the_local_address_lists_and_describes_single_connections_only() {
     let srv = server();
-    let e = env_claude(json!({ "turns": [[quiet("GET", ""), quiet("GET", "/catalogs"), quiet("GET", "/stage-azure"), {"mcp_call": {"name": "list_connections", "arguments": {}}, "id": 41, "quiet": true}, {"text": "done"}]], "unique_rids": true }));
+    let e = env_claude(json!({ "turns": [[quiet("GET", ""), quiet("GET", "/catalogs"), quiet("GET", "/staging-api"), {"mcp_call": {"name": "list_connections", "arguments": {}}, "id": 41, "quiet": true}, {"text": "done"}]], "unique_rids": true }));
     let k = key();
-    let keys: &[(&str, &[(&str, &str)])] = &[("stage-azure/default", &[("token", k.as_str())])];
+    let keys: &[(&str, &[(&str, &str)])] = &[("staging-api/default", &[("token", k.as_str())])];
     let f = folder(&e);
     seed_vault(&e.cfg, &[quick(&srv.origin(), true), catalogs(&srv.origin())], keys, &[(f.as_str(), NAME), (f.as_str(), "catalogs")]);
     let (code, out) = run(&e, &one_turn(&e));
@@ -840,7 +840,7 @@ fn the_local_address_lists_and_describes_single_connections_only() {
     assert_eq!(r.len(), 3, "{r:?}");
     let list = r[0]["body"].as_str().unwrap_or("");
     assert_eq!(status(&r[0]), 200, "{}", r[0]);
-    assert!(list.contains("stage-azure") && !list.contains("catalogs"), "the listing: {list}");
+    assert!(list.contains("staging-api") && !list.contains("catalogs"), "the listing: {list}");
     assert_eq!(status(&r[1]), 404, "{}", r[1]);
     assert_eq!(refusal(&r[1]), ("unknown_connection".to_string(), "that connection has more than one environment; the local address reaches connections that have one".to_string()));
     assert_eq!(status(&r[2]), 200, "a single connection is described: {}", r[2]);
@@ -858,7 +858,7 @@ fn a_multi_environment_template_on_for_another_folder_looks_absent() {
     let srv = server();
     let e = env_claude(json!({ "turns": [[quiet("GET", "/catalogs"), quiet("GET", "/nosuchname"), quiet("GET", "/catalogs/x"), quiet("GET", "/nosuchname/x"), {"text": "done"}]], "unique_rids": true }));
     let k = key();
-    let keys: &[(&str, &[(&str, &str)])] = &[("stage-azure/default", &[("token", k.as_str())])];
+    let keys: &[(&str, &[(&str, &str)])] = &[("staging-api/default", &[("token", k.as_str())])];
     let f = folder(&e);
     seed_vault(&e.cfg, &[quick(&srv.origin(), true), catalogs(&srv.origin())], keys, &[(f.as_str(), NAME), ("/somewhere/else", "catalogs")]);
     let (code, out) = run(&e, &one_turn(&e));
@@ -883,7 +883,7 @@ fn a_multi_environment_template_on_for_another_folder_looks_absent() {
 #[test]
 fn the_connection_s_end_removes_its_addresses() {
     let srv = server();
-    let e = setup(json!([[quiet("GET", "/stage-azure/echo"), {"text": "a"}]]), &srv.origin(), true, None);
+    let e = setup(json!([[quiet("GET", "/staging-api/echo"), {"text": "a"}]]), &srv.origin(), true, None);
     let s = format!(
         "{}{OPEN_CLAUDE}{SUBMIT}{}{}cmd agent.test.endConnection\nwait-for 20000 /vault/endpoint/chats == 0\nsettle\n{}",
         unlock_lines(),
@@ -920,7 +920,7 @@ fn remote_setup(turns: Value, origin: &str, reads_allow: bool) -> agent_env::Env
     std::fs::create_dir_all(e.root.join("home")).unwrap();
     let k = key();
     let f = remote_folder(&e);
-    let keys: &[(&str, &[(&str, &str)])] = &[("stage-azure/default", &[("token", k.as_str())])];
+    let keys: &[(&str, &[(&str, &str)])] = &[("staging-api/default", &[("token", k.as_str())])];
     seed_vault(&e.cfg, &[quick(origin, reads_allow)], keys, &[(f.as_str(), NAME)]);
     e
 }
@@ -935,9 +935,9 @@ fn run_remote_window(e: &agent_env::Env, script: &str, extra: &[(&str, &str)]) -
     agent_env::run_remote(e, script, &[&agent_env::p(&e.ws)], &env)
 }
 
-/// The Vault view's details of `stage-azure`, then `a.json`.
+/// The Vault view's details of `staging-api`, then `a.json`.
 fn select_and_dump(e: &agent_env::Env) -> String {
-    let select = "cmd workbench.view.vault\nwait-for 15000 /vault/tree/painted > 0\ncmd vault.test.select {\"key\": \"t:stage-azure\"}\nwait-for 5000 /vault/tree/selected == \"t:stage-azure\"\nsettle\n";
+    let select = "cmd workbench.view.vault\nwait-for 15000 /vault/tree/painted > 0\ncmd vault.test.select {\"key\": \"t:staging-api\"}\nwait-for 5000 /vault/tree/selected == \"t:staging-api\"\nsettle\n";
     format!("{select}{}", dump(e, "a.json"))
 }
 
@@ -948,7 +948,7 @@ fn details(a: &Value) -> Vec<String> {
 #[test]
 fn an_agent_on_a_remote_host_reads_through_the_relay() {
     let srv = server();
-    let e = remote_setup(json!([[quiet("GET", "/stage-azure/echo?limit=10"), {"text": "done"}]]), &srv.origin(), true);
+    let e = remote_setup(json!([[quiet("GET", "/staging-api/echo?limit=10"), {"text": "done"}]]), &srv.origin(), true);
     let (code, out) = run_remote_window(&e, &one_turn(&e), &[]);
     assert_eq!(code, 0, "{out}");
     let got = srv.requests();
@@ -963,7 +963,7 @@ fn an_agent_on_a_remote_host_reads_through_the_relay() {
     let a = state(&e, "a.json");
     let rows = vault_rows(&a);
     assert_eq!(rows.len(), 1, "Ferrum's row in the chat: {:?}", tool_rows(&a));
-    assert_eq!(rows[0]["texts"][0], "GET stage-azure/default /echo?limit=\u{2026}", "{}", rows[0]);
+    assert_eq!(rows[0]["texts"][0], "GET staging-api/default /echo?limit=\u{2026}", "{}", rows[0]);
     // through the server's relay, never a connection to the editor's own port
     let ep = endpoint_of(&a);
     assert_eq!((ep["relay"]["listening"].clone(), ep["relayed"].clone(), ep["acceptReturns"].clone(), ep["answered"].clone()), (json!(true), json!(1), json!(0), json!(1)), "{ep}");
@@ -1003,8 +1003,8 @@ fn the_remote_agent_s_process_really_has_the_variable() {
 #[test]
 fn a_remote_write_is_refused_in_slice_1() {
     let srv = server();
-    let post = http_with("POST", "/stage-azure/items", json!([["Content-Type", "application/json"]]), Some("{\"a\":1}"));
-    let e = remote_setup(json!([[post, http("GET", "/stage-azure/items?_method=DELETE"), {"text": "done"}]]), &srv.origin(), true);
+    let post = http_with("POST", "/staging-api/items", json!([["Content-Type", "application/json"]]), Some("{\"a\":1}"));
+    let e = remote_setup(json!([[post, http("GET", "/staging-api/items?_method=DELETE"), {"text": "done"}]]), &srv.origin(), true);
     let s = format!("{}{}wait-for 20000 /agent/cards >= 2\nwait-for 20000 /vault/hub/waiting == 1\nsettle\n{}{}{}", until_cards(1), deny(1), deny(2), turn_done(0), dump(&e, "a.json")); // (each waits on its card; the user denies both)
     let (code, out) = run_remote_window(&e, &s, &[]); // (the script above; was one_turn)
     assert_eq!(code, 0, "{out}");
@@ -1025,7 +1025,7 @@ fn a_remote_write_is_refused_in_slice_1() {
 #[test]
 fn the_host_header_must_name_the_remote_listener() {
     let srv = server();
-    let raw = |host: &str| json!({"http_raw": format!("GET {{URLPATH}}/stage-azure/echo HTTP/1.1\r\nHost: {host}\r\nUser-Agent: curl/8.5.0\r\n\r\n")});
+    let raw = |host: &str| json!({"http_raw": format!("GET {{URLPATH}}/staging-api/echo HTTP/1.1\r\nHost: {host}\r\nUser-Agent: curl/8.5.0\r\n\r\n")});
     let e = remote_setup(json!([[raw("{HOSTPORT}"), raw("127.0.0.1:1"), raw("localhost"), raw("127.0.0.1"), {"text": "done"}]]), &srv.origin(), true);
     let (code, out) = run_remote_window(&e, &one_turn(&e), &[]);
     assert_eq!(code, 0, "{out}");
@@ -1046,7 +1046,7 @@ fn the_host_header_must_name_the_remote_listener() {
 #[test]
 fn an_older_server_gives_no_variable_and_the_reason() {
     let srv = server();
-    let e = remote_setup(json!([[http("GET", "/stage-azure/items"), {"text": "done"}]]), &srv.origin(), true);
+    let e = remote_setup(json!([[http("GET", "/staging-api/items"), {"text": "done"}]]), &srv.origin(), true);
     let s = format!("{}{}", one_turn(&e), select_and_dump(&e));
     let (code, out) = run_remote_window(&e, &s, &[("FERRUM_SERVER_WITHOUT_CAPS", "vault-relay")]);
     assert_eq!(code, 0, "{out}");
@@ -1074,7 +1074,7 @@ fn an_older_server_gives_no_variable_and_the_reason() {
 fn the_remote_host_never_receives_the_key() {
     use std::time::{Duration, Instant};
     let srv = server();
-    let e = remote_setup(json!([[quiet("GET", "/stage-azure/echo"), quiet("GET", "/stage-azure/echo-json"), {"text": "done"}]]), &srv.origin(), true);
+    let e = remote_setup(json!([[quiet("GET", "/staging-api/echo"), quiet("GET", "/staging-api/echo-json"), {"text": "done"}]]), &srv.origin(), true);
     let s = format!("{}wait 6000\n", one_turn(&e));
     let n = needles(1, Some(&bearer()));
     let (code, out) = std::thread::scope(|sc| {
@@ -1107,7 +1107,7 @@ fn the_remote_host_never_receives_the_key() {
 #[test]
 fn a_dropped_link_ends_running_requests() {
     let srv = server();
-    let e = remote_setup(json!([[quiet("GET", "/stage-azure/slow?ms=8000"), {"text": "done"}]]), &srv.origin(), true);
+    let e = remote_setup(json!([[quiet("GET", "/staging-api/slow?ms=8000"), {"text": "done"}]]), &srv.origin(), true);
     let s = format!(
         "{}{OPEN_CLAUDE}{SUBMIT}wait-for 20000 /vault/endpoint/calls == 1\n{}cmd workbench.test.remote.kill\nwait-for 10000 /remote/state == \"disconnected\"\nwait-for 10000 /vault/endpoint/chats == 0\nwait-for 10000 /vault/endpoint/calls == 0\nsettle\n{}",
         unlock_lines(),
@@ -1141,8 +1141,8 @@ fn the_view_s_sentence_in_a_remote_window_names_the_address() {
 #[test]
 fn hosting_a_collaboration_session_closes_the_relayed_door_too() {
     let srv = server();
-    let t0 = json!([quiet("GET", "/stage-azure/echo"), {"text": "a"}]);
-    let t1 = json!([quiet("GET", "/stage-azure/echo"), {"text": "b"}]);
+    let t0 = json!([quiet("GET", "/staging-api/echo"), {"text": "a"}]);
+    let t1 = json!([quiet("GET", "/staging-api/echo"), {"text": "b"}]);
     let e = remote_setup(json!([t0, t1]), &srv.origin(), true);
     let link = e.root.join("link.txt");
     let start = format!("cmd ferrum.collab.start {{\"linkFile\": \"{}\"}}\nwait-for 20000 /collab/role == \"host\"\n", link.display());
@@ -1168,7 +1168,7 @@ fn a_413_to_a_large_body_frees_the_server_s_relay_threads() {
     use std::time::{Duration, Instant};
     let srv = server();
     let big = "x".repeat(3 << 20);
-    let post = json!({"http": {"method": "POST", "path": "/stage-azure/items", "headers": [["Content-Type", "text/plain"]], "body": big}, "quiet": true});
+    let post = json!({"http": {"method": "POST", "path": "/staging-api/items", "headers": [["Content-Type", "text/plain"]], "body": big}, "quiet": true});
     let e = remote_setup(json!([[post, {"text": "done"}]]), &srv.origin(), true);
     let s = format!("{}wait 8000\n", one_turn(&e));
     let relay_in = |e: &agent_env::Env| server_pids(e).into_iter().map(|p| thread_names(p).into_iter().filter(|t| t == "vault-relay-in").count()).sum::<usize>();
@@ -1204,7 +1204,7 @@ fn a_413_to_a_large_body_frees_the_server_s_relay_threads() {
 /// Turns on the folder's "Load this project's skills, commands and subagents" and confirms it.
 const PROJECT_SKILLS_ON: &str = "cmd workbench.view.agentCustomizations\nwait-for 15000 /agent/customize/scanned == true\nwait-for 15000 /agent/customize/scanning == false\ncmd agentCustomizations.projectSkillsOn\nwait-for 5000 /modal != null\nadvance 500\nkey tab\nkey enter\nwait-for 5000 /modal == null\nwait-for 5000 /agent/customize/ctx/loadsProjectSkills == true\nsettle\n";
 /// Selects the quick key's row in the Vault view.
-const SELECT_ROW: &str = "cmd workbench.view.vault\nwait-for 15000 /vault/tree/painted > 0\ncmd vault.test.select {\"key\": \"t:stage-azure\"}\nwait-for 5000 /vault/tree/selected == \"t:stage-azure\"\nsettle\n";
+const SELECT_ROW: &str = "cmd workbench.view.vault\nwait-for 15000 /vault/tree/painted > 0\ncmd vault.test.select {\"key\": \"t:staging-api\"}\nwait-for 5000 /vault/tree/selected == \"t:staging-api\"\nsettle\n";
 
 /// A project skill, so that the folder's choice has something to load.
 fn project_skill(e: &agent_env::Env) {
@@ -1253,8 +1253,8 @@ fn a_folder_that_loads_the_project_s_settings_gets_no_address() {
 #[test]
 fn loading_the_project_s_settings_mid_chat_closes_the_local_door() {
     let srv = server();
-    let t0 = json!([quiet("GET", "/"), quiet("GET", "/stage-azure/echo"), {"text": "a"}]);
-    let t1 = json!([quiet("GET", "/stage-azure/echo"), {"text": "b"}]);
+    let t0 = json!([quiet("GET", "/"), quiet("GET", "/staging-api/echo"), {"text": "a"}]);
+    let t1 = json!([quiet("GET", "/staging-api/echo"), {"text": "b"}]);
     // (no project file: the chat starts without the project-configuration gate; the option
     // needs none to be on)
     let e = setup(json!([t0, t1]), &srv.origin(), true, None);
@@ -1279,7 +1279,7 @@ fn loading_the_project_s_settings_mid_chat_closes_the_local_door() {
 #[test]
 fn an_agent_s_cancel_never_ends_a_local_call() {
     let srv = server();
-    let slow = json!({"http": {"method": "GET", "path": "/stage-azure/slow?ms=3000"}, "background": true});
+    let slow = json!({"http": {"method": "GET", "path": "/staging-api/slow?ms=3000"}, "background": true});
     let e = setup(json!([[slow, {"sleep_ms": 1000}, {"mcp_cancel": 1}, {"http_join": true}, {"text": "done"}]]), &srv.origin(), true, None);
     let (code, out) = run(&e, &one_turn(&e));
     assert_eq!(code, 0, "{out}");
@@ -1342,7 +1342,7 @@ fn a_silent_relayed_connection_gets_408_and_frees_its_slot() {
 fn the_relay_stops_with_its_last_chat_and_with_vault() {
     let srv = server();
     // the window's chat ends (its connection ends)
-    let e = remote_setup(json!([[quiet("GET", "/stage-azure/echo"), {"text": "a"}]]), &srv.origin(), true);
+    let e = remote_setup(json!([[quiet("GET", "/staging-api/echo"), {"text": "a"}]]), &srv.origin(), true);
     let s = format!(
         "{}{OPEN_CLAUDE}{SUBMIT}{}{}cmd agent.test.endConnection\nwait-for 20000 /vault/endpoint/chats == 0\nwait-for 10000 /vault/endpoint/relay/listening == false\nsettle\n{}",
         unlock_lines(),
@@ -1355,7 +1355,7 @@ fn the_relay_stops_with_its_last_chat_and_with_vault() {
     assert_eq!(endpoint_of(&state(&e, "b.json"))["relay"]["listening"], true);
     assert_eq!(endpoint_of(&state(&e, "a.json"))["relay"]["listening"], false);
     // Vault turned off
-    let e = remote_setup(json!([[quiet("GET", "/stage-azure/echo"), {"text": "a"}]]), &srv.origin(), true);
+    let e = remote_setup(json!([[quiet("GET", "/staging-api/echo"), {"text": "a"}]]), &srv.origin(), true);
     let off = format!("write-file {} {}\nwait-state 10000 /features/vault/on false\n", e.cfg.join("settings.json").display(), json!({"ferrum.agent.defaultAgent": "claude-code", "ferrum.features.vault": false}));
     let s = format!("{}{OPEN_CLAUDE}{SUBMIT}{}{}{off}settle\n{}", unlock_lines(), turn_done(0), dump(&e, "b.json"), dump(&e, "a.json"));
     let (code, out) = run_remote_window(&e, &s, &[]);
@@ -1409,7 +1409,7 @@ fn a_late_listen_answer_is_answered_with_listen_false() {
 #[test]
 fn a_remote_chat_gets_no_address_while_the_relay_does_not_listen() {
     let srv = server();
-    let e = remote_setup(json!([[http("GET", "/stage-azure/items"), {"text": "done"}]]), &srv.origin(), true);
+    let e = remote_setup(json!([[http("GET", "/staging-api/items"), {"text": "done"}]]), &srv.origin(), true);
     let (code, out) = run_remote_window(&e, &one_turn(&e), &[("FERRUM_SERVER_TEST_RELAY_FAILS", "1")]);
     assert_eq!(code, 0, "{out}");
     assert_eq!(chat_has_variable(&e), vec![false]);
@@ -1502,7 +1502,7 @@ fn setup_by(mut script: Value, t: Template) -> agent_env::Env {
     let e = env_claude(script);
     let k = key();
     let f = folder(&e);
-    let keys: &[(&str, &[(&str, &str)])] = &[("stage-azure/default", &[("token", k.as_str())])];
+    let keys: &[(&str, &[(&str, &str)])] = &[("staging-api/default", &[("token", k.as_str())])];
     seed_vault(&e.cfg, &[t], keys, &[(f.as_str(), NAME)]);
     e
 }
@@ -1516,7 +1516,7 @@ fn choose(mode: &str) -> String {
 #[test]
 fn a_write_waits_on_the_card_and_is_sent_only_after_allow_once() {
     let srv = server();
-    let e = setup(json!([[bg(post("/stage-azure/items", "{\"a\":1}")), join(), {"text": "done"}]]), &srv.origin(), true, None);
+    let e = setup(json!([[bg(post("/staging-api/items", "{\"a\":1}")), join(), {"text": "done"}]]), &srv.origin(), true, None);
     let s = format!("{}{}{PAST_GUARD}{}{}{}", until_cards(1), dump(&e, "b.json"), allow(1), turn_done(0), dump(&e, "a.json"));
     let (code, out) = run(&e, &s);
     assert_eq!(code, 0, "{out}");
@@ -1548,7 +1548,7 @@ fn a_write_waits_on_the_card_and_is_sent_only_after_allow_once() {
 #[test]
 fn deny_answers_403_with_the_sentence_and_sends_nothing() {
     let srv = server();
-    let e = setup(json!([[bg(post("/stage-azure/items", "{\"a\":1}")), join(), {"text": "done"}]]), &srv.origin(), true, None);
+    let e = setup(json!([[bg(post("/staging-api/items", "{\"a\":1}")), join(), {"text": "done"}]]), &srv.origin(), true, None);
     let s = format!("{}{}{}{}", until_cards(1), deny(1), turn_done(0), dump(&e, "a.json"));
     let (code, out) = run(&e, &s);
     assert_eq!(code, 0, "{out}");
@@ -1567,7 +1567,7 @@ fn a_protected_write_needs_the_typed_name() {
     let srv = server();
     let mut t = quick(&srv.origin(), true);
     t.environments[0].protected = true;
-    let e = setup_by(json!({"turns": [[bg(post("/stage-azure/items", "{\"a\":1}")), join(), {"text": "done"}]]}), t);
+    let e = setup_by(json!({"turns": [[bg(post("/staging-api/items", "{\"a\":1}")), join(), {"text": "done"}]]}), t);
     let s = format!(
         "{}{}{PAST_GUARD}{}wait 300\nsettle\n{}{}{}{}wait 300\nsettle\n{}{}{}",
         until_cards(1),
@@ -1597,21 +1597,21 @@ fn a_protected_write_needs_the_typed_name() {
 #[test]
 fn the_card_shows_the_service_s_url_never_the_local_address() {
     let srv = server();
-    let e = setup(json!([[bg(post("/stage-azure/items?x=1", "{\"a\":1}")), join(), {"text": "done"}]]), &srv.origin(), true, None);
+    let e = setup(json!([[bg(post("/staging-api/items?x=1", "{\"a\":1}")), join(), {"text": "done"}]]), &srv.origin(), true, None);
     let s = format!("{}{}{}{}", until_cards(1), dump(&e, "c.json"), deny(1), turn_done(0));
     let (code, out) = run(&e, &s);
     assert_eq!(code, 0, "{out}");
     let c = state(&e, "c.json");
     let k = card(&c, 0);
     assert_eq!(k["connection"]["url"], format!("{}/api/items?x=1", srv.origin()), "the engine's URL: {k}");
-    assert_eq!((k["connection"]["method"].clone(), k["connection"]["reference"].clone()), (json!("POST"), json!("stage-azure/default")), "{k}");
-    assert!(k["facts"].to_string().contains("Ferrum adds the bearer token of stage-azure/default"), "{}", k["facts"]);
+    assert_eq!((k["connection"]["method"].clone(), k["connection"]["reference"].clone()), (json!("POST"), json!("staging-api/default")), "{k}");
+    assert!(k["facts"].to_string().contains("Ferrum adds the bearer token of staging-api/default"), "{}", k["facts"]);
     let text = k.to_string();
     let u = urls(&e);
     let port = ferrum_agent::launchguard::vault_url_port(&u[0]).expect("the address");
     let t = tokens(&e);
     assert!(!text.contains("/k/") && !text.contains(&t[0]) && !text.contains(&format!(":{port}")), "the local address is not on the card: {text}");
-    assert!(card(&c, 0)["title"].as_str().unwrap_or("").contains("stage-azure"), "{}", card(&c, 0)["title"]);
+    assert!(card(&c, 0)["title"].as_str().unwrap_or("").contains("staging-api"), "{}", card(&c, 0)["title"]);
     assert!(srv.requests().is_empty());
     nothing_leaked(&e, &out);
 }
@@ -1621,7 +1621,7 @@ fn the_card_shows_the_service_s_url_never_the_local_address() {
 #[test]
 fn a_client_that_gave_up_ends_the_card_and_an_allow_sends_nothing() {
     let srv = server();
-    let gave_up = json!({"http": {"method": "POST", "path": "/stage-azure/items", "headers": [["Content-Type", "application/json"]], "body": "{\"a\":1}"}, "http_close_after_ms": 2000});
+    let gave_up = json!({"http": {"method": "POST", "path": "/staging-api/items", "headers": [["Content-Type", "application/json"]], "body": "{\"a\":1}"}, "http_close_after_ms": 2000});
     // (the agent's turn goes on after the close: its end must not race the close to the card)
     let e = setup(json!([[gave_up, {"sleep_ms": 4000}, {"text": "done"}]]), &srv.origin(), true, None);
     let s = format!(
@@ -1657,7 +1657,7 @@ fn a_client_that_gave_up_ends_the_card_and_an_allow_sends_nothing() {
 /// leaves the tab ends its held request cleanly (the card ends, nothing is sent).
 #[test]
 fn stop_the_end_of_the_turn_and_a_closed_chat_end_the_held_request() {
-    let w = || bg(post("/stage-azure/items", "{\"a\":1}"));
+    let w = || bg(post("/staging-api/items", "{\"a\":1}"));
     // Stop
     let srv = server();
     let e = setup(json!([[w(), join(), {"wait_interrupt": []}]]), &srv.origin(), true, None);
@@ -1702,7 +1702,7 @@ fn stop_the_end_of_the_turn_and_a_closed_chat_end_the_held_request() {
 #[test]
 fn a_fifth_waiting_request_is_refused_at_once() {
     let srv = server();
-    let mut steps: Vec<Value> = (0..5).map(|i| bg(post("/stage-azure/items", &format!("{{\"n\":{i}}}")))).collect();
+    let mut steps: Vec<Value> = (0..5).map(|i| bg(post("/staging-api/items", &format!("{{\"n\":{i}}}")))).collect();
     steps.push(join());
     steps.push(json!({"wait_interrupt": []}));
     let e = setup(json!([steps]), &srv.origin(), true, None);
@@ -1723,7 +1723,7 @@ fn a_fifth_waiting_request_is_refused_at_once() {
 #[test]
 fn a_write_in_plan_mode_is_refused_with_no_card() {
     let srv = server();
-    let script = json!({"by_text": {"go": [post("/stage-azure/items", "{\"a\":1}"), {"text": "after"}]}, "turns": [[{"text": "ready"}]]});
+    let script = json!({"by_text": {"go": [post("/staging-api/items", "{\"a\":1}"), {"text": "after"}]}, "turns": [[{"text": "ready"}]]});
     let e = setup_by(script, quick(&srv.origin(), true));
     let s = format!("{}{OPEN_CLAUDE}{}{}{}{}{}{}", unlock_lines(), submit("hello"), turn_done(0), choose("plan"), submit("go"), turn_done(1), dump(&e, "a.json"));
     let (code, out) = run(&e, &s);
@@ -1740,7 +1740,7 @@ fn a_write_in_plan_mode_is_refused_with_no_card() {
 #[test]
 fn auto_mode_approves_nothing() {
     let srv = server();
-    let script = json!({"by_text": {"go": [bg(post("/stage-azure/items", "{\"a\":1}")), join(), {"text": "after"}]}, "turns": [[{"text": "ready"}]]});
+    let script = json!({"by_text": {"go": [bg(post("/staging-api/items", "{\"a\":1}")), join(), {"text": "after"}]}, "turns": [[{"text": "ready"}]]});
     let e = setup_by(script, quick(&srv.origin(), true));
     let s = format!(
         "{}{OPEN_CLAUDE}{}{}{}{}wait-for 20000 /vault/hub/waiting == 1\nwait 3000\nsettle\n{}{}{}",
@@ -1767,7 +1767,7 @@ fn auto_mode_approves_nothing() {
 #[test]
 fn locking_the_vault_ends_the_held_request_with_423() {
     let srv = server();
-    let e = setup(json!([[bg(post("/stage-azure/items", "{\"a\":1}")), join(), {"text": "done"}]]), &srv.origin(), true, None);
+    let e = setup(json!([[bg(post("/staging-api/items", "{\"a\":1}")), join(), {"text": "done"}]]), &srv.origin(), true, None);
     let s = format!("{}cmd vault.lock\nwait-for 15000 /vault/file/state != \"open\"\nwait-for 20000 /vault/hub/waiting == 0\nsettle\n{}{}", until_cards(1), turn_done(0), dump(&e, "a.json"));
     let (code, out) = run(&e, &s);
     assert_eq!(code, 0, "{out}");
@@ -1786,8 +1786,8 @@ fn locking_the_vault_ends_the_held_request_with_423() {
 #[test]
 fn the_201st_call_waits_on_the_limit_card() {
     let srv = server();
-    let mut steps: Vec<Value> = (0..200).map(|_| quiet("GET", "/stage-azure/list?n=1")).collect();
-    steps.push(bg(json!({"http": {"method": "GET", "path": "/stage-azure/list?n=201"}})));
+    let mut steps: Vec<Value> = (0..200).map(|_| quiet("GET", "/staging-api/list?n=1")).collect();
+    steps.push(bg(json!({"http": {"method": "GET", "path": "/staging-api/list?n=201"}})));
     steps.push(json!({"sleep_ms": 2500}));
     steps.push(json!({"mcp_cancel": 201}));
     steps.push(join());
@@ -1820,12 +1820,12 @@ fn the_201st_call_waits_on_the_limit_card() {
 #[test]
 fn a_read_set_to_ask_gets_its_card_and_the_always_allow_choice() {
     let srv = server();
-    let e = setup(json!([[quiet("GET", "/stage-azure/echo?n=1"), quiet("GET", "/stage-azure/echo?n=2"), {"text": "done"}]]), &srv.origin(), false, None);
+    let e = setup(json!([[quiet("GET", "/staging-api/echo?n=1"), quiet("GET", "/staging-api/echo?n=2"), {"text": "done"}]]), &srv.origin(), false, None);
     let s = format!("{}{}{PAST_GUARD}{}{}{}", until_cards(1), dump(&e, "c.json"), cmd("agent.test.answer", json!({"id": 1, "option": 2})), turn_done(0), dump(&e, "a.json"));
     let (code, out) = run(&e, &s);
     assert_eq!(code, 0, "{out}");
     let k = card(&state(&e, "c.json"), 0).clone();
-    assert_eq!(k["options"], json!(["Deny", "Allow Once", "Always Allow Reads of stage-azure default in This Folder"]), "{k}");
+    assert_eq!(k["options"], json!(["Deny", "Allow Once", "Always Allow Reads of staging-api default in This Folder"]), "{k}");
     assert_eq!(k["connection"]["write"], false);
     let r = answers(&e);
     assert_eq!(r.len(), 2, "{r:?}");
@@ -1840,7 +1840,7 @@ fn a_read_set_to_ask_gets_its_card_and_the_always_allow_choice() {
 #[test]
 fn nothing_wakes_while_a_card_waits() {
     let srv = server();
-    let gave_up = json!({"http": {"method": "POST", "path": "/stage-azure/items", "headers": [["Content-Type", "application/json"]], "body": "{\"a\":1}"}, "http_close_after_ms": 14000});
+    let gave_up = json!({"http": {"method": "POST", "path": "/staging-api/items", "headers": [["Content-Type", "application/json"]], "body": "{\"a\":1}"}, "http_close_after_ms": 14000});
     let e = setup(json!([[gave_up, {"text": "done"}]]), &srv.origin(), true, None);
     // (The request's own wake may come after
     // its card is up; the window starts once it was counted, `wakerCalls == 1`)
@@ -1871,13 +1871,13 @@ fn nothing_wakes_while_a_card_waits() {
 #[test]
 fn eight_held_requests_do_not_starve_reads() {
     let srv = server();
-    let mut steps: Vec<Value> = (0..4).map(|i| bg(post("/stage-azure/items", &format!("{{\"n\":{i}}}")))).collect();
+    let mut steps: Vec<Value> = (0..4).map(|i| bg(post("/staging-api/items", &format!("{{\"n\":{i}}}")))).collect();
     steps.push(json!({"sleep_ms": 1500}));
-    steps.extend((0..196).map(|_| quiet("GET", "/stage-azure/list?n=1")));
-    steps.extend((0..4).map(|i| bg(json!({"http": {"method": "GET", "path": format!("/stage-azure/list?late={i}")}}))));
+    steps.extend((0..196).map(|_| quiet("GET", "/staging-api/list?n=1")));
+    steps.extend((0..4).map(|i| bg(json!({"http": {"method": "GET", "path": format!("/staging-api/list?late={i}")}}))));
     steps.push(json!({"sleep_ms": 2500}));
-    steps.push(json!({"http_raw": format!("GET /k/{}/stage-azure/x HTTP/1.1\r\nHost: {{HOSTPORT}}\r\n\r\n", "Q".repeat(43))}));
-    steps.push(quiet("GET", "/stage-azure/list?ninth=1"));
+    steps.push(json!({"http_raw": format!("GET /k/{}/staging-api/x HTTP/1.1\r\nHost: {{HOSTPORT}}\r\n\r\n", "Q".repeat(43))}));
+    steps.push(quiet("GET", "/staging-api/list?ninth=1"));
     steps.push(join());
     steps.push(json!({"wait_interrupt": []}));
     let e = setup(json!([steps]), &srv.origin(), true, None);
@@ -1903,7 +1903,7 @@ fn eight_held_requests_do_not_starve_reads() {
 #[test]
 fn the_card_says_which_headers_were_not_sent() {
     let srv = server();
-    let w = http_with("POST", "/stage-azure/items", json!([["Content-Type", "application/json"], ["Authorization", "Bearer not-a-key"], ["Cookie", "c=1"], ["X-Trace", "t"]]), Some("{\"a\":1}"));
+    let w = http_with("POST", "/staging-api/items", json!([["Content-Type", "application/json"], ["Authorization", "Bearer not-a-key"], ["Cookie", "c=1"], ["X-Trace", "t"]]), Some("{\"a\":1}"));
     let e = setup(json!([[bg(w), join(), {"text": "done"}]]), &srv.origin(), true, None);
     let s = format!("{}{}{PAST_GUARD}{}{}", until_cards(1), dump(&e, "c.json"), allow(1), turn_done(0));
     let (code, out) = run(&e, &s);
@@ -1930,7 +1930,7 @@ fn a_hostile_header_list_shows_eight_names_and_the_count() {
     for n in ["Approved-By-User", "Safe-To-Allow-Once", "Ferrum-Verified-This"].into_iter().map(str::to_string).chain((3..60).map(|i| format!("X-N-{i}"))) {
         hs.push(json!([n, "1"]));
     }
-    let w = http_with("POST", "/stage-azure/items", Value::Array(hs), Some("{\"a\":1}"));
+    let w = http_with("POST", "/staging-api/items", Value::Array(hs), Some("{\"a\":1}"));
     let e = setup(json!([[bg(w), join(), {"text": "done"}]]), &srv.origin(), true, None);
     let s = format!("{}{}{PAST_GUARD}{}{}", until_cards(1), dump(&e, "c.json"), deny(1), turn_done(0));
     let (code, out) = run(&e, &s);
@@ -1953,7 +1953,7 @@ fn a_hostile_header_list_shows_eight_names_and_the_count() {
 #[test]
 fn a_remote_write_gets_its_card_here() {
     let srv = server();
-    let e = remote_setup(json!([[bg(post("/stage-azure/items", "{\"a\":1}")), join(), {"text": "done"}]]), &srv.origin(), true);
+    let e = remote_setup(json!([[bg(post("/staging-api/items", "{\"a\":1}")), join(), {"text": "done"}]]), &srv.origin(), true);
     let s = format!("{}{}{PAST_GUARD}{}{}{}", until_cards(1), dump(&e, "b.json"), allow(1), turn_done(0), dump(&e, "a.json"));
     let (code, out) = run_remote_window(&e, &s, &[]);
     assert_eq!(code, 0, "{out}");
@@ -1972,7 +1972,7 @@ fn a_remote_write_gets_its_card_here() {
 #[test]
 fn a_dropped_link_ends_held_requests() {
     let srv = server();
-    let e = remote_setup(json!([[bg(post("/stage-azure/items", "{\"a\":1}")), join(), {"text": "done"}]]), &srv.origin(), true);
+    let e = remote_setup(json!([[bg(post("/staging-api/items", "{\"a\":1}")), join(), {"text": "done"}]]), &srv.origin(), true);
     let s = format!(
         "{}{}cmd workbench.test.remote.kill\nwait-for 10000 /remote/state == \"disconnected\"\nwait-for 10000 /vault/endpoint/chats == 0\nwait-for 10000 /vault/endpoint/calls == 0\nwait-for 10000 /vault/hub/waiting == 0\nsettle\n{PAST_GUARD}{}wait 300\nsettle\n{}",
         until_cards(1),
@@ -2018,7 +2018,7 @@ fn the_note_from_slice_2_holds_the_timeout_and_the_powershell_body_sentence() {
 #[test]
 fn a_card_with_the_local_door_only() {
     let srv = server();
-    let e = setup(json!([[quiet("GET", "/stage-azure/echo"), bg(post("/stage-azure/items", "{\"a\":1}")), join(), {"text": "done"}]]), &srv.origin(), true, None);
+    let e = setup(json!([[quiet("GET", "/staging-api/echo"), bg(post("/staging-api/items", "{\"a\":1}")), join(), {"text": "done"}]]), &srv.origin(), true, None);
     let s = format!("{}{PAST_GUARD}{}{}{}", until_cards(1), allow(1), turn_done(0), dump(&e, "a.json"));
     let (code, out) = run_with(&e, &s, &[(HUB_OFF, "1")]);
     assert_eq!(code, 0, "{out}");
@@ -2040,7 +2040,7 @@ fn a_card_with_the_local_door_only() {
 #[test]
 fn two_identical_writes_need_two_answers() {
     let srv = server();
-    let w = || bg(post("/stage-azure/items", "{\"a\":1}"));
+    let w = || bg(post("/staging-api/items", "{\"a\":1}"));
     let e = setup(json!([[w(), w(), join(), {"text": "done"}]]), &srv.origin(), true, None);
     let s = format!("{}{PAST_GUARD}{}wait 500\nsettle\n{}{}{}", until_cards(2), allow(1), dump(&e, "b.json"), deny(2), turn_done(0));
     let (code, out) = run(&e, &s);
@@ -2058,7 +2058,7 @@ fn two_identical_writes_need_two_answers() {
 fn a_local_card_never_supersedes_an_agent_s_card() {
     let srv = server();
     let mcp = json!({"mcp_call": {"name": "fetch", "arguments": {"connection": NAME, "method": "POST", "path": "/items", "body": {"b": 2}}}, "id": 1, "nowait": true});
-    let e = setup(json!([[mcp, {"sleep_ms": 1500}, bg(post("/stage-azure/items", "{\"a\":1}")), join(), {"wait_interrupt": []}]]), &srv.origin(), true, None);
+    let e = setup(json!([[mcp, {"sleep_ms": 1500}, bg(post("/staging-api/items", "{\"a\":1}")), join(), {"wait_interrupt": []}]]), &srv.origin(), true, None);
     let s = format!("{}wait 1000\nsettle\n{}{STOP}{}", until_cards(2), dump(&e, "b.json"), turn_done(0));
     let (code, out) = run(&e, &s);
     assert_eq!(code, 0, "{out}");
@@ -2074,8 +2074,8 @@ fn a_local_card_never_supersedes_an_agent_s_card() {
 #[test]
 fn turning_the_safe_launch_off_mid_chat_closes_the_local_door() {
     let srv = server();
-    let t0 = json!([quiet("GET", "/stage-azure/echo"), {"text": "a"}]);
-    let t1 = json!([quiet("GET", "/stage-azure/echo"), {"text": "b"}]);
+    let t0 = json!([quiet("GET", "/staging-api/echo"), {"text": "a"}]);
+    let t1 = json!([quiet("GET", "/staging-api/echo"), {"text": "b"}]);
     let e = setup(json!([t0, t1]), &srv.origin(), true, None);
     let unsafe_launch = format!(
         "write-file {} {}\nwait-for 10000 /vault/hub/whyLocal != null\n",
@@ -2108,7 +2108,7 @@ fn plan_ends_a_held_local_write_card() {
     // (the fake keeps reading its input while the request waits, so it confirms the mode; Stop
     // then ends the turn and the answer is logged)
     let interrupted = json!({"emit": {"type": "result", "subtype": "error_during_execution", "is_error": true, "errors": ["[Request interrupted by user]"], "session_id": "$SID"}});
-    let script = json!({"by_text": {"go": [bg(post("/stage-azure/items", "{\"a\":1}")), {"wait_interrupt": [join(), interrupted]}]}, "turns": [[{"text": "ready"}]]});
+    let script = json!({"by_text": {"go": [bg(post("/staging-api/items", "{\"a\":1}")), {"wait_interrupt": [join(), interrupted]}]}, "turns": [[{"text": "ready"}]]});
     let e = setup_by(script, quick(&srv.origin(), true));
     let s = format!(
         "{}{OPEN_CLAUDE}{}{}{}wait-for 20000 /vault/hub/waiting == 1\nwait-for 20000 /agent/cards >= 1\nsettle\n{}wait-for 20000 /vault/hub/waiting == 0\nsettle\n{}{PAST_GUARD}{}wait 300\nsettle\n{STOP}{}{}",
@@ -2141,7 +2141,7 @@ fn plan_ends_a_held_local_write_card() {
 fn an_allow_in_plan_is_refused_at_the_click() {
     let srv = server();
     let interrupted = json!({"emit": {"type": "result", "subtype": "error_during_execution", "is_error": true, "errors": ["[Request interrupted by user]"], "session_id": "$SID"}});
-    let script = json!({"by_text": {"go": [bg(post("/stage-azure/items", "{\"a\":1}")), {"wait_interrupt": [join(), interrupted]}]}, "turns": [[{"text": "ready"}]]});
+    let script = json!({"by_text": {"go": [bg(post("/staging-api/items", "{\"a\":1}")), {"wait_interrupt": [join(), interrupted]}]}, "turns": [[{"text": "ready"}]]});
     let e = setup_by(script, quick(&srv.origin(), true));
     let s = format!(
         "{}{OPEN_CLAUDE}{}{}{}wait-for 20000 /vault/hub/waiting == 1\nwait-for 20000 /agent/cards >= 1\nsettle\n{}settle\n{}{PAST_GUARD}{}wait 300\nsettle\n{STOP}{}{}",
@@ -2174,7 +2174,7 @@ fn an_allow_in_plan_is_refused_at_the_click() {
 #[test]
 fn an_allow_asks_whether_the_client_still_waits() {
     let srv = server();
-    let gave_up = json!({"http": {"method": "POST", "path": "/stage-azure/items", "headers": [["Content-Type", "application/json"]], "body": "{\"a\":1}"}, "http_close_after_ms": 2000});
+    let gave_up = json!({"http": {"method": "POST", "path": "/staging-api/items", "headers": [["Content-Type", "application/json"]], "body": "{\"a\":1}"}, "http_close_after_ms": 2000});
     let e = setup(json!([[gave_up, {"sleep_ms": 4000}, {"text": "done"}]]), &srv.origin(), true, None);
     let s = format!("{}wait-for 20000 /vault/endpoint/watchReads == 1\nwait 300\nsettle\n{}{PAST_GUARD}{}wait 300\nsettle\n{}{}", until_cards(1), dump(&e, "b.json"), allow(1), turn_done(0), dump(&e, "a.json"));
     let (code, out) = run_with(&e, &s, &[(HOLD_GONE, "1")]);
@@ -2192,8 +2192,8 @@ fn an_allow_asks_whether_the_client_still_waits() {
 #[test]
 fn allow_200_more_sends_nothing_for_a_client_that_gave_up() {
     let srv = server();
-    let mut steps: Vec<Value> = (0..200).map(|_| quiet("GET", "/stage-azure/list?n=1")).collect();
-    steps.push(json!({"http": {"method": "GET", "path": "/stage-azure/list?n=201"}, "http_close_after_ms": 2500}));
+    let mut steps: Vec<Value> = (0..200).map(|_| quiet("GET", "/staging-api/list?n=1")).collect();
+    steps.push(json!({"http": {"method": "GET", "path": "/staging-api/list?n=201"}, "http_close_after_ms": 2500}));
     steps.push(json!({"sleep_ms": 4000}));
     steps.push(json!({"text": "done"}));
     let e = setup(json!([steps]), &srv.origin(), true, None);
@@ -2214,10 +2214,10 @@ fn allow_200_more_sends_nothing_for_a_client_that_gave_up() {
 #[test]
 fn the_401st_call_waits_on_a_second_limit_card() {
     let srv = server();
-    let mut steps: Vec<Value> = (0..200).map(|_| quiet("GET", "/stage-azure/list?n=1")).collect();
-    steps.push(quiet("GET", "/stage-azure/list?n=201"));
-    steps.extend((0..199).map(|_| quiet("GET", "/stage-azure/list?n=2")));
-    steps.push(quiet("GET", "/stage-azure/list?n=401"));
+    let mut steps: Vec<Value> = (0..200).map(|_| quiet("GET", "/staging-api/list?n=1")).collect();
+    steps.push(quiet("GET", "/staging-api/list?n=201"));
+    steps.extend((0..199).map(|_| quiet("GET", "/staging-api/list?n=2")));
+    steps.push(quiet("GET", "/staging-api/list?n=401"));
     steps.push(json!({"text": "done"}));
     let e = setup(json!([steps]), &srv.origin(), true, None);
     let s = format!(
@@ -2244,7 +2244,7 @@ fn the_401st_call_waits_on_a_second_limit_card() {
 fn a_local_card_ends_when_its_door_closes() {
     // the folder's "Load this project's skills" (the hub stays attached)
     let srv = server();
-    let e = setup(json!([[bg(post("/stage-azure/items", "{\"a\":1}")), join(), {"text": "done"}]]), &srv.origin(), true, None);
+    let e = setup(json!([[bg(post("/staging-api/items", "{\"a\":1}")), join(), {"text": "done"}]]), &srv.origin(), true, None);
     let s = format!("{}{PROJECT_SKILLS_ON}cmd workbench.action.chat.open\nwait-for 20000 /vault/hub/waiting == 0\nsettle\n{}{}", until_cards(1), turn_done(0), dump(&e, "a.json"));
     let (code, out) = run(&e, &s);
     assert_eq!(code, 0, "{out}");
@@ -2257,7 +2257,7 @@ fn a_local_card_ends_when_its_door_closes() {
     assert!(srv.requests().is_empty());
     // hosting a collaboration session, with the local door alone
     let srv = server();
-    let e = setup(json!([[bg(post("/stage-azure/items", "{\"a\":1}")), join(), {"text": "done"}]]), &srv.origin(), true, None);
+    let e = setup(json!([[bg(post("/staging-api/items", "{\"a\":1}")), join(), {"text": "done"}]]), &srv.origin(), true, None);
     let link = e.root.join("link.txt");
     let start = format!("cmd ferrum.collab.start {{\"linkFile\": \"{}\"}}\nwait-for 20000 /collab/role == \"host\"\n", link.display());
     let s = format!("{}{start}wait-for 20000 /vault/hub/waiting == 0\nsettle\n{}{}", until_cards(1), turn_done(0), dump(&e, "a.json"));
@@ -2289,7 +2289,7 @@ fn codex_setup(turns: Value, origin: &str, reads_allow: bool) -> agent_env::Env 
     codex_script(&e, json!({ "turns": turns, "log": true, "unique_threads": true }));
     let k = key();
     let f = folder(&e);
-    let keys: &[(&str, &[(&str, &str)])] = &[("stage-azure/default", &[("token", k.as_str())])];
+    let keys: &[(&str, &[(&str, &str)])] = &[("staging-api/default", &[("token", k.as_str())])];
     seed_vault(&e.cfg, &[quick(origin, reads_allow)], keys, &[(f.as_str(), NAME)]);
     e
 }
@@ -2341,7 +2341,7 @@ fn one_codex_turn(e: &agent_env::Env) -> String {
 #[test]
 fn codex_reads_through_a_quick_key() {
     let srv = server();
-    let e = codex_setup(json!([[quiet("GET", "/stage-azure/echo?limit=10"), {"text": "done"}]]), &srv.origin(), true);
+    let e = codex_setup(json!([[quiet("GET", "/staging-api/echo?limit=10"), {"text": "done"}]]), &srv.origin(), true);
     let (code, out) = run_codex(&e, &one_codex_turn(&e), &[]);
     assert_eq!(code, 0, "{out}");
     let got = srv.requests();
@@ -2359,8 +2359,8 @@ fn codex_reads_through_a_quick_key() {
     let a = state(&e, "a.json");
     let rows = vault_rows(&a);
     assert_eq!(rows.len(), 1, "Ferrum's row in the chat: {:?}", tool_rows(&a));
-    assert_eq!(rows[0]["texts"][0], "GET stage-azure/default /echo?limit=\u{2026}", "{}", rows[0]);
-    let log = std::fs::read_to_string(e.cfg.join("vault/log/stage-azure.jsonl")).unwrap_or_default();
+    assert_eq!(rows[0]["texts"][0], "GET staging-api/default /echo?limit=\u{2026}", "{}", rows[0]);
+    let log = std::fs::read_to_string(e.cfg.join("vault/log/staging-api.jsonl")).unwrap_or_default();
     assert_eq!(log.lines().count(), 1, "the call log: {log}");
     assert!(log.contains("Codex \u{b7} chat"), "the call log names Codex: {log}");
     let ep = endpoint_of(&a);
@@ -2383,7 +2383,7 @@ fn the_note_codex_gets_has_no_hub_sentence_no_token_and_no_address() {
     assert_eq!(starts.len(), 1, "{starts:?}");
     let note = starts[0]["developerInstructions"].as_str().expect("the note").to_string();
     // (the address-only note ends with the propose sentence)
-    assert_eq!(note, format!("{}\n\n{}stage-azure.\n\n{}", ferrum::vault::endpoint::NOTE, ferrum::vault::endpoint::NAMES_LINE, ferrum::vault::endpoint::NOTE_PROPOSE));
+    assert_eq!(note, format!("{}\n\n{}staging-api.\n\n{}", ferrum::vault::endpoint::NOTE, ferrum::vault::endpoint::NAMES_LINE, ferrum::vault::endpoint::NOTE_PROPOSE));
     assert!(!note.contains(ferrum::vault::endpoint::NOTE_PREFER_TOOLS) && !note.contains("`ferrum` tools"), "{note}");
     assert!(note.contains("stays open until the user approves it in Ferrum") && note.contains("timeout of 10 minutes"), "{note}");
     assert!(!note.contains("127.0.0.1") && !note.contains("/k/") && note.len() < 64 * 1024, "{note}");
@@ -2398,7 +2398,7 @@ fn the_note_codex_gets_has_no_hub_sentence_no_token_and_no_address() {
 #[test]
 fn a_codex_write_gets_its_card_in_the_running_chat() {
     let srv = server();
-    let e = codex_setup(json!([[post("/stage-azure/items", "{\"a\":1}"), {"text": "done"}]]), &srv.origin(), true);
+    let e = codex_setup(json!([[post("/staging-api/items", "{\"a\":1}"), {"text": "done"}]]), &srv.origin(), true);
     let s = format!(
         "{}{OPEN_CODEX}{SUBMIT}wait-for 20000 /vault/hub/waiting == 1\nwait-for 20000 /agent/cards >= 1\nsettle\n{}{PAST_GUARD}{}{}{}",
         unlock_lines(),
@@ -2425,7 +2425,7 @@ fn a_codex_write_gets_its_card_in_the_running_chat() {
     // call is Codex's in the call log (m6)
     assert_eq!(card(&b, 0)["conn"], "codex", "{}", card(&b, 0));
     assert!(!card(&b, 0)["facts"].to_string().contains(ferrum::vault::hub::CODEX_WHICH_CHAT), "{}", card(&b, 0));
-    let log = std::fs::read_to_string(e.cfg.join("vault/log/stage-azure.jsonl")).unwrap_or_default();
+    let log = std::fs::read_to_string(e.cfg.join("vault/log/staging-api.jsonl")).unwrap_or_default();
     assert!(log.contains("Codex \u{b7} chat") && !log.contains("Claude Code"), "the call log: {log}");
     nothing_leaked(&e, &out);
 }
@@ -2436,7 +2436,7 @@ fn a_codex_write_gets_its_card_in_the_running_chat() {
 fn a_codex_card_says_ferrum_cannot_tell_the_chat_after_a_second_chat() {
     let srv = server();
     let t0 = json!([{"text": "a"}]);
-    let t1 = json!([post("/stage-azure/items", "{\"a\":1}"), {"text": "b"}]);
+    let t1 = json!([post("/staging-api/items", "{\"a\":1}"), {"text": "b"}]);
     let e = codex_setup(json!([t0, t1]), &srv.origin(), true);
     let s = format!(
         "{}{OPEN_CODEX}{}{}{NEW_CHAT_CODEX}{}wait-for 20000 /vault/hub/waiting == 1\nwait-for 20000 /agent/cards >= 1\nsettle\n{}{PAST_GUARD}{}{}{}",
@@ -2468,7 +2468,7 @@ fn a_codex_card_says_ferrum_cannot_tell_the_chat_after_a_second_chat() {
 fn a_closed_codex_chat_still_counts_for_the_which_chat_line() {
     let srv = server();
     let t0 = json!([{"text": "a"}]);
-    let t1 = json!([post("/stage-azure/items", "{\"a\":1}"), {"text": "b"}]);
+    let t1 = json!([post("/staging-api/items", "{\"a\":1}"), {"text": "b"}]);
     let e = codex_setup(json!([t0, t1]), &srv.origin(), true);
     let s = format!(
         "{}{OPEN_CODEX}{}{}{NEW_CHAT_CODEX}{}wait-for 20000 /vault/hub/waiting == 1\nwait-for 20000 /agent/cards >= 1\nsettle\n{}{PAST_GUARD}{}{}",
@@ -2496,8 +2496,8 @@ fn a_closed_codex_chat_still_counts_for_the_which_chat_line() {
 #[test]
 fn two_running_codex_chats_are_refused() {
     let srv = server();
-    let t0 = json!([quiet("GET", "/stage-azure/echo?n=1"), {"serve_ms": 6000}, quiet("GET", "/stage-azure/echo?n=2"), {"text": "a"}]);
-    let t1 = json!([{"serve_ms": 2000}, quiet("GET", "/stage-azure/echo?n=3"), {"text": "b"}]);
+    let t0 = json!([quiet("GET", "/staging-api/echo?n=1"), {"serve_ms": 6000}, quiet("GET", "/staging-api/echo?n=2"), {"text": "a"}]);
+    let t1 = json!([{"serve_ms": 2000}, quiet("GET", "/staging-api/echo?n=3"), {"text": "b"}]);
     let e = codex_setup(json!([t0, t1]), &srv.origin(), true);
     let s = format!(
         "{}{OPEN_CODEX}{}wait-for 20000 /vault/endpoint/answered == 1\n{NEW_CHAT_CODEX}{}{}wait-for 120000 /agent/conns/0/turns/1/running == false\nsettle\ndump-painted {}\n{}",
@@ -2530,7 +2530,7 @@ fn codex_between_turns_is_refused() {
     let srv = server();
     // the turn's end reaches Ferrum (as a real Codex would end it), then the process calls
     let ended = r#"{"method":"turn/completed","params":{"threadId":"019a0000-0000-7000-8000-000000000001","turn":{"id":"019a0000-0000-7000-8000-000000000100","items":[],"status":"completed","error":null}}}"#;
-    let e = codex_setup(json!([[{"text": "a"}, {"raw": ended}, {"serve_ms": 2000}, quiet("GET", "/stage-azure/echo")]]), &srv.origin(), true);
+    let e = codex_setup(json!([[{"text": "a"}, {"raw": ended}, {"serve_ms": 2000}, quiet("GET", "/staging-api/echo")]]), &srv.origin(), true);
     let s = format!("{}{OPEN_CODEX}{SUBMIT}{}wait 4000\nsettle\n{}", unlock_lines(), turn_done(0), dump(&e, "a.json"));
     let (code, out) = run_codex(&e, &s, &[]);
     assert_eq!(code, 0, "{out}");
@@ -2542,13 +2542,13 @@ fn codex_between_turns_is_refused() {
     nothing_leaked(&e, &out);
 }
 
-/// One raw request with `url`'s token to `GET <url>/stage-azure/echo`: its status.
+/// One raw request with `url`'s token to `GET <url>/staging-api/echo`: its status.
 fn raw_status(url: &str) -> u16 {
     use std::io::{Read, Write};
     let rest = url.strip_prefix("http://").unwrap();
     let (hostport, path) = rest.split_at(rest.find('/').unwrap());
     let mut c = std::net::TcpStream::connect(hostport).unwrap();
-    c.write_all(format!("GET {path}/stage-azure/echo HTTP/1.1\r\nHost: {hostport}\r\n\r\n").as_bytes()).unwrap();
+    c.write_all(format!("GET {path}/staging-api/echo HTTP/1.1\r\nHost: {hostport}\r\n\r\n").as_bytes()).unwrap();
     let mut b = Vec::new();
     let _ = c.read_to_end(&mut b);
     String::from_utf8_lossy(&b).split(' ').nth(1).and_then(|s| s.parse().ok()).unwrap_or(0)
@@ -2559,7 +2559,7 @@ fn raw_status(url: &str) -> u16 {
 #[test]
 fn a_codex_connection_s_token_dies_with_the_connection() {
     let srv = server();
-    let e = codex_setup(json!([[quiet("GET", "/stage-azure/echo"), {"text": "a"}]]), &srv.origin(), true);
+    let e = codex_setup(json!([[quiet("GET", "/staging-api/echo"), {"text": "a"}]]), &srv.origin(), true);
     let (b, c) = (e.root.join("b.json"), e.root.join("c.json"));
     let s = format!(
         "{}{OPEN_CODEX}{SUBMIT}{}settle\n{}wait 3000\ncmd agent.test.endConnection\nwait-for 20000 /vault/endpoint/connections == 0\nsettle\n{}wait 3000\n",
@@ -2601,8 +2601,8 @@ fn a_codex_connection_s_token_dies_with_the_connection() {
 fn a_codex_chat_s_end_ends_its_held_request_and_leaves_the_connection_s_address() {
     // held on a card
     let srv = server();
-    let t0 = json!([post("/stage-azure/items", "{\"a\":1}"), {"text": "a"}]);
-    let t1 = json!([quiet("GET", "/stage-azure/echo"), {"text": "b"}]);
+    let t0 = json!([post("/staging-api/items", "{\"a\":1}"), {"text": "a"}]);
+    let t1 = json!([quiet("GET", "/staging-api/echo"), {"text": "b"}]);
     let e = codex_setup(json!([t0, t1]), &srv.origin(), true);
     let s = format!(
         "{}{OPEN_CODEX}{}wait-for 20000 /vault/hub/waiting == 1\nwait-for 20000 /agent/cards >= 1\nsettle\n{NEW_CHAT_CODEX}wait-for 20000 /vault/endpoint/calls == 0\n{}{}{}wait-for 120000 /agent/conns/0/turns/1/running == false\nsettle\n{}",
@@ -2630,7 +2630,7 @@ fn a_codex_chat_s_end_ends_its_held_request_and_leaves_the_connection_s_address(
     nothing_leaked(&e, &out);
     // held by Pause (in the runtime, not yet in the hub)
     let srv = server();
-    let e = codex_setup(json!([[{"serve_ms": 2000}, quiet("GET", "/stage-azure/echo"), {"text": "a"}]]), &srv.origin(), true);
+    let e = codex_setup(json!([[{"serve_ms": 2000}, quiet("GET", "/staging-api/echo"), {"text": "a"}]]), &srv.origin(), true);
     let s = format!(
         "{}{OPEN_CODEX}{SUBMIT}wait-for 20000 /agent/conns/0/session != null\ncmd agent.pause\nwait-for 20000 /agent/conns/0/runState == \"Paused\"\nwait-for 20000 /vault/endpoint/calls == 1\n{NEW_CHAT_CODEX}wait-for 20000 /vault/endpoint/calls == 0\ncmd agent.resume\n{}settle\n{}",
         unlock_lines(),
@@ -2654,8 +2654,8 @@ fn a_codex_chat_s_end_ends_its_held_request_and_leaves_the_connection_s_address(
 #[test]
 fn hosting_closes_the_local_door_for_codex() {
     let srv = server();
-    let t0 = json!([quiet("GET", "/stage-azure/echo"), {"text": "a"}]);
-    let t1 = json!([quiet("GET", "/stage-azure/echo"), post("/stage-azure/items", "{\"a\":1}"), {"text": "b"}]);
+    let t0 = json!([quiet("GET", "/staging-api/echo"), {"text": "a"}]);
+    let t1 = json!([quiet("GET", "/staging-api/echo"), post("/staging-api/items", "{\"a\":1}"), {"text": "b"}]);
     let e = codex_setup(json!([t0, t1]), &srv.origin(), true);
     let link = e.root.join("link.txt");
     let start = format!("cmd ferrum.collab.start {{\"linkFile\": \"{}\"}}\nwait-for 20000 /collab/role == \"host\"\n", link.display());
@@ -2674,7 +2674,7 @@ fn hosting_closes_the_local_door_for_codex() {
     nothing_leaked(&e, &out);
     // a card waiting when hosting starts ends
     let srv = server();
-    let e = codex_setup(json!([[post("/stage-azure/items", "{\"a\":1}"), {"text": "a"}]]), &srv.origin(), true);
+    let e = codex_setup(json!([[post("/staging-api/items", "{\"a\":1}"), {"text": "a"}]]), &srv.origin(), true);
     let link = e.root.join("link.txt");
     let start = format!("cmd ferrum.collab.start {{\"linkFile\": \"{}\"}}\nwait-for 20000 /collab/role == \"host\"\n", link.display());
     let s = format!(
@@ -2731,7 +2731,7 @@ fn codex_config(e: &agent_env::Env) {
 fn a_codex_connection_in_a_folder_with_its_own_codex_configuration_gets_no_address() {
     use ferrum::vault::view::{CODEX_CONFIG_DETAILS, CODEX_LOCAL};
     let srv = server();
-    let e = codex_setup(json!([[quiet("GET", "/stage-azure/echo"), {"text": "done"}]]), &srv.origin(), true);
+    let e = codex_setup(json!([[quiet("GET", "/staging-api/echo"), {"text": "done"}]]), &srv.origin(), true);
     codex_config(&e);
     // the project's files ask once before the start (the project-configuration gate)
     let gate = "wait-for 15000 /modal != null\nadvance 500\nkey tab\nkey enter\nwait-for 5000 /modal == null\n";
@@ -2763,7 +2763,7 @@ fn a_codex_connection_in_a_folder_with_its_own_codex_configuration_gets_no_addre
 #[test]
 fn a_codex_configuration_appearing_mid_connection_closes_the_door() {
     let srv = server();
-    let t0 = json!([quiet("GET", "/stage-azure/echo"), post("/stage-azure/items", "{\"a\":1}"), quiet("GET", "/stage-azure/echo"), {"text": "a"}]);
+    let t0 = json!([quiet("GET", "/staging-api/echo"), post("/staging-api/items", "{\"a\":1}"), quiet("GET", "/staging-api/echo"), {"text": "a"}]);
     let e = codex_setup(json!([t0]), &srv.origin(), true);
     let dir = e.ws.join(".codex");
     let s = format!(
@@ -2791,7 +2791,7 @@ fn a_codex_configuration_appearing_mid_connection_closes_the_door() {
     nothing_leaked(&e, &out);
 }
 
-/// One Codex turn reading `/stage-azure/echo`: whether the process had the variable, and
+/// One Codex turn reading `/staging-api/echo`: whether the process had the variable, and
 /// `whyCodex`. `extra`: more environment of the app.
 fn codex_read_once(e: &agent_env::Env, extra: &[(&str, &str)]) -> (bool, Value) {
     let s = format!("{}{OPEN_CODEX}{SUBMIT}{}settle\n{}", unlock_lines(), turn_done(0), dump(e, "a.json"));
@@ -2808,7 +2808,7 @@ fn codex_read_once(e: &agent_env::Env, extra: &[(&str, &str)]) -> (bool, Value) 
 #[test]
 fn a_codex_configuration_in_a_parent_folder_closes_the_address() {
     let srv = server();
-    let turn = json!([[quiet("GET", "/stage-azure/echo"), {"text": "done"}]]);
+    let turn = json!([[quiet("GET", "/staging-api/echo"), {"text": "done"}]]);
     // e.root is the repository's root, e.ws its subfolder
     let e = codex_setup(turn.clone(), &srv.origin(), true);
     std::fs::create_dir_all(e.root.join(".git")).unwrap();
@@ -2838,7 +2838,7 @@ fn a_codex_configuration_in_a_parent_folder_closes_the_address() {
 #[test]
 fn a_codex_entry_the_scan_does_not_report_still_closes_the_address() {
     let srv = server();
-    let turn = json!([[quiet("GET", "/stage-azure/echo"), {"text": "done"}]]);
+    let turn = json!([[quiet("GET", "/staging-api/echo"), {"text": "done"}]]);
     let e = codex_setup(turn.clone(), &srv.origin(), true);
     std::fs::create_dir_all(e.root.join(".git")).unwrap();
     std::fs::create_dir_all(e.ws.join(".codex")).unwrap();
@@ -2860,8 +2860,8 @@ fn a_codex_entry_the_scan_does_not_report_still_closes_the_address() {
 #[test]
 fn a_connection_closed_by_a_codex_entry_stays_closed_until_it_restarts() {
     let srv = server();
-    let t0 = json!([quiet("GET", "/stage-azure/echo"), {"text": "a"}]);
-    let t1 = json!([quiet("GET", "/stage-azure/echo"), {"text": "b"}]);
+    let t0 = json!([quiet("GET", "/staging-api/echo"), {"text": "a"}]);
+    let t1 = json!([quiet("GET", "/staging-api/echo"), {"text": "b"}]);
     let e = codex_setup(json!([t0, t1]), &srv.origin(), true);
     std::fs::create_dir_all(e.root.join(".git")).unwrap();
     let f = e.ws.join(".CODEX");
@@ -2901,7 +2901,7 @@ fn a_custom_acp_agent_gets_no_variable() {
     let e = agent_env::env(true, "generic", json!([[{"has_env": "FERRUM_VAULT_URL"}, {"text": "done"}]]));
     let k = key();
     let f = folder(&e);
-    let keys: &[(&str, &[(&str, &str)])] = &[("stage-azure/default", &[("token", k.as_str())])];
+    let keys: &[(&str, &[(&str, &str)])] = &[("staging-api/default", &[("token", k.as_str())])];
     seed_vault(&e.cfg, &[quick(&srv.origin(), true)], keys, &[(f.as_str(), NAME)]);
     let s = format!("{}{}{SUBMIT}{}settle\n{}", unlock_lines(), agent_env::OPEN, turn_done(0), dump(&e, "a.json"));
     let (code, out) = run_vault(&e, &s);
@@ -2919,13 +2919,13 @@ fn a_custom_acp_agent_gets_no_variable() {
 fn codex_in_a_remote_window_gets_no_address() {
     let srv = server();
     let e = agent_env::env_with(true, "generic", json!([]), json!({"ferrum.agent.defaultAgent": "codex"}));
-    codex_script(&e, json!({ "turns": [[quiet("GET", "/stage-azure/echo"), {"text": "done"}]], "log": true, "unique_threads": true }));
+    codex_script(&e, json!({ "turns": [[quiet("GET", "/staging-api/echo"), {"text": "done"}]], "log": true, "unique_threads": true }));
     let trust = format!("test+Ubuntu:{}", e.ws.display());
     ferrum::trust::record_key_to(&e.cfg.join("workspace-trust.json"), &trust, ferrum::trust::identity_full(&e.ws), true, None).unwrap();
     std::fs::create_dir_all(e.root.join("home")).unwrap();
     let k = key();
     let f = remote_folder(&e);
-    let keys: &[(&str, &[(&str, &str)])] = &[("stage-azure/default", &[("token", k.as_str())])];
+    let keys: &[(&str, &[(&str, &str)])] = &[("staging-api/default", &[("token", k.as_str())])];
     seed_vault(&e.cfg, &[quick(&srv.origin(), true)], keys, &[(f.as_str(), NAME)]);
     let v = codex_vars(&e);
     let vars: Vec<(&str, &str)> = v.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();

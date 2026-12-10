@@ -130,6 +130,25 @@ pub fn begin_frame(wb: &mut Workbench) {
     wb.welcome.compact_rows.clear();
 }
 
+/// Is an overlay (a dialog, a menu, a picker, a dropdown) on top of the page? Nothing under it is hovered.
+pub fn covered(wb: &Workbench) -> bool {
+    wb.modal.is_some() || wb.menu_open.is_some() || wb.context_menu.is_some() || wb.dropdown.is_some() || wb.quick.is_some()
+}
+
+/// Is the hovered thing a row, link or control of the page?
+pub fn hover_is_page(h: Option<Hit>) -> bool {
+    matches!(h, Some(Hit::Welcome(_) | Hit::WelcomeAction(_)))
+}
+
+/// Called after the editor groups are painted: a hover of the page that has nothing to point at (the
+/// page closed, or an overlay is on top) ends, with the hand.
+pub fn end_frame(wb: &mut Workbench, cx: &mut Cx) {
+    if hover_is_page(wb.hover) && (wb.welcome.painted.is_none() || covered(wb)) {
+        wb.hover = None;
+        cx.set_cursor(ferrum_gfx::CursorIcon::Default);
+    }
+}
+
 fn shown_start(wb: &Workbench) -> Vec<usize> {
     // The remote menu command is core (it is the way out of a window kept connected), so the row that
     // starts a connection also asks for the switch: a turned-off feature has no entry.
@@ -188,6 +207,7 @@ fn paint_compact(wb: &mut Workbench, scene: &mut Scene, cx: &mut Cx, gi: usize, 
     }
     wb.welcome.painted = Some(false);
     wb.welcome.group = gi;
+    let hover = if covered(wb) { None } else { wb.hover };
     let mark = m.px(64.0);
     let row_h = m.px(30.0);
     let block_h = mark + m.px(28.0) + COMPACT.len() as f32 * row_h;
@@ -209,6 +229,10 @@ fn paint_compact(wb: &mut Workbench, scene: &mut Scene, cx: &mut Cx, gi: usize, 
         }
         let rr = Rect::new(mid - m.px(170.0), y, m.px(340.0), row_h);
         wb.welcome.compact_rows.push(rr);
+        // the same rectangle takes the click (clipped to the group) and the hover
+        if hover == Some(Hit::WelcomeAction(i)) {
+            scene.fill_rounded(rr.intersect(&r), m.px(6.0), th.list_hover_bg);
+        }
         // only what is visible takes clicks: in a narrow window the rows are wider than the
         // empty group and would otherwise sit over the chat beside it
         let vis = rr.intersect(&r);
@@ -317,7 +341,7 @@ fn paint_full(wb: &mut Workbench, scene: &mut Scene, cx: &mut Cx, gi: usize, r: 
     }
     let recent: Vec<RecentEntry> = recent_entries(wb).into_iter().take(MAX_RECENT).collect();
     let focused = if wb.welcome.key_focus { wb.welcome.focused } else { None };
-    let hover = wb.hover;
+    let hover = if covered(wb) { None } else { wb.hover };
     let mut items: Vec<(Item, Rect)> = Vec::new();
     // Focus and hover refer to the item index in Tab order; it is stable between frames.
     let is_focus = |n: usize| focused == Some(n);
@@ -365,7 +389,9 @@ fn paint_full(wb: &mut Workbench, scene: &mut Scene, cx: &mut Cx, gi: usize, r: 
         let (label, cmd, icon) = START[si];
         let n = items.len();
         let rr = Rect::new(left, ry, cw, row_h);
-        if k == 0 || is_hover(n) || is_focus(n) {
+        if is_hover(n) {
+            scene.fill_rounded(rr, m.px(8.0), th.list_hover_bg);
+        } else if is_focus(n) {
             scene.fill_rounded(rr, m.px(8.0), th.tab_active_bg);
         }
         let ic = m.px(16.0);
@@ -401,7 +427,9 @@ fn paint_full(wb: &mut Workbench, scene: &mut Scene, cx: &mut Cx, gi: usize, r: 
     for (i, e) in recent.iter().enumerate() {
         let n = items.len() + recent_items.len();
         let rr = Rect::new(rx, ry, cw, row_h);
-        if is_hover(n) || is_focus(n) {
+        if is_hover(n) {
+            scene.fill_rounded(rr, m.px(8.0), th.list_hover_bg);
+        } else if is_focus(n) {
             scene.fill_rounded(rr, m.px(8.0), th.tab_active_bg);
         }
         let cy = rr.y + rr.h * 0.5;
@@ -440,6 +468,10 @@ fn paint_full(wb: &mut Workbench, scene: &mut Scene, cx: &mut Cx, gi: usize, r: 
     let n_more = items.len();
     let more_l = if is_hover(n_more) { cx.text().shape("More\u{2026}", FontId::UI, m.px(12.0), th.get("textLink.activeForeground", th.link_fg)) } else { more_l };
     scene.draw_text_line(&more_l, Point::new(more_r.x + m.px(4.0), more_r.y), more_r.h);
+    if is_hover(n_more) {
+        // a link underlines when hovered, as the chat's links do
+        scene.fill_rect(Rect::new(more_r.x + m.px(4.0), more_r.bottom() - m.px(4.0), more_l.width(), 1.0), th.get("textLink.activeForeground", th.link_fg));
+    }
     if is_focus(n_more) {
         ring(scene, more_r, m.px(4.0));
     }
@@ -461,7 +493,7 @@ fn paint_full(wb: &mut Workbench, scene: &mut Scene, cx: &mut Cx, gi: usize, r: 
         let extra = if pills_below { m.px(36.0) } else { 0.0 };
         let card = Rect::new(left, y, col_w, pad_v * 2.0 + m.px(44.0) + extra);
         let n_agent = items.len();
-        let card_bg = if is_hover(n_agent) { th.tab_active_bg } else { th.surface_raised };
+        let card_bg = if is_hover(n_agent) { th.list_hover_bg } else { th.surface_raised };
         scene.rect(card, ferrum_gfx::RectStyle { fill: card_bg, border_color: th.input_border, border_width: 1.0, radius: m.px(14.0) });
         let text_cy = card.y + pad_v + m.px(22.0);
         icons::draw(scene, Icon::Chat, Rect::new(card.x + m.px(24.0), (text_cy - ic * 0.5).round(), ic, ic), th.link_fg);
@@ -497,16 +529,20 @@ fn paint_full(wb: &mut Workbench, scene: &mut Scene, cx: &mut Cx, gi: usize, r: 
     let bx = m.px(16.0);
     let row = m.px(22.0);
     let boxr = Rect::new(left, (y + (row - bx) * 0.5).round(), bx, bx);
+    let lab = cx.text().shape("Show this page on startup", FontId::UI, m.px(12.0), th.text_subtle);
+    let check_r = Rect::new(left, y, bx + m.px(8.0) + lab.width().ceil(), row);
+    let n_check = items.len();
+    if is_hover(n_check) {
+        // the list hover fill over the rectangle that takes the click, under the box and the label
+        scene.fill_rounded(check_r, m.px(4.0), th.list_hover_bg);
+    }
     if checked {
         scene.fill_rounded(boxr, m.px(4.0), th.fg);
         crate::view_kit::draw_glyph(scene, crate::view_kit::Glyph::Check, boxr.inset(m.px(2.0)), th.editor_bg);
     } else {
         scene.border(boxr, 1.0, m.px(4.0), th.switch_off_border);
     }
-    let lab = cx.text().shape("Show this page on startup", FontId::UI, m.px(12.0), th.text_subtle);
     scene.draw_text_line(&lab, Point::new(boxr.right() + m.px(8.0), y), row);
-    let check_r = Rect::new(left, y, bx + m.px(8.0) + lab.width().ceil(), row);
-    let n_check = items.len();
     if is_focus(n_check) {
         ring(scene, check_r, m.px(4.0));
     }
@@ -672,6 +708,19 @@ pub fn scroll(wb: &mut Workbench, cx: &mut Cx, dy: f32) {
     }
 }
 
+/// The name dump-state gives an item (`focused`, `hover`).
+fn item_name(wb: &Workbench, it: Item) -> String {
+    let w = &wb.welcome;
+    match it {
+        Item::Start(i) => START[i].0.to_string(),
+        Item::Recent(i) => w.recent.get(i).map(|e| e.name.clone()).unwrap_or_default(),
+        Item::More => "More".into(),
+        Item::Agent => "Agent".into(),
+        Item::Checkbox => "Show on startup".into(),
+        Item::StartIn(i) => format!("Start in {}", start_in_labels(wb).get(i).copied().unwrap_or("")),
+    }
+}
+
 /// dump-state `/welcome`: `null` while no group shows the page.
 pub fn dump(wb: &Workbench) -> Value {
     let w = &wb.welcome;
@@ -685,6 +734,10 @@ pub fn dump(wb: &Workbench) -> Value {
             "actions": COMPACT.iter().map(|(l, _)| *l).collect::<Vec<_>>(),
             "commands": COMPACT.iter().map(|(_, c)| *c).collect::<Vec<_>>(),
             "rows": w.compact_rows.iter().map(|r| rect(*r)).collect::<Vec<_>>(),
+            "hover": match wb.hover {
+                Some(Hit::WelcomeAction(i)) => COMPACT.get(i).map(|(l, _)| *l),
+                _ => None,
+            },
         }),
         Some(true) => {
             let find = |it: Item| w.items.iter().find(|(i, _)| *i == it).map(|(_, r)| rect(*r));
@@ -727,14 +780,11 @@ pub fn dump(wb: &Workbench) -> Value {
                 "showOnStartup": wb.settings.value("workbench.startupEditor").as_str() != Some("none"),
                 "startColumn": rect(w.start_col),
                 "recentColumn": rect(w.recent_col),
-                "focused": w.focused.and_then(|f| w.items.get(f)).map(|(it, _)| match it {
-                    Item::Start(i) => START[*i].0.to_string(),
-                    Item::Recent(i) => w.recent.get(*i).map(|e| e.name.clone()).unwrap_or_default(),
-                    Item::More => "More".into(),
-                    Item::Agent => "Agent".into(),
-                    Item::Checkbox => "Show on startup".into(),
-                    Item::StartIn(i) => format!("Start in {}", start_in_labels(wb).get(*i).copied().unwrap_or("")),
-                }),
+                "focused": w.focused.and_then(|f| w.items.get(f)).map(|(it, _)| item_name(wb, *it)),
+                "hover": match wb.hover {
+                    Some(Hit::Welcome(n)) => w.items.get(n).map(|(it, _)| item_name(wb, *it)),
+                    _ => None,
+                },
                 "scroll": w.scroll,
             })
         }

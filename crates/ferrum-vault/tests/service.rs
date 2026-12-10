@@ -97,7 +97,7 @@ fn save(r: &str, secrets: &[(&str, &str)]) -> Command {
     }
 }
 
-const PAIR: [(&str, &str); 2] = [("public_key", "pk-ex-c22895c24122e"), ("secret_key", CANARY)];
+const PAIR: [(&str, &str); 2] = [("public_key", "pk-ex-public-000111"), ("secret_key", CANARY)];
 
 /// A service with `catalogs` saved, after `Load`.
 struct Fixture {
@@ -429,7 +429,7 @@ fn delete_template_removes_its_instances_and_secrets() {
 #[test]
 fn too_short_a_value_is_refused_with_the_reason() {
     let mut f = Fixture::new(MemoryKeyStore::new());
-    let e = f.run(save("catalogs/catalog/stage", &[("public_key", "pk-ex-c22895c24122e"), ("secret_key", "short")])).unwrap_err();
+    let e = f.run(save("catalogs/catalog/stage", &[("public_key", "pk-ex-public-000111"), ("secret_key", "short")])).unwrap_err();
     assert_eq!(e.code, FailureCode::Invalid);
     assert!(e.message.contains("too short to be kept out of responses safely"), "{}", e.message);
     assert!(!e.message.contains("short\""), "{}", e.message);

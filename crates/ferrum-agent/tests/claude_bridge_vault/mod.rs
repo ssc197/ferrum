@@ -819,7 +819,7 @@ impl H {
 }
 
 fn http_script() -> Value {
-    json!({"turns": [[{"http": {"method": "GET", "path": "/stage-azure/items?x=1", "headers": [["Accept", "application/json"]]}}]]})
+    json!({"turns": [[{"http": {"method": "GET", "path": "/staging-api/items?x=1", "headers": [["Accept", "application/json"]]}}]]})
 }
 
 /// The address reaches the chat's `claude` and nothing else of it does: the fake makes a real
@@ -836,7 +836,7 @@ fn the_fake_reaches_the_address_in_its_own_environment() {
     assert_eq!(stop, Some(StopReason::EndTurn));
     let got = served.got();
     assert_eq!(got.len(), 1, "{got:?}");
-    assert_eq!(got[0], format!("GET /k/{QTOKEN}/stage-azure/items?x=1 HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAccept: application/json\r\n\r\n", served.port));
+    assert_eq!(got[0], format!("GET /k/{QTOKEN}/staging-api/items?x=1 HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAccept: application/json\r\n\r\n", served.port));
     let log = h.http_log();
     assert_eq!(log, [json!({"status": 200, "headers": [["Content-Type", "text/plain"], ["Content-Length", "5"]], "body": "hello"})]);
     assert!(h.last_text(&sid).contains("http:200 hello"), "{}", h.last_text(&sid));

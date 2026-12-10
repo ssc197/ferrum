@@ -98,7 +98,7 @@ fn add_key_saves_a_connection_in_one_step() {
     let s = format!(
         "{SHOWN}{}{OPEN}{}{}{}key enter\nwait-for 15000 /vault/counts/templates == 1\nsettle\n{}{}",
         unlock(),
-        fill("Stage Azure", ADDRESS, KEY),
+        fill("Staging API", ADDRESS, KEY),
         dump(&e, "typed.json"),
         painted(&e, "typed-painted.json"),
         dump(&e, "saved.json"),
@@ -114,18 +114,18 @@ fn add_key_saves_a_connection_in_one_step() {
     let saved = state(&e, "saved.json");
     assert_eq!(saved["vault"]["quick"], Value::Null, "the form closed");
     let list = rows(&e, "saved.json");
-    let mine: Vec<&Value> = list.iter().filter(|r| r["label"] == "stage-azure").collect();
+    let mine: Vec<&Value> = list.iter().filter(|r| r["label"] == "staging-api").collect();
     assert_eq!(mine.len(), 1, "ONE row: {list:?}");
-    assert_eq!((mine[0]["kind"].as_str(), mine[0]["key"].as_str()), (Some("Key"), Some("t:stage-azure")));
-    assert!(!list.iter().any(|r| r["key"].as_str().is_some_and(|k| k.starts_with("i:stage-azure"))), "no instance row under it");
-    assert_eq!(saved["vault"]["tree"]["selected"], "t:stage-azure", "the new row is selected");
-    assert_eq!(saved["vault"]["folder"]["on"], json!(["stage-azure"]), "on for this folder");
-    assert!(saved["notifications"].as_array().unwrap().iter().any(|n| n.as_str().is_some_and(|n| n.starts_with("Saved. In a new chat, say: use stage-azure to"))), "{}", saved["notifications"]);
+    assert_eq!((mine[0]["kind"].as_str(), mine[0]["key"].as_str()), (Some("Key"), Some("t:staging-api")));
+    assert!(!list.iter().any(|r| r["key"].as_str().is_some_and(|k| k.starts_with("i:staging-api"))), "no instance row under it");
+    assert_eq!(saved["vault"]["tree"]["selected"], "t:staging-api", "the new row is selected");
+    assert_eq!(saved["vault"]["folder"]["on"], json!(["staging-api"]), "on for this folder");
+    assert!(saved["notifications"].as_array().unwrap().iter().any(|n| n.as_str().is_some_and(|n| n.starts_with("Saved. In a new chat, say: use staging-api to"))), "{}", saved["notifications"]);
     // the files: one template, one instance, reads allowed; the key in the vault only
     let j = connections_json(&e);
     assert_eq!(j["templates"].as_array().unwrap().len(), 1);
     let t = &j["templates"][0];
-    assert_eq!((t["name"].as_str(), t["base_url"].as_str(), t["has_projects"].as_bool()), (Some("stage-azure"), Some(ADDRESS), Some(false)), "{t}");
+    assert_eq!((t["name"].as_str(), t["base_url"].as_str(), t["has_projects"].as_bool()), (Some("staging-api"), Some(ADDRESS), Some(false)), "{t}");
     assert_eq!(t["environments"][0]["reads"], "allow", "{t}");
     assert_eq!(t["auth"]["scheme"], "bearer");
     assert_eq!(j["instances"].as_array().unwrap().len(), 1);
@@ -137,7 +137,7 @@ fn add_key_saves_a_connection_in_one_step() {
     let s = format!(
         "{SHOWN}{}{OPEN}{}click-at /vault/quick/folder/rect\nsettle\n{}click-at /vault/quick/save/rect\nwait-for 15000 /vault/counts/templates == 1\nsettle\n{}",
         unlock(),
-        fill("stage-azure", ADDRESS, KEY),
+        fill("staging-api", ADDRESS, KEY),
         dump(&e, "unchecked.json"),
         dump(&e, "saved.json")
     );
@@ -151,15 +151,15 @@ fn add_key_saves_a_connection_in_one_step() {
 #[test]
 fn the_name_is_normalised_as_typed() {
     let e = empty_vault();
-    let s = format!("{SHOWN}{OPEN}text Stage Azure\nsettle\n{}{}", dump(&e, "a.json"), painted(&e, "p.json"));
+    let s = format!("{SHOWN}{OPEN}text Staging API\nsettle\n{}{}", dump(&e, "a.json"), painted(&e, "p.json"));
     let (code, out) = run(&e, &s);
     assert_eq!(code, 0, "{out}");
     let a = quick(&e, "a.json");
-    assert_eq!(a["name"]["value"], "Stage Azure", "what was typed stays in the box");
-    assert_eq!(a["name"]["saved_as"], "stage-azure");
+    assert_eq!(a["name"]["value"], "Staging API", "what was typed stays in the box");
+    assert_eq!(a["name"]["saved_as"], "staging-api");
     let p = painted_text(&e, "p.json");
-    assert!(p.contains("Will be saved as stage-azure."), "{p}");
-    assert!(p.contains("In chat: use stage-azure to \u{2026}"), "{p}");
+    assert!(p.contains("Will be saved as staging-api."), "{p}");
+    assert!(p.contains("In chat: use staging-api to \u{2026}"), "{p}");
     // underscores and capitals too
     let e = empty_vault();
     let (code, out) = run(&e, &format!("{SHOWN}{OPEN}text My_Orders API\nsettle\n{}", dump(&e, "a.json")));
@@ -267,7 +267,7 @@ fn a_curl_line_in_address_is_emptied_in_slice_1() {
 fn save_is_disabled_until_the_three_boxes_are_valid_and_says_why() {
     let e = empty_vault();
     let s = format!(
-        "{SHOWN}{}{OPEN}{}text stage-azure\nkey tab\nsettle\n{}text {ADDRESS}\nkey tab\nsettle\n{}text {KEY}\nsettle\n{}click-at /vault/quick/save/rect\nwait-for 15000 /vault/counts/templates == 1\nsettle\n{}", // Waits for the saved template, not a fixed 300 ms (a race under load, 2 of 8 runs)
+        "{SHOWN}{}{OPEN}{}text staging-api\nkey tab\nsettle\n{}text {ADDRESS}\nkey tab\nsettle\n{}text {KEY}\nsettle\n{}click-at /vault/quick/save/rect\nwait-for 15000 /vault/counts/templates == 1\nsettle\n{}", // Waits for the saved template, not a fixed 300 ms (a race under load, 2 of 8 runs)
         unlock(),
         dump(&e, "empty.json"),
         dump(&e, "name.json"),
@@ -298,7 +298,7 @@ fn save_is_disabled_until_the_three_boxes_are_valid_and_says_why() {
     assert_eq!(q["save"]["enabled"], false);
     // Save pressed while it is off sends nothing
     let e = empty_vault();
-    let s = format!("{SHOWN}{OPEN}text stage-azure\nsettle\nclick-at /vault/quick/save/rect\nwait 300\nsettle\n{}", dump(&e, "a.json"));
+    let s = format!("{SHOWN}{OPEN}text staging-api\nsettle\nclick-at /vault/quick/save/rect\nwait 300\nsettle\n{}", dump(&e, "a.json"));
     let (code, out) = run(&e, &s);
     assert_eq!(code, 0, "{out}");
     assert_eq!(state(&e, "a.json")["vault"]["counts"]["templates"], 0);
@@ -307,13 +307,13 @@ fn save_is_disabled_until_the_three_boxes_are_valid_and_says_why() {
 #[test]
 fn an_existing_name_is_refused_with_its_sentence() {
     let e = env();
-    quick_key(&e, "http://127.0.0.1:9", "stage-azure", KEY);
-    let s = format!("{SHOWN}{PAINTED}{OPEN}text Stage Azure\nkey tab\ntext {ADDRESS}\nkey tab\ntext {KEY_B}\nsettle\n{}", dump(&e, "a.json"));
+    quick_key(&e, "http://127.0.0.1:9", "staging-api", KEY);
+    let s = format!("{SHOWN}{PAINTED}{OPEN}text Staging API\nkey tab\ntext {ADDRESS}\nkey tab\ntext {KEY_B}\nsettle\n{}", dump(&e, "a.json"));
     let (code, out) = run(&e, &s);
     assert_eq!(code, 0, "{out}");
     let q = quick(&e, "a.json");
-    assert_eq!(q["name"]["error"], "A connection named stage-azure already exists.", "{q}");
-    assert_eq!((q["save"]["enabled"].as_bool(), q["save"]["why"].as_str()), (Some(false), Some("A connection named stage-azure already exists.")));
+    assert_eq!(q["name"]["error"], "A connection named staging-api already exists.", "{q}");
+    assert_eq!((q["save"]["enabled"].as_bool(), q["save"]["why"].as_str()), (Some(false), Some("A connection named staging-api already exists.")));
     no_canary(&e, &out);
 }
 
@@ -323,7 +323,7 @@ fn advanced_opens_the_template_form_filled_and_saves_nothing() {
     let s = format!(
         "{SHOWN}{}{OPEN}{}click-at /vault/quick/advanced/rect\nwait-for 5000 /vault/quick == null\nsettle\n{}{}wait 500\n{}",
         unlock(),
-        fill("Stage Azure", ADDRESS, KEY),
+        fill("Staging API", ADDRESS, KEY),
         dump(&e, "a.json"),
         painted(&e, "p.json"),
         dump(&e, "b.json")
@@ -333,7 +333,7 @@ fn advanced_opens_the_template_form_filled_and_saves_nothing() {
     let a = state(&e, "a.json");
     let form = &a["vault"]["form"];
     let value = |id: &str| form["rows"].as_array().and_then(|r| r.iter().find(|r| r["id"] == id)).map(|r| r["value"].clone()).unwrap_or(Value::Null);
-    assert_eq!(value("name"), "stage-azure", "{form}");
+    assert_eq!(value("name"), "staging-api", "{form}");
     assert_eq!(value("base_url"), ADDRESS, "{form}");
     assert!(a["notifications"].as_array().unwrap().iter().any(|n| n == "The key was not carried over. Add it with Add Instance... after you save the template."), "{}", a["notifications"]);
     assert_eq!(state(&e, "b.json")["vault"]["counts"]["templates"], 0, "nothing was saved");
@@ -355,29 +355,29 @@ fn pair() -> Template {
 fn a_single_connection_is_one_row_and_two_environments_are_a_template() {
     let e = env();
     // a user's own: a template `staging-api` with the environment `stage`, made by hand
-    seed(&e, &[by_hand("stage-azure"), pair()], &[("stage-azure/stage", &[("token", "k1-zq7canary-aaaaaaaaaaaaaaaaaaaaa")]), ("pair/live", &[("token", "k2-zq7canary-bbbbbbbbbbbbbbbbbbbbb")]), ("pair/test", &[("token", "k3-zq7canary-ccccccccccccccccccccc")])]);
-    let s = format!("{SHOWN}{}{PAINTED}settle\n{}{}settle\n{}", unlock(), dump(&e, "collapsed.json"), cmd("vault.test.toggle", json!({"key": "t:stage-azure"})), dump(&e, "expanded.json"));
+    seed(&e, &[by_hand("staging-api"), pair()], &[("staging-api/stage", &[("token", "k1-zq7canary-aaaaaaaaaaaaaaaaaaaaa")]), ("pair/live", &[("token", "k2-zq7canary-bbbbbbbbbbbbbbbbbbbbb")]), ("pair/test", &[("token", "k3-zq7canary-ccccccccccccccccccccc")])]);
+    let s = format!("{SHOWN}{}{PAINTED}settle\n{}{}settle\n{}", unlock(), dump(&e, "collapsed.json"), cmd("vault.test.toggle", json!({"key": "t:staging-api"})), dump(&e, "expanded.json"));
     let (code, out) = run(&e, &s);
     assert_eq!(code, 0, "{out}");
     let list = rows(&e, "collapsed.json");
-    let mine: Vec<&Value> = list.iter().filter(|r| r["label"] == "stage-azure").collect();
+    let mine: Vec<&Value> = list.iter().filter(|r| r["label"] == "staging-api").collect();
     assert_eq!(mine.len(), 1, "ONE row for the template and its instance: {list:?}");
     assert_eq!((mine[0]["kind"].as_str(), mine[0]["indent"].as_u64(), mine[0]["expanded"].as_bool()), (Some("Key"), Some(0), Some(false)));
     assert!(mine[0]["text"].as_str().unwrap().starts_with("not tested"), "its state: {}", mine[0]);
-    assert!(!list.iter().any(|r| r["key"].as_str().is_some_and(|k| k.starts_with("i:stage-azure"))), "no environment row under it");
+    assert!(!list.iter().any(|r| r["key"].as_str().is_some_and(|k| k.starts_with("i:staging-api"))), "no environment row under it");
     // two environments: the template keeps its two levels
     assert_eq!(row(&e, "collapsed.json", "t:pair")["kind"], "Template");
     assert_eq!(row(&e, "collapsed.json", "i:pair/live")["kind"], "Environment");
     assert_eq!(row(&e, "collapsed.json", "i:pair/test")["kind"], "Environment");
     // expanded: its details, as lines, with no second row of its own
     let list = rows(&e, "expanded.json");
-    let at = list.iter().position(|r| r["key"] == "t:stage-azure").expect("the row");
+    let at = list.iter().position(|r| r["key"] == "t:staging-api").expect("the row");
     let details: Vec<String> = list[at + 1..].iter().take_while(|r| r["kind"] == "Detail").map(|r| r["text"].as_str().unwrap_or_default().to_string()).collect();
     assert!(details.contains(&format!("Address: {ADDRESS}")), "{details:?}");
     assert!(details.contains(&"Key sent as: a bearer token".to_string()), "{details:?}");
     assert!(details.iter().any(|d| d.starts_with("Reads: agents ask before reading")), "{details:?}");
     assert!(details.contains(&"Agents in this folder: off".to_string()), "{details:?}");
-    assert_eq!(list.iter().filter(|r| r["label"] == "stage-azure").count(), 1);
+    assert_eq!(list.iter().filter(|r| r["label"] == "staging-api").count(), 1);
     no_canary(&e, &out);
 }
 
@@ -410,7 +410,7 @@ fn add_key_on_a_locked_vault_unlocks_first() {
     // the vault is locked: Save asks for the passphrase, and nothing is written before it
     let s = format!(
         "{SHOWN}{OPEN}{}key enter\nwait-for 5000 /quickInput/mode == \"secret\"\n{}{}wait-for 15000 /vault/counts/templates == 1\nsettle\n{}",
-        fill("stage-azure", ADDRESS, KEY),
+        fill("staging-api", ADDRESS, KEY),
         dump(&e, "asking.json"),
         answer_unlock(),
         dump(&e, "saved.json")
@@ -428,7 +428,7 @@ fn add_key_on_a_locked_vault_unlocks_first() {
 #[test]
 fn the_reads_switch_is_on_with_its_hint_and_off_saves_ask() {
     let e = empty_vault();
-    let s = format!("{SHOWN}{}{OPEN}{}{}scroll-at /vault/quick/name/rect 400\nsettle\n{}", unlock(), fill("stage-azure", ADDRESS, KEY), dump(&e, "a.json"), painted(&e, "p.json"));
+    let s = format!("{SHOWN}{}{OPEN}{}{}scroll-at /vault/quick/name/rect 400\nsettle\n{}", unlock(), fill("staging-api", ADDRESS, KEY), dump(&e, "a.json"), painted(&e, "p.json"));
     let s = format!("{s}key enter\nwait-for 15000 /vault/counts/templates == 1\nsettle\n");
     let (code, out) = run(&e, &s);
     assert_eq!(code, 0, "{out}");
@@ -441,7 +441,7 @@ fn the_reads_switch_is_on_with_its_hint_and_off_saves_ask() {
     let s = format!(
         "{SHOWN}{}{OPEN}{}click-at /vault/quick/reads/rect\nsettle\n{}key enter\nwait-for 15000 /vault/counts/templates == 1\nsettle\n",
         unlock(),
-        fill("stage-azure", ADDRESS, KEY),
+        fill("staging-api", ADDRESS, KEY),
         dump(&e, "off.json")
     )
     .replace("key enter\nwait-for 15000 /vault/counts/templates == 1", "click-at /vault/quick/save/rect\nwait-for 15000 /vault/counts/templates == 1");
@@ -455,11 +455,11 @@ fn the_reads_switch_is_on_with_its_hint_and_off_saves_ask() {
 #[test]
 fn change_key_replaces_the_key_and_never_shows_either() {
     let e = env();
-    quick_key(&e, "http://127.0.0.1:9", "stage-azure", KEY);
+    quick_key(&e, "http://127.0.0.1:9", "staging-api", KEY);
     let s = format!(
         "{SHOWN}{}{PAINTED}{}wait-for 5000 /quickInput/mode == \"secret\"\n{}text {KEY_B}\nsettle\n{}{}key enter\nsettle\nwait 1500\n{}",
         unlock(),
-        cmd("vault.changeKey", json!({"key": "t:stage-azure"})),
+        cmd("vault.changeKey", json!({"key": "t:staging-api"})),
         dump(&e, "asking.json"),
         dump(&e, "typed.json"),
         painted(&e, "p.json"),
@@ -469,7 +469,7 @@ fn change_key_replaces_the_key_and_never_shows_either() {
     assert_eq!(code, 0, "{out}");
     let asking = state(&e, "asking.json");
     assert_eq!(asking["quickInput"]["mode"], "secret");
-    assert_eq!(asking["quickInput"]["message"], "token for stage-azure/default", "the box is for the key alone");
+    assert_eq!(asking["quickInput"]["message"], "token for staging-api/default", "the box is for the key alone");
     let inst = &connections_json(&e)["instances"][0];
     assert_eq!(inst["fields_set"]["token"]["len"], KEY_B.len(), "the new key replaced the old one: {inst}");
     assert!(!vault_ids(&e).is_empty(), "the key is in the vault");
@@ -479,18 +479,18 @@ fn change_key_replaces_the_key_and_never_shows_either() {
 #[test]
 fn deleting_a_single_connection_removes_template_instance_key_and_switch_after_one_confirmation() {
     let e = env();
-    quick_key(&e, "http://127.0.0.1:9", "stage-azure", KEY);
+    quick_key(&e, "http://127.0.0.1:9", "staging-api", KEY);
     let s = format!(
         "{SHOWN}{}{PAINTED}{}wait-for 5000 /modal != null\nadvance 500\n{}key tab\nkey enter\nwait-for 15000 /vault/counts/templates == 0\nsettle\n{}",
         unlock(),
-        cmd("vault.removeKey", json!({"key": "t:stage-azure"})),
+        cmd("vault.removeKey", json!({"key": "t:staging-api"})),
         dump(&e, "asking.json"),
         dump(&e, "gone.json")
     );
     let (code, out) = run(&e, &s);
     assert_eq!(code, 0, "{out}");
     let asking = state(&e, "asking.json");
-    assert_eq!(asking["modal"]["message"], "Remove stage-azure?");
+    assert_eq!(asking["modal"]["message"], "Remove staging-api?");
     assert_eq!(asking["modal"]["buttons"], json!(["Remove", "Cancel"]));
     assert_eq!(asking["modal"]["default"], "Cancel");
     assert_eq!(asking["vault"]["counts"]["templates"], 1, "nothing is removed before the answer");
@@ -502,7 +502,7 @@ fn deleting_a_single_connection_removes_template_instance_key_and_switch_after_o
     assert!(j["templates"].as_array().is_none_or(|t| t.is_empty()) && j["instances"].as_array().is_none_or(|t| t.is_empty()), "{j}");
     assert_eq!(vault_ids(&e), Vec::<String>::new(), "the key left the vault");
     let folders = std::fs::read_to_string(vault_dir(&e).join("folders.json")).unwrap_or_default();
-    assert!(!folders.contains("stage-azure"), "{folders}");
+    assert!(!folders.contains("staging-api"), "{folders}");
     no_canary(&e, &out);
 }
 
@@ -578,11 +578,11 @@ fn details_of(e: &Env, file: &str, name: &str) -> Vec<String> {
 #[test]
 fn a_proposed_keys_details_say_who_proposed_it_and_when() {
     let e = env();
-    seed(&e, &[marked("stage-azure", "claude-code", "2026-12-07"), marked("other-api", "codex", "2026-11-30")], &[("stage-azure/stage", &[("token", "k1-zq7canary-aaaaaaaaaaaaaaaaaaaaa")]), ("other-api/stage", &[("token", "k2-zq7canary-bbbbbbbbbbbbbbbbbbbbb")])]);
-    let s = format!("{SHOWN}{}{PAINTED}settle\n{}settle\n{}{}{}settle\n{}", unlock(), cmd("vault.test.toggle", json!({"key": "t:stage-azure"})), painted(&e, "a-painted.json"), dump(&e, "a.json"), cmd("vault.test.toggle", json!({"key": "t:other-api"})), dump(&e, "b.json"));
+    seed(&e, &[marked("staging-api", "claude-code", "2026-12-07"), marked("other-api", "codex", "2026-11-30")], &[("staging-api/stage", &[("token", "k1-zq7canary-aaaaaaaaaaaaaaaaaaaaa")]), ("other-api/stage", &[("token", "k2-zq7canary-bbbbbbbbbbbbbbbbbbbbb")])]);
+    let s = format!("{SHOWN}{}{PAINTED}settle\n{}settle\n{}{}{}settle\n{}", unlock(), cmd("vault.test.toggle", json!({"key": "t:staging-api"})), painted(&e, "a-painted.json"), dump(&e, "a.json"), cmd("vault.test.toggle", json!({"key": "t:other-api"})), dump(&e, "b.json"));
     let (code, out) = run(&e, &s);
     assert_eq!(code, 0, "{out}");
-    let d = details_of(&e, "a.json", "stage-azure");
+    let d = details_of(&e, "a.json", "staging-api");
     assert!(d.contains(&"Set up from Claude Code's proposal on 2026-12-07. You typed the key.".to_string()), "{d:?}");
     assert!(painted_text(&e, "a-painted.json").contains("Set up from Claude Code's prop"), "painted cut to the panel's width like the lines around it: {}", painted_text(&e, "a-painted.json"));
     assert!(details_of(&e, "b.json", "other-api").contains(&"Set up from Codex's proposal on 2026-11-30. You typed the key.".to_string()));
@@ -663,7 +663,7 @@ fn a_key_the_user_added_himself_has_no_mark_anywhere() {
 fn the_add_key_command_takes_no_arguments() {
     // a key binding can open the form, never fill or send it: whatever the arguments say
     let e = empty_vault();
-    let args = json!({"key": KEY, "name": "stage-azure", "address": ADDRESS, "text": KEY, "confirmed": true});
+    let args = json!({"key": KEY, "name": "staging-api", "address": ADDRESS, "text": KEY, "confirmed": true});
     let s = format!("{SHOWN}{}{}wait-for 5000 /vault/quick/focus == \"name\"\nsettle\n{}wait 500\n{}", unlock(), cmd("vault.addKey", args), dump(&e, "a.json"), dump(&e, "b.json"));
     let (code, out) = run(&e, &s);
     assert_eq!(code, 0, "{out}");
@@ -705,36 +705,36 @@ fn pictures_of_add_key_when_asked() {
             let e = empty_vault();
             go(&e, &format!("{SHOWN}{}{OPEN}{}", unlock(), shot("1-form-empty")));
             let e = empty_vault();
-            go(&e, &format!("{SHOWN}{}{OPEN}{}{}", unlock(), fill("stage-azure", ADDRESS, KEY), shot("2-form-filled")));
+            go(&e, &format!("{SHOWN}{}{OPEN}{}{}", unlock(), fill("staging-api", ADDRESS, KEY), shot("2-form-filled")));
             let e = empty_vault();
             go(&e, &format!("{SHOWN}{}{OPEN}text {KEY}\n{}", unlock(), shot("3-form-key-moved")));
             let e = env();
-            quick_key(&e, "http://127.0.0.1:9", "stage-azure", KEY);
-            let toggle = cmd("vault.test.toggle", json!({"key": "t:stage-azure"}));
-            go(&e, &format!("{SHOWN}{}{PAINTED}{}{toggle}{}{}{}", unlock(), shot("4-one-row-collapsed"), shot("5-one-row-expanded"), cmd("vault.test.select", json!({"key": "t:stage-azure"})), shot("5b-one-row-selected")));
+            quick_key(&e, "http://127.0.0.1:9", "staging-api", KEY);
+            let toggle = cmd("vault.test.toggle", json!({"key": "t:staging-api"}));
+            go(&e, &format!("{SHOWN}{}{PAINTED}{}{toggle}{}{}{}", unlock(), shot("4-one-row-collapsed"), shot("5-one-row-expanded"), cmd("vault.test.select", json!({"key": "t:staging-api"})), shot("5b-one-row-selected")));
             let e = env();
-            quick_key(&e, "http://127.0.0.1:9", "stage-azure", KEY);
-            go(&e, &format!("{SHOWN}{}{PAINTED}{}wait-for 5000 /quickInput/mode == \"secret\"\ntext {KEY_B}\n{}", unlock(), cmd("vault.changeKey", json!({"key": "t:stage-azure"})), shot("6-change-key")));
+            quick_key(&e, "http://127.0.0.1:9", "staging-api", KEY);
+            go(&e, &format!("{SHOWN}{}{PAINTED}{}wait-for 5000 /quickInput/mode == \"secret\"\ntext {KEY_B}\n{}", unlock(), cmd("vault.changeKey", json!({"key": "t:staging-api"})), shot("6-change-key")));
             let e = env();
-            quick_key(&e, "http://127.0.0.1:9", "stage-azure", KEY);
-            go(&e, &format!("{SHOWN}{}{PAINTED}{}wait-for 5000 /modal != null\nadvance 500\n{}", unlock(), cmd("vault.removeKey", json!({"key": "t:stage-azure"})), shot("7-remove")));
+            quick_key(&e, "http://127.0.0.1:9", "staging-api", KEY);
+            go(&e, &format!("{SHOWN}{}{PAINTED}{}wait-for 5000 /modal != null\nadvance 500\n{}", unlock(), cmd("vault.removeKey", json!({"key": "t:staging-api"})), shot("7-remove")));
             let e = env();
-            seed(&e, &[by_hand("stage-azure"), pair()], &[("stage-azure/stage", &[("token", "k1-aaaaaaaaaaaaaaaaaaaaaaaa")]), ("pair/live", &[("token", "k2-bbbbbbbbbbbbbbbbbbbbbbbb")]), ("pair/test", &[("token", "k3-cccccccccccccccccccccc")])]);
+            seed(&e, &[by_hand("staging-api"), pair()], &[("staging-api/stage", &[("token", "k1-aaaaaaaaaaaaaaaaaaaaaaaa")]), ("pair/live", &[("token", "k2-bbbbbbbbbbbbbbbbbbbbbbbb")]), ("pair/test", &[("token", "k3-cccccccccccccccccccccc")])]);
             go(&e, &format!("{SHOWN}{}{PAINTED}{}", unlock(), shot("8-hand-made-one-row")));
             // A pasted command read, a key in its path, a refused one
             let e = empty_vault();
             let pasted = format!("curl -H \"Authorization: Bearer {KEY}\" -H \"anthropic-version: 2023-06-01\" -H \"openai-beta: assistants=v2\" -H \"X-Trace: {CANARY}-abc\" \"https://api.example.test/jobs/runs?changed_since={CANARY}&limit=50\"");
-            go(&e, &format!("{SHOWN}{}{OPEN}text stage-azure\nkey tab\ntext {pasted}\n{}", unlock(), shot("9-curl-read")));
+            go(&e, &format!("{SHOWN}{}{OPEN}text staging-api\nkey tab\ntext {pasted}\n{}", unlock(), shot("9-curl-read")));
             let e = empty_vault();
-            go(&e, &format!("{SHOWN}{}{OPEN}text stage-azure\nkey tab\ntext curl -H \"Authorization: Bearer {KEY}\" {KEY_PATH_ADDRESS}\n{}", unlock(), shot("10-curl-path-key")));
+            go(&e, &format!("{SHOWN}{}{OPEN}text staging-api\nkey tab\ntext curl -H \"Authorization: Bearer {KEY}\" {KEY_PATH_ADDRESS}\n{}", unlock(), shot("10-curl-path-key")));
             let e = empty_vault();
-            go(&e, &format!("{SHOWN}{}{OPEN}text stage-azure\nkey tab\ntext curl --frobnicate {CANARY} https://api.example.test/v1\n{}", unlock(), shot("11-curl-refused")));
+            go(&e, &format!("{SHOWN}{}{OPEN}text staging-api\nkey tab\ntext curl --frobnicate {CANARY} https://api.example.test/v1\n{}", unlock(), shot("11-curl-refused")));
             // The latched Address box; eight headers, before and after scrolling
             let e = empty_vault();
-            go(&e, &format!("{SHOWN}{}{OPEN}text stage-azure\nkey tab\ntype curl -H 'Authorization: Bearer {KEY}'\n{}", unlock(), shot("12-address-latched")));
+            go(&e, &format!("{SHOWN}{}{OPEN}text staging-api\nkey tab\ntype curl -H 'Authorization: Bearer {KEY}'\n{}", unlock(), shot("12-address-latched")));
             let e = empty_vault();
             let scrolled = format!("scroll-at /vault/quick/notes/rect 3000\n{}", shot("13b-eight-headers-scrolled"));
-            go(&e, &format!("{SHOWN}{}{OPEN}text stage-azure\nkey tab\ntext {}\n{}{scrolled}", unlock(), eight_headers(), shot("13a-eight-headers")));
+            go(&e, &format!("{SHOWN}{}{OPEN}text staging-api\nkey tab\ntext {}\n{}{scrolled}", unlock(), eight_headers(), shot("13a-eight-headers")));
         }
     }
 }
@@ -749,7 +749,7 @@ const MASK: &str = "<looks like a key>";
 fn advanced_never_carries_an_address_that_holds_a_key() {
     let e = empty_vault();
     let s = format!(
-        "{SHOWN}{}{OPEN}text stage-azure\nkey tab\ntext {KEY_PATH_ADDRESS}\nsettle\nclick-at /vault/quick/advanced/rect\nwait-for 5000 /vault/quick == null\nsettle\n{}",
+        "{SHOWN}{}{OPEN}text staging-api\nkey tab\ntext {KEY_PATH_ADDRESS}\nsettle\nclick-at /vault/quick/advanced/rect\nwait-for 5000 /vault/quick == null\nsettle\n{}",
         unlock(),
         dump(&e, "a.json")
     );
@@ -758,7 +758,7 @@ fn advanced_never_carries_an_address_that_holds_a_key() {
     let a = state(&e, "a.json");
     let form = &a["vault"]["form"];
     let value = |id: &str| form["rows"].as_array().and_then(|r| r.iter().find(|r| r["id"] == id)).map(|r| r["value"].clone()).unwrap_or(Value::Null);
-    assert_eq!(value("name"), "stage-azure", "{form}");
+    assert_eq!(value("name"), "staging-api", "{form}");
     assert_eq!(value("base_url"), "", "the address was not carried over");
     assert!(a["notifications"].as_array().unwrap().iter().any(|n| n == "The address was not carried over: it holds a key."), "{}", a["notifications"]);
     no_canary(&e, &out);
@@ -803,18 +803,18 @@ fn the_dump_masks_key_shaped_text_in_plain_boxes() {
 #[test]
 fn the_one_row_details_keep_methods_and_previous_keys() {
     let e = env();
-    quick_key(&e, "http://127.0.0.1:9", "stage-azure", KEY);
+    quick_key(&e, "http://127.0.0.1:9", "staging-api", KEY);
     let s = format!(
         "{SHOWN}{}{PAINTED}{}wait-for 5000 /quickInput/mode == \"secret\"\ntext {KEY_B}\nkey enter\nsettle\nwait 1500\n{}settle\n{}",
         unlock(),
-        cmd("vault.changeKey", json!({"key": "t:stage-azure"})),
-        cmd("vault.test.toggle", json!({"key": "t:stage-azure"})),
+        cmd("vault.changeKey", json!({"key": "t:staging-api"})),
+        cmd("vault.test.toggle", json!({"key": "t:staging-api"})),
         dump(&e, "a.json")
     );
     let (code, out) = run(&e, &s);
     assert_eq!(code, 0, "{out}");
     let list = rows(&e, "a.json");
-    let at = list.iter().position(|r| r["key"] == "t:stage-azure").expect("the row");
+    let at = list.iter().position(|r| r["key"] == "t:staging-api").expect("the row");
     let details: Vec<String> = list[at + 1..].iter().take_while(|r| r["kind"] == "Detail").map(|r| r["text"].as_str().unwrap_or_default().to_string()).collect();
     assert!(details.contains(&"Methods: GET, HEAD, POST, PUT, PATCH".to_string()), "{details:?}");
     assert!(details.contains(&"Previous keys are kept".to_string()), "{details:?}");
@@ -830,7 +830,7 @@ fn a_folder_that_cannot_be_used_gets_no_switch() {
     let s = format!(
         "{SHOWN}{}{OPEN}{}{}click-at /vault/quick/save/rect\nwait-for 15000 /vault/counts/templates == 1\nsettle\n{}",
         unlock(),
-        fill("stage-azure", ADDRESS, KEY),
+        fill("staging-api", ADDRESS, KEY),
         dump(&e, "form.json"),
         dump(&e, "saved.json")
     );
@@ -839,7 +839,7 @@ fn a_folder_that_cannot_be_used_gets_no_switch() {
     assert_eq!(quick(&e, "form.json")["folder"]["enabled"], false);
     assert_eq!(state(&e, "saved.json")["vault"]["folder"]["on"], json!([]));
     let folders = std::fs::read_to_string(vault_dir(&e).join("folders.json")).unwrap_or_default();
-    assert!(!folders.contains("stage-azure"), "{folders}");
+    assert!(!folders.contains("staging-api"), "{folders}");
     no_canary(&e, &out);
 }
 
@@ -987,7 +987,7 @@ fn a_typed_key_is_kept_over_a_pasted_one() {
     let origin = server.origin();
     let e = empty_vault();
     let s = format!(
-        "{SHOWN}{}{OPEN}text stage-azure\nkey tab\nkey tab\ntext {KEY_B}\nkey shift+tab\ntext curl -H \"Authorization: Bearer {KEY}\" {origin}/p/acme/items?limit=5\nsettle\n{}click-at /vault/quick/save/rect\nwait-for 15000 /vault/counts/templates == 1\nsettle\n{}",
+        "{SHOWN}{}{OPEN}text staging-api\nkey tab\nkey tab\ntext {KEY_B}\nkey shift+tab\ntext curl -H \"Authorization: Bearer {KEY}\" {origin}/p/acme/items?limit=5\nsettle\n{}click-at /vault/quick/save/rect\nwait-for 15000 /vault/counts/templates == 1\nsettle\n{}",
         unlock(),
         dump(&e, "a.json"),
         dump(&e, "saved.json")
@@ -1045,7 +1045,7 @@ fn save_and_test_runs_the_pasted_get_and_keeps_the_key_only_when_the_user_says_s
     let modal = "wait-for 15000 /modal/message == \"The test failed: 401\"\nwait-for 5000 /modal/guarded == true\nadvance 500\n";
     let e = empty_vault();
     let s = format!(
-        "{SHOWN}{}{OPEN}text stage-azure\n{TO_ADDRESS}text {pasted}\nsettle\n{}click-at /vault/quick/save/rect\n{modal}{}key escape\nwait-for 5000 /modal == null\nsettle\n{}click-at /vault/quick/save/rect\n{modal}key left\nkey left\nkey enter\nwait-for 15000 /vault/counts/templates == 1\nsettle\n{}",
+        "{SHOWN}{}{OPEN}text staging-api\n{TO_ADDRESS}text {pasted}\nsettle\n{}click-at /vault/quick/save/rect\n{modal}{}key escape\nwait-for 5000 /modal == null\nsettle\n{}click-at /vault/quick/save/rect\n{modal}key left\nkey left\nkey enter\nwait-for 15000 /vault/counts/templates == 1\nsettle\n{}",
         unlock(),
         dump(&e, "form.json"),
         dump(&e, "modal.json"),
@@ -1112,7 +1112,7 @@ fn the_notes_get_the_example_line() {
     // the saved template's notes are the box's text (a POST: no test, a plain Save)
     let e = empty_vault();
     let s = format!(
-        "{SHOWN}{}{OPEN}text stage-azure\n{TO_ADDRESS}text curl -X POST -H \"Authorization: Bearer {KEY}\" https://api.example.test/v1/items?dry_run=1\nsettle\nclick-at /vault/quick/save/rect\nwait-for 15000 /vault/counts/templates == 1\nsettle\n",
+        "{SHOWN}{}{OPEN}text staging-api\n{TO_ADDRESS}text curl -X POST -H \"Authorization: Bearer {KEY}\" https://api.example.test/v1/items?dry_run=1\nsettle\nclick-at /vault/quick/save/rect\nwait-for 15000 /vault/counts/templates == 1\nsettle\n",
         unlock()
     );
     let (code, out) = run(&e, &s);
@@ -1156,7 +1156,7 @@ fn a_second_key_says_to_use_advanced() {
 fn a_key_in_the_path_keeps_no_path_and_says_so() {
     let e = empty_vault();
     let s = format!(
-        "{SHOWN}{}{OPEN}text stage-azure\n{TO_ADDRESS}text curl -H \"Authorization: Bearer {KEY}\" {KEY_PATH_ADDRESS}?limit=5\n{}{}click-at /vault/quick/save/rect\nwait-for 15000 /vault/counts/templates == 1\nsettle\n{}",
+        "{SHOWN}{}{OPEN}text staging-api\n{TO_ADDRESS}text curl -H \"Authorization: Bearer {KEY}\" {KEY_PATH_ADDRESS}?limit=5\n{}{}click-at /vault/quick/save/rect\nwait-for 15000 /vault/counts/templates == 1\nsettle\n{}",
         unlock(),
         painted(&e, "frame.json"),
         dump(&e, "a.json"),
@@ -1184,7 +1184,7 @@ fn a_key_in_the_path_keeps_no_path_and_says_so() {
 fn kept_headers_are_shown_with_their_hint_and_can_be_removed() {
     let e = empty_vault();
     let s = format!(
-        "{SHOWN}{}{OPEN}text stage-azure\n{TO_ADDRESS}text curl -X POST -H \"Authorization: Bearer {KEY}\" -H \"anthropic-version: 2023-06-01\" -H \"openai-beta: assistants=v2\" https://api.example.test/v1/items\nsettle\nscroll-at /vault/quick/name/rect 400\nsettle\n{}{}click-at /vault/quick/headers/0/remove\nsettle\n{}{}click-at /vault/quick/save/rect\nwait-for 15000 /vault/counts/templates == 1\nsettle\n",
+        "{SHOWN}{}{OPEN}text staging-api\n{TO_ADDRESS}text curl -X POST -H \"Authorization: Bearer {KEY}\" -H \"anthropic-version: 2023-06-01\" -H \"openai-beta: assistants=v2\" https://api.example.test/v1/items\nsettle\nscroll-at /vault/quick/name/rect 400\nsettle\n{}{}click-at /vault/quick/headers/0/remove\nsettle\n{}{}click-at /vault/quick/save/rect\nwait-for 15000 /vault/counts/templates == 1\nsettle\n",
         unlock(),
         dump(&e, "a.json"),
         painted(&e, "p.json"),
@@ -1220,12 +1220,12 @@ fn a_refused_paste_leaves_nothing_in_any_box() {
         (format!("curl -H \"Cookie: sid={CANARY}1\" https://api.example.test/v1/items"), NO_STORABLE_KEY),
     ] {
         let e = empty_vault();
-        let s = format!("{SHOWN}{OPEN}text stage-azure\n{TO_ADDRESS}text {pasted}\n{}{}key ctrl+z\nsettle\n{}", painted(&e, "frame.json"), dump(&e, "a.json"), dump(&e, "undone.json"));
+        let s = format!("{SHOWN}{OPEN}text staging-api\n{TO_ADDRESS}text {pasted}\n{}{}key ctrl+z\nsettle\n{}", painted(&e, "frame.json"), dump(&e, "a.json"), dump(&e, "undone.json"));
         let (code, out) = run(&e, &s);
         assert_eq!(code, 0, "{out}");
         for n in ["a.json", "undone.json"] {
             let q = quick(&e, n);
-            assert_eq!(q["name"]["value"], "stage-azure", "{n}: what was typed before stays");
+            assert_eq!(q["name"]["value"], "staging-api", "{n}: what was typed before stays");
             assert_eq!(q["address"]["value"], "", "{n}: {pasted}: {q}");
             assert_eq!(q["key"]["filled"], false, "{n}");
             assert_eq!(q["notes"]["value"], "", "{n}");
@@ -1344,7 +1344,7 @@ fn a_key_typed_in_a_sentence_never_stays_in_a_plain_box() {
     let e = empty_vault();
     // (the name typed before the key was wiped with it: Backspace clears the latch, the name is typed again) (Backspace, not Ctrl+A, ends the latch)
     let s = format!(
-        "{SHOWN}{}{OPEN}{}key backspace\ntype stage-azure\nkey tab\ntext {ADDRESS}\nclick-at /vault/quick/save/rect\nwait-for 15000 /vault/counts/templates == 1\nsettle\n",
+        "{SHOWN}{}{OPEN}{}key backspace\ntype staging-api\nkey tab\ntext {ADDRESS}\nclick-at /vault/quick/save/rect\nwait-for 15000 /vault/counts/templates == 1\nsettle\n",
         unlock(),
         typed_in_chunks(&e, "m", &format!("stage {KEY}"), 4)
     );
@@ -1383,7 +1383,7 @@ fn eight_headers() -> String {
 fn what_agents_can_see_is_in_view_before_save() {
     let e = empty_vault();
     let s = format!(
-        "resize 700 640\n{SHOWN}{OPEN}text stage-azure\n{TO_ADDRESS}text {}\n{}{}scroll-at /vault/quick/notes/rect 3000\nsettle\n{}{}",
+        "resize 700 640\n{SHOWN}{OPEN}text staging-api\n{TO_ADDRESS}text {}\n{}{}scroll-at /vault/quick/notes/rect 3000\nsettle\n{}{}",
         eight_headers(),
         dump(&e, "first.json"),
         painted(&e, "first-painted.json"),
@@ -1405,7 +1405,7 @@ fn what_agents_can_see_is_in_view_before_save() {
     assert!(painted_text(&e, "scrolled-painted.json").contains("v7-version: 2023-06-08"));
     // a new paste asks again
     let e = empty_vault();
-    let s = format!("resize 700 640\n{SHOWN}{OPEN}text stage-azure\n{TO_ADDRESS}text {}\nscroll-at /vault/quick/notes/rect 3000\nsettle\nkey ctrl+a\ntext {}\n{}", eight_headers(), eight_headers(), dump(&e, "again.json"));
+    let s = format!("resize 700 640\n{SHOWN}{OPEN}text staging-api\n{TO_ADDRESS}text {}\nscroll-at /vault/quick/notes/rect 3000\nsettle\nkey ctrl+a\ntext {}\n{}", eight_headers(), eight_headers(), dump(&e, "again.json"));
     let (code, out) = run(&e, &s);
     assert_eq!(code, 0, "{out}");
     assert_eq!(quick(&e, "again.json")["save"]["why"], SCROLL_FIRST);
@@ -1416,7 +1416,7 @@ fn what_agents_can_see_is_in_view_before_save() {
 fn notes_that_look_like_a_key_or_an_id_are_refused_at_save() {
     let e = empty_vault();
     let s = format!(
-        "{SHOWN}{OPEN}text stage-azure\nkey tab\ntext {ADDRESS}\nkey tab\ntext {KEY}\nclick-at /vault/quick/notes/rect\ntext pin zq7canary1 grouped ABCD-EFGH-1234-WXYZ\nsettle\n{}",
+        "{SHOWN}{OPEN}text staging-api\nkey tab\ntext {ADDRESS}\nkey tab\ntext {KEY}\nclick-at /vault/quick/notes/rect\ntext pin zq7canary1 grouped ABCD-EFGH-1234-WXYZ\nsettle\n{}",
         dump(&e, "a.json")
     );
     let (code, out) = run(&e, &s);
@@ -1433,7 +1433,7 @@ fn notes_that_look_like_a_key_or_an_id_are_refused_at_save() {
         format!("curl -H \"Authorization: Bearer {KEY}\" \"https://api.example.test/v1/items?{}\"", long.join("&")),
     ] {
         let e = empty_vault();
-        let s = format!("{SHOWN}{OPEN}text stage-azure\n{TO_ADDRESS}text {cmd}\nscroll-at /vault/quick/notes/rect 3000\nsettle\n{}", dump(&e, "a.json"));
+        let s = format!("{SHOWN}{OPEN}text staging-api\n{TO_ADDRESS}text {cmd}\nscroll-at /vault/quick/notes/rect 3000\nsettle\n{}", dump(&e, "a.json"));
         let (code, out) = run(&e, &s);
         assert_eq!(code, 0, "{out}");
         let q = quick(&e, "a.json");
@@ -1517,10 +1517,10 @@ fn a_key_sent_in_chunks_leaves_no_tail() {
     // savable after)
     let header = "click-at /vault/quick/sent/rect\nwait-for 5000 /dropdown != null\ntext A header\nkey enter\nwait-for 5000 /vault/quick/sent/value == \"header\"\nsettle\n";
     let cases: [(&str, String, String); 4] = [
-        ("name", String::new(), format!("key backspace\ntype stage-azure\nclick-at /vault/quick/address/rect\ntext {ADDRESS}\n")),
-        ("address", "text stage-azure\n".into(), format!("key backspace\ntype {ADDRESS}\n")),
-        ("extra", format!("text stage-azure\nkey tab\ntext {ADDRESS}\n{header}"), "key backspace\ntype X-API-Key\n".into()),
-        ("notes", format!("text stage-azure\nkey tab\ntext {ADDRESS}\n"), String::new()),
+        ("name", String::new(), format!("key backspace\ntype staging-api\nclick-at /vault/quick/address/rect\ntext {ADDRESS}\n")),
+        ("address", "text staging-api\n".into(), format!("key backspace\ntype {ADDRESS}\n")),
+        ("extra", format!("text staging-api\nkey tab\ntext {ADDRESS}\n{header}"), "key backspace\ntype X-API-Key\n".into()),
+        ("notes", format!("text staging-api\nkey tab\ntext {ADDRESS}\n"), String::new()),
     ];
     let windows = key_windows();
     for (field, before, after) in &cases {
@@ -1587,7 +1587,7 @@ fn the_dump_shows_the_address_only_as_an_address() {
 fn what_the_user_must_know_of_a_paste_stays_in_the_footer() {
     let e = empty_vault();
     let s = format!(
-        "resize 700 640\n{SHOWN}{OPEN}text stage-azure\n{TO_ADDRESS}text curl -H \"Authorization: Bearer {KEY}\" -H \"X-Api-Key: {KEY_B}\" -H \"X-Trace: abc\" -H \"anthropic-version: 2023-06-01\" https://api.example.test/v1/items\n{}{}",
+        "resize 700 640\n{SHOWN}{OPEN}text staging-api\n{TO_ADDRESS}text curl -H \"Authorization: Bearer {KEY}\" -H \"X-Api-Key: {KEY_B}\" -H \"X-Trace: abc\" -H \"anthropic-version: 2023-06-01\" https://api.example.test/v1/items\n{}{}",
         painted(&e, "frame.json"),
         dump(&e, "a.json")
     );
@@ -1603,7 +1603,7 @@ fn what_the_user_must_know_of_a_paste_stays_in_the_footer() {
 fn every_row_agents_can_see_is_shown_before_save() {
     // a block taller than two body heights: one jump that brings its last rows into view skips
     // the middle ones
-    let start = |e: &Env| format!("resize 700 470\n{SHOWN}{OPEN}text stage-azure\n{TO_ADDRESS}text {}\nsettle\n{}", eight_headers(), dump(e, "first.json"));
+    let start = |e: &Env| format!("resize 700 470\n{SHOWN}{OPEN}text staging-api\n{TO_ADDRESS}text {}\nsettle\n{}", eight_headers(), dump(e, "first.json"));
     // where the rows are (the layout is the same in every run)
     let e = empty_vault();
     let (code, out) = run(&e, &start(&e));

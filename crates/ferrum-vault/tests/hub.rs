@@ -779,7 +779,7 @@ fn tools_list_is_the_document_verbatim() {
 /// and an example.
 fn proposal() -> Value {
     json!({
-        "name": "stage-azure",
+        "name": "staging-api",
         "address": "https://api.example.com/public/v1",
         "sent_as": "header",
         "header_name": "api-key",
@@ -817,7 +817,7 @@ fn a_proposal_becomes_a_checked_call() {
     match got {
         ToolCall::Propose(Ok(c)) => {
             assert_eq!(*c, expected);
-            assert_eq!(c.name(), "stage-azure");
+            assert_eq!(c.name(), "staging-api");
             assert_eq!(c.host(), "api.example.com");
             assert_eq!(c.base_url(), "https://api.example.com/public/v1");
         }
@@ -854,14 +854,14 @@ fn a_refused_proposal_is_a_call_with_its_refusal_and_none_of_its_text() {
     }
     // an accepted one prints none of its facts either
     let shown = format!("{:?}", route(&call("propose_connection", proposal())));
-    for fact in ["stage-azure", "api.example.com", "api-key", "2024-02-01", "changed_since"] {
+    for fact in ["staging-api", "api.example.com", "api-key", "2024-02-01", "changed_since"] {
         assert!(!shown.contains(fact), "{fact} in {shown}");
     }
 }
 
 #[test]
 fn proposal_arguments_that_are_no_object_are_refused() {
-    for args in [json!([]), json!("stage-azure"), json!(5), json!(null), json!(true)] {
+    for args in [json!([]), json!("staging-api"), json!(5), json!(null), json!(true)] {
         let (code, message) = refused(&call("propose_connection", args.clone()));
         assert_eq!(code, "bad_request", "{args}");
         assert_eq!(message, "arguments: must be an object", "{args}");

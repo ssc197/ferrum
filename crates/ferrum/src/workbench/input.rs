@@ -379,6 +379,13 @@ impl Workbench {
             cx.request_redraw();
             return;
         }
+        // An overlay on top of the welcome page: nothing under it is hovered (the overlay takes the
+        // pointer, so no move would end it), and the hand goes with it.
+        if super::welcome::hover_is_page(self.hover) && super::welcome::covered(self) {
+            self.hover = None;
+            cx.set_cursor(CursorIcon::Default);
+            cx.request_redraw();
+        }
         // 1. Modal dialog captures everything.
         let now = self.clock.now();
         if let Some(m) = self.modal.as_mut() {
@@ -394,7 +401,10 @@ impl Workbench {
         }
         // 2. Menus.
         if self.handle_menus(ev, cx) {
-            cx.request_redraw();
+            // a pointer move asks for a frame itself, only when the menu's highlight changed
+            if !matches!(ev, Event::MouseMove { .. }) {
+                cx.request_redraw();
+            }
             return;
         }
         // 2b. The anchored dropdown of a composer control (it gives way to any other overlay).
@@ -402,7 +412,10 @@ impl Workbench {
             self.dropdown = None;
         }
         if self.dropdown.is_some() && crate::dropdown::event(self, ev, cx) {
-            cx.request_redraw();
+            // a pointer move asks for a frame itself, only when the highlighted row changed
+            if !matches!(ev, Event::MouseMove { .. }) {
+                cx.request_redraw();
+            }
             return;
         }
         // 3. Quick input.
@@ -735,8 +748,10 @@ impl Workbench {
                 },
                 Event::MouseMove { pos, .. } => {
                     let h = menu.hit(*pos);
-                    if h.is_some() {
+                    let mut changed = false;
+                    if h.is_some() && menu.selected != h {
                         menu.selected = h;
+                        changed = true;
                     }
                     // Hovering another title switches menus.
                     if !is_ctx
@@ -744,6 +759,10 @@ impl Workbench {
                         && self.menu_open.as_ref().is_some_and(|(cur, _)| *cur != i)
                     {
                         self.open_menu(i);
+                        changed = true;
+                    }
+                    if changed {
+                        cx.request_redraw();
                     }
                     return true;
                 }
@@ -984,6 +1003,11 @@ impl Workbench {
                     crate::agent_mode::nav::pointer(self, ev, cx);
                 }
                 self.pane_pointer_event(ev, Some(pos), cx);
+                // The page's rows, links and controls take a click: the hand (the same Pointer a link
+                // in the editor shows).
+                if super::welcome::hover_is_page(hover) {
+                    cursor = CursorIcon::Pointer;
+                }
                 cx.set_cursor(cursor);
             }
             Event::MouseLeave => {

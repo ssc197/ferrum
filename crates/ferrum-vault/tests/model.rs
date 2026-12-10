@@ -7,7 +7,7 @@ fn loremapi() -> Template {
         r#"{
   "name": "loremapi",
   "description": "Prompt management",
-  "base_url": "https://cloud.loremapi.com",
+  "base_url": "https://cloud.loremapi.example",
   "has_projects": true,
   "environments": [
     {"name": "stage", "protected": false, "reads": "allow", "base_url": null},
