@@ -1,5 +1,5 @@
 //! Lost commits, uncommitted changes, ignored files, the row digest and cancellation
-//! against real temporary repositories.
+//! , against real temporary repositories.
 mod worktrees_fixture;
 
 use ferrum_workspace::git::worktrees::*;

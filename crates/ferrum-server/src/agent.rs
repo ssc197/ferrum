@@ -830,8 +830,7 @@ pub struct TerminalStart {
 /// 5. it names a program (`shell`);
 /// 6. no argument holds a NUL;
 ///    6b. the program's name (`COMMAND_MAX`), the arguments and the environment are within a
-///    definition's own limits, in bytes
-/// refused with [`TOO_LARGE`] before anything is
+///    definition's own limits, in bytes ([`terminal_too_large`]), refused with [`TOO_LARGE`] before anything is
 ///    resolved;
 ///    then every environment name is valid, none loads code or chooses the program
 ///    (`policy::loader_env`, any case), no locale value holds a path, no two names differ only

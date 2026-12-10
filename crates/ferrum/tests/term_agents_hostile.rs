@@ -787,6 +787,7 @@ fn bare_names(v: &Value) -> Vec<String> {
     // title "<name> · <date>"); the form's typed values; the built-in agents'
     // detection results (the built-in Codex's own hint says "Install Codex CLI": not a name);
     // Agent Mode's title bar, which shows the chat's title, and a chat's default title is
+    // "<name> · <date>" (the
     // title bar carries no mark), and the OS window title made of it (`/title`)
     // of the stored chats only their `name`, `title` and
     // `agentName`; of the form only its fields' typed `value`

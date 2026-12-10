@@ -29,7 +29,7 @@ use crate::workbench::Workbench;
 /// The tag of the first-run dialog.
 pub const CONFIRM_DIALOG: &str = "agent-terminal-confirm";
 
-/// What a terminal agent is, in the dialog: the form's
+/// What a terminal agent is, in the dialog. changed: the form's
 /// statement, the one text of it.
 pub const STATEMENT: &str = super::form::STATEMENT;
 

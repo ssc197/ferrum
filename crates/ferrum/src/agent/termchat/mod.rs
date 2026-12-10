@@ -67,7 +67,7 @@ use ferrum_gfx::Cx;
 pub const CHANGED_OUTSIDE: &str = "agent.terminal.changedOutside";
 /// Its text.
 pub const CHANGED_OUTSIDE_TEXT: &str = "Terminal agents in your settings changed outside Ferrum.";
-/// What a remote window whose server lacks the capability `terminal-agents` says
+/// What a remote window whose server lacks the capability `terminal-agents` says (the sentence of `ferrum_remote::term`, which refuses to send such a start).
 pub const TOO_OLD_TEXT: &str = ferrum_remote::term::NO_CAPABILITY;
 /// (Terminal in chat) The Terminal entry in a remote window whose server lacks the
 /// capability `terminal-chat` (the sentence of `ferrum_remote::term`, which refuses to send it).
