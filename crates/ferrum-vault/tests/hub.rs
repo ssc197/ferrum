@@ -72,7 +72,7 @@ fn initialize_answers_with_the_instructions_and_a_known_version() {
     assert_eq!(reply(route(&rpc("ping", json!({}))))["result"], json!({}));
     assert!(INSTRUCTIONS.starts_with("These tools reach HTTP APIs") && INSTRUCTIONS.ends_with("paste keys into the chat."));
     assert_eq!(SERVER_NAME, "ferrum");
-    // The instructions without the sentence about `propose_plan`, extracted from the doc.
+    // The instructions without the sentence about `propose_plan`.
     assert_eq!(INSTRUCTIONS, include_str!("fixtures/hub-instructions.txt"));
 }
 
@@ -749,13 +749,33 @@ fn results_are_one_compact_text_item() {
     assert!(e.get("error").is_none());
 }
 
-/// The schemas served are the ones
-/// print, read from the document itself (not only from the fixture copy). The one difference
-/// the document states: the `fetch` description's last sentence names `propose_plan`, which is not
-/// served yet.
+/// The repository's design document for the Vault, when the tree has one (a copy of the source
+/// tree without its `docs` folder does not). The checks of what the code serves never depend on it.
+fn vault_document() -> Option<String> {
+    std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/VAULT.md")).ok()
+}
+
+/// The schemas served are the ones in the design document, read from the document itself (not
+/// only from the fixture copy), when the document exists. The one difference the document states:
+/// the `fetch` description's last sentence names `propose_plan`, which is not served yet. What the
+/// code serves is checked either way: the four tools, each with a closed input schema, and the
+/// `fetch` description without the sentence about `propose_plan`.
 #[test]
 fn tools_list_is_the_document_verbatim() {
-    let doc = include_str!("../../../docs/VAULT.md");
+    let served = tools_list();
+    let tools = served["tools"].as_array().unwrap();
+    let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
+    assert_eq!(names, TOOLS);
+    for t in tools {
+        assert_eq!(t["inputSchema"]["additionalProperties"], json!(false), "{t}");
+    }
+    let served_fetch = tools.iter().find(|t| t["name"] == "fetch").unwrap();
+    assert!(!served_fetch["description"].as_str().unwrap().contains("propose_plan"), "{served_fetch}");
+    // the served list is the fixture's, whether or not the document is there
+    let fixture: Value = serde_json::from_str(include_str!("fixtures/hub-tools.json")).unwrap();
+    assert_eq!(served, fixture);
+
+    let Some(doc) = vault_document() else { return };
     let block = |heading: &str| -> Value {
         let at = doc.find(heading).unwrap_or_else(|| panic!("{heading} not in docs/VAULT.md"));
         let rest = &doc[at..];
@@ -769,7 +789,7 @@ fn tools_list_is_the_document_verbatim() {
     assert!(d.ends_with(c6), "{d}");
     fetch["description"] = json!(d.trim_end_matches(c6));
     let documented = json!({"tools": [block("### 8.1 `list_connections`"), block("### 8.2 `describe_connection`"), fetch, block("##### The tool `propose_connection`")]}); // (a fourth block, read under "##### The tool `propose_connection`")
-    assert_eq!(tools_list(), documented);
+    assert_eq!(served, documented);
 }
 
 
@@ -793,15 +813,16 @@ fn the_instructions_gain_the_propose_sentence_and_keep_their_first_bytes() {
     let served = initialize_result(None)["instructions"].as_str().unwrap().to_string();
     assert!(served.starts_with(INSTRUCTIONS), "{served}");
     assert_eq!(served, format!("{INSTRUCTIONS} {INSTRUCTIONS_PROPOSE}"));
-    // the first bytes are still the instructions without the `propose_plan` sentence, read from the document
+    // the first bytes are still the instructions without the `propose_plan` sentence
     assert_eq!(INSTRUCTIONS, include_str!("fixtures/hub-instructions.txt"));
     // word for word from the document
     assert_eq!(
         INSTRUCTIONS_PROPOSE,
         "To set up a connection the user does not have yet, call `propose_connection` with its name, its address and how the key is sent, never with the key: the user checks it and types the key in Ferrum, and you are not told what they did."
     );
-    let doc = include_str!("../../../docs/VAULT.md");
-    assert!(doc.replace('\n', " ").contains(INSTRUCTIONS_PROPOSE), "the sentence is the document's");
+    if let Some(doc) = vault_document() {
+        assert!(doc.replace('\n', " ").contains(INSTRUCTIONS_PROPOSE), "the sentence is the document's");
+    }
     // every version is answered with the same instructions
     for v in PROTOCOL_VERSIONS {
         assert_eq!(initialize_result(Some(v))["instructions"], json!(served));
