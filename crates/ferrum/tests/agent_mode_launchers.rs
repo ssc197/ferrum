@@ -601,6 +601,16 @@ fn package_linux_installs_the_agent_launcher() {
 /// their line ends into CRLF (`core.autocrlf`): the attribute pins them.
 #[test]
 fn the_files_the_licence_check_compares_keep_lf_line_ends() {
+    // A copy of the tree without its git data (an exported copy) has no attributes to ask git about:
+    // the rules in `.gitattributes` are read instead.
+    if !repo().join(".git").exists() {
+        let attrs = std::fs::read_to_string(repo().join(".gitattributes")).expect(".gitattributes");
+        let rules: Vec<Vec<&str>> = attrs.lines().map(|l| l.split_whitespace().collect()).collect();
+        for pat in ["THIRD-PARTY-NOTICES.txt", "packaging/licenses/*.txt"] {
+            assert!(rules.iter().any(|r| r.first() == Some(&pat) && r.contains(&"text") && r.contains(&"eol=lf")), "{pat} needs `text eol=lf` in .gitattributes: {attrs}");
+        }
+        return;
+    }
     for f in ["THIRD-PARTY-NOTICES.txt", "packaging/licenses/SOURCES.txt", "packaging/licenses/musl-1.2.5-COPYRIGHT.txt"] {
         let o = Command::new("git").current_dir(repo()).args(["check-attr", "text", "eol", "--", f]).output().expect("git");
         let t = String::from_utf8_lossy(&o.stdout).to_string();
