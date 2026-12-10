@@ -307,6 +307,9 @@ enum Proc {
 struct Turn {
     req: Value,
     cancelling: bool,
+    /// Written while a cycle Claude Code started by itself ran (or its result had not come):
+    /// the CLI may take the prompt into that cycle, whose result then ends this turn.
+    joined_cycle: bool,
     auth_failed: bool,
     /// Context use from the last assistant message (input + cache + output tokens).
     used: Option<u64>,
@@ -384,7 +387,14 @@ struct Sess {
     controls: HashMap<String, Ctl>,
     perms: HashMap<String, Perm>,
     tools: HashMap<String, ToolMeta>,
+    /// The main agent's streamed messages (`<message id>:<kind>`); cleared at each turn end.
     streamed: HashSet<String>,
+    /// The same per subagent (or unknown parent), by its stream owner key; each bounded, a
+    /// subagent's dropped when it ends.
+    sub_streamed: HashMap<String, HashSet<String>>,
+    /// A cycle Claude Code starts by itself (after a background task ended) runs, or its
+    /// result has not come yet.
+    cycle_running: bool,
     /// The message being streamed, per agent: `""` for the main agent, a subagent's launching
     /// call (or the parent id of a line that has no known one) otherwise. Bounded.
     stream_msg: HashMap<String, String>,
@@ -832,6 +842,8 @@ impl ClaudeBridge {
         s.danger_noted = false;
         s.stream_msg.clear();
         s.streamed.clear();
+        s.sub_streamed.clear();
+        s.cycle_running = false;
         s.controls.insert(ctl.clone(), Ctl::Init);
         for n in plan.notes {
             if !s.notes.contains(&n) {
@@ -900,7 +912,7 @@ impl ClaudeBridge {
         let tick = self.tick;
         let Some(s) = self.sessions.get_mut(sid) else { return };
         let Some(child) = s.child else { return };
-        s.turn = Some(Turn { req, cancelling: false, auth_failed: false, used: None });
+        s.turn = Some(Turn { req, cancelling: false, joined_cycle: s.cycle_running, auth_failed: false, used: None });
         s.has_conversation = true;
         s.last_used = tick;
         out.push(ClaudeOut::ToChild { child, line: prompt::user_line(content) });
@@ -1030,6 +1042,8 @@ impl ClaudeBridge {
                 perms: HashMap::new(),
                 tools: HashMap::new(),
                 streamed: HashSet::new(),
+                sub_streamed: HashMap::new(),
+                cycle_running: false,
                 stream_msg: HashMap::new(),
                 subs: subagents::Subs::default(),
                 models: Vec::new(),
@@ -1426,11 +1440,18 @@ impl ClaudeBridge {
             // ended: it ends no prompt turn (an open one is the user's next, still running)
             "result" if v.pointer("/origin/kind").and_then(Value::as_str) == Some("task-notification") => {
                 self.counters.task_cycle_results += 1;
-                // (an open turn keeps its stream state until its own result)
-                if let Some(s) = self.sessions.get_mut(sid)
-                    && s.turn.is_none()
-                {
-                    s.turn_streams_done();
+                let Some(s) = self.sessions.get_mut(sid) else { return out };
+                s.cycle_running = false;
+                match s.turn.as_ref().map(|t| t.joined_cycle) {
+                    // the prompt was written while the cycle ran: the CLI may have taken it
+                    // into the cycle, and this is the only result it gets
+                    Some(true) => {
+                        self.cli_result(sid, &v, &mut out);
+                        self.ask_context_usage(sid, &mut out);
+                    }
+                    // (an open turn keeps its stream state until its own result)
+                    Some(false) => {}
+                    None => s.turn_streams_done(),
                 }
             }
             "result" => {
@@ -2099,6 +2120,7 @@ impl ClaudeBridge {
         let ev = v.get("event").cloned().unwrap_or(Value::Null);
         // each agent streams its own message: a subagent's never replaces the main agent's
         let owner = s.subs.owner(v);
+        s.note_cycle(&owner);
         match str_of(&ev, "type").unwrap_or("") {
             "message_start" => s.stream_start(owner.key(), ev.get("message").and_then(|m| str_of(m, "id")).map(|m| cap(m, 200))),
             "content_block_delta" => {
@@ -2110,9 +2132,7 @@ impl ClaudeBridge {
                 };
                 let Some(text) = text.filter(|t| !t.is_empty()) else { return };
                 let mid = s.stream_msg.get(owner.key()).cloned();
-                if s.streamed.len() < MAX_STREAMED_KEYS {
-                    s.streamed.insert(Sess::stream_key(owner.key(), mid.as_deref().unwrap_or(""), k));
-                }
+                s.note_streamed(owner.key(), mid.as_deref().unwrap_or(""), k);
                 out.push(Self::chunk(sid, &owner, thought, mid.as_deref(), text));
             }
             _ => {}
@@ -2186,6 +2206,7 @@ impl ClaudeBridge {
         let mid = str_of(&msg, "id").map(|m| cap(m, 200));
         let Some(s) = self.sessions.get_mut(sid) else { return };
         let owner = s.subs.owner(v);
+        s.note_cycle(&owner);
         if let Some(e) = str_of(v, "error")
             && let Some(t) = s.turn.as_mut()
             && (e == "authentication_failed" || e == "oauth_org_not_allowed")
@@ -2199,7 +2220,7 @@ impl ClaudeBridge {
             let n = |k: &str| u.get(k).and_then(Value::as_u64).unwrap_or(0);
             t.used = Some(n("input_tokens") + n("cache_creation_input_tokens") + n("cache_read_input_tokens") + n("output_tokens"));
         }
-        let streamed = |s: &Sess, k: &str| s.streamed.contains(&Sess::stream_key(owner.key(), mid.as_deref().unwrap_or(""), k)) || s.streamed.contains(&Sess::stream_key(owner.key(), "", k));
+        let streamed = |s: &Sess, k: &str| s.was_streamed(owner.key(), mid.as_deref().unwrap_or(""), k) || s.was_streamed(owner.key(), "", k);
         let Some(blocks) = msg.get("content").and_then(Value::as_array) else { return };
         for b in blocks.iter().take(512) {
             let Some(s) = self.sessions.get(sid) else { return };
@@ -2275,6 +2296,8 @@ impl ClaudeBridge {
     fn cli_result(&mut self, sid: &str, v: &Value, out: &mut Vec<ClaudeOut>) {
         let hint = sign_in_hint(&self.cfg.features);
         let Some(s) = self.sessions.get_mut(sid) else { return };
+        // whatever the CLI ran before this result is over
+        s.cycle_running = false;
         let Some(t) = s.turn.take() else {
             self.counters.results_without_turn += 1;
             return;

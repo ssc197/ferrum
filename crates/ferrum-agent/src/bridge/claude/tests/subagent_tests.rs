@@ -635,3 +635,108 @@ fn the_initialize_request_declares_the_per_task_stop() {
     let init = lines(&out).pop().unwrap().1;
     assert_eq!(init["request"], json!({"subtype":"initialize","perTaskStopAffordance":true}));
 }
+
+/// A prompt written while a cycle Claude Code started by itself runs may be taken into that
+/// cycle: its one result then ends the user's turn (also when the turn is being stopped).
+#[test]
+fn a_prompt_written_while_a_task_cycle_runs_ends_with_that_cycles_result() {
+    let (mut t, _) = ready_clock();
+    let (p1, _) = t.prompt("x");
+    t.cli(explore("task1"));
+    t.cli(started("a1", "task1", true));
+    t.cli(async_launched("task1"));
+    assert_eq!(response(&t.cli(ok_result()), p1)["result"]["stopReason"], "end_turn");
+    // the background task ends: Claude Code starts its own cycle
+    t.cli(task("task_notification", json!({"task_id":"a1","status":"completed"})));
+    t.cli(json!({"type":"user","parent_tool_use_id":null,"message":{"role":"user","content":[{"type":"text","text":NOTIFICATION}]}}));
+    let (p2, _) = t.prompt("next");
+    t.cli(json!({"type":"assistant","parent_tool_use_id":null,"message":{"id":"m8","content":[{"type":"text","text":"Both done."}]}}));
+    let out = t.cli(cycle_result());
+    assert_eq!(response(&out, p2)["result"]["stopReason"], "end_turn", "{out:?}");
+    // a cycle seen only by its output (no task end before it), stopped while it runs
+    let sid = t.sid.clone();
+    t.cli(json!({"type":"assistant","parent_tool_use_id":null,"message":{"id":"m9","content":[{"type":"text","text":"More."}]}}));
+    let (p3, _) = t.prompt("again");
+    t.client(json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId": sid}}));
+    let mut r = cycle_result();
+    r["subtype"] = json!("error_during_execution");
+    r["is_error"] = json!(true);
+    let out = t.cli(r);
+    assert_eq!(response(&out, p3)["result"]["stopReason"], "cancelled", "{out:?}");
+    // the next turn opened with no cycle running waits for its own result
+    let (p4, _) = t.prompt("y");
+    assert!(values(&t.cli(cycle_result())).iter().all(|v| v.get("id").is_none() || v.get("method").is_some()));
+    assert_eq!(response(&t.cli(ok_result()), p4)["result"]["stopReason"], "end_turn");
+}
+
+/// A launch asked for in the background is not stopped with its turn before Claude Code says
+/// anything about it; one the bridge stopped itself takes the CLI's later end.
+#[test]
+fn a_background_launch_survives_a_stopped_turn_and_a_cli_end_replaces_an_inferred_stop() {
+    let (mut t, _) = ready_clock();
+    let (p1, _) = t.prompt("x");
+    let u = updates(&t.cli(launch("bg", json!({"description":"Explore","prompt":"look","run_in_background":true}))));
+    assert_eq!(marker(&u[0])["background"], true, "the input's flag is the first hint");
+    // a launch with a running task that did not say how it runs, and no result yet
+    t.cli(explore("pending"));
+    t.cli(task("task_started", json!({"task_id":"a2","tool_use_id":"pending","description":"Explore","task_type":"local_agent"})));
+    // a plain foreground one
+    t.cli(explore("fg"));
+    let sid = t.sid.clone();
+    t.client(json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId": sid}}));
+    let out = t.cli(json!({"type":"result","subtype":"error_during_execution","is_error":true,"errors":["[Request interrupted by user]"]}));
+    assert_eq!(response(&out, p1)["result"]["stopReason"], "cancelled");
+    let u = updates(&out);
+    assert!(of(&u, "bg").is_empty() && of(&u, "pending").is_empty(), "{u:?}");
+    assert_eq!(marker(of(&u, "fg")[0])["state"], "stopped");
+    // the session still counts as busy: a subagent runs
+    assert!(t.b.sessions.get(&sid).unwrap().subs.any_running());
+    // the CLI's end replaces the stop the bridge inferred for "fg"
+    t.cli(started("a3", "fg", false));
+    let u = updates(&t.cli(task("task_updated", json!({"task_id":"a3","patch":{"status":"completed"}}))));
+    assert_eq!(marker(of(&u, "fg")[0])["state"], "done", "{u:?}");
+    // a CLI-reported end stays the first
+    let u = updates(&t.cli(task("task_notification", json!({"task_id":"a3","status":"failed"}))));
+    assert!(of(&u, "fg").is_empty(), "{u:?}");
+}
+
+/// Subagent text that fills its stream bookkeeping never turns off the main agent's dedupe.
+#[test]
+fn many_streamed_subagent_messages_leave_the_main_agents_dedupe_working() {
+    let (mut t, _) = ready_clock();
+    let (p1, _) = t.prompt("x");
+    t.cli(explore("bg"));
+    t.cli(started("a1", "bg", true));
+    t.cli(async_launched("bg"));
+    let sub = |e: Value| json!({"type":"stream_event","parent_tool_use_id":"bg","agent_id":"a1","event":e});
+    for i in 0..1100 {
+        t.cli(sub(json!({"type":"message_start","message":{"id":format!("s{i}")}})));
+        t.cli(sub(json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"x"}})));
+    }
+    let main = |e: Value| json!({"type":"stream_event","parent_tool_use_id":null,"event":e});
+    t.cli(main(json!({"type":"message_start","message":{"id":"m1"}})));
+    t.cli(main(json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Hello"}})));
+    let u = updates(&t.cli(json!({"type":"assistant","parent_tool_use_id":null,"message":{"id":"m1","content":[{"type":"text","text":"Hello"}]}})));
+    assert!(u.is_empty(), "streamed already: {u:?}");
+    // the subagent's own latest message is deduped too
+    t.cli(sub(json!({"type":"message_start","message":{"id":"last"}})));
+    t.cli(sub(json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Bye"}})));
+    let u = updates(&t.cli(json!({"type":"assistant","parent_tool_use_id":"bg","agent_id":"a1","message":{"id":"last","content":[{"type":"text","text":"Bye"}]}})));
+    assert!(u.is_empty(), "streamed already: {u:?}");
+    assert_eq!(response(&t.cli(ok_result()), p1)["result"]["stopReason"], "end_turn");
+}
+
+/// A foreground task with no known launching call (a forked command) does not keep its
+/// session from being closed to make room.
+#[test]
+fn a_foreground_task_without_a_launching_call_does_not_hold_the_session() {
+    let mut c = cfg();
+    c.max_live_children = 1;
+    let (mut t, _) = ready_with(c);
+    let first = t.child;
+    let (pid, _) = t.prompt("x");
+    t.cli(started("f1", "forked-command-1", false));
+    assert_eq!(response(&t.cli(ok_result()), pid)["result"]["stopReason"], "end_turn");
+    let (_, out) = t.req("session/new", json!({"cwd":"/w"}));
+    assert!(out.iter().any(|o| matches!(o, ClaudeOut::CloseChild { child } if *child == first)), "{out:?}");
+}

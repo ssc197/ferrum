@@ -124,6 +124,11 @@ pub struct SubagentInfo {
     /// The bridge's clock when it started / ended (milliseconds).
     pub started_ms: Option<u64>,
     pub ended_ms: Option<u64>,
+    /// The end is the bridge's inference (its turn was stopped), not the agent's report: a
+    /// later reported end replaces it.
+    pub inferred_end: Option<bool>,
+    /// False: the agent cannot stop this subagent alone ([`STOP_METHOD`] is not offered).
+    pub stoppable: Option<bool>,
     /// The agent's id for it (what [`STOP_METHOD`] names).
     pub task_id: Option<String>,
     pub subagent_type: Option<String>,
@@ -148,6 +153,8 @@ impl SubagentInfo {
             end_unknown: get("endUnknown").and_then(Value::as_bool),
             started_ms: get("startedMs").and_then(Value::as_u64),
             ended_ms: get("endedMs").and_then(Value::as_u64),
+            inferred_end: get("inferredEnd").and_then(Value::as_bool),
+            stoppable: get("stoppable").and_then(Value::as_bool),
             task_id: text(get("taskId"), MAX_SHORT),
             subagent_type: text(get("subagentType"), MAX_SHORT),
             description: text(get("description"), MAX_SHORT),
@@ -174,6 +181,12 @@ impl SubagentInfo {
         if let Some(n) = self.ended_ms {
             v["endedMs"] = json!(n);
         }
+        if let Some(b) = self.inferred_end {
+            v["inferredEnd"] = json!(b);
+        }
+        if let Some(b) = self.stoppable {
+            v["stoppable"] = json!(b);
+        }
         for (k, s) in [("taskId", &self.task_id), ("subagentType", &self.subagent_type), ("description", &self.description), ("prompt", &self.prompt)] {
             if let Some(s) = s {
                 v[k] = json!(s);
@@ -190,7 +203,7 @@ impl SubagentInfo {
         macro_rules! take {
             ($($f:ident),*) => { $( if u.$f.is_some() { self.$f = u.$f; } )* };
         }
-        take!(state, background, end_unknown, started_ms, ended_ms, task_id, subagent_type, description, prompt, progress);
+        take!(state, background, end_unknown, started_ms, ended_ms, inferred_end, stoppable, task_id, subagent_type, description, prompt, progress);
     }
 
     pub fn cost(&self) -> usize {
@@ -211,6 +224,10 @@ pub struct SubagentRun {
     /// The message `answer` holds (text of another message replaces it).
     pub(crate) answer_message: Option<String>,
     pub state: SubagentState,
+    /// Its end was inferred (its turn was stopped): the agent's own later end replaces it.
+    pub inferred_end: bool,
+    /// The agent cannot stop it alone (an agent without [`STOP_METHOD`]).
+    pub stop_unavailable: bool,
     pub started_ms: u64,
     pub ended_ms: Option<u64>,
     pub background: bool,
@@ -225,6 +242,11 @@ pub struct SubagentRun {
 }
 
 impl SubagentRun {
+    /// It runs and its agent can stop it alone ([`STOP_METHOD`]).
+    pub fn can_stop(&self) -> bool {
+        !self.state.is_ended() && !self.stop_unavailable
+    }
+
     /// The text of its state ([`label`]).
     pub fn label(&self) -> &'static str {
         label(self.state, self.background, self.end_unknown)
@@ -257,13 +279,19 @@ impl SubagentRun {
         if let Some(p) = &info.progress {
             self.progress = Some(p.clone());
         }
-        // the first end is the end: a later message never revives or relabels it
+        if let Some(b) = info.stoppable {
+            self.stop_unavailable = !b;
+        }
+        // the first reported end is the end: a later message never revives or relabels it;
+        // only an end the bridge inferred gives way to a reported one
+        let inferred = info.inferred_end == Some(true);
         if let Some(s) = info.state
-            && !self.state.is_ended()
+            && (!self.state.is_ended() || (self.inferred_end && s.is_ended() && !inferred))
         {
             self.state = s;
             if s.is_ended() {
                 self.ended_ms = Some(info.ended_ms.unwrap_or(now));
+                self.inferred_end = inferred;
             }
         }
     }
@@ -315,6 +343,33 @@ mod tests {
         assert_eq!((r.state, r.ended_ms, r.label()), (SubagentState::Stopped, Some(20), STOPPED));
         r.apply(&SubagentInfo { state: Some(SubagentState::Done), ended_ms: Some(30), ..Default::default() }, 30);
         assert_eq!((r.state, r.ended_ms), (SubagentState::Stopped, Some(20)), "a later end is ignored");
+    }
+
+    /// An end the bridge inferred gives way to the agent's reported end; a reported one stays.
+    #[test]
+    fn a_reported_end_replaces_an_inferred_one_only() {
+        let mut r = SubagentRun::default();
+        r.apply(&SubagentInfo::parse(&json!({"state":"running"})).unwrap(), 1);
+        r.apply(&SubagentInfo::parse(&json!({"state":"stopped","inferredEnd":true,"endedMs":5})).unwrap(), 5);
+        assert_eq!((r.state, r.inferred_end), (SubagentState::Stopped, true));
+        r.apply(&SubagentInfo::parse(&json!({"state":"stopped","inferredEnd":true,"progress":{"toolUses":1}})).unwrap(), 6);
+        assert_eq!((r.state, r.ended_ms), (SubagentState::Stopped, Some(5)), "a repeated inference changes nothing");
+        r.apply(&SubagentInfo::parse(&json!({"state":"done","endedMs":9})).unwrap(), 9);
+        assert_eq!((r.state, r.ended_ms, r.inferred_end), (SubagentState::Done, Some(9), false));
+        r.apply(&SubagentInfo::parse(&json!({"state":"failed","endedMs":12})).unwrap(), 12);
+        assert_eq!((r.state, r.ended_ms), (SubagentState::Done, Some(9)), "the first reported end stays");
+    }
+
+    /// A run of an agent that cannot stop one subagent alone offers no stop.
+    #[test]
+    fn a_run_is_stoppable_unless_its_agent_says_not() {
+        let mut r = SubagentRun::default();
+        assert!(r.can_stop());
+        r.apply(&SubagentInfo::parse(&json!({"state":"running","stoppable":false})).unwrap(), 1);
+        assert!(!r.can_stop());
+        let mut r = SubagentRun::default();
+        r.apply(&SubagentInfo::parse(&json!({"state":"done"})).unwrap(), 1);
+        assert!(!r.can_stop(), "an ended one");
     }
 
     #[test]

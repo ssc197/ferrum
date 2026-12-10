@@ -215,15 +215,31 @@ fn a_sub_agent_row_is_marked_with_its_state() {
         let o = b.on_agent_line(&item("item/started", ty, id, "inProgress"));
         let u = &client(&o)[0]["params"]["update"];
         assert_eq!((u["title"].as_str(), u["status"].as_str()), (Some("Sub-agent"), Some("in_progress")));
-        assert_eq!(u["_meta"]["ferrum"]["subagent"], json!({"state": "running"}));
+        assert_eq!(u["_meta"]["ferrum"]["subagent"], json!({"state": "running", "stoppable": false}));
         let o = b.on_agent_line(&item("item/completed", ty, id, end));
         let u = &client(&o)[0]["params"]["update"];
         assert_eq!(u["status"], shown);
-        assert_eq!(u["_meta"]["ferrum"]["subagent"], json!({"state": state}));
+        assert_eq!(u["_meta"]["ferrum"]["subagent"], json!({"state": state, "stoppable": false}));
     }
     // no other row carries the mark
     let o = b.on_agent_line(&json!({"method": "item/started", "params": {"threadId": "thr-1", "turnId": "turn-1", "item": {"type": "webSearch", "id": "w1", "query": "q"}}}).to_string());
     assert!(client(&o)[0]["params"]["update"].get("_meta").is_none());
+}
+
+/// A sub-agent still running when its turn ends (stopped or not) ends as stopped with it.
+#[test]
+fn a_running_sub_agent_row_ends_stopped_with_its_turn() {
+    let d = tempfile::tempdir().unwrap();
+    let mut b = ready(d.path());
+    prompt(&mut b, 5, "x");
+    b.on_agent_line(&json!({"method": "item/started", "params": {"threadId": "thr-1", "turnId": "turn-1", "item": {"type": "collabAgentToolCall", "id": "s1", "status": "inProgress"}}}).to_string());
+    b.on_agent_line(&json!({"method": "item/started", "params": {"threadId": "thr-1", "turnId": "turn-1", "item": {"type": "webSearch", "id": "w1", "query": "q"}}}).to_string());
+    let o = b.on_agent_line(r#"{"method":"turn/completed","params":{"threadId":"thr-1","turn":{"id":"turn-1","items":[],"status":"interrupted"}}}"#);
+    let c = client(&o);
+    let s1 = c.iter().find(|m| m["params"]["update"]["toolCallId"] == "s1").expect("the sub-agent row is closed");
+    assert_eq!(s1["params"]["update"]["_meta"]["ferrum"]["subagent"], json!({"state": "stopped", "stoppable": false}), "{s1}");
+    let w1 = c.iter().find(|m| m["params"]["update"]["toolCallId"] == "w1").unwrap();
+    assert!(w1["params"]["update"].get("_meta").is_none(), "{w1}");
 }
 
 #[test]

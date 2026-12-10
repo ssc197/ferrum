@@ -1210,3 +1210,26 @@ fn a_running_subagent_is_stopped_when_the_cli_exits() {
     h.turn_end();
     h.state_until("stopped", &sid, |s| s.subagents["task1"].state == SubagentState::Stopped);
 }
+
+/// A step its run no longer keeps still reports its end to Activity.
+#[test]
+fn the_end_of_a_step_dropped_from_its_run_still_reaches_activity() {
+    let mut turn = vec![
+        json!({"agent_launch":{"id":"task1","description":"Edit many"}}),
+        json!({"task_started":{"task":"a1","tool_use":"task1"}}),
+        json!({"sub_tool":{"parent":"task1","task":"a1","id":"e1","name":"Edit","input":{"file_path":"$ROOT/a.txt","old_string":"hello","new_string":"bye"}}}),
+    ];
+    for i in 0..ferrum_agent::subagent::MAX_STEPS {
+        turn.push(json!({"sub_tool":{"parent":"task1","task":"a1","id":format!("r{i}"),"name":"Read","result":"x"}}));
+    }
+    turn.push(json!({"emit":{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"e1","content":"the edit failed","is_error":true}]},"parent_tool_use_id":"task1","agent_id":"a1","session_id":"$SID"}}));
+    turn.push(json!({"agent_result":{"id":"task1","task":"a1","text":"done"}}));
+    turn.push(json!({"text":"Finished"}));
+    let mut h = start(json!({"turns":[turn]}), |_| {});
+    let sid = h.session();
+    h.rt.prompt(&sid, "edit").unwrap();
+    assert_eq!(h.turn_end().0, Some(StopReason::EndTurn));
+    assert!(!h.rt.session(&sid).unwrap().tool_calls.contains_key("e1"), "the step was dropped from its run");
+    let e = h.rt.activity().entries().iter().find(|e| e.tool_call.as_deref() == Some("e1")).cloned().expect("the edit's entry");
+    assert_eq!(e.status, ferrum_agent::activity::Status::Failed, "{e:?}");
+}

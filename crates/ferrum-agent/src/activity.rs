@@ -259,7 +259,9 @@ pub struct ActivityLog {
     claims: std::collections::BTreeMap<TurnId, HashMap<String, WriteClaim>>,
     /// Tool calls that started a subagent which keeps running after its turn (a background
     /// subagent): the end of the turn does not end their entries. Bounded.
-    outliving: std::collections::HashSet<String>,
+    /// (By the order each was noted in, for the bound.)
+    outliving: HashMap<String, u64>,
+    outliving_seq: u64,
     /// Entries dropped by whole-turn eviction (diagnostics).
     pub evicted: u64,
 }
@@ -286,7 +288,8 @@ impl ActivityLog {
             generation: 0,
             current_turn: None,
             claims: std::collections::BTreeMap::new(),
-            outliving: std::collections::HashSet::new(),
+            outliving: HashMap::new(),
+            outliving_seq: 0,
             evicted: 0,
         }
     }
@@ -400,7 +403,7 @@ impl ActivityLog {
     pub fn end_turn(&mut self, turn: TurnId, at_ms: u64, stop: &str) -> EntryId {
         // whatever the agent left running is over now, except a subagent in the background
         let outliving = &self.outliving;
-        for e in self.entries.iter_mut().filter(|e| e.turn == turn && e.status.is_active() && !e.tool_call.as_ref().is_some_and(|t| outliving.contains(t))) {
+        for e in self.entries.iter_mut().filter(|e| e.turn == turn && e.status.is_active() && !e.tool_call.as_ref().is_some_and(|t| outliving.contains_key(t))) {
             e.status = if stop == "cancelled" { Status::Cancelled } else { Status::Done };
         }
         let id = self.push(turn, at_ms, Status::Done, Provenance::Observed, Kind::TurnEnd { stop: stop.into() }, None, None);
@@ -646,26 +649,45 @@ impl ActivityLog {
     pub fn cancel_active(&mut self, turn: TurnId) {
         self.generation += 1;
         let outliving = &self.outliving;
-        for e in self.entries.iter_mut().filter(|e| e.turn == turn && e.status.is_active() && !e.tool_call.as_ref().is_some_and(|t| outliving.contains(t))) {
+        for e in self.entries.iter_mut().filter(|e| e.turn == turn && e.status.is_active() && !e.tool_call.as_ref().is_some_and(|t| outliving.contains_key(t))) {
             e.status = Status::Cancelled;
         }
     }
 
     /// What tool call `id` says about the subagent it started (`marker`: everything known of
-    /// it, `None` for a call that starts none): while it runs in the background the end or
-    /// the cancelling of its turn leaves its entry running; a stopped one is cancelled.
+    /// it, `None` for a call that starts none the runtime keeps): while it runs in the
+    /// background, with an end that will be reported, the end or the cancelling of its turn
+    /// leaves its entry running; a stopped one is cancelled. Bounded: the oldest kept goes.
     pub fn note_subagent(&mut self, id: &str, marker: Option<&crate::subagent::SubagentInfo>) {
-        let Some(m) = marker else { return };
+        let Some(m) = marker else {
+            self.outliving.remove(id);
+            return;
+        };
         let state = m.state.unwrap_or_default();
-        if m.background == Some(true) && !state.is_ended() {
-            if self.outliving.len() < MAX_OUTLIVING || self.outliving.contains(id) {
-                self.outliving.insert(id.to_string());
+        if m.background == Some(true) && m.end_unknown != Some(true) && !state.is_ended() {
+            if !self.outliving.contains_key(id)
+                && self.outliving.len() >= MAX_OUTLIVING
+                && let Some(old) = self.outliving.iter().min_by_key(|(_, n)| **n).map(|(k, _)| k.clone())
+            {
+                self.outliving.remove(&old);
+            }
+            if !self.outliving.contains_key(id) {
+                self.outliving_seq += 1;
+                self.outliving.insert(id.to_string(), self.outliving_seq);
             }
         } else {
             self.outliving.remove(id);
         }
         if state == crate::subagent::SubagentState::Stopped {
             self.subagent_ended(id, true);
+        }
+    }
+
+    /// The agent is gone: every entry kept running past its turn ends.
+    pub fn subagents_gone(&mut self) {
+        let ids: Vec<String> = self.outliving.keys().cloned().collect();
+        for id in ids {
+            self.subagent_ended(&id, true);
         }
     }
 
@@ -774,6 +796,44 @@ mod tests {
         // a call that starts no subagent is untouched
         log.note_subagent("fg", None);
         assert_eq!(status_of(&log, "fg"), Status::Done);
+    }
+
+    /// Launches whose end is never reported and runs the runtime does not keep take no room;
+    /// at the bound the oldest goes, so a new background subagent still outlives its turn.
+    #[test]
+    fn subagents_kept_past_their_turn_are_bounded_without_mislabeling_new_ones() {
+        use serde_json::json;
+        let mut log = ActivityLog::new(1 << 20);
+        log.begin_turn(TurnId(1), 0, 1);
+        for i in 0..MAX_OUTLIVING {
+            let r = launch(&format!("r{i}"), "completed", json!({"state": "running", "background": true, "endUnknown": true}));
+            log.on_tool_call(TurnId(1), 1, &r, true);
+            log.note_subagent(&r.id, r.subagent.as_deref());
+        }
+        log.end_turn(TurnId(1), 2, "end_turn");
+        log.begin_turn(TurnId(2), 3, 1);
+        let bg = launch("bg", "in_progress", json!({"state": "running", "background": true}));
+        log.on_tool_call(TurnId(2), 4, &bg, true);
+        log.note_subagent("bg", bg.subagent.as_deref());
+        log.end_turn(TurnId(2), 5, "end_turn");
+        assert_eq!(status_of(&log, "bg"), Status::Running, "a remote launch takes no room");
+        // the bound full of running ones: the oldest goes for the newest
+        for t in 3..3 + MAX_OUTLIVING as u64 + 1 {
+            log.begin_turn(TurnId(t), t * 10, 1);
+            let f = launch(&format!("b{t}"), "in_progress", json!({"state": "running", "background": true}));
+            log.on_tool_call(TurnId(t), t * 10, &f, true);
+            log.note_subagent(&f.id, f.subagent.as_deref());
+            log.end_turn(TurnId(t), t * 10 + 1, "end_turn");
+            assert_eq!(status_of(&log, &f.id), Status::Running, "{}", f.id);
+        }
+        assert!(log.outliving.len() <= MAX_OUTLIVING);
+        // a call that is no subagent the runtime keeps lets go of its place
+        log.note_subagent("bg", None);
+        assert!(!log.outliving.contains_key("bg"));
+        // the agent is gone: what still outlives its turn is cancelled
+        log.subagents_gone();
+        assert!(log.outliving.is_empty());
+        assert_eq!(status_of(&log, &format!("b{}", 2 + MAX_OUTLIVING as u64 + 1)), Status::Cancelled);
     }
 
     #[test]

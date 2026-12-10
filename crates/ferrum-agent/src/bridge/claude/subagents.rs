@@ -51,7 +51,11 @@ struct Task {
     subagent_type: String,
     prompt: String,
     background: bool,
+    /// Claude Code said whether it runs in the background (`is_backgrounded` or a patch).
+    background_said: bool,
     state: SubagentState,
+    /// Its end is the bridge's own inference (its turn was stopped), not the CLI's report.
+    inferred: bool,
     started_ms: u64,
     ended_ms: Option<u64>,
     /// Run ids seen for it, oldest first; the last is the run shown.
@@ -68,9 +72,16 @@ struct Launch {
     subagent_type: String,
     prompt: String,
     background: bool,
+    /// The call's input asked for the background (`run_in_background: true`): a hint until
+    /// Claude Code says how it runs.
+    hinted: bool,
+    /// Its own `tool_result` came.
+    answered: bool,
     /// In the background with no end that will be reported (a remote launch).
     end_unknown: bool,
     state: SubagentState,
+    /// Its end is the bridge's own inference (its turn was stopped), not the CLI's report.
+    inferred: bool,
     started_ms: u64,
     ended_ms: Option<u64>,
     seq: u64,
@@ -133,8 +144,10 @@ fn is_launch_tool(name: &str) -> bool {
 
 impl Subs {
     /// Is anything of the session still running whose end the CLI will report?
+    /// A task with no known launching call counts only in the background: a foreground one
+    /// (a forked command) ends with its turn, and nothing else may report its end.
     pub(super) fn any_running(&self) -> bool {
-        self.tasks.values().any(|t| !t.state.is_ended()) || self.launches.values().any(|l| !l.state.is_ended() && !l.end_unknown)
+        self.tasks.values().any(|t| !t.state.is_ended() && t.background) || self.launches.values().any(|l| !l.state.is_ended() && !l.end_unknown)
     }
 
     pub(super) fn is_launch(&self, id: &str) -> bool {
@@ -176,10 +189,12 @@ impl Subs {
         let text = |mine: &str, theirs: Option<&str>| Some(if mine.is_empty() { theirs.unwrap_or("") } else { mine }.to_string()).filter(|x| full && !x.is_empty());
         let info = SubagentInfo {
             state: Some(l.state),
-            background: Some(l.background),
+            background: Some(l.background || l.hinted),
             end_unknown: Some(l.end_unknown),
             started_ms: Some(l.started_ms),
             ended_ms: l.ended_ms,
+            inferred_end: Some(l.inferred).filter(|i| *i && l.state.is_ended()),
+            stoppable: None,
             task_id: l.task_id.clone(),
             subagent_type: text(&l.subagent_type, t.map(|t| t.subagent_type.as_str())),
             description: text(&l.description, t.map(|t| t.description.as_str())),
@@ -201,19 +216,24 @@ impl Subs {
         Some(update(sid, u))
     }
 
-    /// End launching call `id` (and its task) unless it already ended. True when it ended now.
-    fn end_launch(&mut self, id: &str, state: SubagentState, now: u64) -> bool {
+    /// End launching call `id` (and its task) unless it already ended (`inferred`: the
+    /// bridge's own inference, not a report of the CLI). A reported end replaces an inferred
+    /// one; otherwise the first end stays. True when it ended now.
+    fn end_launch(&mut self, id: &str, state: SubagentState, now: u64, inferred: bool) -> bool {
         let Some(l) = self.launches.get_mut(id) else { return false };
-        if l.state.is_ended() {
+        let replaces = |ended: bool, was_inferred: bool| !ended || (was_inferred && !inferred);
+        if !replaces(l.state.is_ended(), l.inferred) {
             return false;
         }
         l.state = state;
+        l.inferred = inferred;
         l.ended_ms = Some(now);
         if let Some(t) = l.task_id.as_ref().and_then(|t| self.tasks.get_mut(t))
-            && !t.state.is_ended()
+            && replaces(t.state.is_ended(), t.inferred)
             && t.tool_use_id.as_deref() == Some(id)
         {
             t.state = state;
+            t.inferred = inferred;
             t.ended_ms = Some(now);
         }
         true
@@ -221,12 +241,19 @@ impl Subs {
 
     /// Everything still running is stopped (`foreground_only`: what a stopped turn takes with
     /// it); the launching calls that changed.
+    /// A stopped turn takes no launch that is (or was asked to be) in the background, nor one
+    /// with no result yet whose task still runs and was not said to be in the foreground (its
+    /// result may yet say it is in the background); the stop of a turn is inferred, so the
+    /// CLI's later end replaces it.
     fn stop_running(&mut self, now: u64, foreground_only: bool) -> Vec<String> {
-        let mut ids: Vec<(u64, String)> = self.launches.iter().filter(|(_, l)| !l.state.is_ended() && !(foreground_only && l.background)).map(|(k, l)| (l.seq, k.clone())).collect();
+        let tasks = &self.tasks;
+        let task_runs = |l: &Launch| l.task_id.as_ref().and_then(|t| tasks.get(t)).is_some_and(|t| !t.state.is_ended() && !t.background_said);
+        let spared = |l: &Launch| l.background || l.hinted || (!l.answered && task_runs(l));
+        let mut ids: Vec<(u64, String)> = self.launches.iter().filter(|(_, l)| !l.state.is_ended() && !(foreground_only && spared(l))).map(|(k, l)| (l.seq, k.clone())).collect();
         ids.sort();
         let ids: Vec<String> = ids.into_iter().map(|x| x.1).collect();
         for id in &ids {
-            self.end_launch(id, SubagentState::Stopped, now);
+            self.end_launch(id, SubagentState::Stopped, now, foreground_only);
         }
         if !foreground_only {
             for t in self.tasks.values_mut().filter(|t| !t.state.is_ended()) {
@@ -280,8 +307,11 @@ impl ClaudeBridge {
                 subagent_type: one_line(&text("subagent_type", MAX_SHORT), MAX_SHORT),
                 prompt: text("prompt", MAX_PROMPT),
                 background: false,
+                hinted: input.get("run_in_background").and_then(Value::as_bool) == Some(true),
+                answered: false,
                 end_unknown: false,
                 state: SubagentState::Running,
+                inferred: false,
                 started_ms: now,
                 ended_ms: None,
                 seq: subs.seq,
@@ -305,6 +335,7 @@ impl ClaudeBridge {
         let cancelling = s.turn.as_ref().is_some_and(|t| t.cancelling);
         let subs = &mut s.subs;
         let Some(l) = subs.launches.get_mut(id) else { return base };
+        l.answered = true;
         // the agent's id of the structured result is the task's id
         if l.task_id.is_none()
             && let Some(a) = structured.and_then(|st| str_of(st, "agentId")).filter(|a| !a.is_empty())
@@ -345,7 +376,7 @@ impl ClaudeBridge {
                 } else {
                     SubagentState::Done
                 };
-                subs.end_launch(id, state, now);
+                subs.end_launch(id, state, now, false);
                 // the first end stays: the status shown follows it
                 if let Some(st) = subs.launches.get(id).and_then(|l| acp_status(l.state)) {
                     base["status"] = json!(st);
@@ -419,7 +450,9 @@ impl ClaudeBridge {
                     subagent_type: String::new(),
                     prompt: String::new(),
                     background: false,
+                    background_said: false,
                     state: SubagentState::Running,
+                    inferred: false,
                     started_ms: now,
                     ended_ms: None,
                     runs: Vec::new(),
@@ -434,6 +467,8 @@ impl ClaudeBridge {
                     t.started_ms = now;
                     t.ended_ms = None;
                     t.background = false;
+                    t.background_said = false;
+                    t.inferred = false;
                     t.progress = SubagentProgress::default();
                 }
                 if let Some(r) = run
@@ -459,13 +494,14 @@ impl ClaudeBridge {
                 }
                 if let Some(b) = background {
                     t.background = b;
+                    t.background_said = true;
                 }
                 let (bg, lid) = (t.background, t.tool_use_id.clone());
                 // the run under the earlier launching call is over (nothing more is reported
                 // for it): that call does not stay running
                 if (new_run || new_call)
                     && let Some(e) = earlier.filter(|e| Some(e) != lid.as_ref())
-                    && subs.end_launch(&e, SubagentState::Done, now)
+                    && subs.end_launch(&e, SubagentState::Done, now, false)
                 {
                     out.extend(subs.marker_update(sid, &e, false));
                 }
@@ -534,17 +570,21 @@ impl ClaudeBridge {
                         && t.background != b
                     {
                         t.background = b;
+                        t.background_said = true;
                         changed = true;
                     }
                     if let Some(x) = str_of(v, "summary").filter(|_| subtype == "task_notification" && !t.state.is_ended()) {
                         t.progress.summary = one_line(&strip_ansi(x), MAX_SHORT);
                     }
                     if let Some(e) = end {
-                        if t.state.is_ended() {
+                        if t.state.is_ended() && !t.inferred {
                             // a second end message for the task
                             return;
                         }
+                        // (a background task's end starts a cycle of the CLI's own)
+                        s.cycle_running |= t.background;
                         t.state = e;
+                        t.inferred = false;
                         t.ended_ms = Some(now);
                     }
                 }
@@ -552,13 +592,17 @@ impl ClaudeBridge {
                 if let Some(l) = subs.launches.get_mut(&lid)
                     && let Some(b) = patch_bg
                     && !l.state.is_ended()
-                    && l.background != b
+                    && (l.background != b || (l.hinted && !b))
                 {
                     l.background = b;
+                    l.hinted &= b;
                     changed = true;
                 }
                 if let Some(e) = end {
-                    changed |= subs.end_launch(&lid, e, now);
+                    if subs.launches.get(&lid).is_some_and(|l| l.background || l.hinted) {
+                        s.cycle_running = true;
+                    }
+                    changed |= subs.end_launch(&lid, e, now, false);
                     s.forget_streams(&lid);
                 }
                 if changed {
@@ -628,11 +672,48 @@ impl ClaudeBridge {
     }
 }
 
-const KEY_SEP: char = '\u{1f}';
+/// Streamed messages remembered per subagent (the main agent's use the bridge's own bound).
+const MAX_SUB_STREAMED: usize = 256;
 
 impl Sess {
-    pub(super) fn stream_key(owner: &str, mid: &str, kind: &str) -> String {
-        format!("{owner}{KEY_SEP}{mid}:{kind}")
+    /// Output of the main agent with no prompt turn open: a cycle Claude Code started by
+    /// itself runs.
+    pub(super) fn note_cycle(&mut self, owner: &Owner) {
+        if *owner == Owner::Main && self.turn.is_none() {
+            self.cycle_running = true;
+        }
+    }
+
+    /// Text of message `mid` (`kind`: text or thinking) of `owner` was streamed. The main
+    /// agent's and each subagent's are kept apart, each bounded, so one filling up never turns
+    /// off the other's dedupe.
+    pub(super) fn note_streamed(&mut self, owner: &str, mid: &str, kind: &str) {
+        let key = format!("{mid}:{kind}");
+        if owner.is_empty() {
+            if self.streamed.len() < super::MAX_STREAMED_KEYS {
+                self.streamed.insert(key);
+            }
+            return;
+        }
+        if !self.sub_streamed.contains_key(owner) && self.sub_streamed.len() >= MAX_STREAMS {
+            // bounded: the other subagents' sets go (at worst a message of theirs shows twice)
+            self.sub_streamed.clear();
+        }
+        let set = self.sub_streamed.entry(owner.to_string()).or_default();
+        if set.len() >= MAX_SUB_STREAMED {
+            // the oldest messages are long complete: start over with this one
+            set.clear();
+        }
+        set.insert(key);
+    }
+
+    /// Was text of message `mid` of `owner` streamed?
+    pub(super) fn was_streamed(&self, owner: &str, mid: &str, kind: &str) -> bool {
+        let key = format!("{mid}:{kind}");
+        if owner.is_empty() {
+            return self.streamed.contains(&key);
+        }
+        self.sub_streamed.get(owner).is_some_and(|s| s.contains(&key))
     }
 
     /// The message `owner` streams now.
@@ -658,8 +739,7 @@ impl Sess {
     /// The subagent started by `launch` is over: its stream bookkeeping goes.
     pub(super) fn forget_streams(&mut self, launch: &str) {
         self.stream_msg.remove(launch);
-        let prefix = format!("{launch}{KEY_SEP}");
-        self.streamed.retain(|k| !k.starts_with(&prefix));
+        self.sub_streamed.remove(launch);
     }
 
     /// A turn of the main agent is over: its stream bookkeeping goes, and that of every
@@ -668,6 +748,7 @@ impl Sess {
         let subs = &self.subs;
         let running = |owner: &str| subs.launches.get(owner).is_some_and(|l| !l.state.is_ended());
         self.stream_msg.retain(|k, _| running(k));
-        self.streamed.retain(|k| k.split(KEY_SEP).next().is_some_and(running));
+        self.streamed.clear();
+        self.sub_streamed.retain(|k, _| running(k));
     }
 }

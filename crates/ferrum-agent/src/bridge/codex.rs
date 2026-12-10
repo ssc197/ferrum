@@ -194,6 +194,8 @@ struct Tool {
     content: Vec<Value>,
     locations: Vec<Value>,
     kind: &'static str,
+    /// A sub-agent's item: it ends with its turn when nothing ended it before.
+    sub_agent: bool,
     title: String,
     raw_input: Value,
     /// File texts read before the change (fileChange): at completion the diff is derived
@@ -1377,14 +1379,16 @@ impl CodexBridge {
         if !tool.locations.is_empty() {
             u["locations"] = json!(tool.locations);
         }
-        // a sub-agent's row says so, with the state its own status gives
+        // a sub-agent's row says so, with the state its own status gives; Codex has no way to
+        // stop one sub-agent alone
         if matches!(ty, "collabAgentToolCall" | "subAgentActivity") {
+            tool.sub_agent = true;
             let state = match st {
                 "completed" => "done",
                 "failed" => "failed",
                 _ => "running",
             };
-            u["_meta"] = json!({ "ferrum": { "subagent": { "state": state } } });
+            u["_meta"] = json!({ "ferrum": { "subagent": { "state": state, "stoppable": false } } });
         }
         if ty == "commandExecution" && completed {
             let agg = item.get("aggregatedOutput").and_then(Value::as_str);
@@ -1722,7 +1726,16 @@ impl Bridge for CodexBridge {
 fn close_tools(sid: &str, t: &Turn, status: &str) -> Vec<BridgeOut> {
     let mut ids: Vec<&String> = t.tools.iter().filter(|(_, x)| x.announced && !x.finished).map(|(k, _)| k).collect();
     ids.sort();
-    ids.into_iter().map(|id| BridgeOut::ToClient(session_update(sid, json!({ "sessionUpdate": "tool_call_update", "toolCallId": id, "status": status })))).collect()
+    ids.into_iter()
+        .map(|id| {
+            let mut u = json!({ "sessionUpdate": "tool_call_update", "toolCallId": id, "status": status });
+            // a sub-agent still running ends with its turn
+            if t.tools.get(id).is_some_and(|x| x.sub_agent) {
+                u["_meta"] = json!({ "ferrum": { "subagent": { "state": "stopped", "stoppable": false } } });
+            }
+            BridgeOut::ToClient(session_update(sid, u))
+        })
+        .collect()
 }
 
 // ---------------------------------------------------------------- helpers

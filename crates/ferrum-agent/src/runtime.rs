@@ -663,9 +663,10 @@ impl AgentRuntime {
     /// Ask the agent to stop ONE subagent of the session ([`crate::subagent::STOP_METHOD`]):
     /// `launch` is the id of the tool call that started it. Its row changes only when the
     /// agent reports the stop; the answer (or the agent's refusal) arrives as
-    /// [`RuntimeEvent::ExtDone`] with the returned id. `None`: no such running subagent.
+    /// [`RuntimeEvent::ExtDone`] with the returned id. `None`: no such running subagent, or
+    /// one its agent cannot stop alone.
     pub fn stop_subagent(&mut self, session: &str, launch: &str) -> Option<ReqId> {
-        let r = self.sessions.get(session)?.subagents.get(launch).filter(|r| !r.state.is_ended())?;
+        let r = self.sessions.get(session)?.subagents.get(launch).filter(|r| r.can_stop())?;
         let mut params = json!({ "sessionId": session, "toolCallId": launch });
         if let Some(t) = &r.task_id {
             params["taskId"] = json!(t);
@@ -1143,6 +1144,8 @@ impl AgentRuntime {
                 self.out.push(RuntimeEvent::SessionChanged { session: s.id.clone() });
             }
         }
+        // (also a subagent whose run was dropped or never kept)
+        self.activity.subagents_gone();
         self.held.clear();
         self.waits.clear();
         for (_, t) in self.terminals.drain() {
@@ -1402,7 +1405,8 @@ impl AgentRuntime {
                 let changed = s.tool_calls.get(&id).is_some_and(|t| t.content != f.content || t.kind != f.kind || t.title != f.title || t.locations != f.locations || t.raw_input != f.raw_input);
                 s.store_tool_call(f.clone(), true, now, turn, max);
                 s.message_entry = None;
-                let marker = s.tool_calls.get(&id).and_then(|t| t.subagent.clone());
+                // (only a subagent the session keeps a run of outlives its turn)
+                let marker = s.tool_calls.get(&id).filter(|_| s.subagents.contains_key(&id)).and_then(|t| t.subagent.clone());
                 self.activity.on_tool_call(activity_turn, now, &f, true);
                 self.activity.note_subagent(&id, marker.as_deref());
                 if changed && self.parked.values().any(|p| p.prompt.session == session && p.prompt.tool_call.as_deref() == Some(id.as_str())) {
@@ -1420,13 +1424,11 @@ impl AgentRuntime {
                 };
                 let changed = s.tool_calls.get(&f.id).is_some_and(changes);
                 s.store_tool_call(f.clone(), false, now, turn, max);
-                let stored = s.tool_calls.contains_key(&f.id);
-                let marker = s.tool_calls.get(&f.id).and_then(|t| t.subagent.clone());
-                // an update of a step its run dropped is not recorded again
-                if stored {
-                    self.activity.on_tool_call(activity_turn, now, &f, false);
-                    self.activity.note_subagent(&f.id, marker.as_deref());
-                }
+                let marker = s.tool_calls.get(&f.id).filter(|_| s.subagents.contains_key(&f.id)).and_then(|t| t.subagent.clone());
+                // every update reaches Activity and Review, whether or not the call is still
+                // kept (a step its run dropped, a session at the bound)
+                self.activity.on_tool_call(activity_turn, now, &f, false);
+                self.activity.note_subagent(&f.id, marker.as_deref());
                 if changed && self.parked.values().any(|p| p.prompt.tool_call.as_deref() == Some(f.id.as_str())) {
                     self.reprompt_changed(session, &f.id, host);
                 }
