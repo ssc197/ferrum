@@ -31,6 +31,7 @@ REFERENCE_EXCEPTIONS=(
   "scripts/test-map.txt|rules for paths that exist only in the development repository (a rule that matches nothing is harmless)"
   "crates/ferrum-vault/tests/hub.rs|a test that checks the Vault document only when the file exists"
   "crates/ferrum/tests/term_agents_start.rs|a test that checks the Terminal agents document only when the file exists"
+  "crates/ferrum/tests/agent_mode_launchers.rs|a test that checks the shipped guides name none of these files"
 )
 
 # Leak scan (c): e-mail addresses that may appear. "path-glob|reason", matched against the relative path.
@@ -43,9 +44,9 @@ EMAIL_EXCEPTIONS=(
   "assets/*|licence and notice files that travel with bundled assets"
 )
 # Address forms that are always fine.
-EMAIL_OK_REGEX='(noreply@|@users\.noreply\.github\.com|@([A-Za-z0-9-]+\.)*(example|invalid|test|localhost)([^A-Za-z0-9-]|$)|name@file\.txt)'
+EMAIL_OK_REGEX='(noreply@|@users\.noreply\.github\.com|@([A-Za-z0-9-]+\.)*(example|invalid|test|localhost)([^A-Za-z0-9-]|$)|name@file\.txt|:git@github\.com$)'
 # Names after C:\Users\ or /mnt/c/Users/ that are placeholders, not people.
-PLACEHOLDER_USERS='(<[^>]*>|%[A-Za-z]+%|\$[A-Za-z{(]|you|me|user|username|name|yourname|your-name|someone|Public|Default|All Users|Administrator|X|x)'
+PLACEHOLDER_USERS='(<[^>]*>|%[a-z]+%|\$[a-z{(]|you|me[0-9]*|u|x|alice|ann|john smith|user|username|name|yourname|public|default|all users|administrator)'
 
 usage() { sed -n '2,/^set -euo pipefail/{/^set -euo pipefail/!p;}' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
 
@@ -150,8 +151,9 @@ case "$ME" in
   ""|root|user|ubuntu|runner|admin|build|ci|dev|test) echo "note: the user name '${ME:-?}' is too common to search for as a word; only the home path is searched";;
   *) report_hits "the maintainer's user name" "$(scan -i -w -F -e "$ME")";;
 esac
-report_hits "/mnt/c/Users/ followed by a name" "$(scan -E '/mnt/[a-z]/Users/' | grep -Ev "/mnt/[a-z]/Users/${PLACEHOLDER_USERS}([^A-Za-z0-9_-]|$)" || true)"
-report_hits 'C:\Users\ followed by a name' "$(scan -E '[A-Za-z]:\\{1,4}Users\\{1,4}' | grep -Ev "[A-Za-z]:\\\\{1,4}Users\\\\{1,4}${PLACEHOLDER_USERS}([^A-Za-z0-9_ -]|$)" || true)"
+# (a path that ends at Users, or goes on with a quote or a separator, names nobody; the comparison ignores case)
+report_hits "/mnt/<drive>/Users/ followed by a name" "$(scan -E '/mnt/[a-z]/Users/[A-Za-z0-9_<%$]' | grep -Eiv "/mnt/[a-z]/Users/${PLACEHOLDER_USERS}([^A-Za-z0-9_-]|$)" || true)"
+report_hits 'C:\Users\ followed by a name' "$(scan -E '[A-Za-z]:\\{1,4}Users\\{1,4}[A-Za-z0-9_<%$]' | grep -Eiv "[A-Za-z]:\\\\{1,4}Users\\\\{1,4}${PLACEHOLDER_USERS}([^A-Za-z0-9_-]|$)" || true)"
 
 # e-mail addresses
 # Every match is looked at on its own. The user and password part of a URL (https://user:pw@host) is not an
