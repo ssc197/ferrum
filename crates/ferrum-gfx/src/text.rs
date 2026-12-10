@@ -36,7 +36,7 @@ pub fn is_pua(ch: char) -> bool {
 }
 
 /// The installed families to try for a symbol, in order: "Symbols Nerd Font Mono",
-/// "Symbols Nerd Font", then any other family whose name contains "Nerd Font", by name
+/// "Symbols Nerd Font", then any other family whose name contains "Nerd Font", by name.
 fn nerd_font_order<'a>(installed: impl Iterator<Item = &'a str>) -> Vec<String> {
     let mut rest: Vec<&str> = installed.filter(|f| f.contains("Nerd Font")).collect();
     rest.sort_unstable();

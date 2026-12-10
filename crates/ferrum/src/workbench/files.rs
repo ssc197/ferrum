@@ -545,7 +545,8 @@ impl Workbench {
         Some(vid)
     }
 
-    /// Give `doc` a tab without activating it or moving the focus
+    /// Give `doc` a tab without activating it or moving the focus (a document a
+    /// collaboration guest made dirty while the host had no tab for it).
     pub fn open_doc_background(&mut self, doc_id: DocId) {
         if self.groups.iter().any(|g| g.index_of_doc(doc_id).is_some()) || self.groups.is_empty() {
             return;
@@ -1647,7 +1648,7 @@ impl Workbench {
     /// (never a timer).
     pub(crate) fn window_focused_files(&mut self, cx: &mut Cx) {
         self.docs.retry_failed_rereads();
-        // Files nobody watches (no watcher, or a watch the system refused): checked now
+        // Files nobody watches (no watcher, or a watch the system refused): checked now.
         self.recheck_unwatched_docs();
         self.pump_lanes(cx);
     }

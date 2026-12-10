@@ -1,4 +1,5 @@
-//! Real-time collaboration, the app side
+//! Real-time collaboration, the app side (sessions, the guest
+//! window, live read-only documents).
 //!
 //! * [`session`]: the host. A session shares the window's local folder: the listener
 //!   (`ferrum_collab::net`), the approvals (join cards), one `ferrum_collab::gateway` per
@@ -63,12 +64,14 @@ pub fn test_mode() -> bool {
     std::env::var("FERRUM_TEST_COLLAB").is_ok_and(|v| v == "1")
 }
 
-/// A `ferrum.collab.*` setting: user layer only, in every folder
+/// A `ferrum.collab.*` setting: user layer only, in every folder (a workspace
+/// must not change who can reach the host or what is excluded).
 pub fn setting(wb: &Workbench, key: &str) -> Value {
     debug_assert!(crate::trust::USER_ONLY_KEYS.iter().any(|p| key.starts_with(p)));
     ferrum_workspace::settings::lookup(wb.settings.user_layer(), key).unwrap_or(Value::Null)
 }
 
+/// The refusals a guest window gives for commands that act on the host's side
 /// (Save As, Revert and the explorer's file operations refuse where they run).
 pub fn guest_refusal(id: &str) -> Option<&'static str> {
     Some(match id {
@@ -153,6 +156,8 @@ pub fn end_of_turn(wb: &mut Workbench, cx: &mut Cx) {
     presence::end_of_turn(wb, cx);
 }
 
+/// The status bar items (`status.collab`, `status.collab.participants`) and
+/// The `status.collab.save` for guests.
 pub fn update_status(wb: &mut Workbench) {
     use crate::statusbar::StatusItem;
     ui::sync_view(wb);
@@ -163,6 +168,7 @@ pub fn update_status(wb: &mut Workbench) {
     } else if let Some(g) = &wb.collab.guest {
         match g.phase {
             guest::Phase::Connected => {
+                // "Joined Alex's session", "(Read-Only)" appended for a read-only guest.
                 let t = format!("Joined {}'s session{}", g.host_name, if g.read_only { " (Read-Only)" } else { "" });
                 (t.to_string(), format!("Joined {}'s collaboration session", g.host_name), Some(th.tag_info_bg), Some(th.status_remote_fg), Some(th.state_info))
             }

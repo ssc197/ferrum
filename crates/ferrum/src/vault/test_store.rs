@@ -3,8 +3,7 @@
 //! A debug build run with `--script` (or headless) never builds the OS store; it
 //! uses one of these instead ([`super::keystore_choice`]):
 //!
-//! * `FERRUM_TEST_KEYSTORE=<dir>`: a [`FileKeyStore`] in `<dir>`
-//! A relative `<dir>` gives no
+//! * `FERRUM_TEST_KEYSTORE=<dir>`: a [`FileKeyStore`] in `<dir>`. A relative `<dir>` gives no
 //!   store (it would depend on the working directory).
 //! * `FERRUM_TEST_KEYSTORE=none`: no store at all (a system without a keyring).
 //! * Not set: on Windows a [`FileKeyStore`] in [`default_dir`] of `FERRUM_CONFIG_DIR` (the

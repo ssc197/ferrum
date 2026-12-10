@@ -111,8 +111,8 @@ impl CollabBackend {
         self.docs.get(&id).map(|g| g.path().clone())
     }
 
-    /// Send this guest's presence
-    /// False: not connected.
+    /// Send this guest's presence (on the documents channel, after the turn's
+    /// ops). False: not connected.
     pub fn send_presence(&mut self, presence: msg::PresenceW) -> bool {
         if self.detached {
             return false;

@@ -163,7 +163,7 @@ pub struct Document {
     /// A collaboration guest's document (`crate::collab::docs`): the host's text, never
     /// journaled, saved or prompted for on the guest.
     pub collab: bool,
-    /// A guest's document: its dirty dot, from the host's word.
+    /// A guest's document: its dirty dot, from the host's word (`DocState`).
     /// Never "unsaved work" of the guest: no prompt, no journal ([`Document::is_dirty`]
     /// stays false).
     pub collab_dirty: bool,
@@ -801,7 +801,7 @@ fn missing(fs: &dyn Vfs, p: &Path) -> bool {
     matches!(fs.symlink_metadata(p), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
 }
 
-/// Do two local paths name the same file now (F7: a case-only rename on a case-insensitive
+/// Do two local paths name the same file now (a case-only rename on a case-insensitive
 /// file system)?
 fn same_file_on_disk(fs: &dyn Vfs, a: &Path, b: &Path) -> bool {
     matches!((fs.metadata(a).map(|m| m.id), fs.metadata(b).map(|m| m.id)), (Ok(Some(x)), Ok(Some(y))) if x == y)
@@ -1354,8 +1354,7 @@ impl DocStore {
     }
 
     /// Cancel everything on the lane of `id` (the user chose not to wait): the requests
-    /// that will NOT run are returned. A local write is cancelled through its commit gate
-    /// Before its point of no return it stops there — its temp file is
+    /// that will NOT run are returned. A local write is cancelled through its commit gate: before its point of no return it stops there — its temp file is
     /// removed, the file is never touched, its late answer is ignored; PAST that point
     /// (the new bytes are, or are about to be, the file) it is not cancelled: it stays the
     /// head, completes, and is reported as saved — it is not among the returned requests.
@@ -2043,7 +2042,7 @@ impl DocStore {
                                 self.reread_failed.remove(&id);
                                 self.mark_remote_deleted(id, &mut out);
                             } else {
-                                // Any other read error: the re-read stays OWED
+                                // Any other read error: the re-read stays OWED (it was forgotten — a clean document kept showing the
                                 // old text, untold). Retried at the next relevant event;
                                 // after a few failures in a row the user is told.
                                 let f = self.reread_failed.entry(id).or_insert((0, String::new()));
@@ -2668,7 +2667,7 @@ impl DocStore {
         }
     }
 
-    /// A collaboration guest's documents: the end of a UI turn sends this turn's edits
+    /// A collaboration guest's documents: the end of a UI turn sends this turn's edits.
     /// What it integrated (ops that waited for an atomic hold) is reported at
     /// the next poll.
     pub fn collab_end_of_turn(&mut self) {

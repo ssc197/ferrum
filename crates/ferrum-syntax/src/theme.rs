@@ -717,6 +717,7 @@ mod ferrum_theme_tests {
         assert_eq!(Theme::BUILTIN_NAMES, ["Ferrum Forge", "Ferrum Light", "Ferrum Oxide", "Ferrum Dark"]);
     }
 
+    /// The Forge palette, roles and syntax colours.
     #[test]
     fn forge_values() {
         let t = Theme::ferrum_forge();
@@ -750,6 +751,7 @@ mod ferrum_theme_tests {
         assert_eq!(ls.fg, [0x9a, 0x36, 0x0b, 0xff]);
     }
 
+    /// Every built-in theme defines every `ferrum.*` key itself.
     #[test]
     fn every_builtin_theme_defines_every_ferrum_key() {
         for name in Theme::BUILTIN_NAMES {

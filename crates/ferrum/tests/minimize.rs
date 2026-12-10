@@ -266,7 +266,7 @@ fn everything_changed_is_one_replacement_within_budget() {
     }
 }
 
-/// a reload where every integrity hash changed is a bounded number of per-line / merged
+/// A reload where every integrity hash changed is a bounded number of per-line / merged
 /// pieces, close to one replacement in memory.
 #[test]
 fn lockfile_reload_is_bounded() {
@@ -289,8 +289,7 @@ fn lockfile_reload_is_bounded() {
     assert!(mem <= 2 * one_mem, "{mem} B vs one replacement {one_mem} B");
 }
 
-/// `format_on_save_whole_document_replies`, +7.2 MB / 35k runs on the
-/// first reformat): the first whole-document reply that changes every line is bounded,
+/// The first whole-document reply that changes every line is bounded,
 /// and each later reply that changes one line stays tiny.
 #[test]
 fn format_on_save_replies_are_bounded() {

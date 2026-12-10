@@ -1,6 +1,6 @@
 //! Add key and the one-row display. A key pasted into a box that wanted
-//! into a box that wanted a NAME (twice), asked "why do I see 2 entries here?" when a template
-//! and its connection showed as two rows, and said he does not want any model to read the keys.
+//! a NAME must not be kept or shown, a template and its connection show as one row, and no
+//! model may read the keys.
 //! Every typed key holds `zq7canary`; [`no_canary`] checks that no dump, no painted dump, no
 //! file the run left and not the app's output holds it.
 
@@ -242,7 +242,7 @@ fn a_key_typed_into_address_moves_or_is_dropped() {
 }
 
 #[test]
-fn a_curl_line_in_address_is_emptied_in_slice_1() {
+fn a_curl_line_in_address_is_emptied() {
     let e = empty_vault();
     let s = format!(
         "{SHOWN}{OPEN}key tab\ntext curl -H \"Authorization: Bearer sk-{CANARY}-Q2xV9pLmN4t\" https://api.example.test/v1\nsettle\n{}{}key ctrl+z\nsettle\n{}",
@@ -267,7 +267,7 @@ fn a_curl_line_in_address_is_emptied_in_slice_1() {
 fn save_is_disabled_until_the_three_boxes_are_valid_and_says_why() {
     let e = empty_vault();
     let s = format!(
-        "{SHOWN}{}{OPEN}{}text staging-api\nkey tab\nsettle\n{}text {ADDRESS}\nkey tab\nsettle\n{}text {KEY}\nsettle\n{}click-at /vault/quick/save/rect\nwait-for 15000 /vault/counts/templates == 1\nsettle\n{}", // Waits for the saved template, not a fixed 300 ms (a race under load, 2 of 8 runs)
+        "{SHOWN}{}{OPEN}{}text staging-api\nkey tab\nsettle\n{}text {ADDRESS}\nkey tab\nsettle\n{}text {KEY}\nsettle\n{}click-at /vault/quick/save/rect\nwait-for 15000 /vault/counts/templates == 1\nsettle\n{}", // waits for the saved template, not a fixed 300 ms (a race under load, 2 of 8 runs)
         unlock(),
         dump(&e, "empty.json"),
         dump(&e, "name.json"),
@@ -601,6 +601,7 @@ fn the_review_dialog_names_the_proposer() {
     let (code, out) = run(&e, &s);
     assert_eq!(code, 0, "{out}");
     let texts: Vec<String> = state(&e, "a.json")["modal"]["summary"]["details"].as_array().expect("the list").iter().map(|d| d["text"].as_str().unwrap_or_default().to_string()).collect();
+    // (a key saved from a
     // proposal is sealed at Save and is never a NEW connection in Review, so a marked new one was
     // written outside: it is listed row by row with its "proposal mark" row, no group, no suffix)
     assert!(!texts.iter().any(|t| t == "New connection evil-api" || t == "New connection odd-api"), "{texts:#?}");
@@ -738,7 +739,6 @@ fn pictures_of_add_key_when_asked() {
         }
     }
 }
-
 
 /// An address with a key in its path (not key-shaped as a whole: it starts with `https://`).
 const KEY_PATH_ADDRESS: &str = "https://api.example.test/bot7-zq7canary-Q2xV9pLmN4tR8sWkY1zB6cH3dF7/getMe";
@@ -1239,13 +1239,12 @@ fn a_refused_paste_leaves_nothing_in_any_box() {
     }
 }
 
-
 const LATCHED: &str = "Paste the whole command in one go, or type the address only.";
 const NOTES_KEY: &str = "That looked like a key, so the notes were cleared. Notes must not hold a key.";
 const SCROLL_FIRST: &str = "Scroll down to see everything agents can see.";
 const NOTES_SUSPICIOUS: &str = "The notes hold something that looks like a key or an ID. Remove it; agents can read the notes.";
 const PASTED_DROPPED: &str = "The address changed, so the pasted command's headers and test request were dropped.";
-const USER_NAME_KEY: &str = "This command sends a user name that looks like a key, and a password. Ferrum cannot keep both here; use Advanced, or type the address and the key."; // (quick keys, Basic user name: the one case still refused, named)
+const USER_NAME_KEY: &str = "This command sends a user name that looks like a key, and a password. Ferrum cannot keep both here; use Advanced, or type the address and the key.";
 
 /// The script typing `text` one character at a time in chunks, with a dump and a painted dump
 /// after each chunk (`tag-<n>.json`, `tag-<n>-painted.json`).
@@ -1470,14 +1469,14 @@ fn review_pins_for_the_paste_rules() {
     no_canary(&e, &out);
 
     // `-u <key>:`: the key as the user name is read now, the Key box takes it, nothing plain
-    // (quick keys, the Basic user name as the key: this case was refused with USER_NAME_KEY;
-    // the positive case replaces it, and the refusal stays for the case below)
+    // (the Basic user name as the key: the positive case; the refusal USER_NAME_KEY stays for the
+    // case below)
     let e = empty_vault();
     let s = format!("{SHOWN}{OPEN}{TO_ADDRESS}text curl -u {KEY}: https://api.example.test/v1/charges\nsettle\n{}", dump(&e, "c.json"));
     let (code, out) = run(&e, &s);
     assert_eq!(code, 0, "{out}");
     let q = quick(&e, "c.json");
-    assert_eq!((q["address"]["value"].as_str(), q["key"]["filled"].as_bool(), q["sent"]["value"].as_str(), q["extra"].is_null()), (Some("https://api.example.test"), Some(true), Some("basic-user"), true), "{q}"); // (quick keys, Basic user name: read, not refused)
+    assert_eq!((q["address"]["value"].as_str(), q["key"]["filled"].as_bool(), q["sent"]["value"].as_str(), q["extra"].is_null()), (Some("https://api.example.test"), Some(true), Some("basic-user"), true), "{q}"); // (Basic user name: read, not refused)
     no_canary(&e, &out);
     // a user name that looks like a key AND a password: two keys, which this form cannot keep
     let e = empty_vault();
@@ -1502,7 +1501,6 @@ fn review_pins_for_the_paste_rules() {
     assert_eq!(q["notes"]["value"], "my notes", "the example never overwrites the user's notes: {q}");
     no_canary(&e, &out);
 }
-
 
 /// The parts of [`KEY`] of 6 characters: none may be in a plain box, a dump or a painted frame
 /// once the key was found.

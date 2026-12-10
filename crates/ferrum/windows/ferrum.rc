@@ -21,7 +21,7 @@ BEGIN
             VALUE "FileDescription",  "Ferrum code editor\0"
             VALUE "FileVersion",      "@VERSION@\0"
             VALUE "InternalName",     "ferrum\0"
-            VALUE "LegalCopyright",   "Copyright (C) Ferrum contributors. MIT licence.\0"
+            VALUE "LegalCopyright",   "Copyright (C) Ferrum contributors. MIT OR Apache-2.0.\0"
             VALUE "OriginalFilename", "ferrum.exe\0"
             VALUE "ProductName",      "Ferrum\0"
             VALUE "ProductVersion",   "@VERSION@\0"

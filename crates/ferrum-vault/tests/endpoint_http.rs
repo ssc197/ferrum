@@ -227,7 +227,7 @@ const REFUSALS: [Refusal; 12] = [
     Refusal::NotText,
 ];
 
-// ---- the tests the brief names ----
+// ---- the request reader ----
 
 #[test]
 fn a_plain_get_is_read() {
@@ -420,6 +420,7 @@ fn an_absolute_url_or_an_authority_is_never_a_target() {
 fn a_request_from_a_browser_is_refused() {
     // Check 4: no `Origin`, no `Sec-Fetch-*`, no `Access-Control-Request-*`, no
     // `Referer` (403, the fixed body), whatever the target holds. The reader looks no token up:
+    // that the answer is the same for a known and an unknown token is another test's job.
     let t = token();
     let targets = [format!("/k/{t}/staging-api/items"), format!("/k/{}", "B".repeat(43)), format!("/k/{}", "B".repeat(42)), "/".to_string()];
     let browser = [

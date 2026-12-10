@@ -1,4 +1,4 @@
-//! The settings schema: names, descriptions, types and categories for the Settings editor
+//! The settings schema: names, descriptions, types and categories for the Settings editor.
 //! `settings::default_settings` stays the source of the default
 //! values; a test checks that every default has a definition here and the reverse.
 

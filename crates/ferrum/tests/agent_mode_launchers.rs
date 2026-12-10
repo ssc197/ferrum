@@ -326,7 +326,7 @@ fn the_windows_script_builds_the_grammar_dlls_the_safe_way() {
     let at = |needle: &str| ps.find(needle).unwrap_or_else(|| panic!("build-windows.ps1 lacks {needle}"));
     // the Linux script writes neither grammar lines nor a zip
     // the WSL steps go through Invoke-WslScript, a non-login `bash -c`, with the arguments as a PowerShell array;
-    // the property is unchanged: release-components.sh runs in WSL for windows-x86_64 with --no-grammars --no-zip)
+    // release-components.sh runs in WSL for windows-x86_64 with --no-grammars --no-zip
     assert!(ps.contains("Invoke-WslScript \"scripts/release-components.sh\" @(\"--out\", \"dist/components\", \"--target\", \"windows-x86_64\", \"--no-grammars\", \"--no-zip\")"));
     // +crt-static only around the four grammar builds, restored in finally, with their own target dir
     assert_eq!(ps.matches("$env:RUSTFLAGS = \"").count(), 1, "RUSTFLAGS is set once");
@@ -533,7 +533,7 @@ fn package_linux_installs_the_agent_launcher() {
     let find = |suffix: &str| {
         std::fs::read_dir(out_dir.path()).unwrap().flatten().map(|e| e.path()).find(|p| p.to_string_lossy().ends_with(suffix)).unwrap_or_else(|| panic!("no {suffix}"))
     };
-    // .deb
+    // Deb
     let deb = find(".deb");
     let list = Command::new("dpkg-deb").arg("-c").arg(&deb).output().expect("dpkg-deb -c");
     let list = String::from_utf8_lossy(&list.stdout);

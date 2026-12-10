@@ -156,6 +156,7 @@ pub struct Card {
     pub answer: Option<String>,
     /// A request card's ending mark, from the outcome (never from the label's words): the check,
     /// the warning of a write that may have been applied, or (None) the cross of one not sent
+    /// (B).
     pub answer_end: Option<crate::vault::hub::End>,
     /// A connection card of a protected write: what the user typed into its field (Allow Once
     /// is answered only when it equals the environment's name exactly).
@@ -179,7 +180,7 @@ pub enum Extra {
     /// Vault's notice rows: never a command named by an agent).
     Link { text: String, label: &'static str, command: &'static str },
     /// A Vault call's record that no tool row took (the call had no `tool_use`, no row of the
-    /// chat has its id, or that id holds a record already): a row of its own, Ferrum's
+    /// chat has its id, or that id holds a record already): a row of its own, Ferrum's.
     /// Shared, so a paint copies no record.
     VaultCall(std::sync::Arc<crate::vault::hub::Record>),
     /// A key an agent proposed: an id into `vault::propose`'s rows, which
@@ -640,7 +641,7 @@ pub fn unavailable(wb: &Workbench) -> Option<Unavailable> {
 
 /// The agent settings that apply in the open folder: the user's, except that in a scratch
 /// folder Claude Code always gets Ferrum's safe launch (`ferrum.agent.claude.projectSettings`
-/// is not honoured there: nothing in a scratch folder is the user's configuration,
+/// is not honoured there: nothing in a scratch folder is the user's configuration).
 pub fn settings_here(wb: &Workbench) -> std::borrow::Cow<'_, AgentSettings> {
     if wb.workspace.is_some() && wb.trust.scratch && wb.agent.settings.claude_project_settings {
         let mut s = wb.agent.settings.clone();
@@ -1787,7 +1788,7 @@ pub fn push_extra(wb: &mut Workbench, conn: &str, e: Extra) {
     let sid = wb.agent.conns.get(conn).and_then(|c| c.session.clone()).unwrap_or_else(|| format!("~{conn}"));
     let at = wb.agent.rt(conn).and_then(|rt| rt.session(&sid)).map(|s| s.transcript.len()).unwrap_or(0);
     let list = wb.agent.extras.entry(extras_key(conn, &sid)).or_default();
-    // The same notice twice in a row at the same place says nothing new (Windows report
+    // The same notice twice in a row at the same place says nothing new (a refused start and
     // the check before the prompt both said it).
     if let (Extra::Notice(n), Some((a, Extra::Notice(last)))) = (&e, list.last())
         && *a == at
@@ -2319,7 +2320,7 @@ fn handle_events(wb: &mut Workbench, id: &str, events: Vec<RuntimeEvent>) {
                     crate::vault::endpoint::bind(wb, id, x, &session);
                 }
                 let purpose = wb.agent.rt(id).and_then(|rt| rt.session(&session)).and_then(|s| s.purpose);
-                // the chats this connection has had since its process started
+                // the chats this connection has had since its process started (a Codex card's "which chat" line)
                 if purpose == Some(Purpose::Chat) {
                     crate::vault::endpoint::chat_ready(wb, id, &session);
                 }
@@ -2952,7 +2953,7 @@ fn register_commands(wb: &mut Workbench) {
     c.register(
         // Scripted tests only: the bridge of the live connection `agent` refused to start a
         // process because the folder's configuration changed (`GATE_CHANGED`, as a turn that
-        // ended with it reports), with no message waiting: the gate asks again
+        // ended with it reports), with no message waiting: the gate asks again (a live connection that asked again behind a terminal question).
         Command::new("agent.test.regate", "Ask the Gate Again (test)", |wb, _cx, a| {
             if let Some(id) = a.get("agent").and_then(Value::as_str).filter(|id| wb.agent.conns.get(*id).is_some_and(|c| c.exited.is_none())) {
                 let id = id.to_string();

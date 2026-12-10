@@ -1,6 +1,6 @@
 //! End-to-end scenarios (the real `ferrum` binary in scripted
 //! headless mode, private state folders only): each `defect_*` scenario
-//! asserts the fixed behaviour; the `probe_*` scenarios are kept (ignored) as measurements:
+//! asserts the correct behaviour; the `probe_*` scenarios are kept (ignored) as measurements:
 //! `cargo test --release -p ferrum --test journal_ordering_e2e -- --ignored --nocapture --test-threads=1`
 #![cfg(unix)]
 
@@ -453,6 +453,7 @@ fn probe_idle_and_per_key_cost() {
     }
 }
 
+/// The explorer renames a file
 /// while its save is being written. The rename of the FILE waits for the save (it is a
 /// request on the document's lane): the save finishes writing a.txt, then the file is moved
 /// and the document rebound — it ends CLEAN at b.txt, which holds the saved text; nothing
@@ -504,7 +505,7 @@ fn revert_then_save_is_ordered_and_never_clean_but_stale() {
 }
 
 /// `files.autoSave: onWindowChange` saves when the window loses focus (VS Code); an
-/// its recovery data STAYS while it has history in this session (the text is one Undo
+/// Untitled document typed into and emptied again is clean: no prompt. Its recovery data STAYS while it has history in this session (the text is one Undo
 /// away): after a crash it comes back quietly — no notification, no dialog.
 #[test]
 fn on_window_change_saves_and_an_emptied_untitled_is_clean() {

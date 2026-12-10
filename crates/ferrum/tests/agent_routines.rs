@@ -566,7 +566,7 @@ fn one_task() -> Value {
 const ONE_ROUTINE: &str = r#"[{"name": "Daily digest", "schedule": "Weekdays at 09:00", "next_run": "2026-11-27T09:00:00Z", "last_status": "success"}]"#;
 
 /// "Ask Claude Code to change...": a chat with Claude Code whatever else is added, the request
-/// in its input (pinned with the agent named: terminal-simple 3a).
+/// in its input (pinned with the agent named).
 #[test]
 fn ask_change_opens_a_claude_code_chat() {
     let e = setup(json!([]));

@@ -64,8 +64,7 @@ fn lower_alnum(b: u8) -> bool {
     b.is_ascii_lowercase() || b.is_ascii_digit()
 }
 
-// No message of this module repeats what was typed into a name box
-// a key pasted into the wrong box is never shown back, logged or dumped. A
+// No message of this module repeats what was typed into a name box: a key pasted into the wrong box is never shown back, logged or dumped. A
 // message says what is wrong and what a name may hold; a value is shown only when it is one
 // of a fixed set of words (`GET`, `env`).
 
@@ -258,8 +257,7 @@ pub fn check_quick_user(name: &str) -> Result<(), String> {
 }
 
 /// The template a quick key is: no projects, one environment
-/// `default`
-/// methods GET HEAD POST PUT PATCH, limits 5 per second, 4 at once, 30 s, no test
+/// `default` (not protected; reads `allow` when `reads_allow`, else `ask`: the caller's choice), methods GET HEAD POST PUT PATCH, limits 5 per second, 4 at once, 30 s, no test
 /// request, https only. The errors are fixed sentences.
 pub fn quick_template(name: &str, base_url: &str, auth: Auth, reads_allow: bool) -> Result<Template, String> {
     check_quick_name(name)?;
@@ -516,7 +514,8 @@ impl Default for Limits {
     }
 }
 
-/// The stored OpenAPI document's source (the document itself is).
+/// The stored OpenAPI document's source, digest and operation count (the document itself
+/// is a separate file).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct OpenApiRef {
     pub source: String,

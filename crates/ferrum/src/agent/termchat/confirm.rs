@@ -1,4 +1,4 @@
-//! The first-run dialog of a terminal agent and the approval store
+//! The first-run dialog of a terminal agent and the approval store.
 //!
 //! * **The dialog shows what starts, whole.** Where it runs, the folder, every environment
 //!   variable with its value (revealed, whole: the one place a value is shown, by design) and the

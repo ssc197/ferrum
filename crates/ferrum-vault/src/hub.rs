@@ -24,7 +24,7 @@ use serde_json::{Map, Value, json};
 pub const SERVER_NAME: &str = "ferrum";
 pub const TOOLS: [&str; 4] = ["list_connections", "describe_connection", "fetch", "propose_connection"];
 /// The instructions the server gives the agent, without the sentence about `propose_plan`
-/// does not exist yet, so the agent is not told to call it).
+/// (that tool does not exist yet, so the agent is not told to call it).
 pub const INSTRUCTIONS: &str = "These tools reach HTTP APIs the user connected in Ferrum. You never see or need \
 credentials: name a connection and Ferrum adds them. Use `list_connections` with filters \
 to find a connection; do not list everything. Read `describe_connection` before the first \
@@ -45,7 +45,7 @@ pub const MAX_DEPTH: usize = 64;
 /// (`endpoint::translate`).
 pub const NOT_AVAILABLE: &str = "Ferrum's tools are not available in this window";
 /// A remote window whose server is older than the relay (no `vault-relay`;
-/// replaced "agents in a remote window cannot use the local address yet").
+/// replaces "agents in a remote window cannot use the local address yet").
 pub const OLD_SERVER: &str = "agents in this remote window cannot use the local address: reconnect to update the server";
 /// The local address while the folder loads the project's Claude settings ("Load this project's
 /// skills"): a project file could pre-allow `curl` and set the environment of the agent's
@@ -122,8 +122,7 @@ pub struct ListArgs {
     /// The local address's listing: single connections only. Never set
     /// from an agent's arguments (the MCP door lists every template on for the folder).
     pub single_only: bool,
-    /// The local address's request headers, names and values as received
-    /// only read by the service's secret check before the listing; never used for
+    /// The local address's request headers, names and values as received: only read by the service's secret check before the listing; never used for
     /// anything else, never from an agent's arguments.
     pub headers: Vec<(String, String)>,
     pub limit: usize,
@@ -136,8 +135,7 @@ pub struct DescribeArgs {
     pub search: Option<String>,
     /// As [`ListArgs::headers`]: the local address's request headers, only secret-checked.
     pub headers: Vec<(String, String)>,
-    /// The local address describes single connections only, as it lists and fetches
-    /// Never set from an agent's arguments.
+    /// The local address describes single connections only, as it lists and fetches (never set from an agent's arguments).
     pub single_only: bool,
     pub operation: Option<String>,
     pub cursor: Option<String>,

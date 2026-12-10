@@ -37,7 +37,7 @@ pub type GuestId = u8;
 
 /// Largest chunk of snapshot text.
 pub const SNAP_CHUNK: usize = 256 << 10;
-/// Largest `DocOps` / `DocRelay` message.
+/// Largest `DocOps` / `DocRelay` message (sum of encoded ops).
 pub const MAX_OPS_MSG: usize = 8 << 20;
 /// Largest text of one wire op; a larger one is split into consecutive runs.
 pub const MAX_OP_TEXT: usize = 4 << 20;

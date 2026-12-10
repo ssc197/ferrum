@@ -1,5 +1,4 @@
-//! Terminal in chat
-//! the server starts the host user's shell by its own
+//! The server starts the host user's shell by its own
 //! rules, whatever the client asks: an absolute `shell` or the login shell, the folder as a
 //! plain terminal's, the login environment without any `FERRUM_` name (nor `FERRUM_REMOTE`),
 //! OSC 52 denied, killed with the server together with its background jobs, no frame while

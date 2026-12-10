@@ -74,7 +74,7 @@ pub const BAD_ARGS: &str = "A ferrum:// link was opened together with other argu
 
 /// The link of `--join <value>`. `--join -` reads it from the first line of `stdin` (a
 /// window that joins in a new window passes it so: a command line is readable by other
-/// At most 4 KiB are read.
+/// users of the machine, and an environment variable would reach every child process). At most 4 KiB are read.
 pub fn join_value(value: String, stdin: impl std::io::Read) -> Option<String> {
     use std::io::BufRead;
     if value != "-" {

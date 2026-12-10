@@ -156,7 +156,7 @@ pub fn run_vault(e: &Env, script: &str) -> (i32, String) {
     run_vault_env(e, script, &[])
 }
 
-/// [`run_vault`] with these variables too.
+/// [`run_vault`] with these variables too (no variable turns the hub on or off).
 pub fn run_vault_env(e: &Env, script: &str, vars: &[(&str, &str)]) -> (i32, String) {
     let h = home(e);
     let ws = agent_env::p(&e.ws);

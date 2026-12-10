@@ -33,7 +33,7 @@ use std::any::Any;
 
 pub const PANE_ID: &str = "settings";
 
-/// Which part of the editor has the keyboard.
+/// Which part of the editor has the keyboard (its Tab order).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Part {
     Search,

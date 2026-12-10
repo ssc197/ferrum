@@ -1,5 +1,4 @@
-//! Terminal agents in Agent Mode
-//! a terminal chat is a row of the nav with its
+//! Terminal agents in Agent Mode: a terminal chat is a row of the nav with its
 //! mark and its state, its terminal fills the centre, a chat without a project gets its scratch
 //! folder when it starts and goes through the same first-run dialog and folder's question there,
 //! the project switch asks while terminal chats run and stops them on "Stop and Switch", the row
@@ -617,7 +616,6 @@ fn the_nav_rows_hover_goes_when_the_pointer_leaves() {
     assert!(read_json(&e.dir.path().join("h1.json"))["agentMode"]["nav"]["hover"].is_null(), "moved to the title bar");
     assert!(st["agentMode"]["nav"]["hover"].is_null(), "left the window");
 }
-
 
 
 /// The folders of the scratch root when `marker` appears (a step of the editor's script writes

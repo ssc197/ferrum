@@ -87,7 +87,7 @@ fn json_line() -> String {
 /// Typing on a 10 MB JSON line (wrap, minimap and folding off — and on) at its start,
 /// its middle and its end: each key's event + paint is bounded.
 #[test]
-fn n5a_typing_on_a_10_mb_json_line_is_bounded_at_any_position() {
+fn typing_on_a_10_mb_json_line_is_bounded_at_any_position() {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let text = json_line();
     for (fold, mm) in [(false, false), (true, true)] {
@@ -110,7 +110,7 @@ fn n5a_typing_on_a_10_mb_json_line_is_bounded_at_any_position() {
 /// no single frame over 100 ms after Ctrl+End (the rows near the caret first, the rest
 /// progressively).
 #[test]
-fn n5b_wrap_at_the_end_of_a_10_mb_line_is_bounded() {
+fn wrap_at_the_end_of_a_10_mb_line_is_bounded() {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let text = json_line();
     for mm in [false, true] {

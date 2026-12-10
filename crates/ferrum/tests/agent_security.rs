@@ -1,4 +1,4 @@
-//! Security properties of the agent integration, end to end with the fake ACP agent (the
+//! Security properties of the agent integration, end to end with the fake ACP agent
 //! (reproductions inverted to assert the correct behaviour, plus properties that could only be
 //! reasoned about). Each test names its case (A1 ... A20) and the
 //! invariant it holds.
@@ -720,6 +720,7 @@ fn a12_trust_prompt_mentions_agent_configuration() {
     std::fs::create_dir_all(&ws).unwrap();
     std::fs::create_dir_all(&cfg).unwrap();
     let script = root.join("s.txt");
+    // The one sentence names the agent configuration; the files are listed
     // behind Learn more.
     std::fs::write(&script, format!("wait-for 5000 /modal != null\nadvance 500\nclick-at /modal/learnMoreRect\ndump-state {}\n", root.join("t.json").display())).unwrap();
     let out = Command::new(env!("CARGO_BIN_EXE_ferrum"))
@@ -936,7 +937,7 @@ fn yn(alive: bool) -> &'static str {
     if alive { "alive" } else { "gone" }
 }
 
-/// Ten messages on an unchanged folder
+/// Ten messages on an unchanged folder: the folder is walked once for Review's snapshots, not before every message;
 /// still, each turn lists exactly what the agent changed, never the file the user edited
 /// right before sending, and a new nested folder the agent made is seen the turn after too.
 #[test]

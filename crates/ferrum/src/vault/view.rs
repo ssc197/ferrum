@@ -26,7 +26,7 @@ pub enum CHit {
     /// A row (its key).
     Row(String),
     Twistie(String),
-    /// The Vault in Agent Mode row at the top of the view (it selects it), and its switch
+    /// The Vault in Agent Mode row at the top of the view (it selects it), and its switch.
     AgentModeRow,
     AgentModeSwitch,
     Act(String, CAct),
@@ -120,9 +120,8 @@ pub fn take_select_request(wb: &mut Workbench) -> Option<String> {
     super::st(wb).tree.select_request.take()
 }
 
-/// A template's details while Claude Code's attachment is off in the whole run: since the
-/// attachment was verified only a scripted run of a release build.
-/// Claude Code's attachment is not verified.", no longer true of any build.)
+/// A template's details while Claude Code's attachment is off in the whole run: only a scripted
+/// run of a release build, because the attachment is verified.
 pub const NOT_ATTACHED_IN_RUN: &str = "Agents cannot use connections in a scripted run of a release build.";
 /// A template's details while Claude Code's safe launch is off.
 pub const NEEDS_SAFE_LAUNCH: &str = "Agents can use connections only with Claude Code's safe launch (Settings: Claude Code project settings off).";
@@ -134,18 +133,16 @@ pub const PROJECT_SETTINGS_DETAILS: &str = "Off while this folder loads the proj
 /// closed there.
 pub const CODEX_CONFIG_DETAILS: &str = "Off while this folder has its own Codex configuration: it could start programs that inherit the address.";
 
-/// A template's details in an Agent Mode window while Vault in Agent Mode is off
-/// its switch is not for agents there until the user allows it.
+/// A template's details in an Agent Mode window while Vault in Agent Mode is off: its switch is not for agents there until the user allows it.
 pub const IN_AGENT_MODE: &str = "Agents in Agent Mode cannot use connections. Turn on Vault in Agent Mode at the top of this view to allow it.";
-/// How agents reach a connection in this window
-/// both doors.
+/// How agents reach a connection in this window: both doors.
 pub const BOTH_DOORS: &str = "Claude Code uses this through Ferrum's tools. Its commands can use it through the local address (FERRUM_VAULT_URL) when the connection has one environment.";
 /// Only the local address.
 pub const LOCAL_ONLY: &str = "Claude Code's commands use this through the local address (FERRUM_VAULT_URL) when the connection has one environment.";
 /// Codex's commands through the local address: its own sentence,
 /// beside Claude Code's, in a local window where Codex goes through Ferrum's bridge.
 pub const CODEX_LOCAL: &str = "Codex's commands use this through the local address (FERRUM_VAULT_URL) when the connection has one environment.";
-/// Only Claude Code's tools, in a remote window whose server is older than the relay
+/// Only Claude Code's tools, in a remote window whose server is older than the relay (it replaced `HUB_ONLY_REMOTE`, "... cannot use the local address yet.").
 pub const HUB_ONLY_OLD_SERVER: &str = "Claude Code uses this through Ferrum's tools. Agents' commands in this remote window cannot use the local address: reconnect to update the server.";
 /// Only Claude Code's tools in a local window (not a state this build reaches: the local door's
 /// conditions are the hub's without its attachment rule).
@@ -290,8 +287,7 @@ fn template_details(snap: &Snapshot, name: &str) -> Vec<String> {
     out
 }
 
-/// Which reads of template `name` run without a card in `folder` where it is on
-/// each line saying which of the two rules it is: an environment's own `reads: allow`
+/// Which reads of template `name` run without a card in `folder` where it is on, each line saying which of the two rules it is: an environment's own `reads: allow`
 /// (every instance, those added later too), or a reads grant given on a card in this folder, which
 /// covers the instances it was given for ("Reads of tst allowed without asking: 12 of 14 instances
 /// (2 added later ask first)", counted over the instances the view lists; the list is the sealed

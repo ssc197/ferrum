@@ -1,5 +1,5 @@
 //! What never reaches an agent process, in ONE place: the bridges build their launches
-//! without it, and `ferrum-server` refuses a spawn request that contains it
+//! without it, and `ferrum-server` refuses a spawn request that contains it (the server does not take the client's word for it).
 //!
 //! * Permission flags that switch the agent's own approvals off.
 //! * Environment variables: an agent process gets only the variables of [`ENV_ALLOWED`]
@@ -58,7 +58,7 @@ pub fn forbidden_in_with<S: AsRef<str>, C: AsRef<str>>(args: &[S], chosen: &[C])
 /// The environment variables a spawn request may set for an agent process.
 pub const ENV_ALLOWED: &[&str] = &["CLAUDE_CODE_EXECUTABLE", "CODEX_PATH"];
 
-/// The variable that gives an agent process the address of Ferrum's local Vault endpoint
+/// The variable that gives an agent process the address of Ferrum's local Vault endpoint:
 /// an address and a per-chat token, never a key. Never inherited:
 /// an agent process has it only when its launch sets it, in the shape [`vault_url_port`]
 /// accepts.
@@ -220,7 +220,7 @@ mod tests {
         assert!(env_allowed_value("CLAUDE_CODE_EXECUTABLE", "x", Some(1)));
         assert!(!env_allowed_value("LD_PRELOAD", &url("49731"), Some(49731)));
         assert!(!env_allowed_value("ANTHROPIC_BASE_URL", &url("49731"), Some(49731)));
-        // the names-only rule is unchanged: the address is never allowed by its name alone
+        // the names-only rule: the address is never allowed by its name alone
         assert!(!env_allowed(VAULT_URL_VAR));
     }
 }

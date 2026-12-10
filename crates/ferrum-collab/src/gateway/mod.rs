@@ -5,7 +5,7 @@
 //! thread and never uses the workbench's own service instances:
 //!
 //! * the control channel is answered on the link's reader thread (`Hello` -> `Welcome` with
-//!   the capabilities of 4.2, `Ping`, `EnvQuery` with a fixed minimal answer, `PathQuery`
+//!   the capabilities, `Ping`, `EnvQuery` with a fixed minimal answer, `PathQuery`
 //!   answered from the [`Jail`]); everything else is `Error { UNSUPPORTED }`;
 //! * `OpenTree`, `OpenWatcher`, `OpenFinder` and `OpenSearch` each get one worker thread
 //!   with an inbox ([`local`]: the `LocalShare` services, rooted at the shared folder, every
@@ -44,8 +44,8 @@ pub const MAX_CHANNELS: usize = 16;
 /// Most bytes a worker leaves queued on the link before keeping output in its outbox.
 pub const HIGH_WATER: usize = 512 * 1024;
 /// The host's receive window on a guest's documents channel: the bound of a guest's input
-/// waiting for the UI thread
-/// A larger message (a `DocOps` is at most 8 MiB) still gets through
+/// waiting for the UI thread (4 MiB, then nothing more is
+/// taken from the link). A larger message (a `DocOps` is at most 8 MiB) still gets through
 /// alone, so at most `DOCS_WINDOW + 32 MiB` (the link's message limit) is ever held.
 pub const DOCS_WINDOW: u32 = 4 << 20;
 
@@ -90,8 +90,8 @@ pub enum GatewayEvent {
     Opened(CollabChannel),
     /// A message of the guest on a collaboration channel, and its size on the link. A
     /// documents-channel message stays counted against the channel's window until the app
-    /// calls [`Gateway::consumed`] with that size
-    /// a session-channel message is consumed at
+    /// calls [`Gateway::consumed`] with that size (the guest's input is bounded by what the
+    /// UI thread has integrated); a session-channel message is consumed at
     /// once (size 0).
     Message(CollabChannel, Msg, u32),
     /// The link ended (the guest left, closed or the connection broke). Reported once.

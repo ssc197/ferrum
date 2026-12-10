@@ -1188,7 +1188,6 @@ fn the_service_is_silent_after_the_calls() {
     }
 }
 
-
 /// The fixed answer of a `fetch` in a turn whose request held a stored key.
 const TURN_SPENT: &str = "a request of this turn held one of the user's stored keys; no request is sent until the user's next message";
 
@@ -1240,7 +1239,6 @@ fn a_key_in_a_request_ends_the_turns_fetches() {
     assert_log_clean(&log);
 }
 
-
 /// The note a response gets when its escaped text could not be checked (`service` DEEP_NOTE).
 const TOO_DEEP: &str = "Ferrum could not check this body's escaped text (it is nested more than 128 levels deep): it was masked as bytes only.";
 
@@ -1258,7 +1256,6 @@ fn a_body_too_deep_to_decode_is_said_so() {
     assert_no_needle("the shallow answer", shallow["body"].as_str().unwrap());
 }
 
-
 /// The URL as sent has a stated maximum (16 KiB, path and query encoded): one over it is
 /// refused `too_large` before anything is sent or shown on a card; one under it goes.
 #[test]
@@ -1270,7 +1267,6 @@ fn a_url_over_its_maximum_is_refused() {
     assert!(f.server.requests().is_empty(), "nothing was sent");
     assert_eq!(ok(f.fetch(json!({"connection": STAGE, "method": "GET", "path": "/prompts", "query": query(200)})))["status"], 200);
 }
-
 
 /// A stored key (another connection's, in another letter case)
 /// inside the agent's own argument of `list_connections` (project), `describe_connection`
@@ -1310,7 +1306,6 @@ fn a_key_in_any_tool_argument_is_refused_and_spends_the_turn() {
     assert!(log.iter().filter(|l| l.contains("secret_in_request")).count() >= 6, "{log:?}");
     assert_log_clean(&log);
 }
-
 
 /// A call's record is built from the same masked values
 /// as its call-log line, so it holds no form of any key: not one the request carried (in a

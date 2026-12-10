@@ -91,10 +91,11 @@ pub enum SpawnTarget {
     Local,
     /// On a remote host (WSL distro) through `ferrum-server`, in that host's login
     /// environment. Not implemented yet: the spec is carried so the app can
+    /// route it.
     Remote { host: String },
 }
 
-/// The agent's environment. `set` may hold a per-chat secret (the Vault address of
+/// The agent's environment. `set` may hold a per-chat secret (the Vault address).
 /// `Debug` prints the names of `set`, never a value.
 #[derive(Clone, PartialEq, Eq, Default)]
 pub struct EnvSpec {
@@ -154,8 +155,7 @@ pub fn sanitized_path() -> Option<OsString> {
 
 /// Why an agent process is not started when nothing of its `PATH` is left after
 /// [`ferrum_platform::cli::sanitize_path`] (every entry relative, empty or inside the folder):
-/// it never gets an empty `PATH`, which glibc, shells and libuv read as "the current directory"
-/// The same sentence for an ACP agent and a terminal agent.
+/// it never gets an empty `PATH`, which glibc, shells and libuv read as "the current directory". The same sentence for an ACP agent and a terminal agent.
 pub const NO_PATH_TEXT: &str = "The agent was not started: none of the folders in Ferrum's PATH can be given to it (each is relative, empty or inside the opened folder). Start Ferrum with a PATH that lists the system's program folders.";
 
 /// The `PATH` an agent process started in `cwd` gets: Ferrum's own without relative, empty or

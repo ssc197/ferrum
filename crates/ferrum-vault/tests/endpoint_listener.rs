@@ -149,8 +149,9 @@ impl Fx {
         let ep = self.ep.take().unwrap_or_else(|| panic!("stopped twice"));
         let handles = ep.stop();
         join_all(handles, Duration::from_secs(10));
-        // and counts itself out after it reported the request; seen once in 320 loaded runs
-        // still counted here. Waited for, bounded, rather than read once.)
+        // A held request's watcher is detached, never joined, and counts itself out after it
+        // reported the request; seen once in 320 loaded runs still counted here. Waited for,
+        // bounded, rather than read once.
         let until = Instant::now() + Duration::from_secs(10);
         while ep.stats().threads_live != 0 && Instant::now() < until {
             std::thread::sleep(Duration::from_millis(5));
@@ -1073,7 +1074,7 @@ fn a_relayed_stream_has_the_head_deadline_and_ends_with_its_chat_and_with_stop()
 
 /// A request held on a card (`Endpoint::hold`) is watched by one thread blocked in a
 /// one-byte read with no deadline: nothing returns while it waits (`watch_reads` stays 0, the
-/// waker is not called), and it leaves the count of 8 (eight more requests are taken beside it:
+/// waker is not called), and it leaves the count of 8 (eight more requests are taken beside it).
 /// When the client closes, the read returns once, the
 /// request is reported `Gone`, and an answer after that reaches nobody.
 #[test]
@@ -1128,7 +1129,7 @@ fn a_held_request_reports_gone_when_the_client_closes() {
 
 /// The answer to a held request is written, then the connection is shut down, which ends
 /// the watcher (its read returns once) while the client still holds its end open; the request
-/// is not reported gone. A held relayed stream leaves its window's share of 4 too
+/// is not reported gone. A held relayed stream leaves its window's share of 4 too.
 #[test]
 fn answering_a_held_request_ends_its_watcher() {
     let f = fx();
@@ -1170,7 +1171,6 @@ fn answering_a_held_request_ends_its_watcher() {
     drop((held, next));
     f.finish();
 }
-
 
 /// A relayed connection whose watch never wakes on its own (as a Windows socket whose shutdown
 /// does not end a blocked read): its clone's read waits until the test lets it go.

@@ -1006,7 +1006,7 @@ fn switching_the_folder_closes_the_history_tab_and_the_next_one_lists_the_new_fo
     assert!(titles(&g).is_empty(), "the old folder's chats are not listed under the new one: {:?}", titles(&g));
 }
 
-// ------------------------------------------------------------------ the agent menu (terminal-simple 3b)
+// ------------------------------------------------------------------ the agent menu
 
 /// [`env_two`] with more user settings.
 fn env_two_with(extra: Value) -> Env {
@@ -1244,7 +1244,7 @@ fn the_new_chat_command_without_a_control_on_screen_uses_the_quick_pick_with_the
     no_terminal_chat(&q);
 }
 
-// ---- terminal-simple 3b fixes
+// ---- the agent menu, more cases
 
 /// The menu belongs to its control: a resize moves it with the + button.
 #[test]

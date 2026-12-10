@@ -118,7 +118,7 @@ fn typing_in_the_filter_stays_under_the_frame_budget() {
     assert_eq!(n(&tb["shown"]), INSTANCES as u64, "the typed text matches every instance: {tb}");
     assert!(n(&tb["rows"]) > INSTANCES as u64, "every project open under a filter: {}", tb["rows"]);
     // The CPU budgets are wall-clock measures: they fail on a busy machine,
-    // release checklist), so they run only with `FERRUM_PERF=1`, alone, on a quiet machine.
+    // so they run only with `FERRUM_PERF=1`, alone, on a quiet machine.
     // They run on Unix only: thread CPU time is not measured on Windows.
     #[cfg(unix)]
     if std::env::var("FERRUM_PERF").is_ok_and(|v| v == "1") {
@@ -212,7 +212,7 @@ fn scrolling_ten_thousand_rows_paints_a_window() {
     assert_eq!(n(&t["shown"]), INSTANCES as u64, "\"p\" matches every instance: {}", t["shown"]);
     assert!(n(&t["rows"]) > INSTANCES as u64, "every project open under a filter: {}", t["rows"]);
     assert!(n(&t["painted"]) > 0 && n(&t["painted"]) < 60, "a window of rows is painted: {}", t["painted"]);
-    // X13: the dump lists the first 400 rows and every painted one; the largest index painted
+    // The dump lists the first 400 rows and every painted one; the largest index painted
     let last = painted.iter().max_by_key(|r| n(&r["i"])).expect("a painted row");
     assert_eq!(n(&last["i"]), n(&t["rows"]) - 1, "scrolled to the section's last row: {last}");
     let lr = rect(&view(&e, "a.json")["listRect"]);

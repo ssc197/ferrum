@@ -987,7 +987,6 @@ fn the_cli_cannot_name_the_tool_use() {
     assert!(params(&out).get("toolUseId").is_none());
 }
 
-
 /// Only a `tools/call` is paired; a message of another method with the same name
 /// and arguments takes no entry (and the bridge answers it itself).
 #[test]

@@ -996,8 +996,7 @@ impl Journal {
             }
             return true;
         };
-        // Collaboration guest documents: the host's text is never persisted on the guest
-        //.
+        // Collaboration guest documents: the host's text is never persisted on the guest.
         if d.is_virtual() || d.collab {
             let _ = d.buffer.take_committed().count();
             return true;
@@ -1593,7 +1592,7 @@ impl Journal {
         // Without the save's own record (a save asked for while the document had no journal
         // yet — it was clean — whose journal started during the write: type, Undo) the
         // document may still be clean AS A FACT now (its text is the text this completed
-        // save confirmed on disk): the same proof a close uses. Found by the model test
+        // save confirmed on disk): the same proof a close uses. Found by the model test:
         // the journal was released instead, WITHOUT the undo that had not been
         // flushed, and the next start "restored" the undone text.
         let reason = docs.get(id).and_then(|d| SavedProof::of_save(d, recorded).map(Reason::Saved).or_else(|| Nothing::clean_document(d).map(Reason::Nothing)));

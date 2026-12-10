@@ -3,11 +3,11 @@
 # expression can be satisfied with these: for "A OR B" one side must be listed, for
 # "A AND B" both; "A WITH <exception>" counts as A (an exception only adds permissions).
 #
-# Permissive, as the project's licence (MIT OR Apache-2.0) allows:
+# Permissive, as the project's licence (MIT OR Apache-2.0) allows (the project's list):
 MIT
 Apache-2.0
 BSD-2-Clause
-# BSD-3-Clause: accepted for `subtle` and `curve25519-dalek` (collaboration's cipher,
+# BSD-3-Clause: accepted for `subtle` and `curve25519-dalek` (collaboration's cipher);
 # the tree already shipped `tiny-skia` and
 # `encoding_rs` under it.
 BSD-3-Clause
@@ -35,7 +35,7 @@ MPL-2.0
 # icon sets of the Symbols Nerd Font.
 OFL-1.1
 # CC-BY-4.0 and Unlicense: icon sets of the Symbols Nerd Font (Codicons and Font Awesome;
-# Font Logos), accepted with an attribution notice
+# Font Logos), accepted with an attribution notice.
 CC-BY-4.0
 Unlicense
 [assets]

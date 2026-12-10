@@ -543,7 +543,7 @@ fn an_idle_agent_costs_no_wakeup_and_a_line_round_trip_is_measured() {
 }
 
 /// The snapshot before every message on the remote host (a user
-/// "sending a message is slow"): the server walks a large, unchanged folder once; every
+/// reported "sending a message is slow"): the server walks a large, unchanged folder once; every
 /// later snapshot (round trip included) costs a bounded time; what a turn changed is exactly
 /// what the agent changed, also when the user edited a file right before the message.
 #[test]

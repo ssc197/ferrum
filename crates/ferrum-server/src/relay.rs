@@ -276,7 +276,7 @@ impl Accept {
                 let _ = s.shutdown(Shutdown::Both);
                 continue;
             }
-            // Windows: no process the server starts inherits this connection
+            // Windows: no process the server starts inherits this connection.
             if !ferrum_platform::sockets::no_inherit(&s) {
                 let _ = s.shutdown(Shutdown::Both);
                 continue;

@@ -66,7 +66,7 @@ pub enum Purpose2 {
 struct Gather {
     generation: u64,
     purpose: Purpose2,
-    /// Codex's own store was asked (it runs); else its listing is Ferrum's entries only
+    /// Codex's own store was asked (it runs); else its listing is Ferrum's entries only (a filter of Codex is not forgotten on a list its store did not answer).
     codex_asked: bool,
     claude: Option<Listing>,
     codex: Option<Listing>,
@@ -105,7 +105,7 @@ pub struct History {
     pick_live: Option<u64>,
     pub reads: u64,
     pub resumed: u64,
-    /// Writes of the index handed to the writer thread
+    /// Writes of the index handed to the writer thread (dump `/agent/history/writes`; a terminal chat's title is written on its exit, not on every change).
     pub writes: u64,
     /// Files handed to the writer thread, and those it has written (or failed to):
     /// equal when nothing waits in its queue (dump `/agent/history/writerIdle`, for tests).

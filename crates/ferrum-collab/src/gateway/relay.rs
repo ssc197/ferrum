@@ -232,8 +232,7 @@ struct RelaySvc {
 impl RelaySvc {
     /// Guest-to-server paths of fs events for the server's finder: a removal through steps
     /// 1 to 3 (it only drops entries); anything else may make the finder walk the path, so
-    /// the server checks it (step 4): a link out of the root is never walked
-    /// Refused ones are dropped.
+    /// the server checks it (step 4): a link out of the root is never walked. Refused ones are dropped.
     fn events_in(&self, jail: &Jail, evs: Vec<FsEventW>) -> Vec<FsEventW> {
         evs.into_iter()
             .take(256)

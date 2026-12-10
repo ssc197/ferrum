@@ -4,7 +4,7 @@
 //! inserts in its YATA formulation (Weidner and Kleppmann, "The Art of the Fugue", 2023;
 //! Nicolaescu et al., YATA, 2016). Written from the papers and the design document only.
 //!
-//! Two layers: the buffer's op log stays linear and
+//! Two layers (normative): the buffer's op log stays linear and
 //! single-replica (a wire op of another replica is applied as an *echo run* authored by
 //! [`Author::Remote`](super::Author::Remote)); the [`EventGraph`] here keeps the wire ops
 //! of all replicas since the floor. The [`Walker`] (a transient list-CRDT state) exists

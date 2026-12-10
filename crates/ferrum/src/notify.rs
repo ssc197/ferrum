@@ -436,7 +436,7 @@ impl Notifications {
     }
 
     /// Positions of every toast, newest at the bottom right of `area`
-    /// 14 px from the right edge and from the bottom, 8 px apart). Uses the wrapping of the
+    /// (14 px from the right edge and from the bottom, 8 px apart). Uses the wrapping of the
     /// last [`prepare`](Self::prepare) (one line until then).
     pub fn layout(&self, area: Rect, m: &Metrics) -> Vec<ToastBox> {
         let right = area.right() - m.px(14.0);
@@ -445,6 +445,7 @@ impl Notifications {
         let (pad_x, pad_y, lh) = (m.px(16.0), m.px(14.0), m.px(20.0));
         for t in self.list.iter().rev() {
             if t.card.is_some() {
+                // Width 400, the buttons in one row (the first grows with the
                 // second, the last is a ghost button sized to its label).
                 let cw = m.px(400.0).min(area.w - m.px(28.0));
                 let h = card_h(m);

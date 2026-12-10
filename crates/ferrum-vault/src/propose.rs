@@ -1,5 +1,4 @@
-//! An agent's proposal of a key setup
-//! plain facts for a new quick key, **never a key**, checked by one pure
+//! An agent's proposal of a key setup: plain facts for a new quick key, **never a key**, checked by one pure
 //! function, [`check`].
 //!
 //! **The rules.** A proposal has only the listed members, each with a grammar that admits
@@ -54,8 +53,8 @@ pub const MAX_USER_NAME: usize = 64;
 /// A `version_headers` name: bytes, and words between `-`.
 pub const MAX_VERSION_NAME: usize = 32;
 pub const MAX_VERSION_NAME_WORDS: usize = 4;
-/// Words (runs of two or more letters) in one example path segment or query name (final
-/// The example line becomes the saved Notes, which later chats' agents read.
+/// Words (runs of two or more letters) in one example path segment or query name: the
+/// example line becomes the saved Notes, which later chats' agents read.
 pub const MAX_EXAMPLE_WORDS: usize = 2;
 
 /// The local address's route for a proposal (`POST /k/<token>/_propose`); never a

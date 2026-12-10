@@ -740,7 +740,6 @@ fn the_effective_model_takes_only_a_failed_status_from_the_files() {
     r.f.confirm_shown();
 }
 
-
 const REMOVED: &str = "on (added outside Ferrum; will be removed)";
 const SET_UP: &str = "Set up the vault to test this connection.";
 
@@ -1087,7 +1086,6 @@ fn the_list_has_a_bytes_bound() {
     assert!(list.unshown.contains("catalogs"));
 }
 
-
 /// The saving rule's refusal (`service` CHANGED).
 const CHANGED: &str = "The vault's files were changed outside Ferrum. Review them first: confirm the changes or restore the confirmed settings."; // (the refusal offers both answers)
 
@@ -1228,7 +1226,6 @@ fn an_edit_from_the_copys_entry_is_saved_and_an_older_form_is_refused() {
     assert_eq!(refused(r.f.run(Command::SaveInstance { instance: edited, based_on, secrets: vec![], keep_previous: false, seen: None, test_first: false })), FORM_STALE); // An older form, nothing to review
 }
 
-
 /// A bearer template whose base holds a variable at `at` (`{port}` or a path segment).
 fn by_var(base: &str) -> Template {
     serde_json::from_value(serde_json::json!({
@@ -1345,7 +1342,6 @@ fn an_edited_variable_or_environment_override_drops_switches_and_grants() {
     g.run(Command::SaveTemplate { based_on: Some(seal::template_digest(&start)), template: t, ca_seen: None, seen: None, replaces: Some("catalogs".into()) }).unwrap();
     assert!(g.copy().folders.is_empty(), "an environment override: {:?}", g.copy().folders);
 }
-
 
 impl Fx {
     /// A `fetch` of the agent's in folder "/w", chat "chat-1", turn `turn`.
@@ -1840,7 +1836,6 @@ fn the_saving_refusal_offers_both_answers() {
     assert_eq!(ferrum_vault::service::CHANGED, CHANGED_BOTH);
 }
 
-
 #[cfg(unix)]
 #[test]
 fn a_directory_at_either_file_is_moved_aside_whole() {
@@ -2014,7 +2009,6 @@ fn restore_waits_for_the_removals_still_waiting_for_vault_bin() {
     assert!(r.f.discarded().is_empty());
     let _ = std::fs::remove_file(&lock);
 }
-
 
 /// The sentence of the switches Restore could not write back (`folders.json` missing).
 fn left_off(switches: usize) -> String { // (read grants are written back by their own rows; only switches are counted)
@@ -2370,7 +2364,7 @@ fn restore_previous_refuses_keys_of_another_address() {
         .unwrap();
     };
     let shown = "catalogs / catalog / stage";
-    for (what, record, want) in [("the old format", None, prev_unrecorded(shown)), ("another address", Some("http://127.0.0.1:2222/p/catalog/stage"), prev_elsewhere(shown))] {
+    for (what, record, want) in [("the old format", None, prev_unrecorded(shown)), ("another address", Some("http://127.0.0.1:2222/p/catalog/stage"), prev_elsewhere(shown))] { // (each case its own sentence)
         set_record(&f, record);
         f.run(Command::Load).unwrap();
         let before = f.vault_bytes();
@@ -2407,7 +2401,6 @@ fn the_preview_flags_the_rows_the_service_will_treat_as_moves() {
         "the flag follows the copy, and its rows come first"
     );
 }
-
 
 /// The records of the previous keys are the vault's, not the caller's copy: a Confirm (whose
 /// copy is built from the files) of an outside edit that moves nothing keeps them restorable.
@@ -3613,7 +3606,6 @@ fn an_instance_deleted_while_locked_asks_first_when_added_again() {
     assert!(f.covered("/w", "open/*/tst").is_empty(), "{:?}", f.copy().folders);
     assert!(f.read_card("open/catalog/tst").added_after_grant);
 }
-
 
 /// The grant's references in the copy, and the old instance reading without a card while the
 /// new one asks with the "added after" fact.

@@ -5,7 +5,7 @@
 //! refused, never cut), every description and summary is cut to [`MAX_DESCRIPTION_CHARS`],
 //! and [`operation`] resolves `$ref`s with an explicit loop that spends a byte budget of
 //! [`MAX_OPERATION_BYTES`] and stops at [`REF_DEPTH`] levels. `servers` is dropped: the host
-//! of a request is the template's base URL and nothing in this document. JSON only
+//! of a request is the template's base URL and nothing in this document. JSON only.
 
 use std::borrow::Cow;
 use std::io::{self, Read};

@@ -5,6 +5,7 @@
 //! native message is parsed leniently and unknown ones are ignored (notifications,
 //! counted) or refused (requests: a JSON-RPC error, never an approval).
 //!
+//! Mapping:
 //! * `initialize` -> native `initialize` + `initialized`; the CLI version comes from the
 //!   answer's `userAgent` (`<clientInfo.name>/<version> (...)`).
 //! * `session/new` -> `account/read` (signed out -> ACP auth-required, "run `codex

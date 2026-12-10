@@ -1,5 +1,5 @@
 //! The Review surface (the agent-change review layer;
-//! layer"; deterministic, no model calls): a second view of the Secondary Side Bar
+//! deterministic, no model calls): a second view of the Secondary Side Bar
 //! container ("REVIEW", next to "CHAT"), because in VS Code the changes of a chat editing
 //! session are reviewed in the chat's own container (changed-files list with Keep / Undo,
 //! hunks in the editor), not in Source Control, which shows the repository's state.
@@ -99,7 +99,7 @@ impl ferrum_agent::replay::DocLookup for Lookup<'_> {
 }
 
 /// A Review whose "before" snapshot is the folder's last complete one, not one taken for it (a
-/// folder whose file system does not report changes): a turn's, and a terminal chat's run's
+/// folder whose file system does not report changes): a turn's, and a terminal chat's run's.
 pub(crate) const APPROX_TEXT: &str = "This folder's file system does not report changes (a WSL or network folder opened from Windows), so the message did not wait for a new snapshot: changes made between the turns may be listed too. Reopen the folder in WSL for exact, fast snapshots.";
 
 /// The turn under review: (conn, turn).
@@ -689,6 +689,8 @@ pub struct ReviewView {
     acts: Vec<(Rect, Act)>,
     hover: Option<usize>,
     focus: Option<usize>,
+    /// The labels of the header tabs painted with the keyboard focus ring.
+    ring: Vec<&'static str>,
     focused: bool,
     scroll: f32,
     content_h: f32,
@@ -881,6 +883,7 @@ impl SidebarView for ReviewView {
             let hot = [self.hover == Some(kc), false, self.hover == Some(kh)];
             let foc = [self.focused && self.focus == Some(kc), false, self.focused && self.focus == Some(kh)];
             paint_header(wb, scene, cx, header, &tabs, Tab::Review, hot, foc);
+            self.ring = [(foc[0], "Agent"), (foc[2], "History")].into_iter().filter(|(f, _)| *f).map(|(_, l)| l).collect();
             rect
         };
         self.rect = rect;
@@ -1143,7 +1146,9 @@ impl SidebarView for ReviewView {
             }
             Event::MouseDown { button: MouseButton::Left, pos, .. } => {
                 if let Some(i) = self.acts.iter().rposition(|(r, _)| r.contains(*pos)) {
-                    self.focus = Some(i);
+                    // a press leaves no keyboard focus behind (a tab switches the page away, and
+                    // its index would show a ring on whichever item sits there next time)
+                    self.focus = None;
                     let a = self.acts[i].1.clone();
                     self.activate(wb, cx, a);
                 }
@@ -1183,7 +1188,7 @@ impl SidebarView for ReviewView {
     }
 
     fn dump_state(&self) -> Value {
-        let mut v = json!({ "acts": self.acts.iter().map(|(_, a)| format!("{a:?}")).collect::<Vec<_>>() });
+        let mut v = json!({ "acts": self.acts.iter().map(|(_, a)| format!("{a:?}")).collect::<Vec<_>>(), "ring": self.ring });
         if let Some(t) = &self.term_dump {
             v["terminal"] = t.clone();
         }
@@ -1226,8 +1231,7 @@ impl ReviewView {
         };
         para(cx, scene, &mut y, tr::HEADING, th.fg, true);
         para(cx, scene, &mut y, tr::NOTE, th.desc_fg, false);
-        //  the run's "before" snapshot is the folder's last one
-        //  a terminal chat's own sentence (it has no message and no turns)
+        // the run's "before" snapshot is the folder's last one a terminal chat's own sentence (it has no message and no turns)
         let approx = tr::approx(wb, chat).then_some(tr::APPROX_TEXT);
         if let Some(t) = approx {
             para(cx, scene, &mut y, t, th.warning_icon, false);

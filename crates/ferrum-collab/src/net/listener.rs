@@ -1,10 +1,10 @@
 //! The host's side of the transport: accept, handshake, admission.
-//! 9.4). Headless: the host's decision comes through [`Listener::decide`]; the UI that asks
+//! Headless: the host's decision comes through [`Listener::decide`]; the UI that asks
 //! the user is the app's.
 //!
 //! Threads, all blocking, none with a timer:
 //!
-//! * `collab-accept` (one): blocks in `accept`; refuses at once what the [`Gate`] refuses
+//! * `collab-accept` (one): blocks in `accept`; refuses at once what the [`Gate`] refuses,
 //!   else hands the socket to an admit thread.
 //! * `collab-admit` (one per connection until admitted or closed): the handshake and the
 //!   `JoinRequest` under the 5 s socket timeout, then a `recv` on its decision channel with
@@ -359,8 +359,7 @@ fn admit_one(sh: &Arc<Shared>, s: TcpStream, peer: SocketAddr, ip: IpAddr) {
         failed(&e);
         return;
     }
-    // One deadline for the preamble, the handshake and the request together
-    // a socket timeout restarts with every byte, so a peer that trickled bytes held a slot
+    // One deadline for the preamble, the handshake and the request together (a socket timeout restarts with every byte, so a peer that trickled bytes held a slot
     // for minutes). The deadline is enforced on handles of their own (`hs`, `rq`), cloned
     // before any timeout was set, so the handles the link keeps (`rs`, `stream`) never had
     // one: a Windows handle keeps its own, and a leftover one ended every session after 5 s.

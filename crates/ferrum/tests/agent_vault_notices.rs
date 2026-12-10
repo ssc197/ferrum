@@ -451,14 +451,14 @@ fn closing_the_chat_ends_its_calls_only() {
     let srv = server();
     // the first chat's read is in flight when the second chat takes its place (a chat left
     // in the background has its later calls refused, so its call starts first)
-    let by = json!({"first": [read("catalog", 41), {"text": "a-after"}], "second": [read("harbour", 51), {"text": "b-after"}]}); // No sleep_ms before 41
+    let by = json!({"first": [read("catalog", 41), {"text": "a-after"}], "second": [read("harbour", 51), {"text": "b-after"}]}); // no sleep_ms before 41
     let e = claude_and_vault(json!({ "by_text": by }), &srv.origin(), true);
     let s = format!(
         // b.json is dumped while 41 is the one call, before the New Chat; then 51 is the one call
         "{}{OPEN_CLAUDE}{}wait-for 20000 /vault/hub/calls == 1\n{}{NEW_CHAT}{}wait-for 20000 /vault/hub/calls == 1\nwait-for 20000 /vault/hub/chatsClosed == 1\ncmd agent.test.history {{\"do\": \"delete\", \"agent\": \"claude-code\", \"of\": \"previous\"}}\nwait-for 20000 /vault/hub/calls <= 1\n{}{}{}{}",
         unlock_lines(),
         submit("first"),
-        dump(&e, "b.json"), // Moved before the New Chat
+        dump(&e, "b.json"),
         submit("second"),
         dump(&e, "c.json"),
         turn_done(1),
@@ -636,7 +636,7 @@ fn a_session_ready_that_replaces_the_current_chat_ends_it() {
 
 /// An Agent Mode window on a TRUSTED project folder (`--agent <folder>`, the test switch on):
 /// no `ferrum` server is attached or told, the agent's calls are refused, and the fake server
-/// receives nothing
+/// receives nothing.
 #[test]
 fn an_agent_mode_window_on_a_trusted_folder_has_no_hub() {
     if agent_env::remote() {

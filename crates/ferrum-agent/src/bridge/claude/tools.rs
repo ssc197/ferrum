@@ -677,7 +677,7 @@ mod tests {
         let _ = std::fs::remove_file(dir.path().parent().unwrap().join("ferrum-outside-test.txt"));
     }
 
-    /// H2: the deciding fields are never dropped; too-large inputs are refused, not cut.
+    /// The deciding fields are never dropped; too-large inputs are refused, not cut.
     #[test]
     fn deciding_fields_are_passed_in_full_or_refused() {
         let cmd = format!("echo {}; rm -rf ~", " ".repeat(55 * 1024));

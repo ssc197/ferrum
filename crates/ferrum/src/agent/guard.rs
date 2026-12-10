@@ -797,7 +797,7 @@ fn resume_waiting(wb: &mut Workbench) {
 }
 
 /// A terminal agent's first-start question about this folder:
-/// 4, "The gate"): asked also when the scan found nothing; the files Ferrum knows are listed,
+/// asked also when the scan found nothing; the files Ferrum knows are listed,
 /// each with what a terminal agent may do with it. The answer goes to `termchat::gate_answered`.
 pub fn terminal_message(name: &str) -> String {
     format!("Ferrum does not know which files {name} loads from this folder. Start it only if you trust this folder's contents.")

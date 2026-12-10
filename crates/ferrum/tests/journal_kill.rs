@@ -1,4 +1,4 @@
-//! Randomized SIGKILL harness of the real `ferrum` binary (scripted headless mode), from
+//! Randomized SIGKILL harness of the real `ferrum` binary (scripted headless mode),
 //! with an independent record of every text state the session passed through.
 //! Kills land at random moments: typing, saves, rotations (the `rotate` scenario types and
 //! deletes so the journal outgrows the document and rotates every dozen chunks), recovery,
@@ -198,7 +198,7 @@ fn one(scenario: &str, iter: u64, seed: u64) -> Outcome {
         return two_window(iter, seed);
     }
     if matches!(scenario, "twoproc" | "mix" | "revert_type_crash" | "rename_during_save" | "double_save" | "revert_save_participants" | "rename_new_file_during_save" | "two_renames_during_save" | "save_starved_by_rewrites") {
-        return r5::run(scenario, iter, seed);
+        return mix::run(scenario, iter, seed);
     }
     let mut rng = Rng(seed | 1);
     let settings = match scenario {
@@ -431,7 +431,7 @@ fn one(scenario: &str, iter: u64, seed: u64) -> Outcome {
 
 /// The least share of `mix` runs that must end in "protected durable work is offered".
 const MIX_CLAIM_MIN: f64 = 0.40;
-/// Fewer `mix` runs than this cannot judge the share: the run fails and says so
+/// Fewer `mix` runs than this cannot judge the share: the run fails and says so (the check was skipped below 20 runs, and a 15-run matrix passed at 27%).
 const MIX_CLAIM_RUNS: usize = 10;
 
 /// Why the `mix` runs (`claim` of `n` exercised the main claim) fail the matrix, if they do.
@@ -611,11 +611,11 @@ fn two_window(iter: u64, seed: u64) -> Outcome {
 /// `twoproc` - two processes alternating edits
 /// and saves on one file plus an external writer, both killed at random, with a
 /// strict oracle (a LATER saved state also holds earlier durable work, which a stricter
-/// counted it as lost) - it takes `two_window`'s place in the default list; and `mix` -
+/// oracle would count as lost) - it takes `two_window`'s place in the default list; and `mix` -
 /// typing, saves, Save As, external edits, write / start failures + Retry, armed crash
 /// points, a kill at a random moment and (30%) damage in an older segment, checked against
 /// the dumps and `restore::recover_dir` (the app's own decision code, deleting nothing).
-mod r5 {
+mod mix {
     use super::*;
     use std::time::SystemTime;
 

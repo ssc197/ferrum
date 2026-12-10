@@ -1,5 +1,6 @@
-//! the project-configuration scan, INVERTED to assert the correct behaviour. Each was run
-//! against the unfixed code first and seen failing.
+//! Unit tests of the command classifier, the folder manifest and
+//! the project-configuration scan, written inverted to assert the correct behaviour. Each was
+//! run against the unfixed code first and seen failing.
 
 use ferrum_agent::{manifest, policy, project_config};
 use std::path::Path;

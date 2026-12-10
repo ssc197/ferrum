@@ -354,7 +354,7 @@ fn new_chat_keeps_the_project_and_without_a_project_does_not() {
 }
 
 /// Agent Mode's "New chat" in a project opens the agent menu at its own button and starts nothing
-/// by itself (terminal-simple 3b).
+/// by itself.
 #[test]
 fn agent_modes_new_chat_in_a_project_opens_the_menu_at_its_button() {
     let e = env_claude();
@@ -381,8 +381,7 @@ fn agent_modes_new_chat_in_a_project_opens_the_menu_at_its_button() {
 }
 
 /// Agent Mode's own New chat command (the key Ctrl+N, a script, the palette) opens the agent menu at the
-/// nav's New chat and starts nothing; the agent used last is highlighted (terminal-simple 3b fixes).
-/// It used to start an empty chat by itself and open no menu.
+/// nav's New chat and starts nothing; the agent used last is highlighted.
 #[test]
 fn agent_modes_new_chat_command_opens_the_menu_and_starts_nothing() {
     let e = env_claude();
@@ -562,9 +561,9 @@ fn the_menu_follows_the_navs_new_chat_on_a_resize_and_closes_when_the_nav_is_hid
 }
 
 /// The + of ANOTHER project is unchanged: the window switches to it and an empty chat starts, no menu.
-/// (The brief also asked for the agent cards after the switch; they cannot be asserted: the switch restarts
+/// (The agent cards after the switch cannot be asserted: the switch restarts
 /// the detection, `available` is empty when `agent::new_chat` runs, so no cards are made and none appear
-/// when detection ends. That code is untouched by this task.)
+/// when detection ends.)
 #[test]
 fn another_projects_plus_switches_and_starts_an_empty_chat_without_a_menu() {
     let e = env_claude();

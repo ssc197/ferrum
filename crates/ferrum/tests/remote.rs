@@ -1167,7 +1167,7 @@ fn kill_harness_client_kills_while_editing_and_saving_remote_documents() {
             marker_u.display()
         );
         let mut child = spawn_app(&e, &script);
-        // Pseudo-random kill moment
+        // Pseudo-random kill moment (the app reaches the edit phase after ~50-150 ms; later kills, so more of them land after the unsaved tail is durable).
         let delay = 60 + rnd(900);
         let t0 = std::time::Instant::now();
         while t0.elapsed() < std::time::Duration::from_millis(delay) {
@@ -1694,8 +1694,8 @@ fn an_older_server_leaves_todays_behaviour() {
 
 /// A real case: git refuses at DISCOVERY (`rev-parse`), so the server sends the
 /// problem and then "no repository". The view must show the refusal, never Initialize
-/// Repository (it would invite `git init` on an existing repository); after the fix on the
-/// remote host, Retry reads the repository.
+/// Repository (it would invite `git init` on an existing repository); once the problem on the
+/// remote host is fixed, Retry reads the repository.
 #[test]
 fn a_remote_refusal_at_discovery_never_offers_initialize() {
     let e = env();

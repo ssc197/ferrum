@@ -100,7 +100,7 @@ pub struct Tab {
     /// The agent whose chats alone are listed (remembered in `ui-state.json`); `None`: every agent.
     agent_filter: Option<String>,
     /// The filter in effect for the list as built: `agent_filter`, or `None` for a list that does not
-    /// hold its agent's chats while that agent's own store has not answered in full
+    /// hold its agent's chats while that agent's own store has not answered in full (the choice stays, in memory and in `ui-state.json`).
     shown_filter: Option<String>,
     collapsed: BTreeSet<String>,
     sections: Vec<Section>,

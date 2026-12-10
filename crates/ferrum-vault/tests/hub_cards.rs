@@ -1227,7 +1227,6 @@ fn a_decision_on_a_call_that_is_not_waiting_is_dropped() {
     assert_eq!(f.server.requests().len(), 3);
 }
 
-
 /// Parser-differential bodies: a `body_text` is shown byte for byte
 /// as it is sent (never re-serialised), and Allow Once sends exactly those bytes.
 #[test]
@@ -1269,7 +1268,6 @@ fn a_structured_body_shows_the_document_that_is_sent() {
     assert_eq!(serde_json::to_vec(&doc).unwrap(), sent, "the sent bytes are the shown document's compact form");
     assert_eq!((sha256_hex(&sent), sent.len()), (c.body_sha256.clone(), c.body_bytes));
 }
-
 
 fn import_rows(f: &mut Fx, csv: &str) -> ImportPreview {
     let source = ImportSource::Bytes(ferrum_vault::import::Source::from_bytes(csv.as_bytes().to_vec()));
@@ -1328,7 +1326,6 @@ fn a_project_rename_that_moves_a_base_drops_switches_and_grants() {
     assert!(f.copy().folders.get("/w").is_none_or(|x| !x.on.iter().any(|t| t == "catalogs")));
     assert_eq!(grants(&f, "/w"), (vec![], vec![]));
 }
-
 
 /// The service itself lets go of a waiting card on Lock; after
 /// Unlock its decision is `cancelled` and nothing is sent, whatever the app did.
@@ -1490,7 +1487,6 @@ fn the_record_is_sent_when_the_log_cannot_be_written() {
     assert_eq!(recs.iter().map(|(c, r)| (*c, r.connection.as_str(), r.outcome.as_str())).collect::<Vec<_>>(), vec![(id, TST, "denied")]);
     assert!(std::fs::metadata(&dir).unwrap().is_file(), "nothing was written to the log");
 }
-
 
 /// What `collect` saw: a record, or a `Finished` (the error code of its hub answer; None for a
 /// result or another outcome).

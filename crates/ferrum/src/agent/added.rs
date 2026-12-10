@@ -1,4 +1,4 @@
-//! The agents the user added to Ferrum
+//! The agents the user added to Ferrum.
 //!
 //! * The USER setting `ferrum.agent.addedAgents` lists the built-in agents (Claude Code,
 //!   Codex) the user added. An agent the user defined (`ferrum.agent.customAgents`) is
@@ -118,7 +118,7 @@ pub fn show_add_at(wb: &mut Workbench, at: Option<(super::menu::Control, ferrum_
     };
     super::ensure_detect(wb, false);
     let rows: Vec<welcome::Row> = welcome::rows(wb).into_iter().filter(|r| !is_added(wb, &r.id)).collect();
-    //  the last item, "Add a terminal agent...", while the feature is in effect
+    // the last item, "Add a terminal agent...", while the feature is in effect (and only where the old definitions exist)
     let terminal = crate::features::terminal_agents_on(wb) && super::termchat::old_definitions_on(wb);
     if rows.is_empty() && !terminal {
         match anchor {

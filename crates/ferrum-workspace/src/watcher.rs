@@ -101,7 +101,7 @@ struct Core {
 impl Drop for Core {
     fn drop(&mut self) {
         // The debounce thread holds `os` too (an Arc), so the OS watcher is taken out here:
-        // otherwise the thread waits for events forever and the instance is never closed
+        // otherwise the thread waits for events forever and the instance is never closed.
         let w = self.os.lock().ok().and_then(|mut o| {
             o.watched.clear();
             o.watcher.take()

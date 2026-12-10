@@ -764,8 +764,7 @@ mod tests {
         assert!(labels(&menu_entries(&VaultState::None { setup: Setup::Passphrase { why: "no keyring".into() } }, None, true)).is_empty());
     }
 
-    /// A guest window refuses every command of this file, and only a guest window
-    /// the guest check on one command only; end to end the collaboration layer refuses `vault.*`
+    /// A guest window refuses every command of this file, and only a guest window (a guest check on one command only is caught here; end to end the collaboration layer refuses `vault.*`
     /// first, so only this test sees the commands' own check).
     #[test]
     fn every_command_refuses_in_a_guest_window() {

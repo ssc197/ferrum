@@ -57,8 +57,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 
-/// The rule, pure: verified, and never in a scripted run of a release build.
-/// `|| (debug && test_mode && env == Some("1"))`.)
+/// The rule, pure: verified, and never in a scripted run of a release build. No variable or
+/// test switch can turn it on.
 pub fn enabled(verified: bool, debug: bool, test_mode: bool) -> bool {
     verified && (debug || !test_mode)
 }
@@ -69,8 +69,7 @@ pub fn attachment_enabled(wb: &Workbench) -> bool {
     enabled(VAULT_HUB_VERIFIED, cfg!(debug_assertions), wb.commands.test_mode) && !hub_off_for_tests(wb)
 }
 
-/// The variable a scripted test sets (`1`) to run with the hub's server never attached
-/// the local door alone, end to end. Compiled in debug
+/// The variable a scripted test sets (`1`) to run with the hub's server never attached: the local door alone, end to end. Compiled in debug
 /// builds only (`#[cfg(debug_assertions)]`: a release binary holds neither the name nor the
 /// switch).
 #[cfg(debug_assertions)]
@@ -123,8 +122,7 @@ pub enum Door {
 
 /// Why `door` is closed in this window now (None: it is open). Each is a true sentence for the
 /// agent. `Door::Local` has the same conditions without the hub's attachment rule, plus, in a
-/// remote window, a server that relays the address
-/// Every condition of the local door lives here (the remote window's included),
+/// remote window, a server that relays the address (`vault-relay`:). Every condition of the local door lives here (the remote window's included),
 /// so the address of a local and of a remote window obey the same rules (hosting a
 /// collaboration session closes both).
 pub fn why_not(wb: &Workbench, door: Door) -> Option<&'static str> {
@@ -165,8 +163,7 @@ pub fn why_not(wb: &Workbench, door: Door) -> Option<&'static str> {
     }
     // The local address only: not while the folder loads the project's Claude settings
     // ("Load this project's skills": `--setting-sources user,project`), where a project file
-    // could pre-allow `curl` and set the environment of the agent's commands
-    // Judged at every request too, so turning it on mid-chat closes
+    // could pre-allow `curl` and set the environment of the agent's commands (fail closed). Judged at every request too, so turning it on mid-chat closes
     // the door for the next one. The hub's tools are not closed by it.
     if door == Door::Local && crate::agent::customize::launch_ctx(wb).loads_project_skills() {
         return Some(PROJECT_SETTINGS);
@@ -192,13 +189,13 @@ pub fn safe_launch(wb: &Workbench) -> bool {
 // The door refusals are `ferrum_vault::hub`'s constants, so the local endpoint passes them on
 // as they are.
 const NOT_AVAILABLE: &str = vhub::NOT_AVAILABLE;
-/// Why a remote window has no local address: its server is older than the relay
+/// Why a remote window has no local address: its server is older than the relay.
 pub const OLD_SERVER: &str = vhub::OLD_SERVER;
-/// Why the local address is closed while the folder loads the project's Claude settings
+/// Why the local address is closed while the folder loads the project's Claude settings.
 pub const PROJECT_SETTINGS: &str = vhub::PROJECT_SETTINGS;
-/// Why Codex's local address is closed while the folder has its own Codex configuration
+/// Why Codex's local address is closed while the folder has its own Codex configuration.
 pub const CODEX_CONFIG: &str = vhub::CODEX_CONFIG;
-/// Why an Agent Mode window has no hub while Vault in Agent Mode is not on
+/// Why an Agent Mode window has no hub while Vault in Agent Mode is not on.
 pub const IN_AGENT_MODE: &str = vhub::IN_AGENT_MODE;
 /// Why a chat without a project (its scratch folder) has no hub.
 pub const IN_SCRATCH: &str = vhub::IN_SCRATCH;
@@ -272,8 +269,7 @@ struct Call {
     /// The runtime's connection card shown for it, while it waits for the user.
     card: Option<PromptId>,
     /// Its request changes something (a write or a delete, as its card said): once allowed it
-    /// may be on the wire, so a call ended in Ferrum then is told it may have been applied
-    /// False until its card is shown.
+    /// may be on the wire, so a call ended in Ferrum then is told it may have been applied. False until its card is shown.
     write: bool,
     /// That card's whole request (`cards::request_text`: masked by the service, revealed),
     /// for Open Request; kept only while the card waits.
@@ -498,8 +494,7 @@ pub fn sent_of(outcome: &str) -> Sent {
 }
 
 /// [`Sent`] of the service's answer to a card's decision (`code`, `message`): a `cancelled`
-/// that is not the service's "no longer waiting" may have come while the request ran
-/// so it is not known; every other code as [`sent_of`]. A card's words and its mark
+/// that is not the service's "no longer waiting" may have come while the request ran, so it is not known; every other code as [`sent_of`]. A card's words and its mark
 /// both take this.
 pub fn sent_of_answer(code: &str, message: &str) -> Sent {
     if code == "cancelled" && message != ferrum_vault::service::NOT_WAITING {
@@ -961,16 +956,16 @@ fn claude_native(wb: &Workbench, conn: &str) -> bool {
 }
 
 /// The connection's agent is Codex through Ferrum's own bridge (`codex app-server`; never the
-/// `codex-acp` adapter, never a custom ACP agent): the local door's second kind
+/// `codex-acp` adapter, never a custom ACP agent): the local door's second kind.
 fn codex_native(wb: &Workbench, conn: &str) -> bool {
     use ferrum_agent::bridge::BridgeKind;
     use ferrum_agent::registry::AgentKind;
     wb.agent.entry(conn).is_some_and(|e| e.builtin && e.id == CODEX && matches!(e.kind, AgentKind::Native { bridge: BridgeKind::Codex, .. }))
 }
 
-/// Which agents the local door is for in this window
-/// Claude Code through Ferrum's bridge, and Codex through Ferrum's bridge in a local
-/// window once a Codex connection of this window exists
+/// Which agents the local door is for in this window (the view's sentences): Claude Code through Ferrum's bridge, and Codex through Ferrum's bridge in a local
+/// window once a Codex connection of this window exists (its start gave it the
+/// address or refused it; the built-in entry alone exists whether or not Codex is installed).
 pub fn local_agents(wb: &Workbench) -> (bool, bool) {
     (claude_native(wb, CLAUDE), codex_native(wb, CODEX) && !crate::agent::hostfs::folder_is_remote(wb) && wb.agent.conns.contains_key(CODEX))
 }
@@ -1093,7 +1088,7 @@ fn local_refusal(wb: &Workbench, conn: &str, server: &str) -> Option<&'static st
         return Some(NOT_ATTACHED);
     }
     let why = why_not(wb, Door::Local);
-    // Codex: not while the folder has (or had, during this process) its own Codex configuration
+    // Codex: not while the folder has (or had, during this process) its own Codex configuration;
     // Claude Code's door is not changed by it
     if why.is_none() && codex_native(wb, conn) && codex_config_closed(wb, conn) {
         return Some(CODEX_CONFIG);
@@ -1222,7 +1217,7 @@ fn one_line(s: &str, max: usize) -> String {
     out
 }
 
-/// Calls one prompt turn may send to `fetch` before a card asks the user to continue
+/// Calls one prompt turn may send to `fetch` before a card asks the user to continue:
 /// the 201st waits on the limit card, before it reaches the service.
 pub const TURN_LIMIT: u32 = 200;
 
@@ -1857,8 +1852,7 @@ pub const STOPPED_LABEL: &str = "Stopped";
 pub const STOPPED_BY_USER: &str = vhub::STOPPED_BY_USER;
 /// What a waiting card says when the vault was locked.
 pub const LOCKED_LABEL: &str = "Cancelled (the vault was locked)";
-/// A write that was allowed and may be on the wire when its call ended in Ferrum
-/// the agent is never told nothing was sent.
+/// A write that was allowed and may be on the wire when its call ended in Ferrum: the agent is never told nothing was sent.
 pub const MAY_HAVE_BEEN_SENT: &str = vhub::MAY_HAVE_BEEN_SENT;
 
 /// How calls ended by Ferrum are told: what a waiting card (and a call held by the turn's
@@ -1876,7 +1870,7 @@ const ENDED: Ending = Ending { label: CARD_ENDED, code: "cancelled", message: CA
 pub const AGENT_MODE_LABEL: &str = "Cancelled (the window switched to Agent Mode)";
 /// The window switched to Agent Mode: nothing of its card was sent.
 const AGENT_MODE_ENDING: Ending = Ending { label: AGENT_MODE_LABEL, code: "cancelled", message: "the window switched to Agent Mode in Ferrum; nothing was sent" };
-/// What a waiting card of an Agent Mode window says when Vault in Agent Mode went off
+/// What a waiting card of an Agent Mode window says when Vault in Agent Mode went off.
 pub const AGENT_MODE_OFF_LABEL: &str = "Cancelled (Vault was turned off for Agent Mode)";
 /// Vault in Agent Mode went off: nothing of its card was sent.
 const AGENT_MODE_OFF_ENDING: Ending = Ending { label: AGENT_MODE_OFF_LABEL, code: "cancelled", message: "Vault was turned off for Agent Mode in Ferrum; nothing was sent" };
@@ -1989,8 +1983,7 @@ fn end_editor_calls(wb: &mut Workbench) {
 }
 
 /// The agent confirmed chat `<conn>/<session>` in `mode` (`RuntimeEvent::ModeChanged`: the
-/// mode the service decides by). In Plan every waiting WRITE card of that chat ends
-/// it says
+/// mode the service decides by). In Plan every waiting WRITE card of that chat ends (Plan refuses writes, so a write card does not outlive the switch): it says
 /// [`PLAN_LABEL`], its call is answered `read_only_mode`, nothing was sent, and switching back
 /// brings nothing back. Read cards, calls being decided or running and calls held by the
 /// turn's limit are untouched. Between the user picking Plan and the agent confirming it a
@@ -2294,7 +2287,7 @@ mod tests {
         assert!(!crate::vault::os_keystore_allowed(true, true));
     }
 
-    /// is removed.) Unverified never attaches, in any build or mode; verified attaches except in
+    /// Unverified never attaches, in any build or mode; verified attaches except in
     /// a scripted run of a release build.
     #[test]
     fn only_verification_turns_it_on_and_a_scripted_release_run_never() {
@@ -2307,11 +2300,11 @@ mod tests {
                 }
             }
         }
-        // any variable can now: an unverified build never attaches)
+        // No value of any variable can turn it on: an unverified build never attaches
         assert!(!enabled(false, true, true) && !enabled(false, true, false) && !enabled(false, false, false));
     }
 
-    /// flag false and the switch needed.)
+    /// The live check (claude 2.1.337) passed: the attachment is verified.
     #[test]
     fn verified_attaches_in_every_window_except_a_scripted_release_run() {
         let verified = std::hint::black_box(VAULT_HUB_VERIFIED);

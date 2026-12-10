@@ -1712,8 +1712,6 @@ fn off_without_both_names_keeps_the_mark_for_the_old_name() {
     assert!(!v.has_leftover());
 }
 
-// ---------------------------------------------------------------------------------------
-
 /// "on" whose delete failed (mark {K}), then an "off" that failed after its store write
 /// (the undo deleted K2, which had overwritten K): the store is empty and the mark records
 /// {K, K2}. The next "off" drops the fingerprints no item holds and succeeds.
@@ -1805,8 +1803,7 @@ fn off_a_commit_error_with_the_new_file_in_place_deletes_nothing() {
 }
 
 // ---------------------------------------------------------------------------------------
-// lost writes, recovery, Start Over, the load rule "Crash, kill,
-// power loss")
+// lost writes, recovery, Start Over, the load rule (crash, kill, power loss)
 
 const TODAY: &str = "2026-12-06";
 
@@ -2340,8 +2337,6 @@ fn the_load_rule_never_removes_a_passphrase_pending_file() {
     assert!(!VaultFile::clear_pending_beside_passphrase(d.path()).unwrap());
     assert!(std::fs::read(d.path().join(PENDING_REKEY_FILE)).unwrap() == pending, "kept byte for byte");
 }
-
-// ---------------------------------------------------------------------------------------
 
 /// A store that answers a read with an error may be what opens the kind-1 vault.bin:
 /// recovery refuses and moves nothing.

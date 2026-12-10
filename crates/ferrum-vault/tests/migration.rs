@@ -1822,8 +1822,6 @@ mod through_the_service {
     }
 }
 
-// ---------------------------------------------------------------------------------------
-
 /// A different new item and a vault file that cannot be read: no answer, so no rename;
 /// the next start (file readable again) decides.
 #[cfg(unix)]
@@ -1976,8 +1974,6 @@ fn an_unavailable_legacy_store_with_a_new_item_and_an_unreadable_file_is_not_mov
     std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
     assert_eq!(d.unwrap().root(), legacy);
 }
-
-// ---------------------------------------------------------------------------------------
 
 /// The two-folders notice says which folder this build uses and which an older build
 /// uses, and to keep the keyring entries with whichever folder is moved away.
@@ -2138,8 +2134,6 @@ fn the_old_build_model_starts_over_when_the_key_is_missing() {
     assert_eq!(value_of(&v), VALUE);
 }
 
-// ---------------------------------------------------------------------------------------
-
 /// A store whose next read after a write gives another value, once.
 #[derive(Default)]
 struct ReadBackDiffers {
@@ -2255,8 +2249,6 @@ fn a_file_named_connections_is_not_a_second_vault_folder() {
         assert!(!d.notice().is_some_and(|n| n.contains("Two vault folders")), "{:?}", d.notice());
     }
 }
-
-// ---------------------------------------------------------------------------------------
 
 /// I-A: a run on the legacy folder sees a vault file in `vault/` (the mirror of
 /// `legacy_vault_beside`).

@@ -248,7 +248,7 @@ pub fn keystore_choice(test_mode: bool, headless: bool, debug: bool) -> KeyStore
 /// ([`keystore_choice`]). The OS item is service `Ferrum Vault`, account `vault-key-v1`, or a
 /// per-directory account when `FERRUM_CONFIG_DIR` overrides it, hashed from the variable's
 /// bytes as given so development builds never touch the real vault's key. The item the builds
-/// before the rename kept under `Ferrum Connections` is moved to it when it opens the vault
+/// before the rename kept under `Ferrum Connections` is moved to it when it opens the vault.
 /// Also: no key store can answer in this run ([`VaultUi::no_store`]).
 fn config(test_mode: bool, headless: bool) -> (ServiceConfig, KeyStoreChoice, bool) {
     let overridden = std::env::var_os("FERRUM_CONFIG_DIR").map(PathBuf::from);
@@ -774,7 +774,7 @@ pub fn close_open(wb: &mut Workbench, cx: &mut Cx) {
 
 /// Does the command's `confirmed` argument answer its question? Only under
 /// `vault.test.confirmed`, a test-only command (a normal run has no such id): a keybinding,
-/// the palette or any other caller that passes `"confirmed": true` still gets the question
+/// the palette or any other caller that passes `"confirmed": true` still gets the question.
 pub fn pre_confirmed(wb: &Workbench, a: &Value) -> bool {
     wb.agent.custom.vault.test_confirmed && a.get("confirmed").and_then(Value::as_bool) == Some(true)
 }

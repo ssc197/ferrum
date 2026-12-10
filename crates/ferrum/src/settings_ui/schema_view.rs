@@ -1,4 +1,4 @@
-//! What the Settings editor lists and shows, from the schema and the settings layers
+//! What the Settings editor lists and shows, from the schema and the settings layers:
 //! sections, the value displayed in a scope, the Modified rule, the
 //! Restricted Mode note.
 

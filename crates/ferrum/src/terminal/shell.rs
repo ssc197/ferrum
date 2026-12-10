@@ -1,5 +1,4 @@
-//! The shell a terminal chat starts
-//! Chat-only: the terminal panel's own choice (`terminal/mod.rs`) is not used
+//! The shell a terminal chat starts (Terminal in chat). Chat-only: the terminal panel's own choice (`terminal/mod.rs`) is not used
 //! or changed here; the Windows selection and the WSL folder rule are the panel's
 //! functions, called with the chat's stricter inputs.
 //!

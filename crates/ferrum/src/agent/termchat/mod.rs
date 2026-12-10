@@ -1,5 +1,4 @@
-//! Terminal agents in the app
-//! the command-line agents the user names in the USER settings
+//! Terminal agents in the app: the command-line agents the user names in the USER settings
 //! (`ferrum.agent.terminalAgents`), whether each can start here, and their rows in the lists.
 //!
 //! * **User settings only.** [`reload`] reads the key from `Settings::user_layer()` and
@@ -68,7 +67,7 @@ use ferrum_gfx::Cx;
 pub const CHANGED_OUTSIDE: &str = "agent.terminal.changedOutside";
 /// Its text.
 pub const CHANGED_OUTSIDE_TEXT: &str = "Terminal agents in your settings changed outside Ferrum.";
-/// What a remote window whose server lacks the capability `terminal-agents` says
+/// What a remote window whose server lacks the capability `terminal-agents` says (the sentence of `ferrum_remote::term`, which refuses to send such a start).
 pub const TOO_OLD_TEXT: &str = ferrum_remote::term::NO_CAPABILITY;
 /// (Terminal in chat) The Terminal entry in a remote window whose server lacks the
 /// capability `terminal-chat` (the sentence of `ferrum_remote::term`, which refuses to send it).
@@ -116,7 +115,8 @@ pub const TURNED_OFF_TEXT: &str = "Terminal in chat was turned off.";
 /// server's `CHAT_NO_WATCHER`, never the raw error.
 pub const NO_WATCHER_TEXT: &str = "This system cannot make sure the shell stops when Ferrum stops (Linux 5.3 or later is needed), so it was not started. Use the terminal panel.";
 /// Windows: Ferrum's own environment holds a `FERRUM_` name, which a terminal agent must not
-/// get, and the Windows start cannot leave an inherited name out yet: nothing starts
+/// get, and the Windows start cannot leave an inherited name out yet: nothing starts (fail
+/// closed).
 pub const WINDOWS_ENV_TEXT: &str = "Ferrum was started with settings in its environment whose names start with FERRUM_. A terminal in a chat must not get them, and on Windows Ferrum cannot leave them out yet, so it was not started. Start Ferrum without them, or use the terminal panel.";
 /// Nothing of Ferrum's `PATH` can be given to the child: the ACP
 /// agents' sentence.
@@ -220,8 +220,7 @@ pub struct TermChat {
     /// The program tried to set the clipboard (OSC 52) and the chat said so: once per chat.
     pub osc52_told: bool,
     /// What this program was last told about the keyboard focus (`CSI I` / `CSI O` when it asked
-    /// for focus events): in for the shown, focused chat, out for every other
-    /// `None` before the first paint of this process.
+    /// for focus events): in for the shown, focused chat, out for every other; `None` before the first paint of this process.
     pub focus_told: Option<bool>,
     pub error: Option<String>,
     /// The child's `PATH`: Ferrum's own without empty or relative entries, computed with the
@@ -701,7 +700,7 @@ fn apply_results(t: &mut TermChats, results: Vec<(String, TermAvail)>) -> bool {
     true
 }
 
-/// The state of a terminal agent's row in the lists of agents (renamed from `row_state` in
+/// The state of a terminal agent's row in the lists of agents (not `row_state`,
 /// which is a chat row's state slot).
 pub fn agent_row_state(wb: &Workbench, agent_id: &str) -> RowState {
     match wb.agent.term.avail.get(agent_id) {
@@ -942,8 +941,7 @@ fn make_chat(wb: &mut Workbench, cx: &mut Cx, agent_id: &str, choice: Option<&'s
 /// needed (a folder is open, or the chat has a project). Nothing is made when the start would be
 /// refused anyway (`Err` with the refusal's own sentence, as `start` says it):
 /// the feature (or Agents) off, Restricted Mode, no scratch root, an agent that is not configured,
-/// the limit, the Windows environment, a program the last resolution did not find or refused
-/// A remote scratch host or a remote window (no folder can be made here).
+/// the limit, the Windows environment, a program the last resolution did not find or refused; a remote scratch host or a remote window (no folder can be made here).
 fn scratch_first(wb: &mut Workbench, cx: &mut Cx, agent_id: &str) -> Result<Option<PathBuf>, String> {
     if wb.workspace.is_some() || !wb.agent.scratch.pending {
         return Ok(None);
@@ -1093,8 +1091,7 @@ pub(crate) fn fail(wb: &mut Workbench, chat: &str, why: &str) {
 
 /// The start of `chat` (`resume`: Continue's arguments): the ONE start path,
 /// re-entered from the folder snapshot's wake, the first-run dialog, the gate (its scan and its
-/// dialog) and the resolution's wake. The folder's "before" snapshot for Review comes FIRST
-/// Every check (the feature, the limit, the resolution, the first-run
+/// dialog) and the resolution's wake. The folder's "before" snapshot for Review comes FIRST: every check (the feature, the limit, the resolution, the first-run
 /// dialog's rules, the `PATH`, the folder, the gate) runs after it. After the gate's scan or its
 /// dialog the program is resolved once more on a thread (no time bound of its own: it reads the
 /// `PATH` folders; Stop ends it, see [`resolving`]) and the spawn follows its answer in the same
@@ -1283,7 +1280,7 @@ fn resolved(wb: &mut Workbench, cx: &mut Cx, chat: &str, r: Result<Program, Reso
         if wb.agent.term.gating.as_deref() == Some(chat) {
             wb.agent.term.gating = None;
         }
-        // an answer of the gate given for what changed is not kept for the definition of now
+        // an answer of the gate given for what changed is not kept for the definition of now:
         // the next pass through the gate scans afresh
         super::guard::terminal_attempt_over(wb, &agent_id, true);
         if let Some(c) = chat_mut(wb, chat) {
@@ -1993,9 +1990,8 @@ pub fn stop(wb: &mut Workbench, chat: &str, why: &str) {
     let Some(state) = wb.agent.term.chats.iter().find(|c| c.id == chat).map(|c| c.state.clone()) else { return };
     match state {
         State::Confirming | State::Gating => {
-            //  a start that waits for the folder's snapshot (no dialog is up
-            // yet) is ended: nothing starts when the snapshot comes
-            // (G1) so is one whose program is being resolved with no dialog of it up: `fail` drops
+            // a start that waits for the folder's snapshot (no dialog is up
+            // yet) is ended: nothing starts when the snapshot comes so is one whose program is being resolved with no dialog of it up: `fail` drops
             // the resolution's receiver (its late answer goes nowhere) and releases the gate. A
             // dialog on screen decides its start (no command answers it)
             if review::waiting_for_before(wb, chat) || resolving(wb, chat) {
@@ -2638,7 +2634,7 @@ pub fn live_titles(wb: &Workbench) -> Vec<(String, String, String)> {
 pub fn index_touch(wb: &mut Workbench, chat: &str) {
     let Some((key, _)) = super::history::folder(wb) else { return };
     let Some(c) = wb.agent.term.chats.iter().find(|c| c.id == chat) else { return };
-    // (Terminal in chat) the fixed entry: "Terminal", titled "<where> — Terminal"
+    // (Terminal in chat) the fixed entry: "Terminal", titled "<where> — Terminal" (never a title the shell sets)
     let entry = is_shell(&c.agent).then(|| shell_title(wb, c.shell.as_ref()));
     let Some(name) = c.approved.as_ref().map(|a| a.agent.name.clone()).or_else(|| entry.is_some().then(|| SHELL_NAME.to_string())) else { return };
     let (agent_id, started, live) = (c.agent.clone(), c.started_ms, c.title.clone());
@@ -2828,7 +2824,7 @@ pub fn forget(wb: &mut Workbench, chat: &str) {
 }
 
 /// The reason a start failed or a chat was lost, as the banner shows it: revealed, then at most
-/// `NOTICE_MAX` characters (a program's notification's cap) and an ellipsis
+/// `NOTICE_MAX` characters (a program's notification's cap) and an ellipsis (a remote server's refusal is its own text, of any length).
 fn lost_text(why: &str) -> String {
     let max = ferrum_agent::terminal_agent::NOTICE_MAX;
     let r = ferrum_agent::policy::reveal(why);

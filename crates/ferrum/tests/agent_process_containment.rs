@@ -1,4 +1,4 @@
-//! Ferrum runs in the background so the test can act on the
+//! Process containment (Linux). Ferrum runs in the background so the test can act on the
 //! processes while it runs (kill the reaper, stop the agent, count reapers).
 #![cfg(target_os = "linux")]
 

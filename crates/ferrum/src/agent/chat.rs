@@ -51,7 +51,7 @@ enum Act {
     /// The header's `···`: a menu with Follow Agent, Review Changes, Start Fresh with
     /// Handoff (with a session) and Hide Chat.
     More,
-    /// The composer's context gauge: opens the context popover
+    /// The composer's context gauge: opens the context popover.
     Gauge,
     /// The context popover's "Start Fresh with Handoff" (the only way the gauge hands off).
     GaugeHandoff,
@@ -349,6 +349,8 @@ pub struct ChatView {
     sel: Option<Sel>,
     sel_press: Option<SelPress>,
     text_focus: bool,
+    /// The focused action was set by a press of the mouse: it has no keyboard ring until a key moves the focus.
+    mouse_focus: bool,
     /// What the last paint recorded: the visible lines of selectable text, each row's key
     /// (None: not selectable) and the selectable rows in order; the rows' sources only while a
     /// selection exists (`rows_valid`: they are those of the selection as it is).
@@ -396,7 +398,7 @@ pub struct ChatView {
     card_frame: HashMap<CardId, u64>,
     /// Per Vault request card: (its header row, its whole request line) each fully painted
     /// inside the transcript at some paint since the card was last armed (it appeared, its
-    /// content changed, it came back after frames without it). Its allows wait for both
+    /// content changed, it came back after frames without it). Its allows wait for both;
     /// a move still re-arms the input guard.
     card_seen: HashMap<CardId, (bool, bool)>,
     /// Per key proposal row on screen (its id): when its buttons' input guard started, what it
@@ -434,6 +436,8 @@ struct Painted {
     header: Rect,
     /// (label, rect, active)
     tabs: Vec<(&'static str, Rect, bool)>,
+    /// The labels of the tabs painted with the keyboard focus ring.
+    tab_ring: Vec<&'static str>,
     review_count: usize,
     more: Rect,
     /// The + button (New Chat): where the agent menu opens.
@@ -527,6 +531,7 @@ impl ChatView {
             sel: None,
             sel_press: None,
             text_focus: false,
+            mouse_focus: false,
             sel_lines: Vec::new(),
             sel_keys: Vec::new(),
             row_keys: Vec::new(),
@@ -980,7 +985,7 @@ impl ChatView {
 
     /// Is action `i` (of this paint) the focused one?
     fn is_focus(&self, i: usize) -> bool {
-        self.focused && self.focus.is_some() && self.acts.get(i).map(|a| &a.1) == self.focus.as_ref()
+        self.focused && !self.mouse_focus && self.focus.is_some() && self.acts.get(i).map(|a| &a.1) == self.focus.as_ref()
     }
 
     /// The index of the focused action in this paint's actions (of equal actions, the one
@@ -1262,6 +1267,7 @@ impl SidebarView for ChatView {
             let active = if history { super::review::Tab::History } else { super::review::Tab::Chat };
             super::review::paint_header(wb, scene, cx, header, &tabs, active, hot, foc);
             self.painted.tabs = vec![("Agent", tabs.chat, !history), ("Review", tabs.review, false), ("History", tabs.history, history)];
+            self.painted.tab_ring = self.painted.tabs.iter().zip(foc).filter(|(_, f)| *f).map(|(t, _)| t.0).collect();
             self.painted.review_count = tabs.count;
             let b = m.px(22.0);
             let follow_on = wb.agent.follow.mode != super::follow::Mode::Off;
@@ -1819,6 +1825,9 @@ impl SidebarView for ChatView {
     fn event(&mut self, wb: &mut Workbench, ev: &Event, cx: &mut Cx, _rect: Rect) -> bool {
         let now = wb.clock.now();
         self.take_back(wb);
+        if matches!(ev, Event::KeyDown { .. }) {
+            self.mouse_focus = false;
+        }
         // the add form takes the keys and the text while no header button has the
         // focus, and the pointer in its area (a press there takes the focus from the header)
         if super::termchat::form::is_open(wb) {
@@ -1979,6 +1988,7 @@ impl SidebarView for ChatView {
                         self.pressed = Some((i, now));
                         if !text_down {
                             self.focus_at(Some(i));
+                            self.mouse_focus = true;
                             self.input.set_focused(false);
                         }
                     }
@@ -2881,14 +2891,27 @@ impl ChatView {
             Act::OpenHandoff(p) => {
                 wb.open_file(cx, &p, OpenOptions::default());
             }
-            Act::History => show_history_tab(wb, cx),
+            Act::History => {
+                if clicked {
+                    self.focus = None;
+                }
+                show_history_tab(wb, cx)
+            }
             Act::ChatTab => {
+                if clicked {
+                    self.focus = None;
+                }
                 super::history_tab::close(wb);
                 // back to the chat: the add form closes, nothing written
                 super::termchat::form::close(wb);
             }
             Act::Follow => super::follow::toggle(wb, cx),
-            Act::ReviewTab => super::review::open_last(wb, cx),
+            Act::ReviewTab => {
+                if clicked {
+                    self.focus = None;
+                }
+                super::review::open_last(wb, cx)
+            }
             Act::Input => {}
             Act::Send => submit_from_view_inner(self, wb, cx, None, false),
             Act::Queue(k, a) => super::send::act(wb, k, a),
@@ -2997,6 +3020,7 @@ impl ChatView {
         wb.agent.view_state = json!({
             "acts": self.acts.iter().map(|(r, a)| json!({"act": a.label(), "rect": [r.x, r.y, r.w, r.h]})).collect::<Vec<_>>(),
             "focus": self.focus.as_ref().map(Act::label),
+            "ring": self.focus.as_ref().filter(|_| self.focused && !self.mouse_focus).map(Act::label),
             "at": self.at_dump(),
             "transcriptRect": [self.transcript_rect.x, self.transcript_rect.y, self.transcript_rect.w, self.transcript_rect.h],
             "input": self.input.text(),
@@ -3025,6 +3049,7 @@ impl ChatView {
             "header": {
                 "rect": rj(p.header),
                 "tabs": p.tabs.iter().map(|(l, r, on)| json!({"label": l, "rect": rj(*r), "active": on})).collect::<Vec<_>>(),
+                "ring": p.tab_ring,
                 "reviewCount": p.review_count,
                 "more": rj(p.more),
                 "newChat": rj(p.new_chat),

@@ -336,7 +336,7 @@ fn fuzz_never_panics_never_allows() {
     }
 }
 
-/// L5: an argv command keeps its argument boundaries (shell-quoted for display, argv in
+/// An argv command keeps its argument boundaries (shell-quoted for display, argv in
 /// rawInput).
 #[test]
 fn argv_commands_keep_their_boundaries() {
@@ -350,7 +350,7 @@ fn argv_commands_keep_their_boundaries() {
     assert_eq!(quote_argv(&["".into(), "a b".into(), "x=1".into()]), "'' 'a b' x=1");
 }
 
-/// L4: safety-relevant notifications Ferrum does not act on are shown once.
+/// Safety-relevant notifications Ferrum does not act on are shown once.
 #[test]
 fn safety_notifications_are_shown_once() {
     let d = tempfile::tempdir().unwrap();

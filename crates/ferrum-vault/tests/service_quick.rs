@@ -718,7 +718,6 @@ fn quick_add_with_a_test_writes_only_after_it_passes() {
     assert_eq!(f.bytes(), before);
 }
 
-
 /// Make `p` unreadable (Unix permissions); false when it stays readable (run as root).
 #[cfg(unix)]
 fn unreadable(p: &Path, on: bool) -> bool {
@@ -1182,7 +1181,7 @@ fn quick_add_beside_a_turning_on_that_stopped_halfway_is_never_lost() {
     assert!(f.root().join("vault.bin.rekey").exists(), "the pending file is there");
     assert!(matches!(f.quick(Some("/w")), Ok(Outcome::Done)));
     let after = std::fs::read(f.root().join("vault.bin")).unwrap();
-    assert!(VaultFile::recover_with_passphrase(&f.root(), &sv(PASS), &*ks, "2026-12-07", &|_, _, _, _| true).is_err(), "recovery is refused beside a vault the store opens");
+    assert!(VaultFile::recover_with_passphrase(&f.root(), &sv(PASS), &*ks, "2026-12-07", &|_, _, _, _| true).is_err(), "recovery is refused beside a vault the store opens"); // (the new floor parameter; no floor here)
     assert_eq!(std::fs::read(f.root().join("vault.bin")).unwrap(), after, "vault.bin untouched");
     let v = VaultFile::open(&f.root(), Unlock::KeyStore(&*ks)).unwrap();
     assert_eq!(quick_key(&v, "token").as_deref(), Some(KEY));

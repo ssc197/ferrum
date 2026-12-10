@@ -131,7 +131,7 @@ fn editing_keeps_unknown_fields_and_the_name_is_read_only() {
     let mut j = connections_json(&e);
     j["templates"][0]["x_future"] = json!(1);
     write_connections_json(&e, &j);
-    // Unlock first: saving a template changes the sealed copy, which needs the vault open
+    // Unlock first: saving a template changes the sealed copy, which needs the vault open.
     let mut s = format!("{REFRESH}{}{}", unlock(), cmd("vault.edit", json!({"key": "t:catalogs"})));
     s += &dump(&e, "a.json");
     s += &set("name", json!("other"));
@@ -940,7 +940,6 @@ fn a_ca_file_that_no_longer_matches_the_sealed_digest_is_said() {
     assert!(hb.contains("no longer matches the sealed digest"), "{hb}");
     assert!(hb.contains(&format!("sealed: SHA-256 {}", &a[..16])), "the sealed digest is shown: {hb}");
 }
-
 
 const DOC_ONE: &str = r#"{"openapi":"3.0.3","info":{"title":"Orders","version":"2"},"paths":{"/a":{"get":{"summary":"List a","responses":{"200":{"description":"ok"}}}}}}"#;
 

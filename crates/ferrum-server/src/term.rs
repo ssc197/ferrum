@@ -6,7 +6,7 @@
 //! under a flood (`yes`) the grid absorbs everything in between, so nothing queues and
 //! the client gets the newest screen as fast as it can paint, never a backlog.
 //!
-//! A terminal agent (`OpenTerminal.agent_host`, capability `terminal-agents`;
+//! A terminal agent (`OpenTerminal.agent_host`, capability `terminal-agents`)
 //! starts only after the server's own checks
 //! (`agent::check_terminal_agent`): its real program in the agent host channel's folder,
 //! the client's arguments and environment as sent, the login `PATH` without empty, relative
@@ -14,8 +14,7 @@
 //! watcher kills it if the server dies). Notifications and progress (event kinds 6 and 7) and
 //! the visibility values 3 / 4 only for a terminal opened with `notify`, agent or not.
 //!
-//! A terminal in a chat
-//! is the host user's shell started by the server's own
+//! A terminal in a chat (`OpenTerminal.chat`, capability `terminal-chat`) is the host user's shell started by the server's own
 //! rules ([`TermSvc::open_chat`]): no `FERRUM_` name and no `FERRUM_REMOTE` in its environment,
 //! no client variable, OSC 52 denied, `die_with_parent` (on Linux its background jobs, in its
 //! session, stop with it too), no frame while hidden.

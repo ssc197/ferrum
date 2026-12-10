@@ -48,8 +48,9 @@ pub fn initials(name: &str) -> String {
     s.to_uppercase()
 }
 
-/// The text colour on a participant colour: the colour's own dark tint
-/// or white, whichever contrasts more
+/// The text colour on a participant colour: the colour's own dark tint (≥ 6.3:1 for the
+/// Forge colours), or white, whichever contrasts more ("black or
+/// white by contrast"; the mid-tone colours of Ferrum Light need the tint).
 pub fn on_color(c: Color) -> Color {
     let tint = Color { r: c.r * 0.11, g: c.g * 0.11, b: c.b * 0.11, a: 1.0 };
     let white = Color::rgb(0xffffff);
@@ -316,6 +317,7 @@ pub fn paint_popover(wb: &mut Workbench, scene: &mut Scene, cx: &mut Cx) {
                 s.fill_rect(div, thc.panel_divider);
                 s.draw_text_line(&t1, Point::new(x + pad, ty), m.px(20.0));
                 s.draw_text_line(&t2, Point::new(x + pad, ty + m.px(20.0)), m.px(18.0));
+                // The switch.
                 let k = m.px(16.0);
                 if can_edit {
                     s.fill_rounded(sw, sw.h * 0.5, thc.switch_on_bg);
@@ -409,6 +411,7 @@ fn activate(wb: &mut Workbench, cx: &mut Cx, cmd: &str) {
 
 // ---- join card ---------------------------------------------------------------
 
+/// The join notification `key` is drawn as the join card.
 pub fn attach_join_card(wb: &mut Workbench, key: &str, p: &Pending) {
     let th = &wb.theme;
     let card = JoinCard {
@@ -504,6 +507,7 @@ struct Row {
     read_only: bool,
 }
 
+/// The rows: `host · chars.rs:31`, `can edit`, `read-only`, `agent · editing
 /// buffer.rs`, "not in a shared file"; "· following" on the followed row.
 fn rows(wb: &Workbench) -> Vec<Row> {
     let following = wb.collab.presence.follow.as_ref().map(|f| f.id);
@@ -630,8 +634,9 @@ impl crate::workbench::views::SidebarView for SessionView {
             }
             return true;
         }
-        // A click on another participant's row follows
+        // The Session Details view: a click on another participant's row follows
         // them (Live Share's view); the host's right click offers the role and Remove
+        // (the row menu).
         if let Event::MouseDown { pos, button, .. } = ev
             && let Some(i) = self.row_rects.iter().position(|r| r.contains(*pos))
             && let Some(&(id, you, agent, read_only)) = self.row_ids.get(i)

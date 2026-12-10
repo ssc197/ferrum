@@ -30,7 +30,7 @@ pub enum SwitchState {
     /// Agents is off: nothing could use the connections the switch turns on.
     AgentsOff,
     NoFolder,
-    /// A scratch folder of Agent Mode (a chat without a project): never a switch
+    /// A scratch folder of Agent Mode (a chat without a project): never a switch.
     Scratch,
     Restricted,
 }
@@ -806,7 +806,7 @@ pub const RESTORE_VALUE: &str = "Restore: the confirmed value (left of the arrow
 /// A value row whose confirmed side is `(none)`: the confirmed settings did not have it.
 pub const RESTORE_VALUE_NEW: &str = "Restore: removed from the files (the confirmed settings do not have it).";
 /// What each answer does to the Vault in Agent Mode row: both end with it off
-/// 7.5; the row exists only while the file says on).
+/// (the row exists only while the file says on).
 pub const CONFIRM_TURNED_OFF: &str = "Confirm: turned off.";
 pub const RESTORE_TURNED_OFF: &str = "Restore: turned off.";
 
@@ -872,8 +872,7 @@ pub fn danger(d: &Drift) -> u8 {
     if d.what.ends_with(" more differences not shown") {
         return 0;
     }
-    // Vault in Agent Mode: it decides whether a whole kind of window gets the hub
-    // by the service's fixed field text
+    // Vault in Agent Mode: it decides whether a whole kind of window gets the hub, by the service's fixed field text
     if row_kind(d) == RowKind::AgentMode {
         return 0;
     }
@@ -936,8 +935,7 @@ fn list_modal(message: &str, footer: &str, first: &str, rows: Vec<DetailRow>, re
     if removes { m.irreversible(0) } else { m }
 }
 
-/// Review and confirm: the snapshot's drift list as it is now, with both answers
-/// Confirm sends the digest of exactly this list and the hashes of the ticked rows,
+/// Review and confirm: the snapshot's drift list as it is now, with both answers: Confirm sends the digest of exactly this list and the hashes of the ticked rows,
 /// Restore the same digest; a list that changed since is refused by the service, said so, and
 /// shown again from the new files (never sent again unseen). A vault of before the sealed copy existed has nothing
 /// to restore (Confirm only); a file that cannot be read cannot be confirmed (Restore only).

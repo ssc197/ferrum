@@ -1,5 +1,4 @@
-//! The agent mark on every chat row, the chat header and the agent choice
-//! the History tab and Agent Mode's nav give each chat
+//! The agent mark on every chat row, the chat header and the agent choice: the History tab and Agent Mode's nav give each chat
 //! its agent's mark, label and tooltip; a stored agent name is revealed, never raw; the marks are
 //! painted inside their rows (14 px, scaled with the zoom) and only the two built-in agents paint an
 //! image (their logos).
@@ -665,7 +664,6 @@ fn search_and_filter_combine() {
     let st = run(&e, &format!("{HISTORY}type Gemini\nsettle\n"));
     assert_eq!(history_rows(&st).iter().map(|r| r["agent"].as_str().unwrap()).collect::<Vec<_>>(), ["term:gem"]);
 }
-
 
 /// Writes the fixture index with `entries` (and nothing else).
 fn write_index(e: &Env, entries: Value) {

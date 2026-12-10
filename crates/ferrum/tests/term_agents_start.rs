@@ -475,7 +475,6 @@ fn the_ninth_running_chat_is_refused() {
     assert_eq!(st["agent"]["terminal"]["counts"]["refusedLimit"], 1);
 }
 
-
 /// The folder's question for a terminal agent is up (and settled).
 const GATE_UP: &str = "wait-for 20000 /modal/message contains \"Ferrum does not know which files\"\nsettle\n";
 

@@ -74,6 +74,7 @@ pub fn register(r: &mut CommandRegistry) {
         })
         .category(CAT),
     );
+    // Scripts pass `{"participant": n}` or `{"name": s}`; otherwise the
     // Quick Pick of the other participants (with where each one is).
     for (id, title, side) in [("ferrum.collab.follow", "Follow Participant...", false), ("ferrum.collab.followToSide", "Follow Participant to the Side...", true)] {
         r.register(
@@ -96,6 +97,7 @@ pub fn register(r: &mut CommandRegistry) {
         })
         .category(CAT),
     );
+    // Scripts pass `{"participant": n}`; otherwise a pick of the guests
     // whose role would change.
     r.register(
         Command::new("ferrum.collab.makeReadOnly", "Make Participant Read-Only...", |wb, _cx, a| {
@@ -243,12 +245,13 @@ pub fn read_marks() -> Value {
     Value::Object(out)
 }
 
+/// The link (prefilled from the clipboard when it holds one),
 /// then, the first time, the name.
 fn prompt_join(wb: &mut Workbench, cx: &mut ferrum_gfx::Cx) {
     prompt_join_with(wb, cx, None)
 }
 
-/// The join prompt prefilled with `link`, else
+/// The join prompt prefilled with `link` (the `ferrum://` URL handler), else
 /// with the clipboard's link. Nothing connects before the user presses Enter.
 pub fn prompt_join_with(wb: &mut Workbench, cx: &mut ferrum_gfx::Cx, link: Option<String>) {
     let clip = link.or_else(|| cx.clipboard_get()).filter(|c| ferrum_collab::invite::Invite::parse(c).is_ok()).unwrap_or_default();
@@ -288,6 +291,7 @@ fn prompt_join_ssh(wb: &mut Workbench, cx: &mut ferrum_gfx::Cx) {
     });
 }
 
+/// `ferrum.collab.showMenu`: the Quick Pick
 pub fn show_menu(wb: &mut Workbench) {
     let mut items = Vec::new();
     let mut add = |label: &str, id: &str| items.push(QuickItem { label: label.into(), id: id.into(), description: String::new(), ..Default::default() });
@@ -324,7 +328,7 @@ pub fn show_menu(wb: &mut Workbench) {
     });
 }
 
-/// `ferrum.collab.follow` / `followToSide` without a participant: the Quick Pick of COLLAB
+/// `ferrum.collab.follow` / `followToSide` without a participant: the Quick Pick
 /// 3.6 (the name, its role, where it is).
 fn pick_follow(wb: &mut Workbench, side: bool) {
     if !super::presence::in_session(wb) {

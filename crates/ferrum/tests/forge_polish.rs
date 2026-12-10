@@ -292,6 +292,7 @@ fn back_and_forward_take_part_in_the_title_bar_focus_cycle() {
     assert_eq!(st["chromeFocus"]["item"], "forward", "{}", st["chromeFocus"]);
 }
 
+/// The keyboard-focused title bar and the panel's text tabs
 /// cost no wakes and no repaints while idle (4 s).
 #[test]
 fn chrome_focus_and_panel_tabs_stay_idle() {

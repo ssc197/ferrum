@@ -1,6 +1,6 @@
-//! tests ported INVERTED (each `defect_*` there passed
-//! while the defect was present; here the same scenario must be detected / refused), plus
-//! the save-protocol crash points, truncation sweeps and structured fuzzing.
+//! Crash-recovery journal format v3 (`oplog::journal`): adversarial tests written inverted
+//! (each scenario passed while a defect was present; here it must be detected / refused),
+//! plus the save-protocol crash points, truncation sweeps and structured fuzzing.
 //!
 //! The invariant every test checks: recovery yields exactly a state the session passed
 //! through (a batch boundary) and reports what it lost, or refuses — never a wrong text.
@@ -216,6 +216,7 @@ fn lost_middle_op_is_reported_by_the_reader() {
     assert_prefix_or_refusal(&r, &s.states, "middle");
 }
 
+/// Dropping the first op
 /// after the header was invisible. Now: a missing record AND replay refuses a first op
 /// that does not start at the base frontier.
 #[test]
@@ -236,6 +237,7 @@ fn lost_first_op_is_a_hole_not_a_clean_file() {
     assert_prefix_or_refusal(&r, &s.states, "first");
 }
 
+/// A cleanly closed
 /// journal says so; losing records on a frame boundary is never a clean close, and a
 /// batch cut on a frame boundary is an incomplete batch (its ops are not applied).
 #[test]
@@ -273,7 +275,7 @@ fn duplicated_record_is_reported_and_never_applied_twice() {
     assert_prefix_or_refusal(&r, &s.states, "dup");
 }
 
-/// frames of an earlier session's journal of the same file after the new journal's bytes.
+/// Frames of an earlier session's journal of the same file after the new journal's bytes.
 #[test]
 fn foreign_journal_records_are_rejected() {
     let base = "hello\n";
@@ -297,6 +299,7 @@ fn foreign_journal_records_are_rejected() {
     assert_eq!(rec_text(&recover(&cat[..], Some(base.as_bytes()))), new.b.text());
 }
 
+/// A second
 /// header is refused; a replica declared twice is refused.
 #[test]
 fn mid_file_header_and_replica_redeclaration_are_refused() {
@@ -359,6 +362,7 @@ fn zero_filled_tail_is_a_torn_tail() {
     assert_eq!((r.status, rec_text(&r)), (RecoveryStatus::Exact, s.b.text()));
 }
 
+/// Even an attacker
 /// who knows the salt and the next sequence number embeds a complete, valid frame in a
 /// pasted text; a crash cuts the paste record right after it. The reader never resyncs
 /// inside a frame whose header validated: the cut record is a torn tail, nothing forged.
@@ -400,6 +404,7 @@ fn crafted_text_cannot_forge_an_op_after_a_torn_write() {
     assert!(matches!(scan.report.first_loss.as_ref().map(|l| &l.kind), Some(LossKind::MissingRecord { .. })));
 }
 
+/// Later versions may append
 /// fields to known records (ignored), add record types (skipped), and only a header that
 /// demands a newer reader makes the journal unreadable — and says so.
 #[test]
@@ -436,6 +441,7 @@ fn evolution_trailing_fields_unknown_types_and_future_versions() {
     assert_eq!(read_journal(&g).header.unwrap().format, 9);
 }
 
+/// The base identity is the
 /// raw bytes; LF / CRLF / BOM / mixed versions of one text are different files.
 #[test]
 fn base_identity_is_over_disk_bytes() {

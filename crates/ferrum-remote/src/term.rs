@@ -32,8 +32,7 @@ pub struct RemoteTerminalConfig {
     /// [`RemoteTermEvent::Progress`]; capability `terminal-agents`). Only a terminal that asked
     /// reports them.
     pub notify: bool,
-    /// A terminal in a chat
-    /// the host user's shell with the server's clean environment (no `FERRUM_` name,
+    /// A terminal in a chat (`OpenTerminal.chat`; capability `terminal-chat`): the host user's shell with the server's clean environment (no `FERRUM_` name,
     /// no client variable). Never sent to a server without the capability.
     pub chat: bool,
     /// Start a terminal agent under the server's agent rules (capability `terminal-agents`).
@@ -44,7 +43,8 @@ pub struct RemoteTerminalConfig {
     pub osc52: Osc52Policy,
 }
 
-/// What makes a remote terminal a terminal agent
+/// What makes a remote terminal a terminal agent (`OpenTerminal.agent_host`, `expect`,
+/// `gate`).
 #[derive(Clone, Debug)]
 pub struct RemoteTermAgent {
     /// The agent host channel whose folder and trust the program gets.
@@ -337,8 +337,7 @@ impl RemoteTerminal {
         self.exited
     }
     /// Ends the session as a drop does (the channel closes and the server hangs the program up)
-    /// but keeps the mirror: the screen stays readable, and nothing is sent any more
-    /// Never blocks; a second call does nothing.
+    /// but keeps the mirror: the screen stays readable, and nothing is sent any more. Never blocks; a second call does nothing.
     pub fn end(&mut self) {
         if !std::mem::replace(&mut self.ended, true) {
             self.chan.close();

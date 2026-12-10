@@ -79,7 +79,7 @@ pub struct GuestSession {
     /// The rejoin came back as the same participant: documents resume (`DocResume`)
     /// instead of loading again.
     pub resumed: bool,
-    /// Join through `ssh -W` to this destination
+    /// Join through `ssh -W` to this destination (the link's `ssh`, or `joinSsh`'s answer).
     pub ssh: Option<String>,
     /// The ssh sign-in in the terminal ran for this attempt (a second "needs the user" is a
     /// failure, as for an SSH remote).
@@ -275,6 +275,7 @@ pub fn poll_join(wb: &mut Workbench, cx: &mut Cx) -> bool {
         };
         let cfg = JoinConfig { addrs, session: g.invite.session, secret: g.invite.secret.clone(), request, connect_timeout: Duration::from_secs(5), bind: None };
         match g.ssh.clone() {
+            // The system ssh, `-W 127.0.0.1:<p> -- <dest>`.
             Some(dest) => match SshRoute::new(&dest, g.invite.port) {
                 Ok(route) => {
                     log::info!("collab: joining through ssh to {dest}");
@@ -547,6 +548,7 @@ pub fn on_wake(wb: &mut Workbench, cx: &mut Cx) -> bool {
                     super::presence::forget(wb, id);
                 }
                 if first {
+                    // A guest starts following the host on join.
                     super::follow::follow_host_on_join(wb, cx);
                 } else {
                     for n in joined {

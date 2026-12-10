@@ -2401,7 +2401,7 @@ pub fn dump(wb: &Workbench) -> Value {
 mod tests {
     use super::*;
 
-    /// The banner names only an agent Ferrum knows; any other kind is "an agent" (propose key
+    /// The banner names only an agent Ferrum knows; any other kind is "an agent" (a
     /// kind Ferrum does not know has no row in a chat, so it is tested here).
     #[test]
     fn the_banner_of_an_unknown_kind_says_an_agent() {

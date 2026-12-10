@@ -1,5 +1,4 @@
-//! Terminal agents in a remote window
-//! the real program is resolved and started ON THE HOST by
+//! Terminal agents in a remote window: the real program is resolved and started ON THE HOST by
 //! its Ferrum server, under the server's own checks (the program shown, the environment, the
 //! folder's gate); the approval is kept per host; a server without the capability
 //! `terminal-agents` is told nothing and the chat says to reconnect.
@@ -999,7 +998,7 @@ fn terminal_runs_the_hosts_shell_in_the_hosts_folder() {
     let opens = opens_of(&msgs);
     assert_eq!(opens.len(), 1, "{opens:?}");
     let o = opens[0];
-    // exactly what a terminal in a chat is (requirement 4): no variable, no agent field
+    // exactly what a terminal in a chat is: no variable, no agent field
     let want = ferrum_remote_proto::msg::OpenTerminal {
         shell: Some(FAKE_TERM.into()),
         args: vec![e.fake_script.to_string_lossy().into_owned()],

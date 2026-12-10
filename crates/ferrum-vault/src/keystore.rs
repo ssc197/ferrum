@@ -15,7 +15,7 @@ pub use ferrum_platform::keystore::HAS_BACKEND;
 /// The OS item: service `Ferrum Vault`, account `vault-key-v1`.
 pub const SERVICE: &str = "Ferrum Vault";
 /// The service of the builds before the rename to Vault, same account. Its item is only
-/// read, and deleted once a verified copy is under [`SERVICE`]
+/// read, and deleted once a verified copy is under [`SERVICE`] ([`MigratingKeyStore`]).
 pub const LEGACY_SERVICE: &str = "Ferrum Connections";
 pub const ACCOUNT: &str = "vault-key-v1";
 
@@ -269,7 +269,7 @@ impl KeyStore for BothItems<'_> {
     fn delete(&self) -> Result<bool, KeyStoreError> {
         self.ks.delete()
     }
-    /// The wrapped store's legacy item: a settle through this store reaches both names
+    /// The wrapped store's legacy item: a settle through this store reaches both names,
     /// as the wrapped one would.
     fn legacy(&self) -> Option<&dyn KeyStore> {
         self.ks.legacy()

@@ -243,7 +243,8 @@ pub fn user_scrolled(wb: &mut Workbench, gi: usize, cx: &mut Cx) {
     }
 }
 
-/// The follow bar's height in group `gi`
+/// The follow bar's height in group `gi` (34; the tab strip and the body move
+/// down by it).
 pub fn bar_height(wb: &Workbench, gi: usize) -> f32 {
     if group(wb) == Some(gi) { wb.m.px(34.0) } else { 0.0 }
 }

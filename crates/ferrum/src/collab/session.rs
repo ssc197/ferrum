@@ -1,5 +1,5 @@
 //! The host's side of a collaboration session, in
-//! the host-to-guest direction, 6.4, 9).
+//! the host-to-guest direction.
 //!
 //! The listener and the admit threads run in `ferrum_collab::net`; the host decides with
 //! the join card ([`super::ui`]). Each admitted guest gets a gateway (its link: the
@@ -82,6 +82,7 @@ pub struct Pending {
 }
 
 impl Pending {
+    /// The text of the join request: the card's accessible name and its dump-state message.
     pub fn message(&self) -> String {
         format!("{} would like to join your collaboration session. (from {}, security code {})", self.name, self.peer.ip(), code_text(self.code))
     }
@@ -299,7 +300,7 @@ impl HostSession {
     }
 }
 
-/// `ferrum://collab/join?s=8f2c…&k=•••••`: the first 4 characters of `s`, nothing of `k`
+/// `ferrum://collab/join?s=8f2c…&k=•••••`: the first 4 characters of `s`, nothing of `k`.
 fn mask(link: &str) -> String {
     let s = link.split(['?', '&']).find_map(|f| f.strip_prefix("s=")).unwrap_or("");
     format!("ferrum://collab/join?s={}…&k=•••••", s.chars().take(4).collect::<String>())
@@ -672,6 +673,7 @@ pub fn end(wb: &mut Workbench, reason: u8) {
     super::update_status(wb);
 }
 
+/// `ferrum.collab.end`: the confirmation when guests are connected.
 pub fn request_end(wb: &mut Workbench) {
     let Some(h) = wb.collab.host.as_ref() else { return };
     let n = h.guests.len();
@@ -729,6 +731,7 @@ pub fn on_wake(wb: &mut Workbench, cx: &mut Cx) -> bool {
                 let text = p.message();
                 h.pending.push(p.clone());
                 log::info!("collab: join request from {} ({})", t.peer, p.name);
+                // Accept, Accept read-only, Reject; a
                 // read-only session offers Accept read-only and Reject.
                 let mut actions = Vec::new();
                 if !h.read_only {

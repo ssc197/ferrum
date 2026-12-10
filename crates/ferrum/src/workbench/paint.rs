@@ -777,7 +777,7 @@ impl Workbench {
         }
     }
 
-    /// Back / Forward are an IDE control: shown while there is an editor area (Agent Mode,
+    /// Back / Forward are an IDE control: shown while there is an editor area (Agent Mode
     /// gives the editor area an empty rect).
     fn title_nav_shown(&self) -> bool {
         self.layout.editor_area.w > 0.0 && self.layout.editor_area.h > 0.0

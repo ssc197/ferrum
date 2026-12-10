@@ -1,5 +1,4 @@
-//! Terminal agents: the fake terminal agent and its harness
-//! Later tasks add their suites as `term_agents_*.rs` beside this file; this one
+//! Terminal agents: the fake terminal agent and its harness. Later tasks add their suites as `term_agents_*.rs` beside this file; this one
 //! holds the smoke test of the fake itself.
 #![cfg(unix)]
 
@@ -595,7 +594,6 @@ fn ferrums_own_write_is_not_noticed() {
     assert_eq!(t["counts"]["changedOutside"], 0);
     assert!(!st["toasts"].as_array().unwrap().iter().any(|t| t["key"] == "agent.terminal.changedOutside"), "{}", st["toasts"]);
 }
-
 
 /// `ferrum.agent.enabled: false`: off means off for terminal agents too: the key
 /// is not read, nothing is resolved, no row. (The setting is user-only and already turns the
@@ -1745,7 +1743,6 @@ fn pin_and_rename_work_like_any_chat() {
     assert_eq!(pinned["rows"][0]["title"], "Renamed chat");
     assert_eq!(pinned["rows"][0]["agent"], "term:fake");
 }
-
 
 /// A title: a program's (or an agent's) title that would close Ferrum's
 /// quotation and go on as Ferrum's words.

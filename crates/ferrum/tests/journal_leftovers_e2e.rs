@@ -112,7 +112,7 @@ fn offered(e: &Env, file: &Path, work: &str) -> (bool, Vec<String>) {
 
 // ----------------------------------------------------------------
 
-///  After a
+/// After a
 /// crash, `ferrum --no-render FILE` / `--screenshot out.png FILE` with a PRIVATE state
 /// folder: it may restore (adopt) the leftover, but its end never deletes adopted work.
 #[test]
@@ -248,7 +248,7 @@ fn file_size_limit_is_a_write_error_not_a_kill() {
 
 // ----------------------------------------------------------------
 
-/// The project folder is renamed after a crash: the old file is UNREACHABLE (its folder
+/// (`defect_renamed_parent_work_is_kept_but_unreachable`) The project folder is renamed after a crash: the old file is UNREACHABLE (its folder
 /// is missing — not mounted looks the same), which says nothing about where the file is, so
 /// its work is never applied to an identical file elsewhere. It is kept, the user is told,
 /// and "Open Recovered Copy" opens it from the journal (nothing written).
@@ -299,7 +299,7 @@ fn status_has_recovery_off(d: &Value) -> bool {
     d["status"].as_array().is_some_and(|s| s.contains(&json!("Recovery off")))
 }
 
-/// inverted) Write failure, Retry whose new segment cannot be started: still "Recovery off",
+/// Write failure, Retry whose new segment cannot be started: still "Recovery off",
 /// listed as unprotected, told again; a later Retry that works restores protection.
 #[test]
 fn failed_retry_stays_recovery_off_and_says_so() {
@@ -350,7 +350,7 @@ fn delete_recovery_data_reports_history_it_could_not_remove() {
     assert_eq!(doc_text(&d, "a.txt").as_deref(), Some("harmlessbase\n"), "the work itself is still protected");
 }
 
-///  A rotation
+/// A rotation
 /// that keeps failing: told, shown off, and the journal stops at its cap.
 #[test]
 fn failing_rotation_is_told_and_bounded() {
@@ -415,7 +415,7 @@ fn damaged_restore_env() -> (Env, PathBuf, String) {
     (e, f, fs)
 }
 
-///  A
+/// A
 /// damaged restore, then a second crash before the user decided: the next start still says
 /// damaged, typing does not count as Keep, and the damaged original is still on disk.
 #[test]
@@ -441,7 +441,7 @@ fn damaged_restore_survives_a_second_crash_undecided() {
     assert!(!toasts(&d4).iter().any(|t| t.contains("damaged")), "decided: {:?}", toasts(&d4));
 }
 
-///  Ctrl+W
+/// Ctrl+W
 /// then Enter on an undecided damaged restore: the prompt says so, Enter does not write.
 #[test]
 fn close_prompt_enter_never_writes_an_undecided_damaged_restore() {

@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/ssc197/ferrum"
-description = "Ferrum window, GPU renderer, text shaping, input events, clipboard and UI primitives"
+description = "Ferrum window, CPU and GPU renderer, text shaping, input events, clipboard and UI primitives"
 
 [features]
 # The wgpu renderer. Without it the GPU backend falls back to the CPU renderer and wgpu is not linked.

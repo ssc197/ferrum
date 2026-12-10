@@ -208,7 +208,7 @@ pub fn neutral_dir() -> PathBuf {
 /// `p` without empty / relative entries and without entries inside `roots` (or their
 /// canonical forms): such an entry would make a bare name the child runs resolve to the
 /// repository's program. `None` when nothing is left or the list cannot be joined: never an
-/// empty list, which glibc, shells and libuv read as "the current directory"
+/// empty list, which glibc, shells and libuv read as "the current directory" (an [`Invocation`] then has no `PATH` at all, and an agent is not started:
 /// `ferrum_agent::transport::NO_PATH_TEXT`).
 pub fn sanitize_path(p: &OsStr, roots: &[PathBuf]) -> Option<OsString> {
     let mut all: Vec<PathBuf> = roots.iter().filter(|r| !r.as_os_str().is_empty()).cloned().collect();

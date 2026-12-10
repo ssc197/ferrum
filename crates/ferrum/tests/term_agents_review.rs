@@ -1,5 +1,4 @@
-//! Terminal agents, Review by folder snapshot
-//! the folder is snapshotted before the program starts and
+//! Terminal agents, Review by folder snapshot: the folder is snapshotted before the program starts and
 //! compared when it exits and when the user opens Review or presses Refresh (never on a timer);
 //! every difference is listed as "not attributed", control files first, with no Keep, Undo or
 //! hunk action.
@@ -184,7 +183,6 @@ fn a_partial_snapshot_says_so_in_the_first_row() {
     let v = view(&st);
     assert_eq!(v["rows"][0]["text"], PARTIAL, "{v}");
 }
-
 
 /// The chat's state line while the start waits for the folder's "before" snapshot.
 const WAIT_TEXT: &str = "Comparing the folder before the start\u{2026}";
@@ -478,7 +476,6 @@ fn keep_and_revert_of_a_turn_do_nothing_while_a_terminal_chat_is_shown() {
     assert!(st["agent"]["review"]["lastAction"].is_null(), "{}", st["agent"]["review"]["lastAction"]);
 }
 
-
 /// The first-run dialog read and started (the folder's gate not reached yet).
 fn approve() -> String {
     format!(
@@ -746,7 +743,7 @@ fn a_definition_changed_during_the_snapshot_wait_asks_again() {
 /// The chat's line while its start resolves the program (no dialog up).
 const RESOLVING_TEXT: &str = "Checking the program before the start\u{2026}";
 
-/// G1, G3: Stop while the program is resolved after the folder's gate ends the start; the late
+/// Stop while the program is resolved after the folder's gate ends the start; the late
 /// answer of that resolution starts nothing; Start Again at once is a new start that runs (not
 /// refused as busy, not held by the old resolution).
 #[test]
@@ -787,7 +784,7 @@ fn stop_while_the_program_is_resolved_after_the_gate_ends_the_start() {
     assert_eq!(st["agent"]["terminal"]["counts"]["spawns"], 1);
 }
 
-/// G2: the line is painted on a past chat's page and in the banner's slot over a kept screen
+/// The line is painted on a past chat's page and in the banner's slot over a kept screen
 /// while the program is resolved; Stop ends both starts.
 #[test]
 fn the_resolution_line_is_painted_on_a_past_page_and_over_a_kept_screen() {

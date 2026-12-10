@@ -1385,7 +1385,6 @@ fn no_vault_write_goes_before_the_deferred_list() {
     assert!(v.sealed().unwrap().folders.get("/w").is_none_or(|x| !x.on.iter().any(|t| t == "catalogs")));
 }
 
-
 /// Send `c(seen)`; a `NeedsReview` is answered with its own digest (the list was shown).
 fn reviewed_run(f: &mut Fx, c: impl Fn(Option<&str>) -> Command) -> Result<Outcome, Failure> {
     match f.run(c(None)) {
@@ -1527,7 +1526,6 @@ fn an_agent_call_after_a_start_over_elsewhere_never_reads_the_key_store() {
     a.run(Command::Load).unwrap();
     assert!(elsewhere_now(&a));
 }
-
 
 /// `catalogs` with a document of digest `sha` read from `source`.
 fn with_document(source: &str, sha: &str) -> Template {

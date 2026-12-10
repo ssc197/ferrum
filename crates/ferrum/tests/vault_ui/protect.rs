@@ -1116,7 +1116,7 @@ fn replaced_banner() -> Vec<String> {
 
 /// A passphrase vault replaced by a key-store vault in a running window: nothing opens it, not
 /// Unlock, not a Test, not a save; Use This Vault... always shows its dialog (an argument does not
-/// answer it), Enter at once is Cancel; only a deliberate confirmation opens it
+/// answer it), Enter at once is Cancel; only a deliberate confirmation opens it (an Unlock link that accepts; the dialog's default confirms, or an argument answers).
 #[test]
 fn a_replaced_vault_is_not_opened_by_any_click_but_the_confirmed_dialog() {
     let e = env();
@@ -1252,7 +1252,7 @@ fn lost_on(e: &Env) -> Vec<u8> {
 const ASK_THE_STORE: &str = "cmd vault.test\nwait-for 15000 /vault/file/state == \"failed\"\nsettle\n";
 
 /// A lost write of "on": the banner offers Unlock with Passphrase... before Open Folder and Start
-/// Over...; its prompt finishes the change; the vault opens and its key tests green
+/// Over...; its prompt finishes the change; the vault opens and its key tests green (the recovery link after Start Over, or absent).
 #[test]
 fn a_lost_write_offers_unlock_with_passphrase_before_start_over() {
     let (script, k) = fixture_pair();
@@ -1450,10 +1450,8 @@ fn on_off_on_through_the_ui_keeps_every_key() {
     assert!(!out.contains(CANARY));
 }
 
-
 /// Start Over in a replaced vault where no store is offered: the next vault's first key replaces
-/// the other vault's store item, so the dialog says that vault can then never be opened
-/// m1; where a store is offered the next vault is a passphrase vault and the other one stays
+/// the other vault's store item, so the dialog says that vault can then never be opened (where a store is offered the next vault is a passphrase vault and the other one stays
 /// openable: `start_over_notes`' unit test).
 #[test]
 fn start_over_of_a_replaced_vault_without_a_store_says_it_is_lost() {

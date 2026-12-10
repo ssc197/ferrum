@@ -137,8 +137,7 @@ struct Waiting {
     mcp_id: Value,
 }
 
-/// A hub tool's `tool_use` the CLI showed and no `tools/call` was paired with yet
-/// Only a digest of the input is kept.
+/// A hub tool's `tool_use` the CLI showed and no `tools/call` was paired with yet. Only a digest of the input is kept.
 pub(super) struct Unpaired {
     pub(super) sid: String,
     /// `mcp__ferrum__<tool>`, as the CLI named it.
@@ -354,7 +353,7 @@ pub(super) fn canonical_digest(v: &Value) -> [u8; 32] {
     crate::sha256::sha256(&out)
 }
 
-/// Are the hub's servers given to this launch? Only with Claude Code's safe launch
+/// Are the hub's servers given to this launch? Only with Claude Code's safe launch:
 /// the user's settings only, `--strict-mcp-config` and `--mcp-config`.
 pub fn safe_launch(features: &CliFeatures, limits: &LaunchLimits) -> bool {
     limits.user_settings_only && features.strict_mcp_config && features.mcp_config
@@ -620,7 +619,7 @@ fn member<'a>(text: &'a str, path: &[&str]) -> Option<&'a str> {
 
 /// Display only: the row of a hub tool's result (`"GET … · 200 · 240 ms"`, `"… · denied"`),
 /// from the hub's compact JSON as the agent passed it on (`status`, `elapsed_ms`, or
-/// `error.code`). No check or cross: those are Ferrum's, drawn only from the service's record
+/// `error.code`). No check or cross: those are Ferrum's, drawn only from the service's record.
 /// At most 200 characters; the outcome is never cut off.
 pub fn tool_row_done(tool_name: &str, input: &Value, result_text: &str) -> Option<String> {
     let row = tool_row(tool_name, input)?;

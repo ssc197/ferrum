@@ -209,7 +209,7 @@ pub struct UiTheme {
     /// `ferrum.agent.readMark` / `.writeMark`: agent gutter and explorer marks.
     pub agent_read_mark: Color,
     pub agent_write_mark: Color,
-    /// `ferrum.collab.participant1..8`.
+    /// `ferrum.collab.participant1..8` (fallback order).
     pub participants: [Color; 8],
     pub follow_bg: Color,
     pub follow_fg: Color,
@@ -235,6 +235,7 @@ pub struct UiTheme {
 pub const FILE_MARK_GROUPS: [&str; 11] =
     ["rust", "config", "script", "typed", "dynamic", "systems", "web", "docs", "data", "media", "other"];
 
+/// Participant colour `i` when the theme has no `ferrum.collab.participant*`.
 const PARTICIPANT_ANSI: [usize; 8] = [4, 5, 2, 3, 6, 1, 12, 13];
 
 /// `fg` alpha-composited over the opaque `bg`.
@@ -722,6 +723,7 @@ mod tests {
         assert!((contrast(Color::rgb(0), Color::rgb(0xffffff)) - 21.0).abs() < 0.01);
     }
 
+    /// Every pair of 6.1, every syntax colour on the editor and inside a
     /// selection, and every person colour on the editor, for each built-in theme.
     #[test]
     fn theme_contrast() {

@@ -12,7 +12,7 @@
 //! in scripted test mode of a debug build ([`test_commands_allowed`]): a release binary run
 //! with `--script` cannot answer a card or confirm settings.
 
-/// Test-only commands exist: scripted test mode (`--script`) in a debug build only
+/// Test-only commands exist: scripted test mode (`--script`) in a debug build only (the release scripts run `--script` with `dump-state` alone).
 pub fn test_commands_allowed(test_mode: bool, debug: bool) -> bool {
     test_mode && debug
 }
@@ -290,8 +290,7 @@ mod tests {
         assert!(r.get("x.test.answer").is_none());
     }
 
-    /// Terminal agents
-    /// no command of a terminal chat can be run by an external party.
+    /// No command of a terminal chat can be run by an external party.
     #[test]
     fn the_new_commands_are_not_externally_callable() {
         for id in EXTERNAL_ALLOWLIST {

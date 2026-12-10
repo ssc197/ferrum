@@ -32,7 +32,7 @@
 //! so the emulator's state is the one it would have had; the scanner itself still reads every
 //! byte as before, so what it reports does not depend on the cap. The emulator then dispatches
 //! the OSC cut at the cap. (An endless OSC grew the editor's memory with the stream; a
-//! long title was kept 4096 times by the title stack, `CSI 22 t`.) An OSC 8 cut so is no link
+//! long title was kept 4096 times by the title stack, `CSI 22 t`.) An OSC 8 cut so is no link:
 //! [`OscScanner::link_cuts`] says where the emulator dispatched it, and the
 //! pty loop ends the link right there, so the cut address is never a link.
 

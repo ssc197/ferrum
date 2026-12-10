@@ -686,7 +686,7 @@ mod tests {
         v
     }
 
-    // the built-in marks are now the vendors' logos with
+    // the built-in marks are the vendors' logos with
     // Claude Code's letter tile and Codex's hexagon as their fallback, so the test pins the
     // logo shape AND both fallback shapes to the two ids
     #[test]
@@ -974,7 +974,7 @@ mod tests {
     }
 
     /// Everything [`paint`] paints for `k` in `r` with its drawn mark (the
-    /// the built-in agents' drawn marks are their logos' fallback; these tests are about the
+    /// built-in agents' drawn marks are their logos' fallback; these tests are about the
     /// drawn marks), at scale 1, zoom 1.
     fn painted(th: &UiTheme, r: Rect, k: &Mark, _agent: &str) -> Vec<Painted> {
         painted_at(th, r, k, None, 1.0)
@@ -1023,7 +1023,7 @@ mod tests {
         let k = mark_for("term:g", None, Some(("Gemini CLI", Some('G'))));
         let (shapes, text) = colours(&painted(&ok, rect(), &k, "term:g"));
         assert!(!shapes.is_empty() && shapes.iter().chain(&text).all(|c| *c == ok.participants[7]), "{shapes:?} {text:?}");
-        // Restored from 10b794b1: a built-in
+        // A built-in
         // square at 3:1 or more keeps its colour, its letter cut out in the side bar's
         let c = mark_for(CLAUDE, None, None);
         let (shapes, text) = colours(&painted(&ok, rect(), &c, CLAUDE));
@@ -1158,7 +1158,6 @@ mod tests {
         g.iter().map(|row| Some((row.iter().position(|&c| c)?, row.iter().rposition(|&c| c)?))).collect()
     }
 
-    // replaces the earlier Codex shape test
     #[test]
     fn the_codex_mark_is_a_hexagon_with_the_prompt() {
         let k = mark_for(CODEX, None, None);
@@ -1231,7 +1230,6 @@ mod tests {
         assert_eq!(holes.len(), chevron.iter().map(|(_, xs)| xs.len()).sum::<usize>() + bar.len(), "\n{m}");
     }
 
-    // replaces the earlier Codex shape's `the_codex_and_terminal_marks_differ_by_outline`
     // the same question for the hexagon
     #[test]
     fn the_codex_and_terminal_marks_differ_by_outline() {
@@ -1291,8 +1289,8 @@ mod tests {
         themes
     }
 
-    // replaces the earlier Codex colour test: one fill now (Ferrum's green
-    // for Codex, no longer the earlier two-colour pair), and the prompt is the row showing
+    // one fill (Ferrum's green
+    // for Codex), and the prompt is the row showing
     // through, so each pair is the fill against a row
     #[test]
     fn the_codex_colours_hold_in_every_theme() {

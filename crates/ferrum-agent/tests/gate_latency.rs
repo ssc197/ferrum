@@ -437,7 +437,7 @@ fn a_refusal_says_why() {
 }
 
 
-// and tests for every ruling
+// ---- probes of the gate's re-ask behaviour, as tests
 
 use project_config::{Bound, Found, MAX_WALK};
 
@@ -879,6 +879,7 @@ fn a_slow_walk_after_forget_fails_closed_and_never_narrows() {
 }
 
 
+// ---- more re-ask cases
 
 /// Across starts of the app: a folder whose whole walk takes
 /// longer than the first walk's budget but less than the cap: slow first walk (bounded,

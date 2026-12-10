@@ -63,7 +63,7 @@
 /// `AgentHistoryDone` on the agent host channel (list / read / trash of Claude Code's own
 /// session store for the channel's folder, inside the distribution). Without it a WSL
 /// window lists only Ferrum's own index and Codex's threads and says to reconnect to update.
-/// 13 = real-time collaboration: the
+/// 13 = real-time collaboration (additive, behind [`CAP_COLLAB`]): the
 /// collaboration session and documents channels (`OpenCollabSession`, `OpenCollabDocs`) and
 /// their messages. Spoken only between two Ferrum processes (a host and its guests);
 /// `ferrum-server` neither implements nor announces it, and a protocol 12 peer skips the new
@@ -100,8 +100,7 @@
 /// `expect` / `gate` / `notify`, `AgentProgramW.terminal`, `TermEventW` kinds 6 (notification,
 /// with `TermEventW.title`) and 7 (progress), `TermVisibility` values 3 / 4 (hidden with /
 /// without title wakes). Nothing branches on this number: the client checks the capability,
-/// the server the fields. (It was 17, then 18, on its branch until the Vault relay took 17 and
-/// whichever merges second renumbers here, in this one constant.) A protocol 18 server (git
+/// the server the fields. (The number is set in this one constant.) A protocol 18 server (git
 /// problem, no terminal agents) does not list the capability: the client sends none of these
 /// fields and a terminal agent cannot start in that window (reconnect to update).
 /// 20 = terminal in chat (additive, behind [`CAP_TERMINAL_CHAT`]): `OpenTerminal.chat`, one

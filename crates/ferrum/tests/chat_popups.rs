@@ -202,7 +202,7 @@ fn a_click_on_the_popup_row_accepts_it_and_presses_nothing_under_it() {
 }
 
 /// A waiting permission card keeps its place on screen while the text above it is laid out (the
-/// the product side of the race the popup-row test used to wait out). The layout budget is made tiny
+/// product side of a race the popup-row test used to wait out). The layout budget is made tiny
 /// (a test hook), so each frame lays out a little more and the text above the card grows frame by
 /// frame: the card used to be held at one absolute scroll and drifted down under the message box,
 /// its Allow button with it. Now it stays where it was, and what the conversation registers never

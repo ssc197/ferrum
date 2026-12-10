@@ -1,4 +1,4 @@
-//! Writes Ferrum's icon files from the one source of the mark, `ferrum::brand`
+//! Writes Ferrum's icon files from the one source of the mark, `ferrum::brand`.
 //! The outputs are committed, so builds need no extra tool:
 //!
 //! * `assets/brand/ferrum.svg`, `ferrum-simple.svg`, `ferrum-16.svg`, `ferrum-mono.svg`

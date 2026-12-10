@@ -1,5 +1,4 @@
-//! Terminal agents against a hostile program
-//! what the program in the terminal
+//! Terminal agents against a hostile program: what the program in the terminal
 //! sends is data, bounded and revealed; it cannot reach the clipboard, a link opener, a command
 //! line, the log, the Vault or the Claude bridge; it costs no wake while hidden; it dies with a
 //! killed Ferrum; and with the feature off nothing starts it at all.
@@ -444,6 +443,7 @@ fn bidi_and_control_characters_are_visible_everywhere() {
     // the ended chat's banner and everything else of the dump
     let banner = st["chat"]["terminal"]["banner"]["text"].as_str().unwrap_or_default();
     assert_eq!(banner, format!("{NAME} exited with code 3."));
+    // (the definitions as data, `/agent/terminal/agents`, hold the characters as given; they are not printed)
     for v in [&s, &st] {
         let mut all = Vec::new();
         strings(v, String::new(), &mut all);
@@ -788,8 +788,8 @@ fn bare_names(v: &Value) -> Vec<String> {
     // title "<name> · <date>"); the form's typed values; the built-in agents'
     // detection results (the built-in Codex's own hint says "Install Codex CLI": not a name);
     // Agent Mode's title bar, which shows the chat's title, and a chat's default title is
-    // title bar carries no mark), and the OS window title made of it (`/title`)
-    // of the stored chats only their `name`, `title` and
+    // "<name> · <date>" (the title bar carries no mark), and the OS window title made of it
+    // (`/title`): of the stored chats only their `name`, `title` and
     // `agentName`; of the form only its fields' typed `value`
     const DATA: [&str; 4] = ["/agent/terminal/agents/", "/agent/avail/", "/agentMode/titleBar/title", "/title = "];
     fn data(p: &str) -> bool {
@@ -1420,7 +1420,6 @@ fn mouse_reporting_in_a_chat_pairs_press_and_release() {
     assert!(events[0].starts_with("[<0;6;4") && events[0].ends_with('M'), "the press: {text:?}");
     assert!(events[1].starts_with("[<0;") && events[1].ends_with('m'), "the release: {text:?}");
 }
-
 
 /// A synchronized update left open (`CSI ? 2026 h`), then an OSC 9, then the
 /// exit: one notification, and the screen shows what was printed inside the update.

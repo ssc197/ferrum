@@ -353,6 +353,7 @@ mod tests {
         assert_eq!(s.value(), 3.0);
     }
 
+    /// The slider of a 10 px scroll bar has radius 5 (half its thickness).
     #[test]
     fn a_rounded_slider_has_half_its_thickness_as_radius() {
         use crate::geometry::Size;

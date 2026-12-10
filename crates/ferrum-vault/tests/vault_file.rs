@@ -1,3 +1,4 @@
+//! The vault.
 
 use std::path::Path;
 use std::time::Instant;

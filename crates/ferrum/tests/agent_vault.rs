@@ -1,5 +1,5 @@
 //! The app routes Claude Code's `ferrum` tools to
-//! the vault service, for Claude Code only, on because verified (since the live check of
+//! the vault service, for Claude Code only, on because verified (the live check passed; there is no
 //! test switch) and off when any other
 //! condition fails (here: Claude Code's safe launch off). The real `ferrum` in
 //! scripted headless mode with the fake `claude`, the fake ACP agent and the fake `codex`;
@@ -68,7 +68,7 @@ fn no_canary(e: &agent_env::Env, out: &str, authorization: Option<&str>) {
 
 // ------------------------------------------------------------------ on because verified
 
-/// without the test switch.) With no variable at all the hub is attached: the attachment is
+/// With no variable at all the hub is attached: the attachment is
 /// verified.
 #[test]
 fn on_when_verified_without_any_variable() {
@@ -118,7 +118,7 @@ fn verified_but_without_the_safe_launch_nothing_is_attached() {
     assert!(srv.requests().is_empty());
 }
 
-/// want of the test switch; now off for want of the safe launch.) A tool message that reaches
+/// A tool message that reaches
 /// a session without the hub is refused and nothing reaches the service or the network.
 #[test]
 fn without_the_safe_launch_a_tool_message_is_refused() {

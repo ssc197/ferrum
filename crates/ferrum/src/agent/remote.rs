@@ -1,5 +1,5 @@
 //! Agents in a window on a remote host (a WSL distribution): everything that touches the
-//! agent's file system or processes is done by `ferrum-server` inside the distribution
+//! agent's file system or processes is done by `ferrum-server` inside the distribution.
 //! This module is the editor's side of that: the seams of
 //! `ferrum_agent::hostops` implemented over `ferrum_remote::RemoteAgentHost`.
 //!

@@ -133,7 +133,7 @@ pub struct Metrics {
     pub editor_font: f32,
     pub editor_line_h: f32,
     pub editor_adv: f32,
-    /// `ferrum.density` and the sizes it sets. The chrome reads
+    /// `ferrum.density` and the sizes it sets (zoomed), computed here
     pub density: Density,
     pub row_h: f32,
     pub tab_h: f32,
@@ -490,9 +490,9 @@ pub enum Hit {
     /// Agent Mode's title bar: the nav toggle and New chat (shown while the nav is hidden).
     TitleNavToggle,
     TitleNewChat,
-    /// The title bar's Share button.
+    /// The title bar's Share button (the collaboration session popover).
     TitleShare,
-    /// The title bar's avatar stack.
+    /// The title bar's avatar stack (the session's participants).
     TitleAvatars,
     /// The title bar's layout controls: 0 Primary Side Bar, 1 Panel, 2 Secondary Side Bar.
     TitleLayout(u8),
@@ -605,7 +605,7 @@ pub struct StartOptions {
     pub remote: Option<crate::host::launch::RemoteArg>,
     /// `--join <link>`: join a collaboration session.
     pub join: Option<String>,
-    /// `--open-url <ferrum://...>`: the join prompt prefilled
+    /// `--open-url <ferrum://...>` (the URL handler): the join prompt prefilled
     /// with the link, or the reason it was refused. Never joins by itself.
     pub open_url: Option<crate::collab::url::UrlArg>,
     /// Not an interactive window: `--script`, `--no-render`, `--screenshot`, a windowed
@@ -735,8 +735,7 @@ pub struct Workbench {
     pub bench_type: Option<serde_json::Value>,
     pub window_focused: bool,
     /// When (on [`Self::clock`]) the window last got the focus back: a terminal chat's banner
-    /// takes no click or focus move until its input guard has passed since then
-    /// as a dialog does.
+    /// takes no click or focus move until its input guard has passed since then, as a dialog does.
     pub window_focus_at: std::time::Duration,
     pub started: Instant,
     pub first_frame_done: bool,

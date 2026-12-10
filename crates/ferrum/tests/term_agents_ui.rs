@@ -1,5 +1,5 @@
 //! Terminal agents, the chat's body:
-//! sections 5 and 7): the body of a terminal chat is the program's terminal, keys and pastes go
+//! the body of a terminal chat is the program's terminal, keys and pastes go
 //! to the program, the strip says what Ferrum does not do, and the buttons of an exited chat
 //! start it again only after a focus move.
 //!
@@ -1018,7 +1018,6 @@ fn a_silent_program_shows_no_state_and_the_tooltip_says_so() {
     assert!(term_toasts(&st).is_empty());
 }
 
-
 /// A click in the chat's terminal ends its waiting episode: the mark and the toast go.
 #[test]
 fn clicking_in_the_chat_clears_waiting() {
@@ -1186,7 +1185,6 @@ fn the_status_item_of_a_waiting_chat_shows_that_chat() {
     assert_eq!(chats(&st)[0]["shown"], true);
     assert!(chat_toast(&st).is_none(), "{}", st["toasts"]);
 }
-
 
 /// m-A: a banner button armed before the window lost the focus does not take an Enter within the
 /// guard of the window's return; after the guard it does.
@@ -1828,7 +1826,6 @@ fn a_skipped_custom_agent_is_told_once() {
     assert_eq!(st["active"]["cursors"][0]["line"], 3, "at the key: {}", st["active"]["cursors"]);
 }
 
-
 /// The key warning is in view whenever Add is: in the pinned footer, above
 /// Add, inside the panel, at small window sizes too.
 #[test]
@@ -2052,4 +2049,88 @@ fn output_that_arrives_while_idle_asks_for_a_frame() {
     let (a, b): (Value, Value) = (serde_json::from_str(&std::fs::read_to_string(&a).unwrap()).unwrap(), serde_json::from_str(&std::fs::read_to_string(&b).unwrap()).unwrap());
     let (ra, rb) = (a["redraws"].as_u64().unwrap(), b["redraws"].as_u64().unwrap());
     assert!(rb > ra, "the output of the program came with no frame asked: redraws {ra} -> {rb}");
+}
+
+// ---------------------------------------------------------------- header tabs: the focus ring
+
+/// The tab whose keyboard ring the header painted last (dump-state `/chat/header/ring`).
+fn ring(st: &Value) -> Vec<String> {
+    st["chat"]["header"]["ring"].as_array().map(|a| a.iter().map(|v| v.as_str().unwrap_or("").to_string()).collect()).unwrap_or_default()
+}
+
+/// The tab(s) with the ring in the Review page's own header (dump-state `auxViews`).
+fn review_ring(st: &Value) -> Vec<String> {
+    let v = st["auxViews"].as_array().and_then(|a| a.iter().find(|v| v["id"] == "workbench.view.agentReview")).expect("the Review view");
+    v["state"]["ring"].as_array().expect("review ring").iter().map(|v| v.as_str().unwrap_or("").to_string()).collect()
+}
+
+/// Dump the state to `name` in the test folder.
+fn snap(e: &Env, name: &str) -> String {
+    format!("dump-state {}\n", e.dir.path().join(name).display())
+}
+
+fn load(e: &Env, name: &str) -> Value {
+    serde_json::from_str(&std::fs::read_to_string(e.dir.path().join(name)).unwrap()).unwrap()
+}
+
+/// The mouse goes Review, back to the chat through the Agent tab of the Review page, and Review
+/// again: no step leaves the ring on a tab, in the chat's header or in the Review page's.
+const REVIEW_AND_BACK: &str = "advance 500\nclick-at /chat/header/tabs/1/rect\nsettle\nSNAP1click-at /chat/header/tabs/0/rect\nsettle\nSNAP2click-at /chat/header/tabs/1/rect\nsettle\nSNAP3";
+
+fn review_and_back(e: &Env, open: &str) {
+    let script = REVIEW_AND_BACK.replace("SNAP1", &snap(e, "r1.json")).replace("SNAP2", &snap(e, "r2.json")).replace("SNAP3", &snap(e, "r3.json"));
+    run(e, &format!("{open}{script}"));
+    let (r1, r2, r3) = (load(e, "r1.json"), load(e, "r2.json"), load(e, "r3.json"));
+    assert!(review_ring(&r1).is_empty(), "Review shown by a click: the Review page's ring: {:?}", review_ring(&r1));
+    assert!(review_ring(&r3).is_empty(), "Review shown again by a click: the Review page's ring: {:?}", review_ring(&r3));
+    assert!(ring(&r2).is_empty(), "back in the chat by a click on Agent: the chat's ring: {:?}", ring(&r2));
+}
+
+#[test]
+fn a_click_on_review_leaves_no_ring_on_another_tab_of_a_running_terminal_chat() {
+    let e = env();
+    set_script(&e, &format!("{READY}read-key\n"));
+    review_and_back(&e, &format!("{}{WAIT_READY}", open()));
+}
+
+#[test]
+fn a_click_on_review_leaves_no_ring_on_another_tab_of_an_ended_terminal_chat() {
+    let e = env();
+    set_script(&e, "print bye\\n\nexit 3\n");
+    review_and_back(&e, &open_until("exited"));
+}
+
+#[test]
+fn a_click_on_history_and_back_leaves_no_ring_on_another_tab() {
+    let e = env();
+    set_script(&e, &format!("{READY}read-key\n"));
+    let script = format!(
+        "{}{WAIT_READY}advance 500\nclick-at /chat/header/tabs/2/rect\nsettle\n{}click-at /chat/header/tabs/0/rect\nsettle\n{}click-at /chat/header/tabs/1/rect\nsettle\n{}",
+        open(),
+        snap(&e, "h1.json"),
+        snap(&e, "h2.json"),
+        snap(&e, "h3.json")
+    );
+    run(&e, &script);
+    let (h1, h2, h3) = (load(&e, "h1.json"), load(&e, "h2.json"), load(&e, "h3.json"));
+    assert!(ring(&h1).iter().all(|t| t == "History"), "History shown by a click: {:?}", ring(&h1));
+    assert!(ring(&h2).is_empty(), "back to the chat by a click on Agent: {:?}", ring(&h2));
+    assert!(review_ring(&h3).is_empty(), "Review shown by a click: {:?}", review_ring(&h3));
+}
+
+#[test]
+fn the_ring_shows_after_real_keyboard_navigation_of_the_header() {
+    let e = env();
+    set_script(&e, "print bye\\n\nexit 3\n");
+    let script = format!("{}advance 500\n{}key tab\nsettle\n{}key tab\nsettle\n{}", open_until("exited"), snap(&e, "k0.json"), snap(&e, "k1.json"), snap(&e, "k2.json"));
+    run(&e, &script);
+    let (k0, k1, k2) = (load(&e, "k0.json"), load(&e, "k1.json"), load(&e, "k2.json"));
+    assert!(ring(&k0).is_empty(), "no ring before the keys: {:?}", ring(&k0));
+    assert!(ring(&k1).is_empty(), "the banner's button has the focus, not a tab: {:?}", ring(&k1));
+    assert_eq!(ring(&k2), ["Review"], "the second Tab moved the focus to the first header button, with its ring");
+    // and the ring follows the keys on: Right/Tab walks to the next tab
+    let e2 = env();
+    set_script(&e2, "print bye\\n\nexit 3\n");
+    run(&e2, &format!("{}advance 500\nkey tab\nkey tab\nkey tab\nsettle\n{}", open_until("exited"), snap(&e2, "k3.json")));
+    assert_eq!(ring(&load(&e2, "k3.json")), ["History"], "a third Tab moved the ring to the next tab");
 }

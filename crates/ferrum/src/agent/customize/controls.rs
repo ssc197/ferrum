@@ -1,5 +1,5 @@
 //! ON / OFF, EDIT and UPDATE for every kind of agent customization,
-//! 19, "Turning things on and off, editing, updating"), Extensions-view style.
+//! Extensions-view style.
 //!
 //! * Every switch is the user's choice in the USER settings layer (`ferrum.agent.mcp`, a
 //!   restricted key: a workspace can never set it) and reaches Claude Code through Ferrum's

@@ -1,4 +1,4 @@
-//! Powerline separators (U+E0B0–E0B7) drawn as geometry instead of typeset
+//! Powerline separators (U+E0B0–E0B7) drawn as geometry instead of typeset:
 //! solid and outline right / left triangles and half circles that
 //! fill the cell exactly, so prompt segments join without seams whatever the font.
 //!

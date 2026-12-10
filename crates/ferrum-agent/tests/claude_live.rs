@@ -49,7 +49,7 @@
 //!   is printed (names only for the removed `ANTHROPIC_*` variables) and the CLI's stderr is printed
 //!   only as a few filtered lines about MCP with the home path and UUIDs replaced.
 //!
-//! 16; 4 and 7 partly).
+//! The checks settle the "Not verified" items.
 
 #![cfg(unix)]
 
@@ -191,7 +191,7 @@ impl Waits {
     }
 }
 
-/// L1: the CLI answers the initialize control request.
+/// The CLI answers the initialize control request.
 fn verdict_l1(init_ok_at: Option<f64>, init_error: Option<&str>) -> (&'static str, String) {
     match (init_ok_at, init_error) {
         (Some(t), _) => ("PASS", format!("success at {t}s")),
@@ -200,14 +200,14 @@ fn verdict_l1(init_ok_at: Option<f64>, init_error: Option<&str>) -> (&'static st
     }
 }
 
-/// L2: `initialize` then `tools/list` reached the SDK responder, in that order.
+/// `initialize` then `tools/list` reached the SDK responder, in that order.
 fn verdict_l2(methods: &[String], requested_version: Option<&str>) -> (&'static str, String) {
     let pos = |m: &str| methods.iter().position(|x| x == m);
     let ok = matches!((pos("initialize"), pos("tools/list")), (Some(a), Some(b)) if a < b);
     (if ok { "PASS" } else { "FAIL" }, format!("methods seen {:?}; requested protocolVersion {}", methods.iter().take(12).collect::<Vec<_>>(), requested_version.unwrap_or("none")))
 }
 
-/// L4: `ping` asked in turn 1 with `(ferrum, sdk)`, `tools/call ping` reached the responder in turn 1,
+/// `ping` asked in turn 1 with `(ferrum, sdk)`, `tools/call ping` reached the responder in turn 1,
 /// and turn 1's text holds the turn-1 nonce.
 fn verdict_l4(asked: &[Asked], pings_in_turn1: usize, nonce_in_turn1: bool) -> (&'static str, String) {
     let ping_asked: Vec<&Asked> = asked.iter().filter(|a| a.stage == 1 && a.tool == "mcp__ferrum__ping").collect();
@@ -223,7 +223,7 @@ fn verdict_l4(asked: &[Asked], pings_in_turn1: usize, nonce_in_turn1: bool) -> (
     )
 }
 
-/// L6: `mcp_set_servers` answered success, and a ping in turn 3 (its own nonce) reached the
+/// `mcp_set_servers` answered success, and a ping in turn 3 (its own nonce) reached the
 /// responder and came back in turn 3's text.
 fn verdict_l6(set_servers_ok: Option<bool>, turn3_has_nonce: bool, pings_in_turn3: usize) -> (&'static str, String) {
     let ok = set_servers_ok == Some(true) && turn3_has_nonce && pings_in_turn3 >= 1;
@@ -275,7 +275,7 @@ fn is_sdk(e: &FerrumEntry) -> bool {
     e.source.as_deref() == Some("sdk")
 }
 
-/// L3: the SDK server is `connected` (an entry named `ferrum` with source `sdk`).
+/// The SDK server is `connected` (an entry named `ferrum` with source `sdk`).
 fn verdict_l3(inits: &[InitMsg]) -> (&'static str, String) {
     let inits: Vec<&InitMsg> = inits.iter().filter(|m| LAUNCH_STAGES.contains(&m.stage)).collect();
     let all: Vec<&FerrumEntry> = inits.iter().flat_map(|m| m.ferrum.iter()).collect();
@@ -401,7 +401,7 @@ fn mcp_status_text(r: &Value) -> String {
     format!("{} server(s) listed; ferrum (status, source, scope, serverInfo.name, config.type, tools) {ferrum:?}", list.len())
 }
 
-/// L7: a configured server named `ferrum` is never read as `sdk`.
+/// A configured server named `ferrum` is never read as `sdk`.
 fn verdict_l7(inits: &[InitMsg], asked: &[Asked], ping_calls: usize) -> (&'static str, String) {
     let inits: Vec<&InitMsg> = inits.iter().filter(|m| LAUNCH_STAGES.contains(&m.stage)).collect();
     let asked: Vec<&Asked> = asked.iter().filter(|a| LAUNCH_STAGES.contains(&a.stage)).collect();
@@ -439,7 +439,7 @@ fn verdict_l7(inits: &[InitMsg], asked: &[Asked], ping_calls: usize) -> (&'stati
     }
 }
 
-/// L5: the stage-2 `wait` call (never the stage-4 one).
+/// The stage-2 `wait` call (never the stage-4 one).
 fn verdict_l5(w: &WaitObs, turn_began: Option<f64>, turn_ended: Option<f64>, done: bool, is_error: bool) -> (&'static str, String) {
     if w.calls == 1 && w.answered.is_some() && w.signals.is_empty() && !is_error && done {
         return (
@@ -455,7 +455,7 @@ fn verdict_l5(w: &WaitObs, turn_began: Option<f64>, turn_ended: Option<f64>, don
     ("FAIL", format!("wait calls {}; call at {:?}s; reply sent at {:?}s; turn 2 ended at {:?}s (error: {is_error}); CLI withdrawal signals: {:?}; reply is DONE: {done}; call outlived the turn: {background}", w.calls, w.started, w.answered, turn_ended, w.signals))
 }
 
-/// L8: what the CLI sent for the waiting call on interrupt.
+/// What the CLI sent for the waiting call on interrupt.
 fn text_l8(interrupt_at: Option<f64>, outstanding: Option<bool>, signals: &[String]) -> String {
     match (interrupt_at, outstanding) {
         (None, _) => "the interrupt was never sent (the script did not reach it)".into(),

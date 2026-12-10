@@ -294,7 +294,7 @@ pub fn on_dormant(wb: &mut Workbench, shared: &Shared) {
 }
 
 /// The state side of [`on_dormant`]: a local request in flight is told to stop (no git
-/// process goes on in an Agent Mode window, F16: a scan stops early, Clean Up leaves the rows
+/// process goes on in an Agent Mode window, a scan stops early, Clean Up leaves the rows
 /// it has not reached); a remote one is lost with the service, and an action among them may
 /// not have run (the note). `None` when there is nothing to do; else `Some(note)` and the
 /// queue is to be pumped (which discards it).

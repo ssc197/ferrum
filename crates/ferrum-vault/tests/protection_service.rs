@@ -589,6 +589,7 @@ fn a_vault_replaced_since_the_dialog_is_not_converted() {
 
 /// The swap: a passphrase vault replaced by a key-store vault of another id, its key
 /// planted in the store. Nothing opens it: not an agent's call (the first command after the
+/// swap), not a save, not a quick key, not an empty Unlock. Guards against several mutations.
 #[test]
 fn a_passphrase_vault_replaced_by_a_key_store_vault_is_opened_by_nothing() {
     let mut f = Fx::passphrase();
@@ -1229,7 +1230,6 @@ fn no_passphrase_key_or_fingerprint_in_any_event_or_log() {
     }
 }
 
-
 /// Window B held the key-store vault, A turned the passphrase on, B saw
 /// it and never unlocked. A key-store copy of the same id at a higher generation is put back
 /// with its old key: B opens nothing and writes no key into it.
@@ -1863,7 +1863,6 @@ fn the_load_rule_runs_at_every_command() {
     assert!(f.ks.raw().as_deref() == Some(&item[..]), "the item is not this vault's: left as it is");
 }
 
-
 /// A copy of vault.bin saved earlier in this run is put
 /// back as the pending file (and, the same, as the kept file) after vault.bin is deleted. The
 /// passphrase opens it, but it is below the floor of this run: refused, the folder byte for byte
@@ -1961,7 +1960,6 @@ fn a_new_run_has_no_floor_for_recovery() {
     assert!(f.vault_bytes() == saved, "the older copy is vault.bin now");
     intact(&f.open_pass(PASS));
 }
-
 
 /// "Off" in this run, its genuine kept file saved by someone. Returns the saved bytes.
 fn off_and_save_kept(f: &mut Fx) -> Vec<u8> {
@@ -2188,7 +2186,7 @@ fn an_agents_calls_do_not_keep_the_vault_unlocked() {
 /// An agent's proposal of a key, at the service's door for it (a
 /// `HubCall` holding `ToolCall::Propose`, answered "proposals are not handled by the vault"), every
 /// 2 minutes against Lock When Idle of 5 minutes, never moves the deadline (a proposal is
-/// a use"); past the limit the vault is locked, and the agent's next call meets it locked.
+/// not a use); past the limit the vault is locked, and the agent's next call meets it locked.
 #[test]
 fn an_agents_proposals_do_not_keep_the_vault_unlocked() {
     let mut f = Fx::passphrase();

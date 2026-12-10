@@ -19,7 +19,7 @@ fn protocol_13_is_additive() {
     assert!(!CAPABILITIES.contains(&CAP_COLLAB));
 }
 
-/// Every collaboration type id, with its name.
+/// Every collaboration type id, with its name (ids in this order).
 const COLLAB: &[(u16, &str)] = &[
     (0x0111, "OpenCollabSession"),
     (0x0112, "OpenCollabDocs"),

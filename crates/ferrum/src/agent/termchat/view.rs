@@ -100,7 +100,7 @@ pub fn banner_text(c: &TermChat) -> Option<String> {
 /// The line in the banner's slot: [`banner_text`], or, over a kept screen, the line of a start that
 /// waits for the folder's snapshot (no buttons then).
 fn banner_line(wb: &Workbench, c: &TermChat) -> Option<String> {
-    // (G2: or the line of a start that resolves its program)
+    // (or the line of a start that resolves its program)
     banner_text(c).or_else(|| c.surface.as_ref().and(super::start_line(wb, &c.id)).map(str::to_string))
 }
 
@@ -132,7 +132,7 @@ pub fn page(wb: &Workbench, c: &TermChat) -> Option<Page> {
     } else if let Some(line) = super::start_line(wb, &c.id) {
         // Start Again or Continue waits for the folder's snapshot: its line
         // stands where the buttons were
-        // (G2: or the program's resolution)
+        // (or the program's resolution)
         (Some(line.to_string()), false)
     } else {
         (c.error.as_deref().map(ferrum_agent::policy::reveal), matches!(c.state, State::Ended | State::Exited(_) | State::Lost(_)))
@@ -267,10 +267,9 @@ impl Ui {
         let banner = if chat.past.is_some() { None } else { banner_line(wb, chat) };
         let (buttons_up, has_continue) = buttons_of(wb, chat);
         let (agent_id, state_name) = (chat.agent.clone(), chat.state.name().to_string());
-        //  the start waits for the folder's snapshot: its line in the body
-        // (G2) or the start resolves its program: its own line in the same places
+        // the start waits for the folder's snapshot: its line in the body or the start resolves its program: its own line in the same places
         let status = super::start_line(wb, &id);
-        //  where the line was painted: the empty body, a past chat's page (in
+        // where the line was painted: the empty body, a past chat's page (in
         // place of its buttons) or the banner's slot over a kept screen; the dump says it only then
         let mut status_painted = false;
         let lay = layout(wb, body);
@@ -767,7 +766,7 @@ impl Ui {
 }
 
 /// The integrated terminal's commands that act on a focused terminal chat and
-/// never on the panel then: Agent Mode lets them run while a chat terminal has the keyboard
+/// never on the panel then: Agent Mode lets them run while a chat terminal has the keyboard.
 pub const CHAT_COMMANDS: &[&str] = &[
     "workbench.action.terminal.copySelection",
     "workbench.action.terminal.paste",

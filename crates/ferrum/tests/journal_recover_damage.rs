@@ -84,7 +84,7 @@ fn removable(r: &ferrum::journal::restore::Restored) -> Vec<PathBuf> {
     r.empty.iter().map(|x| x.0.path.clone()).chain(r.covered.iter().map(|x| x.0.path.clone())).collect()
 }
 
-///  One bit
+/// One bit
 /// flipped in the FIRST batch of a journal holding two more intact batches: never "nothing to
 /// recover"; the damaged journal is kept (held as the damaged original), the restore says
 /// damaged, and the intact later records are offered as a copy.
@@ -117,7 +117,7 @@ fn damaged_first_batch_is_kept_shown_damaged_and_its_later_records_offered() {
     }
 }
 
-///  A
+/// A
 /// bit flipped in the header (here in its salt): not "not a journal"; kept, said so.
 #[test]
 fn damaged_header_journal_is_kept() {
@@ -167,7 +167,7 @@ fn read_errors_never_delete() {
     }
 }
 
-/// inverted) Two successors claiming one predecessor: not a simple chain. Nothing is
+/// Two successors claiming one predecessor: not a simple chain. Nothing is
 /// restored in place, nothing removed or covered; every journal is offered by itself,
 /// newest work first.
 #[test]
@@ -212,7 +212,7 @@ fn cycles_are_kept() {
     assert!(r.copies.iter().any(|c| c.text == "CYCLE A base\n"));
 }
 
-///  Two
+/// Two
 /// superseded journals in two folders naming each other: neither covers the other.
 #[test]
 fn mutual_cross_folder_successors_cover_nothing() {

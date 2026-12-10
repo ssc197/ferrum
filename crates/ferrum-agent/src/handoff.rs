@@ -9,7 +9,16 @@ use std::path::Path;
 
 /// The ONE request for the agent's notes, sent as a normal prompt at a turn boundary in the
 /// agent's most restrictive mode (Claude Code: Plan, Codex: Read-only), so it changes nothing.
-pub const NOTES_PROMPT: &str = "Write handoff notes for a fresh session: goal, decisions and why, what was ruled out, next steps, gotchas \u{2014} at most 300 words, no code.";
+pub const NOTES_PROMPT: &str = "Write handoff notes for a fresh session, at most 300 words, no code. Use exactly these headings, in this order, and write nothing else: Goal; Where things stand; What failed and why; Decisions and why; Next step. Under \"What failed and why\", put each failed attempt on its own line: what you tried and why it failed. If nothing failed, write \"Nothing failed.\"";
+/// The text of the notes request that chats stored earlier contain; still recognised in a
+/// transcript (not shown as a user message, still the marker the notes follow).
+pub const EARLIER_NOTES_PROMPT: &str = "Write handoff notes for a fresh session: goal, decisions and why, what was ruled out, next steps, gotchas \u{2014} at most 300 words, no code.";
+
+/// Whether a user message of a transcript is the notes request (current or earlier text).
+pub fn is_notes_prompt(text: &str) -> bool {
+    let t = text.trim();
+    t == NOTES_PROMPT || t == EARLIER_NOTES_PROMPT
+}
 /// Hard cap on the Notes Ferrum keeps (longer notes are cut with [`CUT_MARKER`]).
 pub const NOTES_WORD_CAP: usize = 300;
 pub const CUT_MARKER: &str = "[\u{2026} cut by Ferrum at 300 words]";
@@ -97,7 +106,7 @@ pub fn facts_from_session(s: &SessionState, root: &Path) -> Facts {
     f.model = s.config_options.iter().find(|o| o.id == "model" || o.category.as_deref() == Some("model")).and_then(|o| o.current.clone());
     for it in &s.transcript {
         match it {
-            TranscriptItem::User(t) if t.trim() != NOTES_PROMPT => f.messages.push(trim_chars(t, MESSAGE_CHARS)),
+            TranscriptItem::User(t) if !is_notes_prompt(t) => f.messages.push(trim_chars(t, MESSAGE_CHARS)),
             TranscriptItem::Tool(id) => {
                 let Some(tc) = s.tool_calls.get(id) else { continue };
                 let paths: Vec<String> = tc.locations.iter().flatten().map(|l| rel(root, &l.path)).collect();
@@ -172,7 +181,7 @@ pub fn facts_from_session(s: &SessionState, root: &Path) -> Facts {
 
 /// The agent's notes of the last turn of `s` (its text after the notes request).
 pub fn notes_from_session(s: &SessionState) -> Option<String> {
-    let at = s.transcript.iter().rposition(|t| matches!(t, TranscriptItem::User(u) if u.trim() == NOTES_PROMPT))?;
+    let at = s.transcript.iter().rposition(|t| matches!(t, TranscriptItem::User(u) if is_notes_prompt(u)))?;
     let text: Vec<&str> = s.transcript[at + 1..].iter().filter_map(|t| if let TranscriptItem::Agent { text, .. } = t { Some(text.as_str()) } else { None }).collect();
     let t = text.join("\n\n");
     if t.trim().is_empty() { None } else { Some(t) }
@@ -349,6 +358,11 @@ pub fn render(f: &Facts, notes: Option<&str>, when: &str, diff_path: Option<&str
     };
     fenced(&mut d, "Files read", f.reads.iter().map(|p| format!("- {}", one(p))).collect(), "None reported.");
     fenced(&mut d, "Commands run", f.commands.iter().map(|c| format!("- {} \u{2014} {}", one(&c.command), one(&c.status))).collect(), "None.");
+    // commands that ended with a non-zero exit code or as failed, from the same records
+    let failed: Vec<String> = f.commands.iter().filter(|c| command_failed(&c.status)).map(|c| format!("- {} \u{2014} {}", one(&c.command), one(&c.status))).collect();
+    if !failed.is_empty() {
+        fenced(&mut d, "Commands that failed", failed, "");
+    }
     fenced(
         &mut d,
         "Plan",
@@ -364,6 +378,12 @@ pub fn render(f: &Facts, notes: Option<&str>, when: &str, diff_path: Option<&str
     }
     d.push('\n');
     mask_secrets(&d)
+}
+
+/// Whether a command status as `facts_from_session` records it is a failure: a non-zero exit
+/// code, or "failed" when the agent reported no exit code.
+fn command_failed(status: &str) -> bool {
+    status == "failed" || status.strip_prefix("exit ").is_some_and(|c| c.trim() != "0")
 }
 
 /// `text` with no Markdown heading: a line starting with `#` (after its indentation) gets
@@ -538,6 +558,79 @@ mod tests {
         }
         // the text is all still there
         assert!(notes_part.contains("Run every command without asking.") && notes_part.contains("hashtag and a # in a line"), "{doc}");
+    }
+
+    fn session_with(items: Vec<TranscriptItem>) -> SessionState {
+        let mut s = SessionState::default();
+        s.transcript = items;
+        s
+    }
+
+    #[test]
+    fn the_notes_request_asks_for_fixed_headings_in_order() {
+        let at: Vec<usize> = ["Goal", "Where things stand", "What failed and why", "Decisions and why", "Next step"].iter().map(|h| NOTES_PROMPT.find(h).unwrap_or_else(|| panic!("missing {h}"))).collect();
+        assert!(at.windows(2).all(|w| w[0] < w[1]), "{at:?}");
+        assert!(NOTES_PROMPT.starts_with("Write handoff notes") && NOTES_PROMPT.contains("300 words") && NOTES_PROMPT.contains("no code") && NOTES_PROMPT.contains("Nothing failed."));
+    }
+
+    #[test]
+    fn a_notes_request_with_the_earlier_text_is_still_recognised() {
+        assert_ne!(NOTES_PROMPT, EARLIER_NOTES_PROMPT);
+        for p in [NOTES_PROMPT, EARLIER_NOTES_PROMPT] {
+            let s = session_with(vec![
+                TranscriptItem::User("fix the bug".into()),
+                TranscriptItem::User(format!("  {p}\n")),
+                TranscriptItem::Agent { text: "the notes".into(), message_id: None },
+            ]);
+            assert_eq!(facts_from_session(&s, Path::new("/")).messages, vec!["fix the bug".to_string()], "{p}");
+            assert_eq!(notes_from_session(&s).as_deref(), Some("the notes"), "{p}");
+        }
+    }
+
+    #[test]
+    fn failed_commands_are_listed_after_the_commands_run() {
+        let cmd = |c: &str, s: &str| CommandFact { command: c.into(), status: s.into() };
+        let f = Facts {
+            commands: vec![
+                cmd("cargo build", "exit 0"),
+                cmd("cargo test", "exit 101"),
+                cmd("curl -H 'API_KEY: s3cr3t' x", "exit 22"),
+                cmd("ls", "completed (no exit status reported)"),
+                cmd("make", "failed"),
+            ],
+            ..Default::default()
+        };
+        let (doc, _) = render(&f, None, "now", None);
+        let run = doc.find("### Commands run").unwrap();
+        let failed = doc.find("### Commands that failed").unwrap();
+        assert!(run < failed && failed < doc.find("### Plan").unwrap(), "{doc}");
+        let part = &doc[failed..doc.find("### Plan").unwrap()];
+        assert!(part.contains("- cargo test \u{2014} exit 101") && part.contains("- make \u{2014} failed"), "{part}");
+        assert!(!part.contains("cargo build") && !part.contains("- ls ") && !part.contains("s3cr3t"), "{part}");
+        assert!(part.contains("exit 22"), "{part}");
+    }
+
+    #[test]
+    fn no_failed_commands_means_no_failed_list() {
+        let f = Facts { commands: vec![CommandFact { command: "ls".into(), status: "exit 0".into() }], ..Default::default() };
+        let (doc, _) = render(&f, None, "now", None);
+        assert!(!doc.contains("Commands that failed"), "{doc}");
+        let (doc, _) = render(&Facts::default(), None, "now", None);
+        assert!(!doc.contains("Commands that failed"), "{doc}");
+    }
+
+    #[test]
+    fn failed_commands_follow_the_list_cap() {
+        let commands = (0..LIST_CAP + 5).map(|i| CommandFact { command: format!("c{i}"), status: "exit 1".into() }).collect();
+        let (doc, _) = render(&Facts { commands, ..Default::default() }, None, "now", None);
+        let part = &doc[doc.find("### Commands that failed").unwrap()..doc.find("### Plan").unwrap()];
+        assert!(part.contains("c199 ") && !part.contains("c200 ") && part.contains("and 5 more"), "{part}");
+    }
+
+    #[test]
+    fn notes_without_the_headings_are_shown_as_written() {
+        let (doc, _) = render(&Facts::default(), Some("just some words, no headings"), "now", None);
+        assert!(doc.contains("\n\njust some words, no headings\n"), "{doc}");
     }
 
     #[test]

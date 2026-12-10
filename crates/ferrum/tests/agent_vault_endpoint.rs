@@ -23,7 +23,8 @@ use serde_json::{Value, json};
 
 const NAME: &str = "staging-api";
 const SUBMIT: &str = "cmd workbench.action.chat.submit {\"text\": \"use staging-api\"}\n";
-const NEW_CHAT: &str = "cmd workbench.action.chat.newChat {\"agent\": \"claude-code\"}\n"; // Names the agent it gets
+const NEW_CHAT: &str = "cmd workbench.action.chat.newChat {\"agent\": \"claude-code\"}\n"; // names the agent it gets
+// (a request that needs a card waits on it; the tests below answer the card)
 
 fn submit(text: &str) -> String {
     format!("cmd workbench.action.chat.submit {{\"text\": \"{text}\"}}\n")
@@ -390,7 +391,7 @@ fn a_write_is_refused_in_slice_1_and_nothing_is_sent() {
 }
 
 #[test]
-fn a_get_with_a_method_parameter_is_refused_in_slice_1() {
+fn a_get_with_a_method_parameter_is_refused() {
     let srv = server();
     let e = setup(json!([[http("GET", "/staging-api/items?_method=DELETE"), {"text": "done"}]]), &srv.origin(), true, None);
     let (code, out) = run(&e, &format!("{}{}{}", until_cards(1), deny(1), turn_done(0))); // (a write by its parameter waits on its card; the user denies it)
@@ -402,7 +403,7 @@ fn a_get_with_a_method_parameter_is_refused_in_slice_1() {
 }
 
 #[test]
-fn a_read_set_to_ask_is_refused_in_slice_1() {
+fn a_read_set_to_ask_is_refused() {
     let srv = server();
     let e = setup(json!([[http("GET", "/staging-api/echo"), {"text": "done"}]]), &srv.origin(), false, None);
     let (code, out) = run(&e, &format!("{}{}{}", until_cards(1), deny(1), turn_done(0))); // (the ask-read waits on its card; the user denies it)
@@ -414,7 +415,7 @@ fn a_read_set_to_ask_is_refused_in_slice_1() {
 }
 
 #[test]
-fn the_turn_s_201st_call_is_refused_in_slice_1() {
+fn the_turn_s_201st_call_is_refused() {
     let srv = server();
     let mut steps: Vec<Value> = (0..201).map(|_| json!({"http": {"method": "GET", "path": "/staging-api/list?n=1"}, "quiet": true})).collect();
     steps.push(json!({"text": "done"}));
@@ -435,7 +436,7 @@ fn the_turn_s_201st_call_is_refused_in_slice_1() {
 // ------------------------------------------------------------------ the hub's rules, through the door
 
 /// The template is on for another folder only: the window's folder (the connection's, never the
-/// request's) decides. The service answers a connection that is off as a missing one (decision
+/// request's) decides. The service answers a connection that is off as a missing one, so this is
 /// `404 unknown_connection` (not "403 off_in_this_folder", which is not
 /// what the service says for a `fetch`).
 #[test]
@@ -793,7 +794,6 @@ fn the_app_is_idle_with_the_listener_open() {
     assert_eq!(endpoint_of(&a)["acceptReturns"], endpoint_of(&b)["acceptReturns"], "accept did not return while idle");
 }
 
-
 /// A collaboration session hosted AFTER the chat got its address. Only the local
 /// door's own refusal stands here (the service knows nothing of hosting, and hosting stops no
 /// agent and removes no slot): the next request is `403`, says why, and nothing is sent. A
@@ -1001,7 +1001,7 @@ fn the_remote_agent_s_process_really_has_the_variable() {
 }
 
 #[test]
-fn a_remote_write_is_refused_in_slice_1() {
+fn a_remote_write_is_refused() {
     let srv = server();
     let post = http_with("POST", "/staging-api/items", json!([["Content-Type", "application/json"]]), Some("{\"a\":1}"));
     let e = remote_setup(json!([[post, http("GET", "/staging-api/items?_method=DELETE"), {"text": "done"}]]), &srv.origin(), true);
@@ -1057,7 +1057,7 @@ fn an_older_server_gives_no_variable_and_the_reason() {
     let a = state(&e, "a.json");
     let d = details(&a);
     // the hub's tools still reach the key there (an older server relays the hub's calls): the
-    // sentence says both; with neither door, the brief's sentence alone
+    // sentence says both; with neither door, the one sentence alone
     assert!(d.iter().any(|x| x == ferrum::vault::view::HUB_ONLY_OLD_SERVER), "{d:?}");
     assert_eq!(ferrum::vault::view::agents_reach(false, false, true, true, false), vec!["Agents in this remote window cannot use keys: reconnect to update the server."]); // (one sentence per agent with the door)
     assert!(!d.iter().any(|x| x.contains("FERRUM_VAULT_URL")), "{d:?}");
@@ -1200,7 +1200,7 @@ fn a_413_to_a_large_body_frees_the_server_s_relay_threads() {
     assert_eq!(endpoint_of(&state(&e, "a.json"))["relayed"], 1);
 }
 
-
+// ------------------------------------------------------------------ hub requests
 /// Turns on the folder's "Load this project's skills, commands and subagents" and confirms it.
 const PROJECT_SKILLS_ON: &str = "cmd workbench.view.agentCustomizations\nwait-for 15000 /agent/customize/scanned == true\nwait-for 15000 /agent/customize/scanning == false\ncmd agentCustomizations.projectSkillsOn\nwait-for 5000 /modal != null\nadvance 500\nkey tab\nkey enter\nwait-for 5000 /modal == null\nwait-for 5000 /agent/customize/ctx/loadsProjectSkills == true\nsettle\n";
 /// Selects the quick key's row in the Vault view.
@@ -1313,7 +1313,6 @@ fn drifted_files_give_no_names_line() {
     assert_eq!(chat_has_variable(&e), vec![true]);
     nothing_leaked(&e, &out);
 }
-
 
 /// A connection to the relay's port that sends nothing is closed with `408` at the
 /// head deadline (the app's relayed connection takes the listener's read deadline), and frees
@@ -1449,7 +1448,7 @@ const ACCEPT_AUTO: &str = "wait-for 15000 /modal != null\nadvance 500\nkey tab\n
 const NO_CARDS: &str = "the user did not approve this request in Ferrum; nothing was sent";
 const FOUR_WAITING: &str = "four requests are already waiting for you";
 const STOPPED_BY_USER: &str = "the user stopped this chat in Ferrum; nothing was sent";
-/// The variable that takes the hub's server away in a debug build's scripted run
+/// The variable that takes the hub's server away in a debug build's scripted run.
 const HUB_OFF: &str = "FERRUM_TEST_VAULT_HUB_OFF";
 
 fn cmd(id: &str, args: Value) -> String {
@@ -1994,7 +1993,7 @@ fn a_dropped_link_ends_held_requests() {
 }
 
 #[test]
-fn the_note_from_slice_2_holds_the_timeout_and_the_powershell_body_sentence() {
+fn the_note_holds_the_timeout_and_the_powershell_body_sentence() {
     let srv = server();
     let e = setup(json!([[{"text": "hi"}]]), &srv.origin(), true, None);
     let (code, out) = run(&e, &one_turn(&e));
@@ -2095,7 +2094,6 @@ fn turning_the_safe_launch_off_mid_chat_closes_the_local_door() {
     assert_eq!(hub_of(&a)["whyLocal"], ferrum_vault::hub::NOT_AVAILABLE, "{}", hub_of(&a));
     nothing_leaked(&e, &out);
 }
-
 
 /// Holds the client's going away back from the UI thread (debug scripted runs only).
 const HOLD_GONE: &str = "FERRUM_TEST_VAULT_HOLD_GONE";
@@ -2650,7 +2648,7 @@ fn a_codex_chat_s_end_ends_its_held_request_and_leaves_the_connection_s_address(
 }
 
 /// For Codex: hosting a collaboration session closes the local door (the next
-/// request is refused with the door's sentence), and a card waiting then ends
+/// request is refused with the door's sentence), and a card waiting then ends (Codex has no hub cell, so nothing else would end it).
 #[test]
 fn hosting_closes_the_local_door_for_codex() {
     let srv = server();

@@ -1,5 +1,4 @@
-//! Workspace trust and command provenance regressions
-//! a cloned repository must not be able to run programs, delete files outside the
+//! Workspace trust and command provenance regressions (21): a cloned repository must not be able to run programs, delete files outside the
 //! workspace or flip trust. Scripted headless mode; marker files prove what ran. Every
 //! wait has a deadline.
 
@@ -167,7 +166,6 @@ fn trust_prompt_on_first_open_and_decision_is_remembered() {
     assert_eq!(code, 0, "{err}");
 }
 
-
 /// A workspace-configured language server (command + args + env) never runs in an
 /// untrusted folder — neither while the prompt is pending nor after "Don't Trust" — and no
 /// server at all is spawned (default servers would run build scripts).
@@ -212,7 +210,6 @@ fn trusting_enables_workspace_lsp_settings() {
     assert_eq!(code, 0, "{err}\n{}", st["lsp"]);
 }
 
-
 /// A restored layout with the terminal panel visible spawns nothing on folder open; when
 /// the user opens the terminal, the shell comes from the USER settings, never from the
 /// untrusted workspace's `terminal.integrated.*`.
@@ -244,7 +241,6 @@ fn terminal_shell_from_workspace_settings_never_runs_untrusted() {
     assert_eq!(code, 0, "{err}");
     assert!(!marker.exists() && !marker2.exists(), "workspace terminal settings ran a program in an untrusted folder");
 }
-
 
 /// Commands a server attaches to code actions run locally only if allowlisted: hidden
 /// test commands (`workbench.trust.set`), `git.clean`, `git.commit` and terminal commands
@@ -301,7 +297,6 @@ fn server_supplied_commands_are_not_run_locally() {
     assert_eq!(exec[0]["params"]["command"], "fake.command");
     let _ = dir_marker;
 }
-
 
 fn apply_edit_on_open(edit: Value) -> Value {
     json!({ "on": { "textDocument/didOpen": [ { "send": { "jsonrpc": "2.0", "id": "auto", "method": "workspace/applyEdit", "params": { "label": "srv", "edit": edit } } } ] } })
@@ -418,7 +413,6 @@ fn multi_file_delete_asks_for_confirmation() {
     assert!(cfg!(windows) || e.xdg.join("Trash/files/d1.txt").exists(), "deletes must go to the trash");
 }
 
-
 /// `files.enableTrash: false` from an untrusted workspace is ignored (the delete goes to
 /// the trash and the dialog says so); when deletion really is permanent the dialog says that.
 #[test]
@@ -458,7 +452,6 @@ fn test_only_commands_are_absent_without_script_mode() {
     assert!(!ferrum::commands::externally_allowed("git.clean"));
     assert!(ferrum::commands::externally_allowed("editor.action.triggerSuggest"));
 }
-
 
 fn marker_server(marker: &Path) -> Value {
     json!({ "ferrum.lsp.servers": { "rust": { "command": "/bin/sh", "args": ["-c", format!("touch {}; exec {FAKE}", marker.display())] } } })
@@ -711,7 +704,6 @@ fn text_edits_outside_the_workspace_need_confirmation() {
     assert_eq!(std::fs::read_to_string(&victim).unwrap(), "original\n", "confirmed edits stay unsaved in the buffer");
 }
 
-
 fn write_trust(e: &Env, trusted: &[&Path], untrusted: &[&Path]) {
     let store = e.cfg.join("workspace-trust.json");
     let _ = std::fs::remove_file(&store);
@@ -813,6 +805,7 @@ fn opened_folder_under_a_trusted_parent_still_prompts() {
     assert_eq!(code, 0, "{err}\n{}", st["lsp"]);
     assert_eq!(st["lsp"]["servers"], json!([]));
     assert!(!marker.exists(), "the workspace server command ran under a trusted parent");
+    // The full explanation is behind Learn more.
     let more = st["modal"]["moreLines"].as_array().unwrap().iter().filter_map(Value::as_str).collect::<Vec<_>>().join(" ");
     assert!(more.contains("a parent folder you trusted does not trust it"), "{more}");
 }
@@ -888,8 +881,8 @@ fn manage_trusted_folders_lists_and_removes_decisions() {
 /// "Right Enter" arriving as the trust prompt appears does not
 /// trust (the hostile command does not run); after the guard, a deliberate Right + Enter
 /// does, and the focused button is the filled one. Right does not wrap onto
-/// wraps onto "Trust Folder", and after the guard a bare Enter answers the highlighted safe
-/// default "Don't Trust" — see `trust_prompt_enter_after_the_guard_does_not_trust`.)
+/// "Trust Folder", and after the guard a bare Enter answers the highlighted safe default
+/// "Don't Trust" (see `trust_prompt_enter_after_the_guard_does_not_trust`).
 #[test]
 fn trust_prompt_ignores_keys_inside_the_guard() {
     let dir = tempfile::tempdir().unwrap();

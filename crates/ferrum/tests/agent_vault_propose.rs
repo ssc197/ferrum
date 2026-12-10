@@ -1,4 +1,4 @@
-//! the answer, the row's state and the turn's limits in the app. The real `ferrum` in
+//! Vault: a key proposed by the agent, the answer, the row's state and the turn's limits in the app. The real `ferrum` in
 //! scripted headless mode, the fake `claude` (its `mcp_call` and `http` steps) and the fake
 //! `codex` (its `http` step). The row's state is read from the dump (`/vault/propose`); its
 //! buttons are clicked where the chat painted them (they replaced the scripted-test
@@ -86,7 +86,7 @@ fn one_turn(e: &agent_env::Env) -> String {
 }
 
 /// A click on button `action` (`review`, `dismiss`, `openAgain`) of row `id`, where the chat
-/// painted it, after the row's input guard.
+/// painted it, after the row's input guard..
 fn row_cmd(id: u64, action: &str) -> String {
     format!("settle\nadvance 500\nclick-at /agent/view/forge/proposals/{id}/{action}\nsettle\n")
 }

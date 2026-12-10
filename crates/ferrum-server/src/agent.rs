@@ -818,7 +818,7 @@ pub struct TerminalStart {
     pub path: String,
 }
 
-/// The agent rules of a terminal agent (`OpenTerminal` with `agent_host`;
+/// The agent rules of a terminal agent (`OpenTerminal` with `agent_host`),
 /// checked by the server itself, in this order, each
 /// refusal a fixed sentence (only an environment NAME is ever quoted, never a value):
 ///
@@ -830,8 +830,7 @@ pub struct TerminalStart {
 /// 5. it names a program (`shell`);
 /// 6. no argument holds a NUL;
 ///    6b. the program's name (`COMMAND_MAX`), the arguments and the environment are within a
-///    definition's own limits, in bytes
-/// refused with [`TOO_LARGE`] before anything is
+///    definition's own limits, in bytes ([`terminal_too_large`]), refused with [`TOO_LARGE`] before anything is
 ///    resolved;
 ///    then every environment name is valid, none loads code or chooses the program
 ///    (`policy::loader_env`, any case), no locale value holds a path, no two names differ only

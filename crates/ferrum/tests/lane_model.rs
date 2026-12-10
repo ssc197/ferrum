@@ -1607,11 +1607,10 @@ impl World {
             let on_disk = self.fs().read(&path);
             let real = self.fs().stat(&path).map(|m| ferrum::docs::DiskStamp { mtime: m.mtime, len: m.len, id: m.id });
             if !skip.a {
-                // The re-read of THIS file failed and no relevant event came since
-                // the application cannot know the file's state; the re-read is owed
+                // The re-read of THIS file failed and no relevant event came since: the application cannot know the file's state; the re-read is owed
                 // (retried at the next watcher event, focus, save or revert) — whatever the
                 // document shows meanwhile ("deleted", "changed on disk", its old text).
-                // `LANE_MODEL_STRICT_READ`: only while the document SHOWS it
+                // `LANE_MODEL_STRICT_READ`: only while the document SHOWS it (its tab says "could not re-read" from the first failure on).
                 let strict = std::env::var_os("LANE_MODEL_STRICT_READ").is_some();
                 let owed = self.read_failed.contains(&path) || self.read_failed_new.contains(&path);
                 let shown = ferrum::tabs::tab_title(&self.wb().docs, id).ends_with("(could not re-read)");
@@ -1765,7 +1764,7 @@ impl World {
                 }
             }
             // (A file the user deleted through Ferrum a moment ago is gone by their choice —
-            // also under the name a rename of theirs had just given it, not yet delivered:
+            // also under the name a rename of theirs had just given it, not yet delivered).
             let deleted_by_user = names.iter().any(|n| self.deletes.iter().any(|d| n.starts_with(d)));
             // (... and one whose rename through Ferrum was done on disk but not yet
             // delivered when the user quit is at its new name.)
@@ -2165,7 +2164,7 @@ fn a_plain_save_lands_and_the_document_agrees_with_its_file() {
 #[test]
 fn overwrite_of_a_deleted_file_never_replaces_a_file_that_appeared() {
     case_holds(17271224588000578750).unwrap();
-    // (Found after the fix: a re-read landed between the question and the answer; the answer
+    // (A re-read landed between the question and the answer; the answer
     // is bound to what the question said.)
     case_holds(3731198599727706701).unwrap();
 }
@@ -2184,6 +2183,7 @@ fn a_quit_stopped_by_a_failed_save_keeps_the_owed_re_read() {
     case_holds(3915135634170558664).unwrap();
 }
 
+/// Counterexamples found by the random run.
 #[test]
 fn failed_save_as_over_a_file_leaves_no_false_changed_on_disk() {
     case_holds(10105076977779503311).unwrap();

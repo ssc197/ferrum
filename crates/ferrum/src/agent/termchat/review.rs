@@ -1,9 +1,8 @@
-//! Review of a terminal chat by folder snapshot
+//! Review of a terminal chat by folder snapshot.
 //!
 //! The folder is snapshotted FIRST in every start ([`before_for_start`]):
 //! the start waits for it, then resolves the program, asks the first-run dialog and the folder's
-//! gate, and spawns at once after the gate.
-//! The Terminal entry's start does not wait: its snapshot is taken beside it
+//! gate, and spawns at once after the gate. (Terminal in chat) The Terminal entry's start does not wait: its snapshot is taken beside it
 //! ([`begin_beside`]), and Review says when the shell started before it was complete. The snapshot is compared with a new snapshot when the
 //! program ends ([`ended`]) and when the user opens Review or presses Refresh ([`refresh`]).
 //! Never on a timer. Every snapshot runs on the snapshot thread (`guard::snapshot_for`, the
@@ -38,17 +37,16 @@ pub const NO_SNAPSHOT_TEXT: &str = "Ferrum could not take the snapshot of this f
 pub const NOT_COMPARED_TEXT: &str = "The folder was not compared yet. Choose Refresh to compare it now.";
 /// A chat with nothing to compare (not started, or a past chat).
 pub const NO_SNAPSHOT_YET_TEXT: &str = "No snapshot of the folder was taken for this chat.";
-/// A chat whose snapshot the cap dropped ([`KEPT`]): its last list stays, without Refresh
+/// A chat whose snapshot the cap dropped ([`KEPT`]): its last list stays, without Refresh.
 pub const DROPPED_TEXT: &str = "The snapshot for this chat was dropped to save memory. This list is the last comparison; it cannot be refreshed.";
 /// The same before any comparison: the cap, or
 /// a remote host that bounds its snapshots, dropped it.
 pub const DROPPED_EARLY_TEXT: &str = "The snapshot for this chat was dropped to save memory before the folder was compared, so it cannot be compared now.";
-/// The chat's "before" snapshot is an earlier connection's
-/// over its last list, without Refresh.
+/// The chat's "before" snapshot is an earlier connection's: over its last list, without Refresh.
 pub const STALE_TEXT: &str = "The connection to the remote host was replaced, so this folder can no longer be compared with the snapshot taken when this chat started. This list is the last comparison; it cannot be refreshed.";
 /// The same when it was never compared (it was running when the connection dropped).
 pub const STALE_EARLY_TEXT: &str = "The connection to the remote host was replaced before this chat's folder was compared, so it cannot be compared now.";
-/// The run's "before" snapshot is the folder's last one, not one taken for its start
+/// The run's "before" snapshot is the folder's last one, not one taken for its start (a terminal chat's own sentence; the turns keep `agent::review::APPROX_TEXT`).
 pub const APPROX_TEXT: &str = "This folder's file system does not report changes (a WSL or network folder opened from Windows), so the start did not wait for a new snapshot: the comparison starts from Ferrum's last snapshot of the folder, and changes made before this chat started may be listed too. Reopen the folder in WSL for exact, fast snapshots.";
 /// A comparison is running.
 pub const COMPARING_TEXT: &str = "Comparing the folder\u{2026}";
@@ -67,8 +65,7 @@ pub const AHEAD_NONE_TEXT: &str = "No changes found since Ferrum's snapshot of t
 /// (Terminal in chat) The snapshot beside the start is still on its way.
 pub const TAKING_TEXT: &str = "Ferrum is taking its snapshot of this folder\u{2026}";
 
-/// The chat's state line while its start waits for the folder's "before" snapshot
-/// Stop ends the wait.
+/// The chat's state line while its start waits for the folder's "before" snapshot: Stop ends the wait.
 pub const WAIT_TEXT: &str = "Comparing the folder before the start\u{2026}";
 /// The "before" snapshots kept for comparisons (as the turns keep theirs): the oldest ended
 /// chat's goes first; a running chat's and a start's never.
@@ -111,7 +108,7 @@ struct Entry {
     ended: u64,
     /// Refresh was pressed while this entry's after-snapshot ran: one more runs after it.
     again: bool,
-    /// `None`: the cap dropped it to save memory; `changes` stays, nothing is compared again
+    /// `None`: the cap dropped it to save memory; `changes` stays, nothing is compared again.
     before: Option<Snap>,
     /// The "before" snapshot was the folder's last one (`Snap::approx`), kept past a drop.
     approx: bool,
@@ -198,8 +195,7 @@ pub(super) enum Before {
     Failed(&'static str),
 }
 
-/// The snapshot before the start of `chat`, the first step of every start
-/// the folder's walk never sits between the folder's gate and the spawn (the program's
+/// The snapshot before the start of `chat`, the first step of every start: the folder's walk never sits between the folder's gate and the spawn (the program's
 /// resolution does: `termchat::start`, which Stop can end). A folder
 /// whose file system reports no changes (a WSL share opened from Windows) uses the last complete
 /// snapshot, as a message does (no walk of 22 to 45 s in front of the start).

@@ -227,7 +227,7 @@ pub fn install(wb: &mut Workbench) {
     worktrees::register_commands(wb, &shared);
 }
 
-/// The Source Control view's shared state (F2: for callers that only have the workbench).
+/// The Source Control view's shared state (for callers that only have the workbench).
 pub fn shared(wb: &mut Workbench) -> Option<Shared> {
     crate::workbench::views::with_sidebar_of::<view::ScmView, _>(wb, SCM_VIEW_ID, |v, _| v.shared())
 }

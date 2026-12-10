@@ -32,7 +32,7 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
-/// The name-flag one-shot timer.
+/// The name-flag one-shot timer (the one timer of the feature).
 pub const TIMER_FLAG: u64 = crate::workbench::TIMER_USER_BASE + 0xC0F1;
 /// How long a name flag shows after its caret moved.
 pub const FLAG_FOR: Duration = Duration::from_secs(2);

@@ -293,7 +293,7 @@ pub fn with_codex_transport(mut entries: Vec<AgentEntry>, transport: Option<&str
     entries
 }
 
-/// What Ferrum asks of an agent at launch to limit the project's own configuration
+/// What Ferrum asks of an agent at launch to limit the project's own configuration.
 /// Agent-neutral; each registry entry maps what its launch
 /// interface VERIFIABLY supports ([`launch_limits_mapping`]); unmapped items are listed as
 /// such and covered by the project-configuration warning shown before the first start.

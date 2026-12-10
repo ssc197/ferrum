@@ -389,6 +389,7 @@ fn join_browse_and_watch() {
     let hr = h.finish();
     check(&gr, "guest");
     check(&hr, "host");
+    // The request as the host saw it: the text of the join request, with the security code.
     let pend: Value = serde_json::from_str(&std::fs::read_to_string(&hs).unwrap()).unwrap();
     let req = &pend["collab"]["pending"][0];
     let msg = req["message"].as_str().unwrap();
@@ -1009,6 +1010,7 @@ fn concurrent_typing_converges_on(kind: HostKind) {
     assert_eq!(read_json(&d("host-final.json"))["active"]["text"].as_str().unwrap(), original);
 }
 
+/// End to end: edits of both sides interleaved on one line; each side's undo
 /// removes exactly its own edits and never the other's, on both sides.
 #[test]
 fn undo_on_each_side_touches_only_its_own_edits() {
@@ -1140,6 +1142,7 @@ fn guest_crash_loses_nothing_on_host() {
     assert_eq!(std::fs::read_to_string(e.ws.join("notes.txt")).unwrap(), "a needle\nb\nGUESTFIRST GUESTLAST");
 }
 
+/// The guest's Ctrl+S is the host's save; the guest's document is clean from
 /// the host's word; a file the host cannot write gives the guest the host's failure text.
 #[test]
 fn guest_save_writes_on_host() {
@@ -1321,7 +1324,7 @@ impl RawGuest {
     }
 }
 
-/// A raw read-write guest sends ops as fast as the link
+/// `flooding_guest`: a raw read-write guest sends ops as fast as the link
 /// lets it (16 MiB in 2 000 `DocOps`) into the document the host types in. The host's
 /// typing latency stays low (p95 under 50 ms: the 4 ms integration budget per turn and the
 /// 4 MiB input bound), the bounds hold, and everything converges. 16 MiB typed concurrently
@@ -1417,7 +1420,7 @@ fn flooding_guest() {
     assert_eq!(flood["active"]["bytes"].as_u64().unwrap() as usize, text.len(), "the host has the same text");
 }
 
-/// A guest that stops reading is
+/// `slow_guest_is_disconnected`: a guest that stops reading is
 /// disconnected once its outbox passes the bound ("connection too slow"; lowered to 2 MiB
 /// by `FERRUM_TEST_COLLAB_OUTBOX`); the host never waits for it.
 #[test]
@@ -1893,7 +1896,7 @@ fn presence_idle_energy() {
 
 // ------------------------------------------------------------------------------------ remote hosts
 
-/// The host drops the guest's link
+/// `rejoin_within_and_after_window`: the host drops the guest's link
 /// (`ferrum.collab.test.dropGuest`); the guest's banner offers Rejoin; within the window its
 /// resume token admits it again WITHOUT a join card, as the same participant, and its
 /// document resumes without a snapshot (no reset) and stays editable. Dropped again and
@@ -2049,7 +2052,7 @@ fn link_at(f: &Path, h: &mut Proc) -> String {
     }
 }
 
-/// The host listens on loopback only; the guest
+/// `join_through_fake_ssh`: the host listens on loopback only; the guest
 /// runs *Join Collaboration Session through SSH...* with the destination `devbox`. The first
 /// (batch) ssh needs a password, so the sign-in runs in the guest's integrated terminal
 /// (the password typed there, never on a command line); then `ssh -W 127.0.0.1:<port> --
@@ -2154,6 +2157,7 @@ fn join_through_ssh_meeting_point() {
     assert!(st.is_empty() || st.contains("State:\tZ"), "the meeting point's ssh ended with the session: {st}");
 }
 
+// ---------------------------------------------------- a remote window hosts
 
 /// The host's window is a remote (`kind`); it shares its folder. The guest's
 /// explorer, Ctrl+P and search are relayed to the host window's server (jail on the server's
@@ -2306,6 +2310,7 @@ fn host_remote_killed_mid_session() {
     assert!(d["active"]["text"].as_str().unwrap().contains("WHILEDOWN"), "the shared document kept working");
 }
 
+/// The `ferrum://` URL handler: `ferrum --open-url <link>` (what the installers
 /// register) opens the join prompt prefilled with the link and joins nothing by itself: the
 /// host sees no request until the user presses Enter. A command line with an injected
 /// argument after the URL is ignored whole (the window says so and joins nothing).
@@ -2451,7 +2456,8 @@ fn ssh_guest_signs_in(remote_off: bool) {
     }
 }
 
-/// left the counting to the app): a raw guest that sends host-to-guest messages on its
+/// A guest that sends 8 invalid collaboration messages is disconnected (the app does the
+/// counting): a raw guest that sends host-to-guest messages on its
 /// collaboration channels is disconnected at the eighth ("protocol error"), and its resume
 /// token is revoked: coming back needs a new approval.
 #[test]
@@ -2545,7 +2551,7 @@ fn remote_host_agent_turn_reaches_the_guest() {
     check(&hr, "host");
 }
 
-/// One row per
+/// The Session Details view (Live Share's view): one row per
 /// participant with its colour and where it is; a click on a row follows that participant;
 /// the host's right click offers Follow, the role and Remove, and they act.
 #[test]
@@ -2571,6 +2577,7 @@ fn session_details_view() {
     check(&hr, "host");
 }
 
+/// Energy budgets for the session states that wait on a person: a
 /// guest whose connection broke (the "Disconnected" banner with Rejoin, no retry by itself)
 /// and a host showing a join card nobody has answered: no wake and no redraw on either side
 /// while idle.

@@ -1,4 +1,4 @@
-//! Lost commits, uncommitted changes, ignored files, the row digest and cancellation
+//! Lost commits, uncommitted changes, ignored files, the row digest and cancellation,
 //! against real temporary repositories.
 mod worktrees_fixture;
 
