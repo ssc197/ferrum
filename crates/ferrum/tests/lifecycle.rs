@@ -1,5 +1,4 @@
-//! Save pipeline and file-lifecycle regressions
-//! the real `ferrum` binary in scripted headless mode. Every wait has a
+//! Save pipeline and file-lifecycle regressions (quit prompts): the real `ferrum` binary in scripted headless mode. Every wait has a
 //! deadline (`wait-for`, `settle`); nothing sleeps.
 
 mod common;
@@ -206,8 +205,7 @@ fn conflicted_document_is_not_autosaved_and_manual_save_asks() {
     assert_eq!(read(&a), "SECOND\n");
 }
 
-/// Two documents changed on disk under unsaved changes: two notifications, no dialog
-/// Revert File resolves each.
+/// Two documents changed on disk under unsaved changes: two notifications, no dialog; Revert File resolves each.
 #[test]
 fn two_conflicts_are_notifications_and_both_resolve() {
     let e = env();

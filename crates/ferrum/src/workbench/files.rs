@@ -1647,7 +1647,7 @@ impl Workbench {
     /// (never a timer).
     pub(crate) fn window_focused_files(&mut self, cx: &mut Cx) {
         self.docs.retry_failed_rereads();
-        // Files nobody watches (no watcher, or a watch the system refused): checked now
+        // Files nobody watches (no watcher, or a watch the system refused): checked now.
         self.recheck_unwatched_docs();
         self.pump_lanes(cx);
     }

@@ -205,8 +205,7 @@ impl St {
     }
 
     /// End the channel from this side. Every unread chunk's credit, and the reading chunk's,
-    /// goes back first, so the server's queue drains whatever its side does
-    /// `abort` (the server ended it, it passed its window, or a closer from another
+    /// goes back first, so the server's queue drains whatever its side does. `abort` (the server ended it, it passed its window, or a closer from another
     /// thread): what this side queued and the server has not taken is dropped, and a write
     /// waiting on the full window returns (a handler writing to an agent
     /// that does not read is never pinned); a late `Close` on an id the server already forgot
@@ -312,7 +311,7 @@ pub struct VaultRelayWatch {
     st: Arc<St>,
     /// The agent's side had sent more already: bytes after the request in the chunk the reader
     /// took ([`VaultRelayStream`]'s current chunk, not in the queue). [`VaultRelayWatch::wait`]
-    /// returns at once, as a socket's watcher reads such a byte at once
+    /// returns at once, as a socket's watcher reads such a byte at once (the same rule on both doors, fail closed).
     early: bool,
 }
 
@@ -553,7 +552,7 @@ mod tests {
         s.set_read_timeout(Some(Duration::from_secs(10)));
         let mut b = [0u8; 100];
         s.read_exact(&mut b).unwrap();
-        // the window is really full: nothing more arrives
+        // the window is really full: nothing more arrives (credit still in flight must not let the server drain it)
         let end = Instant::now() + Duration::from_secs(10);
         let mut last = (0, 0);
         loop {

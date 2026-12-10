@@ -258,8 +258,7 @@ pub fn check_quick_user(name: &str) -> Result<(), String> {
 }
 
 /// The template a quick key is: no projects, one environment
-/// `default`
-/// methods GET HEAD POST PUT PATCH, limits 5 per second, 4 at once, 30 s, no test
+/// `default` (not protected; reads `allow` when `reads_allow`, else `ask`: the caller's choice), methods GET HEAD POST PUT PATCH, limits 5 per second, 4 at once, 30 s, no test
 /// request, https only. The errors are fixed sentences.
 pub fn quick_template(name: &str, base_url: &str, auth: Auth, reads_allow: bool) -> Result<Template, String> {
     check_quick_name(name)?;

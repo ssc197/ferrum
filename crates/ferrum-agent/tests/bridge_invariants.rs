@@ -1,5 +1,5 @@
-//! The independent review of the native bridges,
-//! its reproductions INVERTED: each test asserts the correct behaviour (each was seen
+//! Reproductions of defects found in the native bridges, written inverted: each test asserts
+//! the correct behaviour (each was seen failing on the unfixed code first). Bridge invariants
 //! and 16 ("Bridge invariants").
 #![allow(dead_code)]
 

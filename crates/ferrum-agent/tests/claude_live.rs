@@ -49,7 +49,7 @@
 //!   is printed (names only for the removed `ANTHROPIC_*` variables) and the CLI's stderr is printed
 //!   only as a few filtered lines about MCP with the home path and UUIDs replaced.
 //!
-//! 16; 4 and 7 partly).
+//! The checks settle the "Not verified" items.
 
 #![cfg(unix)]
 

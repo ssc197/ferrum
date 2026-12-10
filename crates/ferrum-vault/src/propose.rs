@@ -1,5 +1,4 @@
-//! An agent's proposal of a key setup
-//! plain facts for a new quick key, **never a key**, checked by one pure
+//! An agent's proposal of a key setup: plain facts for a new quick key, **never a key**, checked by one pure
 //! function, [`check`].
 //!
 //! **The rules.** A proposal has only the listed members, each with a grammar that admits

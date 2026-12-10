@@ -268,8 +268,7 @@ pub fn paint_editor(
         (Some(a), Some(b)) => a.0..b.0 + 1,
         _ => 0..0,
     };
-    // A line longer than `HL_LONG_LINE` is highlighted only around what is shown
-    // its visible rows' bytes (wrap on), or the columns in view (wrap off).
+    // A line longer than `HL_LONG_LINE` is highlighted only around what is shown: its visible rows' bytes (wrap on), or the columns in view (wrap off).
     let mut shown: Vec<(u32, std::ops::Range<usize>)> = Vec::new();
     for &(line, sub, _) in &vis {
         let len = doc.buffer.line_len(line);

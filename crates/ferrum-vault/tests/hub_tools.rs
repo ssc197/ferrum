@@ -633,7 +633,7 @@ fn a_hub_call_never_reaches_the_key_store() {
     assert!(items.loads().0 > before.0, "Load probes the key store as before");
 }
 
-/// Every form of `s` the leak check looks for: plain, hex in both cases,
+/// Every form of `s` the leak check looks for : plain, hex in both cases,
 /// base64 and URL-safe base64 (with and without padding) at the three alignments,
 /// percent-encoded, and JSON-escaped.
 fn needles(s: &str) -> Vec<String> {

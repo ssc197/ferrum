@@ -563,7 +563,7 @@ fn signal_session(sid: libc::pid_t, sig: libc::c_int) -> usize {
         if proc_fd < 0 {
             return 0;
         }
-        // Only a `/proc` of this process's own pid namespace: its
+        // (m-2) only a `/proc` of this process's own pid namespace: its
         // numbers are the ones the child's session id and the pidfds use (fail closed)
         let mut link = [0u8; 32];
         let n = libc::readlinkat(proc_fd, c"self".as_ptr(), link.as_mut_ptr().cast(), link.len());
@@ -749,7 +749,7 @@ mod session_tests {
 mod proc_ns_tests {
     use super::proc_self_is;
 
-    /// `/proc` is of this process's pid namespace only when its `self`
+    /// (m-2) `/proc` is of this process's pid namespace only when its `self`
     /// link reads as this process's own pid: digits exactly, nothing else.
     #[test]
     fn proc_is_trusted_only_when_its_self_link_is_this_pid() {

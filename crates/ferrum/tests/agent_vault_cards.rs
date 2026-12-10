@@ -1111,7 +1111,7 @@ settle
         dump(&e, "a.json"),
         turn_done(0)
     );
-    std::thread::scope(|sc| { // The run beside the watch for the POST
+    std::thread::scope(|sc| { // the run beside the watch for the POST
         let run = sc.spawn(|| go(&e, &s));
         while !run.is_finished() && !srv.requests().iter().any(|r| r.method == "POST") {
             std::thread::sleep(std::time::Duration::from_millis(20));
@@ -1937,7 +1937,7 @@ fn facts_of(url: &str, proposed: Option<Proposed>) -> CardFacts {
 }
 
 fn warning(host: &str, agent: &str) -> String {
-    format!("Your key goes to {host}. Proposed by {agent} on {MARK_DATE}; Ferrum has not recorded a use of this key yet.")
+    format!("Your key goes to {host}. Proposed by {agent} on {MARK_DATE}; Ferrum has not recorded a use of this key yet.") // true also when a request was sent but its mark could not be written
 }
 
 /// Claude Code playing `script`, a vault with `catalogs` (as [`claude_and_vault`]) set up from

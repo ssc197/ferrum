@@ -192,9 +192,9 @@ pub fn safe_launch(wb: &Workbench) -> bool {
 // The door refusals are `ferrum_vault::hub`'s constants, so the local endpoint passes them on
 // as they are.
 const NOT_AVAILABLE: &str = vhub::NOT_AVAILABLE;
-/// Why a remote window has no local address: its server is older than the relay
+/// Why a remote window has no local address: its server is older than the relay.
 pub const OLD_SERVER: &str = vhub::OLD_SERVER;
-/// Why the local address is closed while the folder loads the project's Claude settings
+/// Why the local address is closed while the folder loads the project's Claude settings.
 pub const PROJECT_SETTINGS: &str = vhub::PROJECT_SETTINGS;
 /// Why Codex's local address is closed while the folder has its own Codex configuration
 pub const CODEX_CONFIG: &str = vhub::CODEX_CONFIG;
@@ -272,8 +272,7 @@ struct Call {
     /// The runtime's connection card shown for it, while it waits for the user.
     card: Option<PromptId>,
     /// Its request changes something (a write or a delete, as its card said): once allowed it
-    /// may be on the wire, so a call ended in Ferrum then is told it may have been applied
-    /// False until its card is shown.
+    /// may be on the wire, so a call ended in Ferrum then is told it may have been applied. False until its card is shown.
     write: bool,
     /// That card's whole request (`cards::request_text`: masked by the service, revealed),
     /// for Open Request; kept only while the card waits.
@@ -498,8 +497,7 @@ pub fn sent_of(outcome: &str) -> Sent {
 }
 
 /// [`Sent`] of the service's answer to a card's decision (`code`, `message`): a `cancelled`
-/// that is not the service's "no longer waiting" may have come while the request ran
-/// so it is not known; every other code as [`sent_of`]. A card's words and its mark
+/// that is not the service's "no longer waiting" may have come while the request ran, so it is not known; every other code as [`sent_of`]. A card's words and its mark
 /// both take this.
 pub fn sent_of_answer(code: &str, message: &str) -> Sent {
     if code == "cancelled" && message != ferrum_vault::service::NOT_WAITING {
@@ -968,9 +966,9 @@ fn codex_native(wb: &Workbench, conn: &str) -> bool {
     wb.agent.entry(conn).is_some_and(|e| e.builtin && e.id == CODEX && matches!(e.kind, AgentKind::Native { bridge: BridgeKind::Codex, .. }))
 }
 
-/// Which agents the local door is for in this window
-/// Claude Code through Ferrum's bridge, and Codex through Ferrum's bridge in a local
-/// window once a Codex connection of this window exists
+/// Which agents the local door is for in this window (the view's sentences): Claude Code through Ferrum's bridge, and Codex through Ferrum's bridge in a local
+/// window once a Codex connection of this window exists (its start gave it the
+/// address or refused it; the built-in entry alone exists whether or not Codex is installed).
 pub fn local_agents(wb: &Workbench) -> (bool, bool) {
     (claude_native(wb, CLAUDE), codex_native(wb, CODEX) && !crate::agent::hostfs::folder_is_remote(wb) && wb.agent.conns.contains_key(CODEX))
 }
@@ -1093,7 +1091,7 @@ fn local_refusal(wb: &Workbench, conn: &str, server: &str) -> Option<&'static st
         return Some(NOT_ATTACHED);
     }
     let why = why_not(wb, Door::Local);
-    // Codex: not while the folder has (or had, during this process) its own Codex configuration
+    // Codex: not while the folder has (or had, during this process) its own Codex configuration;
     // Claude Code's door is not changed by it
     if why.is_none() && codex_native(wb, conn) && codex_config_closed(wb, conn) {
         return Some(CODEX_CONFIG);
@@ -1857,8 +1855,7 @@ pub const STOPPED_LABEL: &str = "Stopped";
 pub const STOPPED_BY_USER: &str = vhub::STOPPED_BY_USER;
 /// What a waiting card says when the vault was locked.
 pub const LOCKED_LABEL: &str = "Cancelled (the vault was locked)";
-/// A write that was allowed and may be on the wire when its call ended in Ferrum
-/// the agent is never told nothing was sent.
+/// A write that was allowed and may be on the wire when its call ended in Ferrum: the agent is never told nothing was sent.
 pub const MAY_HAVE_BEEN_SENT: &str = vhub::MAY_HAVE_BEEN_SENT;
 
 /// How calls ended by Ferrum are told: what a waiting card (and a call held by the turn's
@@ -1876,7 +1873,7 @@ const ENDED: Ending = Ending { label: CARD_ENDED, code: "cancelled", message: CA
 pub const AGENT_MODE_LABEL: &str = "Cancelled (the window switched to Agent Mode)";
 /// The window switched to Agent Mode: nothing of its card was sent.
 const AGENT_MODE_ENDING: Ending = Ending { label: AGENT_MODE_LABEL, code: "cancelled", message: "the window switched to Agent Mode in Ferrum; nothing was sent" };
-/// What a waiting card of an Agent Mode window says when Vault in Agent Mode went off
+/// What a waiting card of an Agent Mode window says when Vault in Agent Mode went off.
 pub const AGENT_MODE_OFF_LABEL: &str = "Cancelled (Vault was turned off for Agent Mode)";
 /// Vault in Agent Mode went off: nothing of its card was sent.
 const AGENT_MODE_OFF_ENDING: Ending = Ending { label: AGENT_MODE_OFF_LABEL, code: "cancelled", message: "Vault was turned off for Agent Mode in Ferrum; nothing was sent" };
@@ -1989,8 +1986,7 @@ fn end_editor_calls(wb: &mut Workbench) {
 }
 
 /// The agent confirmed chat `<conn>/<session>` in `mode` (`RuntimeEvent::ModeChanged`: the
-/// mode the service decides by). In Plan every waiting WRITE card of that chat ends
-/// it says
+/// mode the service decides by). In Plan every waiting WRITE card of that chat ends (Plan refuses writes, so a write card does not outlive the switch): it says
 /// [`PLAN_LABEL`], its call is answered `read_only_mode`, nothing was sent, and switching back
 /// brings nothing back. Read cards, calls being decided or running and calls held by the
 /// turn's limit are untouched. Between the user picking Plan and the agent confirming it a

@@ -916,7 +916,7 @@ mod tests {
         assert_eq!(json_shown(&mark_for(CLAUDE, None, None), None, false)["name"], "Claude Code");
     }
 
-    /// The rule is the registry's look-alike comparison (`terminal_agent::confusable`):
+    /// the rule is the registry's look-alike comparison (`terminal_agent::confusable`):
     /// letters of other scripts, digits read as letters and run-together words read as the built-in too.
     #[test]
     fn a_look_alike_of_a_built_in_says_custom() {

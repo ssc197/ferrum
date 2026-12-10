@@ -1,5 +1,4 @@
-//! Workspace trust and command provenance regressions
-//! a cloned repository must not be able to run programs, delete files outside the
+//! Workspace trust and command provenance regressions (21): a cloned repository must not be able to run programs, delete files outside the
 //! workspace or flip trust. Scripted headless mode; marker files prove what ran. Every
 //! wait has a deadline.
 

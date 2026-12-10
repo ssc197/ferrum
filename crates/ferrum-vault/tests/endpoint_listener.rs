@@ -149,7 +149,6 @@ impl Fx {
         let ep = self.ep.take().unwrap_or_else(|| panic!("stopped twice"));
         let handles = ep.stop();
         join_all(handles, Duration::from_secs(10));
-        // and counts itself out after it reported the request; seen once in 320 loaded runs
         // still counted here. Waited for, bounded, rather than read once.)
         let until = Instant::now() + Duration::from_secs(10);
         while ep.stats().threads_live != 0 && Instant::now() < until {
@@ -1128,7 +1127,7 @@ fn a_held_request_reports_gone_when_the_client_closes() {
 
 /// The answer to a held request is written, then the connection is shut down, which ends
 /// the watcher (its read returns once) while the client still holds its end open; the request
-/// is not reported gone. A held relayed stream leaves its window's share of 4 too
+/// is not reported gone. A held relayed stream leaves its window's share of 4 too.
 #[test]
 fn answering_a_held_request_ends_its_watcher() {
     let f = fx();

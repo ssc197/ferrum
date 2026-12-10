@@ -1449,7 +1449,7 @@ const ACCEPT_AUTO: &str = "wait-for 15000 /modal != null\nadvance 500\nkey tab\n
 const NO_CARDS: &str = "the user did not approve this request in Ferrum; nothing was sent";
 const FOUR_WAITING: &str = "four requests are already waiting for you";
 const STOPPED_BY_USER: &str = "the user stopped this chat in Ferrum; nothing was sent";
-/// The variable that takes the hub's server away in a debug build's scripted run
+/// The variable that takes the hub's server away in a debug build's scripted run.
 const HUB_OFF: &str = "FERRUM_TEST_VAULT_HUB_OFF";
 
 fn cmd(id: &str, args: Value) -> String {
@@ -2650,7 +2650,7 @@ fn a_codex_chat_s_end_ends_its_held_request_and_leaves_the_connection_s_address(
 }
 
 /// For Codex: hosting a collaboration session closes the local door (the next
-/// request is refused with the door's sentence), and a card waiting then ends
+/// request is refused with the door's sentence), and a card waiting then ends (Codex has no hub cell, so nothing else would end it).
 #[test]
 fn hosting_closes_the_local_door_for_codex() {
     let srv = server();

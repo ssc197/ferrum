@@ -1230,7 +1230,7 @@ fn the_pool_runs_calls_and_ends_when_idle() {
 }
 
 // ------------------------------------------------------------------------------------------
-// The MCP door stays strict.
+// the local endpoint's lenient headers. The MCP door stays strict.
 
 /// `req` as the local endpoint's door sends it.
 fn lenient(mut req: AgentRequest) -> AgentRequest {

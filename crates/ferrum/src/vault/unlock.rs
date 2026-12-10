@@ -136,8 +136,7 @@ const START_OVER_NONE: &str = "The vault is not set up yet; there is nothing to 
 /// Characters a new passphrase needs at least.
 const MIN_CHARS: usize = 12;
 
-/// What Lock does not protect on Windows with the vault's key in Credential Manager
-/// said where the lock state is described, for that vault only. Its last
+/// What Lock does not protect on Windows with the vault's key in Credential Manager: said where the lock state is described, for that vault only. Its last
 /// sentence names where the passphrase is offered (the only hint of it).
 pub const LOCK_NOTE: &str = "Lock stops Ferrum's agents and commands from using the keys. It does not protect them from other programs running as you: Windows Credential Manager gives them the vault's key without asking. To change that, choose Require a Passphrase in the Vault view's menu.";
 
@@ -496,7 +495,7 @@ fn start_over(wb: &mut Workbench, _cx: &mut Cx) {
         detail.push_str(&extra);
     }
     // No store can answer in this run: the next vault is made with Set Passphrase..., a
-    // passphrase vault that starts at Never, and the old one's Lock When Idle is not carried
+    // passphrase vault that starts at Never, and the old one's Lock When Idle is not carried.
     // Where a store may answer the next form is not known here.
     if next == NextForm::Unchanged && kind == Some(KeyKind::Passphrase) && st(wb).no_store {
         detail.push(' ');
@@ -753,6 +752,7 @@ mod tests {
     }
 
     /// The Lock note names the one place the passphrase is offered, and nothing else of it
+    /// .
     #[test]
     fn the_lock_note_points_at_the_menu() {
         assert!(LOCK_NOTE.ends_with("To change that, choose Require a Passphrase in the Vault view's menu."), "{LOCK_NOTE}");

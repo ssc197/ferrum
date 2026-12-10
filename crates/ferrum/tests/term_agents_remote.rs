@@ -1,5 +1,4 @@
-//! Terminal agents in a remote window
-//! the real program is resolved and started ON THE HOST by
+//! Terminal agents in a remote window: the real program is resolved and started ON THE HOST by
 //! its Ferrum server, under the server's own checks (the program shown, the environment, the
 //! folder's gate); the approval is kept per host; a server without the capability
 //! `terminal-agents` is told nothing and the chat says to reconnect.

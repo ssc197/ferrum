@@ -1198,7 +1198,7 @@ impl Modal {
             let out = sum.settle(inner_w as u32, room.min(18), focused_row, &wrap);
             sum.details = details;
             // a new layout: the gated buttons wait for the list again, and then for their own
-            // guard again (E1); one that fit at its first paint no longer did at this width
+            // guard again; one that fit at its first paint no longer did at this width
             if std::mem::take(&mut sum.relaid) {
                 self.enabled_at = [None; 2];
                 // the focus on a button that is disabled now goes back to the default: an Enter

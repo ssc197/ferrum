@@ -132,6 +132,7 @@ pub struct FolderSeal {
     #[serde(default)]
     pub on: Vec<String>,
     /// Read grant pattern → the references (as text) of the sealed instances it covered when the
+    /// user gave it: a read
     /// through an instance not in the list asks on a card, as if there were no grant, until the
     /// user gives the grant again ("Always Allow Reads" covers every instance it matches then).
     /// Lives only in the copy (no plain file holds it, no drift row). A grant without an entry
@@ -1272,8 +1273,7 @@ pub fn effective(sealed: &Sealed, files: &Connections, folders: &Folders) -> (Co
     (c, f)
 }
 
-/// The read of `r` in `folder` asks only because the instance came after the grant
-/// a grant on in both the copy and `folders.json` matches it, and its recorded covered
+/// The read of `r` in `folder` asks only because the instance came after the grant: a grant on in both the copy and `folders.json` matches it, and its recorded covered
 /// list does not hold it. The card says so.
 pub fn added_after_grant(sealed: &Sealed, folders: &Folders, folder: &str, r: &Reference) -> bool {
     let (Some(s), Some(file)) = (sealed.folders.get(folder), folders.0.get(folder)) else { return false };
@@ -1314,6 +1314,7 @@ pub fn covered_lists(sealed: &Sealed, folders: &Folders) -> BTreeMap<String, BTr
 /// `list` is ticked (its hash in `allow`); otherwise it is removed the same way. An entry
 /// over a bound of `model` keeps only what the copy has. A template whose sealed bases move
 /// loses its switches and grants in both. A kept grant keeps its covered list
+/// .
 pub fn of_files(files: &Connections, folders: &Folders, old: Option<&Sealed>, list: &DriftList, allow: &BTreeSet<String>, ca_bytes: &dyn Fn(&str) -> Option<Vec<u8>>) -> (Sealed, Folders) {
     // Vault in Agent Mode: copy AND file. Confirm takes the file's off and never its on.
     let mut s = Sealed { agent_mode: old.is_some_and(|o| o.agent_mode) && files.agent_mode, ..Sealed::default() };

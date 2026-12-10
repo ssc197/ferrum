@@ -774,6 +774,7 @@ fn hostile_lines_do_not_panic() {
 }
 
 // ---------------------------------------------------------------------------------------
+// 60 probe shapes. The rule takes the strict side: losing the
 // example or refusing a paste is acceptable, a plain secret never is.
 
 /// Hostile inputs, every one either refused or read with nothing plain.

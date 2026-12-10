@@ -99,7 +99,7 @@ impl ferrum_agent::replay::DocLookup for Lookup<'_> {
 }
 
 /// A Review whose "before" snapshot is the folder's last complete one, not one taken for it (a
-/// folder whose file system does not report changes): a turn's, and a terminal chat's run's
+/// folder whose file system does not report changes): a turn's, and a terminal chat's run's.
 pub(crate) const APPROX_TEXT: &str = "This folder's file system does not report changes (a WSL or network folder opened from Windows), so the message did not wait for a new snapshot: changes made between the turns may be listed too. Reopen the folder in WSL for exact, fast snapshots.";
 
 /// The turn under review: (conn, turn).
@@ -1226,8 +1226,7 @@ impl ReviewView {
         };
         para(cx, scene, &mut y, tr::HEADING, th.fg, true);
         para(cx, scene, &mut y, tr::NOTE, th.desc_fg, false);
-        //  the run's "before" snapshot is the folder's last one
-        //  a terminal chat's own sentence (it has no message and no turns)
+        // the run's "before" snapshot is the folder's last one a terminal chat's own sentence (it has no message and no turns)
         let approx = tr::approx(wb, chat).then_some(tr::APPROX_TEXT);
         if let Some(t) = approx {
             para(cx, scene, &mut y, t, th.warning_icon, false);

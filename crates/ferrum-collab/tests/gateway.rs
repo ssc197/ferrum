@@ -478,7 +478,7 @@ fn watches_are_bounded() {
     }
 }
 
-/// and watchers bounded per guest): a second search ends the first; a third finder and a
+/// A second search ends the first; a third finder and a
 /// fifth watcher are refused.
 #[test]
 fn per_guest_service_bounds() {

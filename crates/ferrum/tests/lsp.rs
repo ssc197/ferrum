@@ -481,7 +481,7 @@ fn late_resolve_additional_edits_are_mapped_or_dropped() {
     assert_eq!(std::fs::read_to_string(e.docs.join("c.rs")).unwrap(), doc_text(&st, "c.rs"));
 }
 
-/// The SCM diff view is a virtual document: the language server never sees it
+/// The SCM diff view is a virtual document: the language server never sees it,
 /// and reopening the same diff refreshes it through the edit path.
 #[test]
 fn diff_view_is_virtual_for_the_language_server() {

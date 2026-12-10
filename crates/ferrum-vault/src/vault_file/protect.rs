@@ -42,7 +42,7 @@
 //! | 3 | the next generation under K2 (kind 1) as `vault.bin.rekey`: the mark without K2's fingerprint, and without earlier ones when step 4 writes over every name that could hold their items | the passphrase; its open removes the pending file (`OffPending`) | the kept file removed, `Err` |
 //! | 4 | store K2 (with both names through `BothItems`); read it back; compare | the passphrase; its open removes the pending file; K2's item opens nothing (the file's kind decides) and is removed by that Unlock's settle, the mark naming it (`OffStored`) | the undo below, `Err` |
 //! | 5 | verify: read the pending file from disk, its header the one written; load the item again and decrypt with that value (never K2 in hand); compare everything | as 4 (`OffVerified`) | the undo below, `Err` |
-//! | 6 | commit: [`ferrum_platform::fsx::replace_durable`] | the store only (K2); the passphrase gives `WrongKind` (`OffCommitted`) | the pending file still there: the undo below, `Err`; gone: step 7 confirms it or answers `Reopen` |
+//! | 6 | commit: [`ferrum_platform::fsx::replace_durable`] | the store only; the passphrase gives `WrongKind` (`OffCommitted`) | the pending file still there: the undo below, `Err`; gone: step 7 confirms it or answers `Reopen` |
 //! | 7 | read `vault.bin` back and decrypt it with the key read from the store (three tries, 100 ms apart); the handle becomes kind 1; remove stale temporary files; the kept file stays | the store only | `Ok(Switched::Reopen)`: the handle refuses writes; the store opens the vault |
 //!
 //! The undo (a failure in 4, 5 or of the commit): the store item is deleted only while it
@@ -102,9 +102,10 @@
 //! Over moves it aside; (5) recovery makes it `vault.bin`. A kept file that is anything else
 //! (another vault's, another key, newer) is never removed by an open.
 //!
-//! ## For the later tasks
+//! ## Notes for callers
 //!
-//!   * It is the user's command only, never an agent's. Offer it when `vault.bin`
+//! * Recovery:
+//!   * Recovery is the user's command only, never an agent's. Offer it when `vault.bin`
 //!     is absent, damaged, or failed with `NoKey` or `WrongKey`, and [`VaultFile::unfinished`]
 //!     shows a passphrase pending file or a kept file. Before running it, say which copy will
 //!     be restored; afterwards [`Recovered`] says which (`from`, `generation`) and where the
@@ -145,7 +146,7 @@
 //!   opens is what a crash in steps 1 and 2 leaves: the store open removes it, and passphrase
 //!   recovery never promotes it. Recovery from a kind-2 pending file applies only when no
 //!   store item opens `vault.bin`, or `vault.bin` is absent.
-//! * `store_key_item_for` is wired into `store::secure_the_key`.
+//! * `store_key_item_for` is wired into `store::secure_the_key` .
 //!
 //! `vault.lock`: the functions that run under it take `&WriteLock` (proof the caller holds
 //! it); [`VaultFile::settle_leftover`] takes it itself, so it must not be called while it is

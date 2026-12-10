@@ -32,7 +32,7 @@
 //! so the emulator's state is the one it would have had; the scanner itself still reads every
 //! byte as before, so what it reports does not depend on the cap. The emulator then dispatches
 //! the OSC cut at the cap. (An endless OSC grew the editor's memory with the stream; a
-//! long title was kept 4096 times by the title stack, `CSI 22 t`.) An OSC 8 cut so is no link
+//! long title was kept 4096 times by the title stack, `CSI 22 t`.) An OSC 8 cut so is no link:
 //! [`OscScanner::link_cuts`] says where the emulator dispatched it, and the
 //! pty loop ends the link right there, so the cut address is never a link.
 
@@ -893,7 +893,7 @@ mod notify_tests {
         (kept, got)
     }
 
-    /// An endless OSC: past its cap (by number: a title's, the clipboard's) the payload
+    /// an endless OSC: past its cap (by number: a title's, the clipboard's) the payload
     /// is skipped for the emulator, in chunks of any size; what the emulator gets dispatches the
     /// OSC cut at the cap, then reads what follows as it would have (text, the next OSC).
     #[test]
@@ -922,7 +922,7 @@ mod notify_tests {
         }
     }
 
-    /// The cap is the OSC number's, chosen at the first `;` only: a later `;`
+    /// the cap is the OSC number's, chosen at the first `;` only: a later `;`
     /// (the parameters "2ab" are not a number) does not change it.
     #[test]
     fn the_cap_is_chosen_at_the_first_separator_only() {
@@ -976,7 +976,7 @@ mod notify_tests {
         a
     }
 
-    /// With every cap at 8 bytes: the emulator fed what the scanner keeps does
+    /// with every cap at 8 bytes: the emulator fed what the scanner keeps does
     /// exactly what it does on the whole stream (every print, control, CSI, ESC, DCS, OSC and its
     /// terminator, in order), except that each OSC's parameters are cut to the cap; and what the
     /// scanner reports does not change with the cap. Hand-made streams (an endless OSC ended by
@@ -1053,7 +1053,7 @@ mod notify_tests {
         assert!(compared > 20_000, "{compared}");
     }
 
-    /// With every cap at 8 bytes: a link cut is reported right after exactly
+    /// with every cap at 8 bytes: a link cut is reported right after exactly
     /// the emulator's dispatch of each OSC 8 whose parameters the cut changed, and nowhere else
     /// (the pty loop ends the link there); the same streams as the test above, in chunks.
     #[test]

@@ -1,5 +1,4 @@
-//! Terminal agents, Review by folder snapshot
-//! the folder is snapshotted before the program starts and
+//! Terminal agents, Review by folder snapshot: the folder is snapshotted before the program starts and
 //! compared when it exits and when the user opens Review or presses Refresh (never on a timer);
 //! every difference is listed as "not attributed", control files first, with no Keep, Undo or
 //! hunk action.

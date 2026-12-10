@@ -1,3 +1,6 @@
+//! Regression tests for the op log: op text and run metadata bounded by the live document
+//! and the undo budget, stable frontiers mid-burst, multi-cursor typing cost, line-break
+//! normalisation. The `defect_*` / bad-number tests are written here inverted.
 
 use ferrum_text::oplog::*;
 use ferrum_text::*;
@@ -97,7 +100,7 @@ fn undelivered_text_is_counted_then_released() {
 
 // ------------------------------------------------------------------ run metadata
 
-/// the log compacts runs nothing refers to any more.
+/// The log compacts runs nothing refers to any more.
 #[test]
 fn undo_redo_cycles_do_not_grow_the_log() {
     let mut b = Buffer::from_str("start\n");
@@ -345,8 +348,7 @@ fn projection_eight_hour_session() {
 
 // ------------------------------------------------------------------ frontiers mid-burst
 
-/// `new_frontier_captured_mid_burst_is_not_a_stable_version`, which asserted
-/// the versions differ): a frontier taken mid multi-cursor burst names the document it
+/// A frontier taken mid multi-cursor burst names the document it
 /// was taken at, however the burst continues.
 #[test]
 fn frontier_captured_mid_burst_is_a_stable_version() {

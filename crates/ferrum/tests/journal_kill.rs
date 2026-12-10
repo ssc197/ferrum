@@ -431,7 +431,7 @@ fn one(scenario: &str, iter: u64, seed: u64) -> Outcome {
 
 /// The least share of `mix` runs that must end in "protected durable work is offered".
 const MIX_CLAIM_MIN: f64 = 0.40;
-/// Fewer `mix` runs than this cannot judge the share: the run fails and says so
+/// Fewer `mix` runs than this cannot judge the share: the run fails and says so (the check was skipped below 20 runs, and a 15-run matrix passed at 27%).
 const MIX_CLAIM_RUNS: usize = 10;
 
 /// Why the `mix` runs (`claim` of `n` exercised the main claim) fail the matrix, if they do.

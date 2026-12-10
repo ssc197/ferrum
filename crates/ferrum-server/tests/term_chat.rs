@@ -1,5 +1,4 @@
-//! Terminal in chat
-//! the server starts the host user's shell by its own
+//! The server starts the host user's shell by its own
 //! rules, whatever the client asks: an absolute `shell` or the login shell, the folder as a
 //! plain terminal's, the login environment without any `FERRUM_` name (nor `FERRUM_REMOTE`),
 //! OSC 52 denied, killed with the server together with its background jobs, no frame while
@@ -813,7 +812,7 @@ fn after_a_failed_pty_write_the_watcher_does_not_scan_the_shells_session() {
     t.finish();
 }
 
-/// A close after the shell exited on its own does not search its session
+/// (m-1) A close after the shell exited on its own does not search its session
 /// either (the documented limit): the job it left behind stays alive.
 #[test]
 fn after_the_shell_exited_a_close_does_not_scan_its_session() {

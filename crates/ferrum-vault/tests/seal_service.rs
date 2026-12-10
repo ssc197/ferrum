@@ -2370,7 +2370,7 @@ fn restore_previous_refuses_keys_of_another_address() {
         .unwrap();
     };
     let shown = "catalogs / catalog / stage";
-    for (what, record, want) in [("the old format", None, prev_unrecorded(shown)), ("another address", Some("http://127.0.0.1:2222/p/catalog/stage"), prev_elsewhere(shown))] {
+    for (what, record, want) in [("the old format", None, prev_unrecorded(shown)), ("another address", Some("http://127.0.0.1:2222/p/catalog/stage"), prev_elsewhere(shown))] { // (each case its own sentence)
         set_record(&f, record);
         f.run(Command::Load).unwrap();
         let before = f.vault_bytes();

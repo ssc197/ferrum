@@ -166,8 +166,7 @@ pub fn card_of(facts: &CardFacts, agent_name: &str, rpc_id: &str) -> ConnectionC
     if let Some(p) = &facts.proposed {
         shown.push(proposed_line(p, &facts.url));
     }
-    // headers of the local address's request left out instead of refused
-    // the user approves what is really sent
+    // headers of the local address's request left out instead of refused: the user approves what is really sent
     let not_sent = ferrum_vault::endpoint::translate::not_sent(&facts.dropped);
     if !not_sent.is_empty() {
         shown.push(format!("{NOT_SENT_FACT}{}", one_line(&not_sent.join(", "))));
@@ -1243,11 +1242,11 @@ mod tests {
         let sending = answered_label(&c, &Choice::AllowOnce).unwrap();
         assert!(sending.starts_with("Allowed once") && !sending.contains("Allow Once"));
         let ok: Result<Outcome, Failure> = Ok(Outcome::Hub(HubReply::Result(serde_json::json!({"status": 201}))));
-        assert_eq!(decided_label(&Choice::AllowOnce, true, &ok), SENT); // The card's write flag is passed
-        assert_eq!(decided_label(&Choice::AllowReadsInFolder, false, &ok), "Reads allowed in this folder, and sent"); // The card's write flag is passed
+        assert_eq!(decided_label(&Choice::AllowOnce, true, &ok), SENT); // the card's write flag is passed
+        assert_eq!(decided_label(&Choice::AllowReadsInFolder, false, &ok), "Reads allowed in this folder, and sent"); // the card's write flag is passed
         for code in ["denied", "cancelled", "vault_locked", "network\n"] {
             let r: Result<Outcome, Failure> = Ok(Outcome::Hub(HubReply::Error { code: code.into(), message: "m".into() }));
-            let l = decided_label(&Choice::AllowOnce, true, &r); // The card's write flag is passed
+            let l = decided_label(&Choice::AllowOnce, true, &r); // the card's write flag is passed
             assert!(l.starts_with("Allowed once") && l != SENT && !l.contains('\n'), "{l}");
         }
         assert!(not_sent_label(&Choice::AllowOnce).contains("not sent"));

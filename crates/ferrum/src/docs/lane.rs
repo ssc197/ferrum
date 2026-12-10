@@ -491,8 +491,7 @@ impl<P: Clone + PartialEq> MoveBook<P> {
     /// name on disk — the user means the document being moved, by the name its tab already
     /// shows. A request composes with a waiting move (a -> b, then b -> c = a -> c; F5) only
     /// when it names the file being moved (its source name, which is still on disk, or —
-    /// `names_moved` — its target name), for the same documents and the same executor
-    /// Naming it otherwise it is refused; anything else is a new move.
+    /// `names_moved` — its target name), for the same documents and the same executor; naming it otherwise it is refused; anything else is a new move.
     pub fn request(&mut self, from: P, to: P, exec: MoveExec, docs: Vec<u32>, names_moved: bool) -> MoveRequest {
         if let Some(m) = self.moves.iter_mut().find(|m| !m.started && (from == m.from || (from == m.to && names_moved))) {
             let same_docs = m.docs.len() == docs.len() && m.docs.iter().all(|d| docs.contains(d));

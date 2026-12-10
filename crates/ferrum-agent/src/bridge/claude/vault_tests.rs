@@ -254,7 +254,7 @@ fn an_inherited_variable_never_reaches_a_child() {
 fn a_remote_launch_gets_no_variable_in_this_task() {
     let remote = crate::transport::SpawnTarget::Remote { host: "wsl:Ubuntu".into() };
     let spec = seam_spawn(remote.clone(), Some(meta(json!([[VAULT_URL_VAR, url()]]))));
-    assert_eq!(vault_values(&spec), [OsString::from(url())], "{spec:?}");
+    assert_eq!(vault_values(&spec), [OsString::from(url())], "{spec:?}"); // (the session's address reaches the remote spawner, which filters it by the relay's port)
     let spec = seam_spawn(remote, None);
     assert!(vault_values(&spec).is_empty(), "{spec:?}");
 }

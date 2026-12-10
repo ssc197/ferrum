@@ -626,7 +626,7 @@ fn rect4(v: &Value) -> (f64, f64, f64, f64) {
 }
 
 /// A waiting row scrolled so that its buttons lie under the chat's input: they are clipped away,
-/// so they take no click; a click at the input's place reaches the input, never the row
+/// so they take no click; a click at the input's place reaches the input, never the row.
 #[test]
 fn a_rows_buttons_under_the_chat_input_take_no_click() {
     let long: String = (0..60).map(|i| format!("line {i} of the answer\n\n")).collect();

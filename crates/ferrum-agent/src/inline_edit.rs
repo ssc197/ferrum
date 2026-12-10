@@ -1,7 +1,7 @@
 //! Inline edit (Ctrl+I) through a hosted agent session.
 //!
 //! Ferrum has no model of its own and stores no API key (it uses the user's own Claude
-//! Code login"), so an inline edit is a short prompt turn in a dedicated session
+//! Code login), so an inline edit is a short prompt turn in a dedicated session
 //! ([`crate::runtime::Purpose::InlineEdit`]: every tool permission is rejected and every
 //! write / command refused, so the agent can only answer with text). The editor builds
 //! the prompt from the selection, the instruction and a bounded excerpt around it; the

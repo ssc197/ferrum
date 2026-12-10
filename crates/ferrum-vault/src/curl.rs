@@ -900,7 +900,7 @@ pub(crate) fn prefix_word_ok(w: &str) -> bool {
 
 /// The piece rule: 12 or more bytes with a letter and a digit, or 20 or more
 /// bytes of any kind, may be a key.
-/// Stricter than the ruling where the ruling's 12 lets a short token through: 8 or more bytes
+/// Stricter than a rule of 12, which lets a short token through: 8 or more bytes
 /// with a letter and two separate runs of digits (`ab7cdef1x`; `service1` and `ord123abc` pass).
 pub(crate) fn piece_suspicious(p: &str) -> bool {
     let letter = p.bytes().any(|b| b.is_ascii_alphabetic());

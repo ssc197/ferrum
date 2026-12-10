@@ -359,8 +359,7 @@ fn admit_one(sh: &Arc<Shared>, s: TcpStream, peer: SocketAddr, ip: IpAddr) {
         failed(&e);
         return;
     }
-    // One deadline for the preamble, the handshake and the request together
-    // a socket timeout restarts with every byte, so a peer that trickled bytes held a slot
+    // One deadline for the preamble, the handshake and the request together (a socket timeout restarts with every byte, so a peer that trickled bytes held a slot
     // for minutes). The deadline is enforced on handles of their own (`hs`, `rq`), cloned
     // before any timeout was set, so the handles the link keeps (`rs`, `stream`) never had
     // one: a Windows handle keeps its own, and a leftover one ended every session after 5 s.

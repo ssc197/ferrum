@@ -1,5 +1,4 @@
-//! Each test is named `fNN_...` after its
-//! finding and failed before the fix.
+//! Regression tests for defects found in the op log. Each test failed before its fix.
 
 use ferrum_text::oplog::*;
 use ferrum_text::*;
@@ -203,7 +202,7 @@ fn evict_one_leaf(b: &mut Buffer) {
     assert!(b.op_log_stats().evicted_runs > 0, "test setup: nothing evicted");
 }
 
-/// Finding 4a: undo / redo / rollback ops store their text as a reference to the run
+/// Undo / redo / rollback ops store their text as a reference to the run
 /// they invert; evicting that run used to dangle the reference. Keeping
 /// the text for the undo op instead made every undone text immortal, so the retention
 /// rule now is that op text lives only while an undo node that can still be reached
@@ -231,7 +230,7 @@ fn f04a_evicting_an_undone_branch_keeps_the_undo_ops_text() {
     assert_eq!(b.op_log_stats().text_bytes, 1, "only the live node's text (\"x\") is kept");
 }
 
-/// Finding 4b: begin_atomic -> undo -> clear_history -> commit: clear_history evicted
+/// begin_atomic -> undo -> clear_history -> commit: clear_history evicted
 /// the undone run's text, so the pending undo op had no text and was silently not
 /// delivered (replay of the delivered ops no longer matched the buffer).
 #[test]

@@ -1,4 +1,4 @@
-//! Terminal in chat: the fixed Terminal entry (`term:_shell`) starts the user's shell at once
+//! Terminal in chat: the fixed Terminal entry (`term:_shell`) starts the user's shell at once:
 //! no first-run dialog, no folder question, no
 //! definition and no approval; the shell comes from the USER settings or the environment, never
 //! from a folder; no `FERRUM_` name and no Vault address reaches it.

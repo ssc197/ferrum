@@ -1,5 +1,4 @@
-//! The `http` steps of the fake agents
-//! one real HTTP/1.1 request to the local Vault address in this process's OWN
+//! The `http` steps of the fake agents (`fake_claude`, `fake_codex`): one real HTTP/1.1 request to the local Vault address in this process's OWN
 //! `FERRUM_VAULT_URL`, `127.0.0.1` only. Included by both with `#[path]`; the answer never
 //! holds the address.
 

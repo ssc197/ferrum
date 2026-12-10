@@ -1712,7 +1712,6 @@ fn off_without_both_names_keeps_the_mark_for_the_old_name() {
     assert!(!v.has_leftover());
 }
 
-// ---------------------------------------------------------------------------------------
 
 /// "on" whose delete failed (mark {K}), then an "off" that failed after its store write
 /// (the undo deleted K2, which had overwritten K): the store is empty and the mark records
@@ -2341,7 +2340,6 @@ fn the_load_rule_never_removes_a_passphrase_pending_file() {
     assert!(std::fs::read(d.path().join(PENDING_REKEY_FILE)).unwrap() == pending, "kept byte for byte");
 }
 
-// ---------------------------------------------------------------------------------------
 
 /// A store that answers a read with an error may be what opens the kind-1 vault.bin:
 /// recovery refuses and moves nothing.

@@ -1,5 +1,5 @@
 //! What never reaches an agent process, in ONE place: the bridges build their launches
-//! without it, and `ferrum-server` refuses a spawn request that contains it
+//! without it, and `ferrum-server` refuses a spawn request that contains it (the server does not take the client's word for it).
 //!
 //! * Permission flags that switch the agent's own approvals off.
 //! * Environment variables: an agent process gets only the variables of [`ENV_ALLOWED`]
@@ -197,7 +197,7 @@ mod tests {
         }
         assert!(is_vault_url_var("FERRUM_VAULT_URL".as_ref()) && is_vault_url_var("ferrum_vault_url".as_ref()));
         assert!(!is_vault_url_var("FERRUM_VAULT_URL_X".as_ref()) && !is_vault_url_var("FERRUM_VAULT".as_ref()));
-        // the allow list of a remote spawn does not take the address
+        // the allow list of a remote spawn is not changed in this task
         assert!(!env_allowed(VAULT_URL_VAR));
     }
 

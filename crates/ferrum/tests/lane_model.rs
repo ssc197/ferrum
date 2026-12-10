@@ -1607,11 +1607,10 @@ impl World {
             let on_disk = self.fs().read(&path);
             let real = self.fs().stat(&path).map(|m| ferrum::docs::DiskStamp { mtime: m.mtime, len: m.len, id: m.id });
             if !skip.a {
-                // The re-read of THIS file failed and no relevant event came since
-                // the application cannot know the file's state; the re-read is owed
+                // The re-read of THIS file failed and no relevant event came since: the application cannot know the file's state; the re-read is owed
                 // (retried at the next watcher event, focus, save or revert) — whatever the
                 // document shows meanwhile ("deleted", "changed on disk", its old text).
-                // `LANE_MODEL_STRICT_READ`: only while the document SHOWS it
+                // `LANE_MODEL_STRICT_READ`: only while the document SHOWS it (its tab says "could not re-read" from the first failure on).
                 let strict = std::env::var_os("LANE_MODEL_STRICT_READ").is_some();
                 let owed = self.read_failed.contains(&path) || self.read_failed_new.contains(&path);
                 let shown = ferrum::tabs::tab_title(&self.wb().docs, id).ends_with("(could not re-read)");

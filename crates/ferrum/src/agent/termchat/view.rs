@@ -267,10 +267,9 @@ impl Ui {
         let banner = if chat.past.is_some() { None } else { banner_line(wb, chat) };
         let (buttons_up, has_continue) = buttons_of(wb, chat);
         let (agent_id, state_name) = (chat.agent.clone(), chat.state.name().to_string());
-        //  the start waits for the folder's snapshot: its line in the body
-        // (G2) or the start resolves its program: its own line in the same places
+        // the start waits for the folder's snapshot: its line in the body or the start resolves its program: its own line in the same places
         let status = super::start_line(wb, &id);
-        //  where the line was painted: the empty body, a past chat's page (in
+        // where the line was painted: the empty body, a past chat's page (in
         // place of its buttons) or the banner's slot over a kept screen; the dump says it only then
         let mut status_painted = false;
         let lay = layout(wb, body);
@@ -767,7 +766,7 @@ impl Ui {
 }
 
 /// The integrated terminal's commands that act on a focused terminal chat and
-/// never on the panel then: Agent Mode lets them run while a chat terminal has the keyboard
+/// never on the panel then: Agent Mode lets them run while a chat terminal has the keyboard.
 pub const CHAT_COMMANDS: &[&str] = &[
     "workbench.action.terminal.copySelection",
     "workbench.action.terminal.paste",

@@ -682,7 +682,7 @@ impl Engine {
     ) -> LogEntry {
         let entry = self.entry(target, req, ctx, masks, logged_path, result, started);
         let Some(log) = &self.log else { return entry };
-        // The call is not held back by its log line: the failure is kept
+        // The call is not held back by its log line : the failure is kept
         // for the Vault view, in words with no path, until a write succeeds again.
         let failed = log.append(&target.template, &entry).err().map(|e| {
             log::warn!("vault: the call log could not be written: {e}");

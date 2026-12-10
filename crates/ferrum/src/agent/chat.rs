@@ -1288,7 +1288,7 @@ impl SidebarView for ChatView {
         // composer; `meter` stays in dump-state
         self.meter = wb.agent.current().and_then(|(_, rt, s)| rt.session(s)).and_then(|s| s.usage).filter(|u| u.1 > 0).map(|(used, size)| (used, size, used * 100 / size));
 
-        // ---- the Add a terminal agent form: the chat's body, in place of the chat
+        // ----  the Add a terminal agent form: the chat's body, in place of the chat
         if super::termchat::form::is_open(wb) {
             self.input.set_focused(false);
             self.transcript_rect = Rect::ZERO;
@@ -6174,7 +6174,7 @@ mod at_query_tests {
         assert_eq!(remap_index(7, 2, &kept), Some(5), "after the range (a later act): shifted by what was dropped");
     }
 
-    /// The mark cache: a mark is kept for one signature only, and not at all
+    /// the mark cache: a mark is kept for one signature only, and not at all
     /// while the history index is not loaded (a removed agent's stored name is not known yet, so
     /// its id would be cached as its name).
     #[test]

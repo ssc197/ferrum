@@ -14,8 +14,7 @@
 //! watcher kills it if the server dies). Notifications and progress (event kinds 6 and 7) and
 //! the visibility values 3 / 4 only for a terminal opened with `notify`, agent or not.
 //!
-//! A terminal in a chat
-//! is the host user's shell started by the server's own
+//! A terminal in a chat (`OpenTerminal.chat`, capability `terminal-chat`) is the host user's shell started by the server's own
 //! rules ([`TermSvc::open_chat`]): no `FERRUM_` name and no `FERRUM_REMOTE` in its environment,
 //! no client variable, OSC 52 denied, `die_with_parent` (on Linux its background jobs, in its
 //! session, stop with it too), no frame while hidden.

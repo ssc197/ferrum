@@ -170,9 +170,8 @@ pub enum Command {
     Lock,
     /// Lock When Idle's timer in the app fired for the deadline `at`: lock, unless a use of the
     /// user's moved the deadline later meanwhile (then nothing; the next snapshot carries the moved
-    /// deadline). No deadline known (Never, a key-store vault, a locked vault): nothing
-    /// Never a
-    /// use; the app sends it only from its timer.
+    /// deadline). No deadline known (Never, a key-store vault, a locked vault): nothing (the idle
+    /// check before every command still locks a real deadline). Never a use; the app sends it only from its timer.
     LockIfIdle { at: SystemTime },
     ChangePassphrase { old: SecretValue, new: SecretValue },
     /// Leave the OS store. The vault must be a key-store vault; it is opened from the store here, not explicitly.
@@ -482,7 +481,7 @@ pub const QUICK_PLAIN: &str = "Give the user name, and only the user name, as pl
 pub const ONE_ENVIRONMENT_ONLY: &str = "{name} has more than one environment; the local address reaches connections that have one";
 
 /// A save whose form was opened on settings the copy no longer holds, with no drift left to
-/// review (an outside edit put back, another window's save): the form must be opened again
+/// The form must be opened again
 /// (the drift refusal CHANGED runs first while the files differ).
 pub const FORM_STALE: &str = "This form was opened on settings that have changed since. Close it and open it again.";
 const CA_CHANGED: &str = "The CA file changed since the form showed it. Check it and save again.";
@@ -1057,7 +1056,7 @@ fn engine_error(e: &CallError, write: bool) -> HubReply {
 /// template's own name (a `*` there is never honoured).
 fn read_by_rule(p: &Prepared, folders: &Folders, folder: &str, r: &Reference) -> bool {
     let grant = folders.read_grant(folder, r) == Some(Reads::Allow);
-    // A protected environment always asks, whatever its `reads` says
+    // A protected environment always asks, whatever its `reads` says (a protected read is always a card).
     p.access == Access::Read && !p.protected && !needs_approval(p.access, p.reads, p.protected, grant)
 }
 
@@ -1642,7 +1641,7 @@ struct State {
     /// Dropped by Lock, `HubCancel`, a closed chat, their decision and the end of the
     /// service. Memory only: a new run knows none.
     cards: BTreeMap<u64, Waiting>,
-    /// Chats whose prompt turn (the value) had a `fetch` refused for holding a stored key
+    /// Chats whose prompt turn (the value) had a `fetch` refused for holding a stored key:
     /// every later `fetch` of that turn is refused with [`TURN_SPENT`] and
     /// sends nothing, so each answer about a guessed key costs a turn the user sees. Dropped
     /// with the chat.
@@ -5033,6 +5032,7 @@ impl State {
         let (model, folders) = seal::effective(&copy, &self.conns, &self.folders);
         let folder = call.folder.as_deref();
         // Every string the agent gave to the two read tools, before they run
+        // (and every header name and value of a local address's index request: as `fetch` checks every header as sent)
         let strings: Vec<&str> = match &call.tool {
             ToolCall::List(a) => [&a.template, &a.project, &a.environment, &a.query, &a.cursor].into_iter().flatten().map(String::as_str).chain(a.headers.iter().flat_map(|(n, v)| [n.as_str(), v.as_str()])).collect(),
             ToolCall::Describe(a) => [Some(&a.template), a.search.as_ref(), a.operation.as_ref(), a.cursor.as_ref()].into_iter().flatten().map(String::as_str).chain(a.headers.iter().flat_map(|(n, v)| [n.as_str(), v.as_str()])).collect(),
@@ -5577,7 +5577,7 @@ fn discard_stamp(root: &Path) -> String {
 
 /// The deferred list did not reach `vault.bin`.
 const DEFERRED_FAILED: &str = "Changes made while the vault was locked are not written yet; Ferrum tries again before the next change:";
-/// The vault write that records which instances the read grants of a vault written before
+/// The vault write that records which instances the read grants of a vault written by an
 /// earlier build cover failed: until it is written, those reads ask on a card.
 pub const GRANTS_NOT_RECORDED: &str = "Reads you allowed for a folder before this version ask first until Ferrum records them in the vault; it tries again at your next action:";
 /// A vault with another id than the one this run had open.

@@ -100,7 +100,7 @@ pub struct Tab {
     /// The agent whose chats alone are listed (remembered in `ui-state.json`); `None`: every agent.
     agent_filter: Option<String>,
     /// The filter in effect for the list as built: `agent_filter`, or `None` for a list that does not
-    /// hold its agent's chats while that agent's own store has not answered in full
+    /// hold its agent's chats while that agent's own store has not answered in full (the choice stays, in memory and in `ui-state.json`).
     shown_filter: Option<String>,
     collapsed: BTreeSet<String>,
     sections: Vec<Section>,
@@ -1068,7 +1068,7 @@ pub fn action(wb: &mut Workbench, _cx: &mut Cx, a: &Value) {
 mod tests {
     use super::{empty_text, relative};
 
-    /// The empty list: "No chats match" under a search, "No chats of <name>." under a
+    /// the empty list: "No chats match" under a search, "No chats of <name>." under a
     /// filter (its agent's chats are not listed yet), else "No chats yet".
     #[test]
     fn the_empty_texts() {

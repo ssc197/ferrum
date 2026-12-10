@@ -290,8 +290,7 @@ mod tests {
         assert!(r.get("x.test.answer").is_none());
     }
 
-    /// Terminal agents
-    /// no command of a terminal chat can be run by an external party.
+    /// No command of a terminal chat can be run by an external party.
     #[test]
     fn the_new_commands_are_not_externally_callable() {
         for id in EXTERNAL_ALLOWLIST {

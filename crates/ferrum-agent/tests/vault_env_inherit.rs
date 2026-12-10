@@ -1,5 +1,4 @@
-//! An inherited `FERRUM_VAULT_URL` never reaches an agent process
-//! A binary of its own: its one test puts the variable into
+//! An inherited `FERRUM_VAULT_URL` never reaches an agent process. A binary of its own: its one test puts the variable into
 //! this process's environment first, as a Ferrum started from an agent's shell would have it.
 
 use std::io::{BufRead, Write};

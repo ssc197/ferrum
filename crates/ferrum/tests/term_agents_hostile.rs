@@ -1,5 +1,4 @@
-//! Terminal agents against a hostile program
-//! what the program in the terminal
+//! Terminal agents against a hostile program: what the program in the terminal
 //! sends is data, bounded and revealed; it cannot reach the clipboard, a link opener, a command
 //! line, the log, the Vault or the Claude bridge; it costs no wake while hidden; it dies with a
 //! killed Ferrum; and with the feature off nothing starts it at all.
@@ -275,7 +274,7 @@ fn a_clipboard_read_request_gets_no_answer() {
     no_canary(&st);
 }
 
-/// A title report (XTWINOPS 21), a setting report (DECRQSS) and a terminfo
+/// a title report (XTWINOPS 21), a setting report (DECRQSS) and a terminfo
 /// report (XTGETTCAP) get no answer: after them a status query, and the first bytes back are its
 /// answer (ESC [ 0 n). (The title, set first, would otherwise come back to the program.)
 #[test]

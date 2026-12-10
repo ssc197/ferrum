@@ -66,7 +66,7 @@ pub enum Purpose2 {
 struct Gather {
     generation: u64,
     purpose: Purpose2,
-    /// Codex's own store was asked (it runs); else its listing is Ferrum's entries only
+    /// Codex's own store was asked (it runs); else its listing is Ferrum's entries only (a filter of Codex is not forgotten on a list its store did not answer).
     codex_asked: bool,
     claude: Option<Listing>,
     codex: Option<Listing>,

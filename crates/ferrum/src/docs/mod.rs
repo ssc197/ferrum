@@ -1354,8 +1354,7 @@ impl DocStore {
     }
 
     /// Cancel everything on the lane of `id` (the user chose not to wait): the requests
-    /// that will NOT run are returned. A local write is cancelled through its commit gate
-    /// Before its point of no return it stops there — its temp file is
+    /// that will NOT run are returned. A local write is cancelled through its commit gate: before its point of no return it stops there — its temp file is
     /// removed, the file is never touched, its late answer is ignored; PAST that point
     /// (the new bytes are, or are about to be, the file) it is not cancelled: it stays the
     /// head, completes, and is reported as saved — it is not among the returned requests.
@@ -2043,7 +2042,7 @@ impl DocStore {
                                 self.reread_failed.remove(&id);
                                 self.mark_remote_deleted(id, &mut out);
                             } else {
-                                // Any other read error: the re-read stays OWED
+                                // Any other read error: the re-read stays OWED (it was forgotten — a clean document kept showing the
                                 // old text, untold). Retried at the next relevant event;
                                 // after a few failures in a row the user is told.
                                 let f = self.reread_failed.entry(id).or_insert((0, String::new()));

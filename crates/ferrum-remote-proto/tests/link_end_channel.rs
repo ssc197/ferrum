@@ -1,5 +1,4 @@
-//! `Link::end_channel`
-//! ended while one of its messages is partly written, the channel still
+//! `Link::end_channel` (protocol 17, the Vault relay's channel end): ended while one of its messages is partly written, the channel still
 //! delivers that message whole (the peer's reassembly stays intact), then the last message,
 //! then nothing; later sends fail; another channel keeps flowing.
 

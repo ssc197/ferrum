@@ -2456,7 +2456,7 @@ mod tests {
         assert!(timed.walk_stopped.is_some());
         assert_eq!(timed.key, None, "a walk stopped by time fails closed");
         let counted = scan_with(&dir, &p, 5, MAX_TIME);
-        assert!((counted.walk_stopped.is_some() || !counted.too_large.is_empty()) && counted.key.is_some()); // A folder over the entry count is skipped and stated by path, not the end of the walk: the limit is still stated
+        assert!((counted.walk_stopped.is_some() || !counted.too_large.is_empty()) && counted.key.is_some()); // a folder over the entry count is skipped and stated by path, not the end of the walk : the limit is still stated
         assert_eq!(scan_with(&dir, &p, 5, MAX_TIME).key, counted.key, "count-limited: the same key every time");
         let full = scan_with(&dir, &p, MAX_WALK, MAX_TIME);
         assert_eq!(scan_with(&dir, &p, MAX_WALK, MAX_TIME).key, full.key);
@@ -2507,10 +2507,10 @@ mod tests {
             std::fs::write(dir.join(format!("p{i}/src/deep/CLAUDE.md")), "y\n").unwrap();
         }
         let timed = walk_to(&dir, MAX_WALK, Duration::ZERO, None);
-        assert!(timed.timed_out && timed.reached == Some(Bound { level: 0, last: None }), "{timed:?}"); // The part reached is a Bound
-        let b = Bound { level: 2, last: None }; // A Bound, not a level count
-        let a = walk_to(&dir, MAX_WALK, MAX_TIME, Some(&b)); // A bounded walk has a (hard) time cap
-        assert!(!a.timed_out && a.bound == Some(b.clone()), "{a:?}"); // The bound it kept to
+        assert!(timed.timed_out && timed.reached == Some(Bound { level: 0, last: None }), "{timed:?}"); // the part reached is a Bound
+        let b = Bound { level: 2, last: None }; // a Bound, not a level count
+        let a = walk_to(&dir, MAX_WALK, MAX_TIME, Some(&b)); // a bounded walk has a (hard) time cap
+        assert!(!a.timed_out && a.bound == Some(b.clone()), "{a:?}"); // the bound it kept to
         assert_eq!(a.found.iter().filter(|f| matches!(f, Found::Instructions(_))).count(), 20, "every package's file, none deeper");
         assert!(a.walk_stopped.as_deref().is_some_and(|n| n.contains("the subfolders 1 level down")), "{:?}", a.walk_stopped); // the true depth
         assert_eq!(walk_to(&dir, MAX_WALK, MAX_TIME, Some(&b)), a, "the same every time");
@@ -2547,7 +2547,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    // ---- terminal agents
 
     fn terminal_profile() -> LaunchProfile {
         LaunchProfile { tag: format!("term:gem terminal {}", "ab".repeat(32)) }

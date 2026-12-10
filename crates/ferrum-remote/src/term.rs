@@ -32,8 +32,7 @@ pub struct RemoteTerminalConfig {
     /// [`RemoteTermEvent::Progress`]; capability `terminal-agents`). Only a terminal that asked
     /// reports them.
     pub notify: bool,
-    /// A terminal in a chat
-    /// the host user's shell with the server's clean environment (no `FERRUM_` name,
+    /// A terminal in a chat (`OpenTerminal.chat`; capability `terminal-chat`): the host user's shell with the server's clean environment (no `FERRUM_` name,
     /// no client variable). Never sent to a server without the capability.
     pub chat: bool,
     /// Start a terminal agent under the server's agent rules (capability `terminal-agents`).
@@ -337,8 +336,7 @@ impl RemoteTerminal {
         self.exited
     }
     /// Ends the session as a drop does (the channel closes and the server hangs the program up)
-    /// but keeps the mirror: the screen stays readable, and nothing is sent any more
-    /// Never blocks; a second call does nothing.
+    /// but keeps the mirror: the screen stays readable, and nothing is sent any more. Never blocks; a second call does nothing.
     pub fn end(&mut self) {
         if !std::mem::replace(&mut self.ended, true) {
             self.chan.close();
@@ -1006,7 +1004,7 @@ mod tests {
         }
     }
 
-    /// A terminal in a chat is never sent to a server without
+    /// (requirement 1) A terminal in a chat is never sent to a server without
     /// `terminal-chat`, whatever else it lists: such a server (protocol 19) would not read the
     /// trailing field and would start a plain terminal, with `FERRUM_REMOTE` and its own
     /// `FERRUM_` names. The check is `open`'s own (the message as given), not only `spawn`'s.
@@ -1028,7 +1026,7 @@ mod tests {
         assert_eq!(got(&p, 0), Vec::<Msg>::new());
     }
 
-    /// `chat` is its own check, not folded into `terminal-agents`'s:
+    /// (requirement 2) `chat` is its own check, not folded into `terminal-agents`'s:
     /// with `notify` both capabilities are needed; without `notify`, `terminal-chat` alone.
     #[test]
     fn a_chat_terminal_with_notify_needs_both_capabilities() {

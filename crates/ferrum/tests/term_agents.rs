@@ -1,5 +1,4 @@
-//! Terminal agents: the fake terminal agent and its harness
-//! Later tasks add their suites as `term_agents_*.rs` beside this file; this one
+//! Terminal agents: the fake terminal agent and its harness. Later tasks add their suites as `term_agents_*.rs` beside this file; this one
 //! holds the smoke test of the fake itself.
 #![cfg(unix)]
 

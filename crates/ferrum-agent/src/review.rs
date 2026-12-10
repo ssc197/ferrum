@@ -326,7 +326,6 @@ fn is_comment_line(t: &str) -> bool {
     t.starts_with("//") || t.starts_with('#') || t.starts_with("/*") || t.starts_with('*') || t.starts_with("--")
 }
 
-// ---------------------------------------------------------------- the review
 
 /// Compute the review of one turn.
 pub fn review(input: &ReviewInput) -> TurnReview {

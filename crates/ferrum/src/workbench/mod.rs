@@ -733,8 +733,7 @@ pub struct Workbench {
     pub bench_type: Option<serde_json::Value>,
     pub window_focused: bool,
     /// When (on [`Self::clock`]) the window last got the focus back: a terminal chat's banner
-    /// takes no click or focus move until its input guard has passed since then
-    /// as a dialog does.
+    /// takes no click or focus move until its input guard has passed since then, as a dialog does.
     pub window_focus_at: std::time::Duration,
     pub started: Instant,
     pub first_frame_done: bool,

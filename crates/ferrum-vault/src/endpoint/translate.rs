@@ -129,8 +129,7 @@ pub fn to_call_flagged(
         if raw_query.is_some() || body.is_some() {
             return Err(refusal("bad_request", INDEX_NO_QUERY));
         }
-        // every header goes with the call, only for the service's secret check
-        // an index call sends nothing anywhere, yet a stored key in its headers spends the
+        // every header goes with the call, only for the service's secret check: an index call sends nothing anywhere, yet a stored key in its headers spends the
         // turn as in a `fetch`
         return Ok(match name {
             None => ToolCall::List(ListArgs { limit: LIST_LIMIT, single_only: true, headers: headers.to_vec(), ..ListArgs::default() }),
@@ -548,7 +547,7 @@ fn dropped_names(items: &[Value]) -> Vec<&str> {
         .collect()
 }
 
-/// The most header names a card's "Not sent:" fact shows; the rest are counted
+/// The most header names a card's "Not sent:" fact shows; the rest are counted (the names are the agent's, so a hostile list cannot fill Ferrum's fact line).
 pub const CARD_NOT_SENT_NAMES: usize = 8;
 
 /// The names a card says were not sent ("Not sent: …"): the service's

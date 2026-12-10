@@ -156,6 +156,7 @@ pub struct Card {
     pub answer: Option<String>,
     /// A request card's ending mark, from the outcome (never from the label's words): the check,
     /// the warning of a write that may have been applied, or (None) the cross of one not sent
+    /// (B).
     pub answer_end: Option<crate::vault::hub::End>,
     /// A connection card of a protected write: what the user typed into its field (Allow Once
     /// is answered only when it equals the environment's name exactly).
@@ -2319,7 +2320,7 @@ fn handle_events(wb: &mut Workbench, id: &str, events: Vec<RuntimeEvent>) {
                     crate::vault::endpoint::bind(wb, id, x, &session);
                 }
                 let purpose = wb.agent.rt(id).and_then(|rt| rt.session(&session)).and_then(|s| s.purpose);
-                // the chats this connection has had since its process started
+                // the chats this connection has had since its process started (a Codex card's "which chat" line)
                 if purpose == Some(Purpose::Chat) {
                     crate::vault::endpoint::chat_ready(wb, id, &session);
                 }
@@ -2952,7 +2953,7 @@ fn register_commands(wb: &mut Workbench) {
     c.register(
         // Scripted tests only: the bridge of the live connection `agent` refused to start a
         // process because the folder's configuration changed (`GATE_CHANGED`, as a turn that
-        // ended with it reports), with no message waiting: the gate asks again
+        // ended with it reports), with no message waiting: the gate asks again (a live connection that asked again behind a terminal question).
         Command::new("agent.test.regate", "Ask the Gate Again (test)", |wb, _cx, a| {
             if let Some(id) = a.get("agent").and_then(Value::as_str).filter(|id| wb.agent.conns.get(*id).is_some_and(|c| c.exited.is_none())) {
                 let id = id.to_string();
@@ -3259,7 +3260,7 @@ mod display_name_tests {
     use super::AgentService;
     use ferrum_agent::registry;
 
-    /// An agent id with no entry (a removed agent's, from the chat index: untrusted)
+    /// an agent id with no entry (a removed agent's, from the chat index: untrusted)
     /// is printed revealed, and never as a built-in's name; the built-ins and configured agents are
     /// printed as their entries say.
     #[test]

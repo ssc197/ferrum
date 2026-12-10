@@ -109,7 +109,7 @@ fn card_sixty_kib_command() {
     measure("60 KiB command", steps, |_| {});
 }
 
-/// a list over the parse bound is never cut: the request is refused with the reason (no live
+/// A list over the parse bound is never cut: the request is refused with the reason (no live
 /// card whose Allow could approve a location Ferrum never saw).
 #[test]
 fn a_513th_location_outside_refuses_the_request() {

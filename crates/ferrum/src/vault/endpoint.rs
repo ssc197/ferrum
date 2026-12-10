@@ -697,8 +697,7 @@ fn settle(wb: &mut Workbench) {
 /// (true: taken here). Listening: the streams are taken from now on, by a thread of the relay.
 pub fn relay_reply(wb: &mut Workbench, id: u64, m: &Msg) -> bool {
     let mut asked = matches!(&ui(wb).relay.phase, Phase::Asked { id: a, generation, .. } if *a == id && *generation == wb.host.generation());
-    // a scripted test of a debug build: the relay is turned off just before its answer arrives
-    // As when Vault was turned off while `listen(true)` was in flight
+    // a scripted test of a debug build: the relay is turned off just before its answer arrives, as when Vault was turned off while `listen(true)` was in flight
     if asked && late_listen_for_tests(wb) {
         relay_off(wb, true);
         asked = false;

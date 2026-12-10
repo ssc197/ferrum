@@ -1,5 +1,4 @@
-//! End-to-end tests with the real binary (private state folders): no file watcher
-//! A language server's delete, a parent folder renamed during a save.
+//! End-to-end tests with the real binary (private state folders): no file watcher, a language server's delete, a parent folder renamed during a save.
 #![cfg(unix)]
 
 mod common;

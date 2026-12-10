@@ -589,6 +589,7 @@ fn a_vault_replaced_since_the_dialog_is_not_converted() {
 
 /// The swap: a passphrase vault replaced by a key-store vault of another id, its key
 /// planted in the store. Nothing opens it: not an agent's call (the first command after the
+/// swap), not a save, not a quick key, not an empty Unlock. Guards against several mutations.
 #[test]
 fn a_passphrase_vault_replaced_by_a_key_store_vault_is_opened_by_nothing() {
     let mut f = Fx::passphrase();
@@ -2188,7 +2189,7 @@ fn an_agents_calls_do_not_keep_the_vault_unlocked() {
 /// An agent's proposal of a key, at the service's door for it (a
 /// `HubCall` holding `ToolCall::Propose`, answered "proposals are not handled by the vault"), every
 /// 2 minutes against Lock When Idle of 5 minutes, never moves the deadline (a proposal is
-/// a use"); past the limit the vault is locked, and the agent's next call meets it locked.
+/// not a use); past the limit the vault is locked, and the agent's next call meets it locked.
 #[test]
 fn an_agents_proposals_do_not_keep_the_vault_unlocked() {
     let mut f = Fx::passphrase();

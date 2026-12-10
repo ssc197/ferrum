@@ -20,7 +20,7 @@
 //!   request is then reported [`Incoming::Gone`]; or when the answer has been written and the
 //!   handler shuts the connection down ([`Conn::shutdown`]). No thread wakes while a card
 //!   waits ([`Stats::watch_reads`] counts the read's returns). A watcher is **never joined**
-//!   where a shutdown does not wake a blocked read (Windows, UNVERIFIED), it
+//!   : where a shutdown does not wake a blocked read (Windows, UNVERIFIED), it
 //!   outlives its request until the client closes, one parked thread each. [`MAX_HELD`] bounds
 //!   them only while their requests are held at once; over time only the clients' closing does
 //!   (accepted). `stop` and the drop never wait for it.
@@ -216,8 +216,7 @@ pub struct Request {
     /// Names lower-cased, in the order received (`http::Head::headers`).
     pub headers: Vec<(String, String)>,
     /// A proposal request (`/_propose`) whose header named like a credential holds a key's
-    /// shape that is not this request's own token
-    /// the app's `to_call_flagged` turns it into the
+    /// shape that is not this request's own token (`translate::key_in_credential_header`): the app's `to_call_flagged` turns it into the
     /// user's key notice. Judged here, the one place that holds the token; a flag only.
     pub key_in_header: bool,
     pub body: Option<String>,

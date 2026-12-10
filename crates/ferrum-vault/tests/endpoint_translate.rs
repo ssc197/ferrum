@@ -427,9 +427,8 @@ fn of_rpc_is_the_inverse_of_the_hub_s_result_and_error() {
     let r = of_rpc(&tool_error(&json!(7), "rate_limited", "too many requests are waiting for you"), false);
     assert_eq!(r.status, 429);
     assert_eq!(refused(&r).0, "rate_limited");
-    // a request whose card was denied: the contract's sentence
-    // NEEDS_CARD_SLICE_1, "this request needs your approval, which Ferrum cannot ask for through
-    // the local address yet; nothing was sent": a request that needs a card now waits on it)
+    // a request whose card was denied: the contract's sentence (a request that needs a
+    // card waits on it)
     let r = of_rpc(&tool_error(&json!("local-3"), "denied", ferrum_vault::hub::NO_CARDS), false);
     assert_eq!(r.status, 403);
     assert_eq!(refused(&r), ("denied".to_string(), ferrum_vault::hub::NO_CARDS.to_string()));

@@ -274,9 +274,9 @@ fn folder_name(path: &Path) -> String {
 pub type CacheOutcome = (u64, usize, Vec<(PathBuf, String)>);
 
 /// Delete Build Cache. [`recheck`] (so a protected row, one containing another worktree, a
-/// Missing and an In use row are refused, F5 / F7), then [`disk_usage::delete_dir_inside`] for
+/// Missing and an In use row are refused), then [`disk_usage::delete_dir_inside`] for
 /// each of [`super::cache_dirs`] listed now, at action time (stricter than "the caches the user
-/// decision B). Right before each deletion the worktrees are listed again; a cache that holds
+/// saw": `build`, `out`, `dist` and `coverage` only when git ignores the folder itself). Right before each deletion the worktrees are listed again; a cache that holds
 /// another listed worktree, or lies inside one, is skipped. A failed listing skips the cache.
 ///
 /// Budget: the caller's request budget is used; one already exhausted (spent on sizing) is

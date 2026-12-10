@@ -69,7 +69,7 @@ pub fn is_cache_name(name: &str) -> bool {
 }
 
 /// Cache names that are also ordinary source folder names: a directory with one of these
-/// names is a cache only when git reports it ignored; untracked and not ignored, it is work
+/// names is a cache only when git reports it ignored; untracked and not ignored, it is work.
 pub const AMBIGUOUS_CACHE_NAMES: &[&str] = &["build", "out", "dist", "coverage"];
 
 pub fn is_ambiguous_cache_name(name: &str) -> bool {
@@ -324,7 +324,7 @@ pub struct Row {
     /// At most 50.
     pub ignored_other: Vec<String>,
     pub ignored_other_count: usize,
-    /// Max mtime (ms) of the worktree's git `index` and `logs/HEAD`: the sizing cache's stamp
+    /// max mtime (ms) of the worktree's git `index` and `logs/HEAD`: the sizing cache's stamp
     pub stamp_ms: Option<u64>,
     pub last_activity_ms: Option<u64>,
     pub note: Option<String>,
@@ -952,7 +952,7 @@ fn changes(dir: &Path, trusted: bool) -> Result<(Vec<Change>, Vec<String>), Stri
 /// `git status --porcelain=v2 -z --ignored=traditional --untracked-files=normal` in `wt`: the `!` / `?`
 /// entries that end in '/' and whose last component is_cache_name.
 ///
-/// `build`, `out`, `dist` and `coverage` only from a `!` (ignored) entry, never from `?`
+/// `build`, `out`, `dist` and `coverage` only from a `!` (ignored) entry, never from `?`,
 /// and only when a pattern matches the folder itself
 /// ([`dirs_ignored_themselves`]). Each entry is also lstat-ed: a link or anything but a real
 /// directory is not a cache. Sorted, '/'-separated, relative to `wt`, without the trailing '/'.
