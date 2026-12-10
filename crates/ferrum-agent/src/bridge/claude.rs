@@ -2121,23 +2121,23 @@ impl ClaudeBridge {
 
     fn announce_tool(&mut self, sid: &str, id: &str, name: &str, input: &Value, owner: &Owner, out: &mut Vec<ClaudeOut>) {
         let Some(s) = self.sessions.get(sid) else { return };
-        if let Some(known) = s.tools.get(id) {
-            // announced by its permission request before the subagent was known: the link
-            // to its launching call follows now
-            if let (None, Some(p)) = (&known.parent, owner.sub()) {
-                let p = p.to_string();
-                out.push(update(sid, json!({ "sessionUpdate": "tool_call_update", "toolCallId": id, "_meta": { "claudeCode": { "parentToolUseId": p } } })));
-                if let Some(t) = self.sessions.get_mut(sid).and_then(|s| s.tools.get_mut(id)) {
-                    t.parent = Some(p);
-                }
+        let known = s.tools.get(id).map(|k| k.parent.is_none());
+        // announced by its permission request before the subagent was known: the link to
+        // its launching call follows now (the rest goes on as for any repeated tool use)
+        if known == Some(true)
+            && let Some(p) = owner.sub().map(str::to_string)
+        {
+            out.push(update(sid, json!({ "sessionUpdate": "tool_call_update", "toolCallId": id, "_meta": { "claudeCode": { "parentToolUseId": p } } })));
+            if let Some(t) = self.sessions.get_mut(sid).and_then(|s| s.tools.get_mut(id)) {
+                t.parent = Some(p);
             }
-            return;
         }
+        let Some(s) = self.sessions.get(sid) else { return };
         let mut m = map_tool_use(id, name, input, &s.cwd, match owner {
             Owner::Main => None,
             Owner::Sub(p) | Owner::Flat(p) => Some(p.as_str()),
         });
-        let marker = self.launch_announced(sid, id, name, input);
+        let marker = if known.is_none() { self.launch_announced(sid, id, name, input) } else { None };
         if let Mapped::Call { fields, .. } = &mut m {
             if let Some(row) = self.hub.row_for(sid, id, name, input) {
                 fields["title"] = json!(row);

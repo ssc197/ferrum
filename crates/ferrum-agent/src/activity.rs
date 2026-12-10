@@ -743,7 +743,7 @@ mod tests {
         let bg = launch("bg", "in_progress", json!({"state": "running", "background": true}));
         for f in [&fg, &bg] {
             log.on_tool_call(TurnId(1), 1, f, true);
-            log.note_subagent(&f.id, f.subagent.as_ref());
+            log.note_subagent(&f.id, f.subagent.as_deref());
         }
         log.end_turn(TurnId(1), 10, "end_turn");
         assert_eq!(status_of(&log, "fg"), Status::Done);
@@ -751,7 +751,7 @@ mod tests {
         // its end arrives later
         let done = launch("bg", "completed", json!({"state": "done", "background": true}));
         log.on_tool_call(TurnId(1), 20, &done, false);
-        log.note_subagent("bg", done.subagent.as_ref());
+        log.note_subagent("bg", done.subagent.as_deref());
         assert_eq!(status_of(&log, "bg"), Status::Done);
 
         // stopping the turn: the foreground one is cancelled, the background one keeps running
@@ -760,7 +760,7 @@ mod tests {
         let bg2 = launch("bg2", "in_progress", json!({"state": "running", "background": true}));
         for f in [&fg2, &bg2] {
             log.on_tool_call(TurnId(2), 31, f, true);
-            log.note_subagent(&f.id, f.subagent.as_ref());
+            log.note_subagent(&f.id, f.subagent.as_deref());
         }
         log.cancel_active(TurnId(2));
         log.end_turn(TurnId(2), 40, "cancelled");
@@ -769,7 +769,7 @@ mod tests {
         // stopped by itself: cancelled, not failed
         let stopped = launch("bg2", "failed", json!({"state": "stopped", "background": true}));
         log.on_tool_call(TurnId(2), 50, &stopped, false);
-        log.note_subagent("bg2", stopped.subagent.as_ref());
+        log.note_subagent("bg2", stopped.subagent.as_deref());
         assert_eq!(status_of(&log, "bg2"), Status::Cancelled);
         // a call that starts no subagent is untouched
         log.note_subagent("fg", None);

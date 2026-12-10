@@ -284,7 +284,7 @@ pub struct ToolCallFields {
     /// (`_meta.claudeCode.parentToolUseId`). Sticky across updates.
     pub parent: Option<String>,
     /// This call starts a subagent (`_meta.ferrum.subagent`); a later update patches it.
-    pub subagent: Option<SubagentInfo>,
+    pub subagent: Option<Box<SubagentInfo>>,
     /// Something that decides what the call does exceeded a parse bound (more than
     /// [`caps::LIST`] locations or content items, a path over [`caps::SHORT`] bytes, a diff
     /// over [`caps::DIFF_TEXT`], a `rawInput` over [`MAX_RAW_BYTES`]): Ferrum could not
@@ -338,7 +338,7 @@ impl ToolCallFields {
             raw_input,
             raw_output: raw(v.get("rawOutput")),
             parent: parent_of(v),
-            subagent: v.pointer("/_meta/ferrum/subagent").and_then(SubagentInfo::parse),
+            subagent: v.pointer("/_meta/ferrum/subagent").and_then(SubagentInfo::parse).map(Box::new),
             refused: refused.or(refused2),
         })
     }
@@ -353,7 +353,7 @@ impl ToolCallFields {
         }
         take!(title, name, kind, status, content, locations, raw_input, raw_output, parent);
         match (&mut self.subagent, u.subagent) {
-            (Some(mine), Some(theirs)) => mine.merge(theirs),
+            (Some(mine), Some(theirs)) => mine.merge(*theirs),
             (None, Some(theirs)) => self.subagent = Some(theirs),
             _ => {}
         }
@@ -363,7 +363,7 @@ impl ToolCallFields {
         256 + self.content.as_ref().map_or(0, |c| c.iter().map(ToolContent::cost).sum())
             + self.title.as_ref().map_or(0, String::len)
             + self.locations.as_ref().map_or(0, |l| l.len() * 64)
-            + self.subagent.as_ref().map_or(0, SubagentInfo::cost)
+            + self.subagent.as_deref().map_or(0, SubagentInfo::cost)
     }
 }
 

@@ -1404,7 +1404,7 @@ impl AgentRuntime {
                 s.message_entry = None;
                 let marker = s.tool_calls.get(&id).and_then(|t| t.subagent.clone());
                 self.activity.on_tool_call(activity_turn, now, &f, true);
-                self.activity.note_subagent(&id, marker.as_ref());
+                self.activity.note_subagent(&id, marker.as_deref());
                 if changed && self.parked.values().any(|p| p.prompt.session == session && p.prompt.tool_call.as_deref() == Some(id.as_str())) {
                     self.reprompt_changed(session, &id, host);
                 }
@@ -1425,7 +1425,7 @@ impl AgentRuntime {
                 // an update of a step its run dropped is not recorded again
                 if stored {
                     self.activity.on_tool_call(activity_turn, now, &f, false);
-                    self.activity.note_subagent(&f.id, marker.as_ref());
+                    self.activity.note_subagent(&f.id, marker.as_deref());
                 }
                 if changed && self.parked.values().any(|p| p.prompt.tool_call.as_deref() == Some(f.id.as_str())) {
                     self.reprompt_changed(session, &f.id, host);

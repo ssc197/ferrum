@@ -59,7 +59,7 @@ impl SessionState {
                 }
                 if let Some(mut m) = t.subagent.take() {
                     if let Some(n) = new.subagent.take() {
-                        m.merge(n);
+                        m.merge(*n);
                     }
                     new.subagent = Some(m);
                 }
