@@ -2,7 +2,8 @@
 name = "ferrum-platform"
 version = "0.1.0"
 edition = "2024"
-license = "MIT"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/ssc197/ferrum"
 description = "Ferrum platform layer: Windows path rules, program resolution policy, file identity, process containment"
 
 # Pure policy modules (winpath, program, shell, quote) compile and are unit-tested on every

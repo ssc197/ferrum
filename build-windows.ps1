@@ -9,7 +9,7 @@
 #                                       #   Ferrum-<version>-x64.zip (portable: ferrum.exe, features\installed and a
 #                                       #     marker per feature but Collaboration, components\symbols-font\ with the
 #                                       #     font and its licences, components\grammars-<group>\ with the four grammar
-#                                       #     DLLs, THIRD-PARTY-NOTICES.txt, ferrum-grammars-NOTICES.txt and LICENSE)
+#                                       #     DLLs, THIRD-PARTY-NOTICES.txt, ferrum-grammars-NOTICES.txt, LICENSE, LICENSE-MIT and LICENSE-APACHE)
 #   .\build-windows.ps1 -Package -AllowNoLicense   # a LOCAL TEST run without the project's LICENSE file at the repository
 #                                       # root (a release stops without it: "Add the project's LICENSE file before
 #                                       # packaging a release."); prints a loud warning, the result is not to be released
@@ -480,7 +480,15 @@ if ($Package) {
     # current above), the grammar libraries' own, and the project's LICENSE when there is one.
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot "THIRD-PARTY-NOTICES.txt") -Destination $bin
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot "dist\components\ferrum-grammars-NOTICES.txt") -Destination $bin
-    if (Test-Path -LiteralPath $licenseFile) { Copy-Item -LiteralPath $licenseFile -Destination $bin }
+    # LICENSE names the two licence texts (MIT OR Apache-2.0): a package with it carries both.
+    $licenceTexts = @("LICENSE-MIT", "LICENSE-APACHE")
+    if (Test-Path -LiteralPath $licenseFile) {
+        Copy-Item -LiteralPath $licenseFile -Destination $bin
+        foreach ($t in $licenceTexts) {
+            if (-not (Test-Path -LiteralPath (Join-Path $PSScriptRoot $t))) { throw "$t is missing at the repository root: LICENSE names it" }
+            Copy-Item -LiteralPath (Join-Path $PSScriptRoot $t) -Destination $bin
+        }
+    }
     # The empty feature marker the MSI installs under each name (packaging\windows\feature-marker.txt).
     $marker = Join-Path $PSScriptRoot "packaging\windows\feature-marker.txt"
     if (-not (Test-Path $marker) -or (Get-Item $marker).Length -ne 0) { throw "$marker must exist and be empty" }
@@ -522,7 +530,7 @@ if ($Package) {
         Copy-Item -LiteralPath (Join-Path $bin "components\grammars-$g\$($grammarStaged[$g])") -Destination $zg
     }
     Copy-Item -LiteralPath (Join-Path $bin "THIRD-PARTY-NOTICES.txt"), (Join-Path $bin "ferrum-grammars-NOTICES.txt") -Destination $stage
-    if (Test-Path -LiteralPath (Join-Path $bin "LICENSE")) { Copy-Item -LiteralPath (Join-Path $bin "LICENSE") -Destination $stage }
+    if (Test-Path -LiteralPath (Join-Path $bin "LICENSE")) { foreach ($t in (@("LICENSE") + $licenceTexts)) { Copy-Item -LiteralPath (Join-Path $bin $t) -Destination $stage } }
     Copy-Item (Join-Path $PSScriptRoot "docs\INSTALL.md") (Join-Path $stage "INSTALL.md")
     Copy-Item (Join-Path $PSScriptRoot "docs\WINDOWS.md") (Join-Path $stage "README-WINDOWS.md")
     $zip = Join-Path $dist "Ferrum-$Version-x64$nameSuffix.zip"
@@ -538,7 +546,7 @@ if ($Package) {
     $need += @($fontLicences | ForEach-Object { "components/symbols-font/$_" })
     $need += @($grammarGroups | ForEach-Object { "components/grammars-$_/$($grammarStaged[$_])" })
     $need += @("THIRD-PARTY-NOTICES.txt", "ferrum-grammars-NOTICES.txt")
-    if (Test-Path -LiteralPath $licenseFile) { $need += "LICENSE" }
+    if (Test-Path -LiteralPath $licenseFile) { $need += @("LICENSE") + $licenceTexts }
     foreach ($e in $need) { if (-not ($entries -ccontains $e)) { throw "the zip lacks $e" } }
     if ($entries -ccontains "features/collaboration") { throw "the zip holds features/collaboration: Collaboration is off at install" }
     if (@($entries | Where-Object { $_.StartsWith("features/") }).Count -ne ($featureIds.Count + 1)) { throw "the zip holds other files under features/ than installed and $($featureIds -join ', ')" }

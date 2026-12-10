@@ -2,7 +2,8 @@
 name = "ferrum-remote"
 version = "0.1.0"
 edition = "2024"
-license = "MIT"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/ssc197/ferrum"
 description = "Ferrum remote client library: connection to a ferrum-server (WSL), proxies mirroring the local services, bootstrap / installation"
 
 [dependencies]

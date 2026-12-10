@@ -2,8 +2,9 @@
 name = "ferrum"
 version = "0.1.0"
 edition = "2024"
-license = "MIT"
-description = "Ferrum: a native, lightweight code editor with VS Code's UX"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/ssc197/ferrum"
+description = "A fast, native code editor written in Rust. VS Code's feel, no Electron, no GPU needed, near-zero idle CPU. Windows-first with WSL, Claude Code and Codex built in."
 
 [lib]
 path = "src/lib.rs"

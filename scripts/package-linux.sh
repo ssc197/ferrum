@@ -113,6 +113,10 @@ LICENSE_FILE=""
 if [ "$HAVE_COMPONENTS" = 1 ]; then
   if [ -f "$REPO/LICENSE" ]; then
     LICENSE_FILE="$REPO/LICENSE"
+    # LICENSE names the two licence texts (MIT OR Apache-2.0): a release carries both.
+    for f in LICENSE-MIT LICENSE-APACHE; do
+      [ -f "$REPO/$f" ] || { echo "$REPO/$f does not exist: LICENSE names it, a release carries both licence texts." >&2; exit 1; }
+    done
   elif [ "$ALLOW_NO_LICENSE" = 1 ]; then
     if [ "$CHECK" = 0 ]; then
       echo "--allow-no-license is for a local test run: it needs --check (the packages are named ...-nolicense and must not be released)" >&2
@@ -366,7 +370,7 @@ mkdir -p "$T/licenses"
 cp "$REPO"/crates/ferrum-gfx/fonts/OFL-*.txt "$REPO"/crates/ferrum-gfx/fonts/SymbolsNerdFont-*.txt "$T/licenses/"
 cp "$NOTICES" "$T/licenses/THIRD-PARTY-NOTICES.txt"
 [ -z "$GRAMMAR_NOTICES" ] || cp "$GRAMMAR_NOTICES" "$T/licenses/ferrum-grammars-NOTICES.txt"
-[ -z "$LICENSE_FILE" ] || cp "$LICENSE_FILE" "$T/licenses/LICENSE"
+[ -z "$LICENSE_FILE" ] || cp "$LICENSE_FILE" "$REPO/LICENSE-MIT" "$REPO/LICENSE-APACHE" "$T/licenses/"
 chmod 644 "$T"/licenses/*
 cat > "$T/install.sh" <<'EOF'
 #!/bin/sh
@@ -623,7 +627,7 @@ for s in "$ICONS"/*; do
 done
 install -m 644 "$STAGE/README.txt" "$D/usr/share/doc/ferrum/README"
 install -m 644 "$NOTICES" "$D/usr/share/doc/ferrum/THIRD-PARTY-NOTICES.txt"
-[ -z "$LICENSE_FILE" ] || install -m 644 "$LICENSE_FILE" "$D/usr/share/doc/ferrum/LICENSE"
+[ -z "$LICENSE_FILE" ] || install -m 644 "$LICENSE_FILE" "$REPO/LICENSE-MIT" "$REPO/LICENSE-APACHE" "$D/usr/share/doc/ferrum/"
 install -m 644 "$REPO/packaging/guides/INSTALL.md" "$D/usr/share/doc/ferrum/INSTALL.md"
 install -m 644 "$REPO"/crates/ferrum-gfx/fonts/OFL-*.txt "$D/usr/share/doc/ferrum/"
 # Ferrum can download the symbols font into an install that has only this package: its licences travel with it.
@@ -778,7 +782,7 @@ EOF
   install -m 644 "$GRAMMAR_NOTICES" "$GD/usr/share/doc/ferrum-grammars/ferrum-grammars-NOTICES.txt"
   cat > "$GD/usr/share/doc/ferrum-grammars/copyright" <<EOF
 ferrum-grammars $VERSION: the tree-sitter grammars of Ferrum's syntax highlighting, as four
-libraries (web, systems, scripting, data), x86_64 only. Ferrum is MIT licensed (see the source
+libraries (web, systems, scripting, data), x86_64 only. Ferrum is MIT OR Apache-2.0 licensed (see the source
 repository); the grammars are MIT licensed crates. The licences of everything inside the
 libraries (the grammar crates and the Rust standard library):
   /usr/share/doc/ferrum-grammars/ferrum-grammars-NOTICES.txt

@@ -3,7 +3,7 @@
 # expression can be satisfied with these: for "A OR B" one side must be listed, for
 # "A AND B" both; "A WITH <exception>" counts as A (an exception only adds permissions).
 #
-# Permissive, as the project's MIT licence allows (the project's list):
+# Permissive, as the project's licence (MIT OR Apache-2.0) allows (the project's list):
 MIT
 Apache-2.0
 BSD-2-Clause
