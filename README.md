@@ -23,6 +23,8 @@ Status: alpha. Expect bugs and missing pieces.
   its optional components.
 - **Familiar to VS Code users.** VS Code-style layout, the same default keybindings, command palette and
   `settings.json` names for the commands Ferrum has. VS Code colour theme files load.
+- **Keys stay out of the agent's reach.** The agent asks for a key by name; Ferrum makes the request and adds
+  the key. The key is never in the agent's chat, files, environment or command output.
 - **WSL-first on Windows.** The editor runs on Windows. A small server runs inside your WSL distribution and
   does the file, git, language-server and terminal work there. Typing never crosses the link.
 - **Two modes, one window.** The editor with the agent chat beside it, and Agent Mode: a chat list and the
@@ -106,8 +108,14 @@ Every line describes code that is in the tree today. The limits are in "What is 
   asks you before every change and masks the key in the answer. Access is per folder, off until you allow it.
 - What unlocks the file: on Windows its key is kept in Windows Credential Manager (the API keys themselves
   are only in the file), or a passphrase if you choose. On Linux a passphrase, typed once per run.
-- Add a key with a name, an address (or a pasted `curl` line) and the key. An agent can propose the name
-  and address of a new key; you type the key yourself.
+- Add a key with a name, an address (or a pasted `curl` line) and the key.
+- **Ask the agent to set up a key.** Tell Claude Code or Codex in chat what you need, for example "add a key
+  for the staging API". The agent fills in the name, the address and how the key is sent. Ferrum shows this as
+  a row in the chat, "Claude Code proposes a key", with the warning "The agent wrote this. Your key will be
+  sent to this address: check it." **Review in Add key…** opens Ferrum's Add key form with those fields filled
+  in. You type the key there and save. The agent never sees the key: later it uses the key by its name, and
+  Ferrum adds the key to the request. On by default; turn it off with "Agents may propose keys"
+  (`ferrum.vault.agentsProposeKeys`). A turn shows at most 3 proposals.
 
 <p align="center"><img src="assets/screenshots/vault.png" width="100%" alt="The Vault view with four keys named staging-api, payments-test, maps and search-index; the first is expanded and shows its address, how the key is sent, the allowed methods and the switch for agents in this folder. No key value is shown anywhere"></p>
 
