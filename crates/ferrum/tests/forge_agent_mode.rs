@@ -57,7 +57,7 @@ fn nav_and_centre_rects_and_flat_fills() {
     // nav (8, 38, 280, H - 46); New chat row at (16, 46, 264, 36) in ferrum.surface.active;
     // the nav in sideBar.background; the 8 px gap between nav and centre in the frame colour
     let s = format!(
-        "settle\nwait 200\nsettle\n{}assert-pixel 180 48 #221D18\nassert-pixel 14 880 #171411\nassert-pixel 292 400 #0F0D0B\nassert-pixel 4 400 #0F0D0B\n",
+        "settle\nwait 200\nsettle\n{}assert-pixel 180 48 #2D241E\nassert-pixel 14 880 #171411\nassert-pixel 292 400 #0F0D0B\nassert-pixel 4 400 #0F0D0B\n",
         dump(&e, "a.json")
     );
     let (code, out) = run_render(&e, &s, &e.root.join("unused.png"), "1440x900");

@@ -854,6 +854,56 @@ mod tests {
         assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 
+    /// `ferrum.surface.active` (the active nav row, toggled title buttons) steps off the hover and off both
+    /// backgrounds like the inactive selection it matches: Forge and Light at least 1.07 from the hover and
+    /// 1.12 from the editor and side bar; Dark and Oxide held at what they measure today (1.083 / 1.26).
+    #[test]
+    fn the_active_surface_stays_apart_from_the_hover_in_every_builtin_theme() {
+        const FLOORS: &[(&str, [f32; 2])] = &[("Ferrum Forge", [1.07, 1.12]), ("Ferrum Light", [1.07, 1.12]), ("Ferrum Dark", [1.08, 1.2]), ("Ferrum Oxide", [1.08, 1.2])];
+        let mut failures = Vec::new();
+        for name in Theme::BUILTIN_NAMES {
+            let t = Theme::builtin(name).expect("built in");
+            let floor = FLOORS.iter().find(|(n, _)| *n == t.name).unwrap_or_else(|| panic!("no floor for {}", t.name)).1;
+            let ed = key(&t, "editor.background", Color::rgb(0));
+            for bg_key in ["editor.background", "sideBar.background"] {
+                let bg = key(&t, bg_key, ed);
+                let hover = key(&t, "list.hoverBackground", bg);
+                let active = key(&t, "ferrum.surface.active", bg);
+                let (rh, rb) = (contrast(active, hover), contrast(active, bg));
+                if rh < floor[0] {
+                    failures.push(format!("{}: ferrum.surface.active from the hover on {bg_key} = {rh:.3} < {}", t.name, floor[0]));
+                }
+                if rb < floor[1] {
+                    failures.push(format!("{}: ferrum.surface.active on {bg_key} = {rb:.3} < {}", t.name, floor[1]));
+                }
+                // darker than the hover in Light, lighter in the dark themes: the same side as the selections
+                if contrast(active, bg) <= contrast(hover, bg) {
+                    failures.push(format!("{}: ferrum.surface.active is not past the hover on {bg_key}", t.name));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    /// Dim text that list rows paint (ignored files, key labels) holds 4.5 : 1 on the active selection in
+    /// Forge and Light. (Dark and Oxide paint ignored files in a deliberately dim blue-grey and are not in
+    /// the shared pair table for this reason.)
+    #[test]
+    fn dim_list_text_holds_on_the_active_selection_in_forge_and_light() {
+        let mut failures = Vec::new();
+        for name in ["Ferrum Forge", "Ferrum Light"] {
+            let t = Theme::builtin(name).expect("built in");
+            let sel = key(&t, "list.activeSelectionBackground", Color::rgb(0));
+            for k in ["gitDecoration.ignoredResourceForeground", "keybindingLabel.foreground"] {
+                let r = contrast(key(&t, k, sel), sel);
+                if r < 4.5 {
+                    failures.push(format!("{name}: {k} on list.activeSelectionBackground = {r:.2} < 4.5"));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
     #[test]
     fn ferrum_keys_fall_back_for_themes_without_them() {
         let src = r##"{ "name": "Plain", "type": "dark", "colors": {
