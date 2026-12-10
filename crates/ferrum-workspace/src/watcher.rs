@@ -149,10 +149,38 @@ struct Pending {
     kinds: HashMap<PathBuf, FsEventKind>,
     /// Paths that saw Removed followed by Created in this window.
     recreated: HashSet<PathBuf>,
+    /// macOS: paths that saw any Created in this window (see [`Pending::take`]).
+    #[cfg(target_os = "macos")]
+    saw_created: HashSet<PathBuf>,
+    /// macOS: the (device, inode) last seen at each reported path that still exists. Kept
+    /// across windows; bounded by [`MAX_KNOWN_IDS`].
+    #[cfg(target_os = "macos")]
+    ids: HashMap<PathBuf, (u64, u64)>,
 }
 
+/// macOS: more remembered file ids than this and they are all forgotten (a path then counts
+/// as unknown once, see [`Pending::take`]).
+#[cfg(target_os = "macos")]
+const MAX_KNOWN_IDS: usize = 100_000;
+
 impl Pending {
+    fn new() -> Pending {
+        Pending {
+            order: Vec::new(),
+            kinds: HashMap::new(),
+            recreated: HashSet::new(),
+            #[cfg(target_os = "macos")]
+            saw_created: HashSet::new(),
+            #[cfg(target_os = "macos")]
+            ids: HashMap::new(),
+        }
+    }
+
     fn add(&mut self, p: PathBuf, k: FsEventKind) {
+        #[cfg(target_os = "macos")]
+        if k == FsEventKind::Created {
+            self.saw_created.insert(p.clone());
+        }
         match self.kinds.get_mut(&p) {
             Some(old) => {
                 if *old == FsEventKind::Removed && k == FsEventKind::Created {
@@ -166,6 +194,48 @@ impl Pending {
             }
         }
     }
+    /// macOS: FSEvents coalesces the flags of everything that happened to a path within its
+    /// latency, in no order, and keeps reporting "created" for a while after a file was
+    /// created. So the kind comes from the path's state now, against the file id last seen
+    /// there: gone → Removed; same id → Modified; another id (replaced) → Created for a
+    /// directory (consumers re-list it), Modified for a file; never seen → Created when the
+    /// window had a create, else Modified. Same results as the Linux merge rules.
+    #[cfg(target_os = "macos")]
+    fn take(&mut self) -> Vec<FsEvent> {
+        use std::os::unix::fs::MetadataExt;
+        let kinds = std::mem::take(&mut self.kinds);
+        let saw_created = std::mem::take(&mut self.saw_created);
+        self.recreated.clear();
+        if self.ids.len() > MAX_KNOWN_IDS {
+            self.ids.clear();
+        }
+        let ids = &mut self.ids;
+        std::mem::take(&mut self.order)
+            .into_iter()
+            .filter_map(|p| {
+                kinds.get(&p)?;
+                let kind = match std::fs::symlink_metadata(&p) {
+                    Err(_) => {
+                        ids.remove(&p);
+                        FsEventKind::Removed
+                    }
+                    Ok(m) => {
+                        let id = (m.dev(), m.ino());
+                        match ids.insert(p.clone(), id) {
+                            Some(old) if old == id => FsEventKind::Modified,
+                            Some(_) if m.is_dir() => FsEventKind::Created,
+                            Some(_) => FsEventKind::Modified,
+                            None if saw_created.contains(&p) => FsEventKind::Created,
+                            None => FsEventKind::Modified,
+                        }
+                    }
+                };
+                Some(FsEvent { path: p, kind })
+            })
+            .collect()
+    }
+
+    #[cfg(not(target_os = "macos"))]
     fn take(&mut self) -> Vec<FsEvent> {
         let kinds = std::mem::take(&mut self.kinds);
         let recreated = std::mem::take(&mut self.recreated);
@@ -349,11 +419,7 @@ fn debounce_loop(
     debounce: Duration,
 ) {
     let max_delay = debounce * 10;
-    let mut pending = Pending {
-        order: Vec::new(),
-        kinds: HashMap::new(),
-        recreated: HashSet::new(),
-    };
+    let mut pending = Pending::new();
     // Set when the active watch set may be behind the desired one.
     let mut dirty = false;
     let mut first = Instant::now();

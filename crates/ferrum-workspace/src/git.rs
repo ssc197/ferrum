@@ -2428,6 +2428,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[cfg_attr(target_os = "macos", ignore = "APFS refuses file names that are not UTF-8 (EILSEQ)")]
     fn non_utf8_file_names_roundtrip() {
         use std::ffi::OsStr;
         use std::os::unix::ffi::OsStrExt;
