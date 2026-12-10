@@ -44,7 +44,7 @@ EMAIL_EXCEPTIONS=(
   "assets/*|licence and notice files that travel with bundled assets"
 )
 # Address forms that are always fine.
-EMAIL_OK_REGEX='(noreply@|@users\.noreply\.github\.com|@([A-Za-z0-9-]+\.)*(example|invalid|test|localhost)([^A-Za-z0-9-]|$)|name@file\.txt|:git@github\.com$)'
+EMAIL_OK_REGEX='(noreply@|@users\.noreply\.github\.com|@([A-Za-z0-9-]+\.)*(example|invalid|test|localhost)([^A-Za-z0-9-]|$)|name@file\.txt|:git@github\.com$|@[0-9]x\.png$)'
 # Names after C:\Users\ or /mnt/c/Users/ that are placeholders, not people.
 PLACEHOLDER_USERS='(<[^>]*>|%[a-z]+%|\$[a-z{(]|you|me[0-9]*|u|x|alice|ann|john smith|user|username|name|yourname|public|default|all users|administrator)'
 
@@ -117,7 +117,7 @@ scan() { (cd "$DEST" && grep -rIn --exclude=export-public.sh "$@" . 2>/dev/null 
 
 echo
 echo "== (b) references to docs/, Summary.md, .work/"
-REFHITS="$(scan -E 'docs/[A-Z_]*\.md|docs/plans|Summary\.md')"
+REFHITS="$(scan -E '(^|[^A-Za-z0-9_.-])docs/([A-Z_]*\.md|plans)|Summary\.md')"
 REFBAD=0
 while IFS= read -r line; do
   [ -n "$line" ] || continue
