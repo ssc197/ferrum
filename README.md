@@ -20,6 +20,7 @@ Status: alpha. Expect bugs and missing pieces.
   (alacritty_terminal). All of Ferrum's own code is Rust. Two dependencies bring C: the tree-sitter grammars
   and the TLS crypto.
 - **Native and small.** One program: no Node, no browser engine. The Linux release binary is 39.3 MB without
+  its optional components.
 - **Familiar to VS Code users.** VS Code-style layout, the same default keybindings, command palette and
   `settings.json` names for the commands Ferrum has. VS Code colour theme files load.
 - **WSL-first on Windows.** The editor runs on Windows. A small server runs inside your WSL distribution and
@@ -155,8 +156,7 @@ Linux under WSL; what was checked against the real agents or on Windows is said 
   zip and DMG from `scripts/package-macos.sh` are signed ad-hoc only (no Developer ID, not notarized), and
   there is no Intel (x86_64) build. Known gaps are listed under "macOS" below.
 - **Windows**: the Windows zip and MSI are built and used by the author on Windows 11; the automated tests
-  has the table) 24 passed, 3 had failing tests, 3 did not compile and 5 are Unix-only. The docs still mark
-  these as not verified on Windows: the loader for downloaded grammar libraries, crash recovery, and the
+  have not all been run there. In the one recorded run (the Vault group, 35 test programs) 24 passed, 3 had failing tests, 3 did not compile and 5 are Unix-only. Not verified on Windows yet: the loader for downloaded grammar libraries, crash recovery, and the
   Vault's optional passphrase.
 - **Linux**: developed and tested on Linux under WSL. The `.deb` and `tar.gz` packages were built and checked
   on one machine. A desktop session outside WSL (X11 or Wayland, with and without a GPU driver) has not been
@@ -190,6 +190,7 @@ Any other agent that speaks the Agent Client Protocol can be added in the settin
 
 An agent runs with your user's permissions. Ferrum relays its permission questions and lets you review and
 revert the file changes it made in the folder. It cannot confine the agent to the folder and cannot undo the
+commands it ran.
 
 **Agent Mode** is a second way to use the same window: a chat list, the chat, and file changes shown as cards
 with a diff, with no editor on screen. It starts none of the editor's services (language servers, git, file
@@ -202,12 +203,15 @@ per folder: an agent can use a key only in a trusted folder where you switched t
 file can switch it on, and chats in Agent Mode get no Vault access unless you turn that on.
 
 Checked against the real Claude Code on Linux (WSL) only; not run against the real Codex, on Windows or on
+macOS.
 
 ## Install
 
 Prebuilt installers are not published yet, so for now build from source.
 
 The packaging is in the tree: an MSI and a portable zip for Windows, a `.deb` and a `tar.gz` for Linux.
+`packaging/guides/INSTALL.md` describes them, including what a first start asks and how to install on an
+offline machine; the packages ship it as `INSTALL.md`.
 
 ## Build from source
 
@@ -237,9 +241,11 @@ remote server (see "Build the remote server").
    ```
 
    `.\build-windows.ps1` makes the same release build through the build script.
-5. A quick test: `cargo test -p ferrum-vault --lib`. `cargo test --workspace` does not pass on Windows today
+5. A quick test: `cargo test -p ferrum-vault --lib`. `cargo test --workspace` does not pass on Windows today:
+   some test programs fail or do not compile there.
 
-Checked: the author builds and runs Ferrum this way on Windows 11. The quick test passed in the run recorded
+Checked: the author builds and runs Ferrum this way on Windows 11. The quick test passed in the last recorded
+Windows run.
 
 ### Linux
 
@@ -267,6 +273,7 @@ run time. To run you need a Wayland or X11 session and these libraries, which a 
    ```
 
 4. A quick test: `cargo test -p ferrum-text --lib`. For the tests that cover what you changed:
+   `scripts/test-changed.sh`.
 
 Inside WSL the window comes from WSLg and the CPU renderer is used. On Linux with a native GPU driver the GPU
 renderer is used (it loads Vulkan or EGL at run time); `FERRUM_RENDERER=software` forces the CPU renderer.
@@ -321,6 +328,7 @@ scripts/build-server.sh              # prints the path, size and SHA-256 of the 
 ```
 
 A build from source has no download list, so point the editor at the server with the environment variable
+`FERRUM_SERVER_BIN` (`packaging/guides/WINDOWS.md` shows it for Windows).
 
 Checked: `scripts/build-server.sh` built a static x86_64 server on Ubuntu 24.04 under WSL2 for this README.
 Connecting with a server built this way was not tried again; the aarch64 server was not built.
@@ -337,6 +345,7 @@ Connecting with a server built this way was not tried again; the aarch64 server 
   blocks it until it is opened with right-click > Open. It is built for the Mac's own architecture only.
 
 Checked: the author builds the Windows zip and MSI on Windows 11. The Linux packages were built and checked on one
+machine earlier; `packaging/guides/INSTALL.md` describes the packages.
 `scripts/package-macos.sh --check --dmg` was run on one Apple M1 Mac (2026-12-11) and its check passed.
 
 ## Remote
@@ -353,12 +362,13 @@ to the editor only through that one connection's standard input and output: no l
 the connection closes. An offline machine can install the server from a file.
 
 A build from source has no download list: see "Build the remote server". The download from the release
+page has not been verified yet.
 
 ## Documentation
 
-
-These are working design documents. Parts of them describe plans or an earlier state. Where a document and
-the code disagree, the code is right; please open an issue.
+- [Installing](packaging/guides/INSTALL.md) and [Windows](packaging/guides/WINDOWS.md): the user guides the
+  packages ship.
+- [The `ferrum` crate](crates/ferrum/README.md): how the editor's source is organised.
 
 ## Security
 
@@ -369,7 +379,7 @@ a public issue. See [SECURITY.md](SECURITY.md).
 
 Issues and pull requests are welcome. Ferrum is alpha, so expect things to move.
 
-Before you send a change, run the tests for what you touched: `scripts/test-changed.sh`
+Before you send a change, run the tests for what you touched: `scripts/test-changed.sh`. Running every test takes hours; the script picks the ones that cover
 your change.
 
 Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in the work by
