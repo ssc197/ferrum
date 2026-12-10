@@ -168,6 +168,9 @@ pub fn default_settings() -> Value {
         "workbench.hover.delay": 500,
         "explorer.confirmDragAndDrop": true,
         "window.zoomLevel": 0,
+        // Which renderer draws the window: "auto" | "cpu" | "gpu". User layer only (never read
+        // from a folder's settings); takes effect at the next start.
+        "ferrum.window.renderer": "auto",
         "terminal.integrated.shell.linux": null,
         "terminal.integrated.fontSize": 13.5,
         "terminal.integrated.defaultProfile.linux": null,
@@ -635,6 +638,13 @@ impl Settings {
     pub fn color_theme(&self) -> String {
         self.get_string("workbench.colorTheme")
     }
+    /// `ferrum.window.renderer` as the user's own settings file says it (`None`: not set or not a
+    /// string). The user layer only, trusted folder or not: a folder's settings must not make
+    /// Ferrum load a graphics driver. Validation (`auto` / `cpu` / `gpu`) is the caller's.
+    pub fn renderer_setting(&self) -> Option<String> {
+        lookup(&self.user, "ferrum.window.renderer").and_then(|v| v.as_str().map(str::to_string))
+    }
+
     pub fn terminal_shell(&self) -> Option<String> {
         self.get::<Option<String>>("terminal.integrated.shell.linux").flatten()
     }
@@ -1139,6 +1149,27 @@ mod tests {
         let s = Settings::load(d.path().join("none.json"), None);
         assert_eq!(s.tab_size(), 4);
         assert_eq!(s.font_size(), 13.5);
+    }
+
+    /// A folder's `ferrum.window.renderer` is never read, trusted or not; the user's own is.
+    #[test]
+    fn the_renderer_setting_comes_from_the_user_layer_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let user = dir.path().join("user.json");
+        let ws = dir.path().join("ws");
+        fs::create_dir_all(ws.join(".vscode")).unwrap();
+        fs::write(ws.join(".vscode/settings.json"), r#"{ "ferrum.window.renderer": "gpu" }"#).unwrap();
+        let mut s = Settings::load(user.clone(), Some(&ws));
+        assert_eq!(s.renderer_setting(), None, "workspace value, trusted: ignored");
+        s.set_workspace_restriction(Some(|k| k.starts_with("ferrum.window.")));
+        assert_eq!(s.renderer_setting(), None, "workspace value, restricted: ignored");
+        fs::write(&user, r#"{ "ferrum": { "window.renderer": "cpu" } }"#).unwrap();
+        let mut s = Settings::load(user.clone(), Some(&ws));
+        assert_eq!(s.renderer_setting().as_deref(), Some("cpu"), "the user's value wins over the folder's gpu");
+        s.set_workspace_restriction(None);
+        assert_eq!(s.renderer_setting().as_deref(), Some("cpu"));
+        fs::write(&user, r#"{ "ferrum.window.renderer": 7 }"#).unwrap();
+        assert_eq!(Settings::load(user, Some(&ws)).renderer_setting(), None, "not a string");
     }
 
     #[test]

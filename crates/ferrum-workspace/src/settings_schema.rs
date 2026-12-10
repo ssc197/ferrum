@@ -193,6 +193,19 @@ pub static SCHEMA: &[SettingDef] = &[
     d("ferrum.density", Appearance, "How much room rows, tabs and bars take.", Segmented(DENSITY)).titled("Density").common(),
     d("editor.minimap.enabled", Appearance, "Show the minimap at the side of the editor.", Bool).titled("Minimap").common(),
     d("window.zoomLevel", Appearance, "The zoom level of the window: 0 is 100 %, each step above or below is 20 % larger or smaller.", Number { min: -5.0, max: 8.0, step: 1.0 }),
+    d(
+        "ferrum.window.renderer",
+        Appearance,
+        "Which renderer draws the window. Takes effect the next time Ferrum starts.",
+        Enum(&[
+            ("auto", "Ferrum chooses: the CPU renderer on Windows and in WSL, the GPU renderer on Linux with a graphics driver."),
+            ("cpu", "Always the CPU renderer. Needs no graphics driver."),
+            ("gpu", "The GPU renderer. Uses more memory; falls back to the CPU renderer if it cannot start."),
+        ]),
+    )
+    .titled("Renderer")
+    .labeled(&[("auto", "Auto"), ("cpu", "CPU"), ("gpu", "GPU")])
+    .user_only(),
     d("window.commandCenter", Appearance, "Show the search box (command centre) in the title bar.", Bool),
     d("breadcrumbs.enabled", Appearance, "Show the breadcrumb row above the editor.", Bool),
     d("workbench.layoutControl.enabled", Appearance, "Show the layout buttons in the title bar.", Bool),
@@ -429,6 +442,22 @@ mod tests {
         for def in SCHEMA {
             assert!(map.contains_key(def.key), "{} has a SettingDef but no default", def.key);
         }
+    }
+
+    /// `ferrum.window.renderer`: a dropdown of exactly auto / cpu / gpu, default auto, one plain
+    /// description per value, user layer only.
+    #[test]
+    fn the_renderer_setting_has_three_values_and_defaults_to_auto() {
+        let def = find("ferrum.window.renderer").expect("in the schema");
+        let Kind::Enum(values) = def.kind else { panic!("an enum (dropdown), got {:?}", def.kind) };
+        assert_eq!(values.iter().map(|(v, _)| *v).collect::<Vec<_>>(), ["auto", "cpu", "gpu"]);
+        assert!(values.iter().all(|(_, d)| d.ends_with('.') && d.len() > 15), "one sentence per value");
+        assert_eq!(default_settings()["ferrum.window.renderer"], "auto");
+        assert_eq!(def.scope, Scope::UserOnly);
+        assert_eq!(def.category, Category::Appearance);
+        assert!(def.description.ends_with("Takes effect the next time Ferrum starts."), "{}", def.description);
+        assert!(values.iter().all(|(v, d)| value_fits(def, &Value::from(*v)) && !d.is_empty()));
+        assert!(!value_fits(def, &Value::from("software")), "only cpu, gpu, auto");
     }
 
     /// The older user-defined terminal agents are not offered: no entry in the list the Settings editor shows.

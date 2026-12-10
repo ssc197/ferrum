@@ -684,6 +684,8 @@ pub struct Workbench {
     /// Which built-in features are on (read from the user settings at startup; `features::apply` follows a
     /// change of the settings, and `features::set_state` is the one place both copies change).
     pub features: crate::features::Features,
+    /// The active renderer and what decided it ([`crate::renderer`]).
+    pub renderer: crate::renderer::Renderer,
     /// Which features [`crate::features::install`] has installed (a process installs each once).
     pub features_installed: crate::features::Features,
     /// The feature whose install function is running (views register under it).
@@ -913,6 +915,7 @@ impl Workbench {
             focus: Focus::Editor,
             workspace: None,
             watcher: None,
+            renderer: crate::renderer::Renderer::new(cx.renderer(), &settings),
             settings,
             features,
             features_installed: crate::features::Features::none(),
@@ -1017,6 +1020,9 @@ impl Workbench {
         if !features.on(crate::features::Feature::Remote) && wb.start.remote.take().is_some() {
             log::info!("Remote development is turned off: a remote folder given at start-up is ignored");
             wb.notify_feature_off(crate::features::Feature::Remote);
+        }
+        if wb.renderer.info.announce_fallback() {
+            wb.notify(Level::Warning, crate::renderer::FALLBACK_NOTICE);
         }
         if wb.start.agents_off_notice && !features.on(crate::features::Feature::Agents) {
             wb.notify_feature_off(crate::features::Feature::Agents);
@@ -1296,6 +1302,9 @@ impl Workbench {
         let switches = crate::features::Features::from_user(&self.settings);
         if switches != self.features {
             crate::features::apply(self, cx, switches);
+        }
+        if let Some(notice) = self.renderer.settings_changed(&self.settings) {
+            self.notify(Level::Info, notice);
         }
         let s = &self.settings;
         let defaults = ferrum_workspace::settings::default_settings();
