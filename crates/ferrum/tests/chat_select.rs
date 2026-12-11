@@ -551,3 +551,71 @@ fn screenshots_when_asked_for() {
         }
     }
 }
+
+const TABLE_REPLY: &str = "Results:\n\n| Start (UTC) | Source location | Notes |\n|---|:---:|---:|\n| 2026-12-01 08:00 | S11E25 | **ok** |\n| 2026-12-01 12:00 | S11E26 | see [log](http://x) |\n\nThat is all.";
+
+#[test]
+fn a_table_in_an_answer_is_laid_out_as_a_grid_inside_the_message() {
+    let e = chat_env(TABLE_REPLY);
+    let st = go(&e, &chat_setup());
+    let tables = st["chat"]["tables"].as_array().unwrap_or_else(|| panic!("no tables: {}", st["chat"]));
+    assert_eq!(tables.len(), 1, "{tables:?}");
+    let t = &tables[0];
+    assert_eq!((t["rows"].as_u64(), t["cols"].as_u64()), (Some(2), Some(3)));
+    let r = &t["rect"];
+    assert!(f(&r[2]) > 100.0 && f(&r[3]) > 60.0, "{r}");
+    // the cells are painted lines of selectable text inside the table's rect, a row to a
+    // line of the grid, the paragraph after it below it
+    let ls = lines_of(&st);
+    let (a, b, last) = (find(&ls, "S11E25"), find(&ls, "S11E26"), find(&ls, "That is all."));
+    assert!(a.3 >= f(&r[1]) && a.3 <= f(&r[1]) + f(&r[3]), "{a:?} in {r}");
+    assert!(b.3 > a.3 && last.3 > f(&r[1]) + f(&r[3]), "rows in order, text below");
+    assert_eq!(find(&ls, "2026-12-01 08:00").3, a.3, "the cells of a row share a line");
+    // a narrow window wraps the cells instead of running past the message
+    let st = go(&e, &format!("{}resize 520 700\nsettle\nwait 300\nsettle\n", chat_setup()));
+    let t = &st["chat"]["tables"][0];
+    let r = &t["rect"];
+    assert!(f(&r[0]) + f(&r[2]) <= 520.0, "{r}");
+    assert_eq!(t["cols"].as_u64(), Some(3));
+}
+
+#[test]
+fn dragging_across_a_table_copies_its_rows_with_cells_split_by_tabs() {
+    let e = chat_env(TABLE_REPLY);
+    let setup = chat_setup();
+    let ls = lines_of(&go(&e, &setup));
+    let (head, last) = (find(&ls, "Start (UTC)"), find(&ls, "That is all."));
+    let copied = pasted(&e, &format!("{setup}drag {} {}\nkey ctrl+c\n", pt(head, 0), pt(last, 4)));
+    assert!(copied.contains("Start (UTC)\tSource location\tNotes\n2026-12-01 08:00\tS11E25\tok\n"), "{copied:?}");
+}
+
+/// With `FERRUM_SHOTS=dir` set: a PNG of an answer with a table (wide and narrow window) in
+/// both themes. Without it this test does nothing.
+#[test]
+fn table_screenshots_when_asked_for() {
+    let Some(dir) = std::env::var_os("FERRUM_SHOTS").map(std::path::PathBuf::from) else { return };
+    std::fs::create_dir_all(&dir).unwrap();
+    for (theme, tag) in [("Default Dark Modern", "dark"), ("Default Light Modern", "light")] {
+        let e = env_with(true, "generic", json!([]), json!({"ferrum.agent.defaultAgent": "claude-code", "workbench.colorTheme": theme}));
+        let bin = e.root.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::os::unix::fs::symlink(FAKE_CLAUDE, bin.join("claude")).unwrap();
+        std::fs::write(bin.join("claude.json"), json!({"turns": [[{"text": TABLE_REPLY}]]}).to_string()).unwrap();
+        for size in ["900x720", "560x720"] {
+            let shot = dir.join(format!("table-{tag}-{size}.png"));
+            std::fs::write(e.root.join("shots.txt"), format!("{}settle\nwait 200\nshot {}\n", chat_setup(), shot.display())).unwrap();
+            let o = std::process::Command::new(env!("CARGO_BIN_EXE_ferrum"))
+                .args(["--size", size, "--script"])
+                .arg(e.root.join("shots.txt"))
+                .arg(&e.ws)
+                .env("FERRUM_CONFIG_DIR", &e.cfg)
+                .env("FERRUM_STATE_DIR", e.root.join("state"))
+                .env("FERRUM_LOG", "warn")
+                .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+                .output()
+                .unwrap();
+            assert!(o.status.success(), "{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+            assert!(shot.exists());
+        }
+    }
+}

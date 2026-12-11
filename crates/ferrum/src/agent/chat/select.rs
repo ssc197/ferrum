@@ -527,6 +527,12 @@ impl ChatView {
         // the code blocks: where they are, and the copy button of the one under the pointer
         let mut by = y;
         for (l, code) in parts.blocks() {
+            for t in &l.tables {
+                let r = Rect::new(x + t.rect.x, by + t.rect.y, t.rect.w, t.rect.h);
+                if r.bottom() >= clip.y && r.y <= clip.bottom() {
+                    self.painted.tables.push(json!({"rows": t.rows, "cols": t.cols, "rect": [r.x, r.y, r.w, r.h]}));
+                }
+            }
             let bh = if *code { l.height + pad * 2.0 } else { l.height };
             if *code {
                 let r = Rect::new(x, by, w, bh);
