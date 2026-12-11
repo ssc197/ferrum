@@ -983,8 +983,9 @@ if [ "$CHECK" = 1 ]; then
       local g="$1" file="$2" body="$3" d="$CK/smoke-$1"
       mkdir -p "$d/home" "$d/config" "$d/state" "$d/components" "$d/ws"
       printf '%s' "$body" > "$d/ws/$file"
+      # The file is opened from the command line: workbench.test.open is a test-only command, which a
+      # release binary does not register.
       {
-        printf 'cmd workbench.test.open {"path": "%s"}\n' "$d/ws/$file"
         printf 'wait-for 15000 /active/loaded == true\n'
         printf 'wait-state 15000 /components/grammars/grammars-%s "loaded"\n' "$g"
         printf 'wait-for 15000 /docs/0/syntax/tokens > 0\n'
@@ -992,7 +993,7 @@ if [ "$CHECK" = 1 ]; then
       } > "$d/script.txt"
       env -u XDG_CONFIG_HOME -u XDG_STATE_HOME -u XDG_DATA_HOME -u XDG_DATA_DIRS -u FERRUM_INSTALL_DIR -u FERRUM_TEST_COMPONENTS_MANIFEST \
         HOME="$d/home" FERRUM_CONFIG_DIR="$d/config" FERRUM_STATE_DIR="$d/state" FERRUM_COMPONENTS_DIR="$d/components" \
-        timeout 120 "$CK/p-run/bin/ferrum" --no-render --size 1440x900 --script "$d/script.txt" > "$d/run.log" 2>&1 \
+        timeout 120 "$CK/p-run/bin/ferrum" --no-render --size 1440x900 --script "$d/script.txt" "$d/ws/$file" > "$d/run.log" 2>&1 \
         || { tail -n 20 "$d/run.log" >&2; fail "smoke test: the installed binary did not load grammars-$g and highlight $file"; }
       [ "$(jget "$d/state.json" "/components/grammars/grammars-$g")" = loaded ] || fail "smoke test: grammars-$g is not loaded"
       [ "$(jget "$d/state.json" "/components/grammarDiscards/grammars-$g")" = 0 ] || fail "smoke test: a copy of grammars-$g was discarded"
