@@ -348,6 +348,26 @@ fn parallel_calls_each_get_a_card() {
     assert_eq!(got, vec![body(1), body(2)]);
 }
 
+/// Allow Once sends the decision at the click: the agent waits in silence for its tool's
+/// answer (nothing else wakes the window), so the window handles no wake after the click
+/// (`hold`) and the decision has still gone to the service; the agent gets its answer and the
+/// turn ends.
+#[test]
+fn allow_once_is_sent_without_another_wake() {
+    let srv = server();
+    let turns = json!([[fetch("tst", "GET", "/prompts", None, 7), {"text": "done"}]]);
+    let e = claude_and_vault(json!({ "turns": turns }), &srv.origin());
+    let s = format!("{}{PAST_GUARD}{}hold 2000\n{}{}{}", until_cards(1), answer(1, 1), dump(&e, "h.json"), turn_done(0), dump(&e, "a.json"));
+    go(&e, &s);
+    let h = state(&e, "h.json");
+    assert_eq!((hub_of(&h)["waiting"].clone(), hub_of(&h)["decides"].clone()), (json!(0), json!(1)), "the decision went out at the click: {}", hub_of(&h));
+    let (v, err) = answer_to(&e, 7);
+    assert!(!err, "the call failed: {v}");
+    assert_eq!(srv.requests().len(), 1, "exactly the approved request");
+    let a = state(&e, "a.json");
+    assert_eq!(card(&a, 0)["answer"], "Allowed once and sent", "{}", card(&a, 0));
+}
+
 /// An answer carrying card 1's signature against card 2 (the same id, new content) is refused:
 /// nothing is sent and card 2 still waits; card 2's own signature sends body B.
 #[test]

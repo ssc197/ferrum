@@ -338,6 +338,29 @@ fn a_call_held_by_pause_gets_no_extra_time() {
     assert_eq!((hub_of(&a)["stale"].clone(), hub_of(&a)["decides"].clone()), (json!(1), json!(0)), "{}", hub_of(&a));
 }
 
+/// Resume releases the call Pause held and it goes to the service at once: the agent waits
+/// in silence for its answer (nothing else wakes the window), so the window handles no wake
+/// after Resume (`hold`) and the call has still been sent.
+#[test]
+fn a_call_released_by_resume_is_sent_without_another_wake() {
+    let srv = server();
+    let e = claude_and_vault(json!({"turns": [[{"sleep_ms": 1500}, fetch("stage", "GET", "/echo", None, 41), {"text": "after"}]]}), &srv.origin());
+    let s = format!(
+        "{}{OPEN_CLAUDE}{SUBMIT}wait-for 20000 /agent/conns/0/session != null\ncmd agent.pause\nwait-for 20000 /agent/conns/0/runState == \"Paused\"\nwait 3000\n{}cmd agent.resume\nhold 2000\n{}{}{}",
+        unlock_lines(),
+        dump(&e, "p.json"),
+        dump(&e, "h.json"),
+        turn_done(0),
+        dump(&e, "a.json")
+    );
+    go(&e, &s);
+    assert_eq!(hub_of(&state(&e, "p.json"))["sent"], 0, "Pause held the call");
+    assert_eq!(hub_of(&state(&e, "h.json"))["sent"], 1, "the released call went out at Resume");
+    let (v, err) = answer_to(&e, 41);
+    assert!(!err, "the call failed: {v}");
+    assert_eq!(srv.requests().len(), 1);
+}
+
 #[test]
 fn an_answer_just_inside_the_timeout_is_sent() {
     let srv = server();

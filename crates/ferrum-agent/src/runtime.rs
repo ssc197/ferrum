@@ -1024,6 +1024,11 @@ impl AgentRuntime {
         self.polled
     }
 
+    /// UI events wait to be taken ([`take_events`](Self::take_events)).
+    pub fn has_events(&self) -> bool {
+        !self.out.is_empty()
+    }
+
     /// The UI events produced by direct calls (e.g. [`recheck_prompts`](Self::recheck_prompts)).
     pub fn take_events(&mut self) -> Vec<RuntimeEvent> {
         std::mem::take(&mut self.out)
