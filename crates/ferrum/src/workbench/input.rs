@@ -245,6 +245,20 @@ impl Workbench {
         ferrum_gfx::Rect::new(0.0, 0.0, self.size.w, self.layout.status.y)
     }
 
+    /// The pointer moved to `pos` (`None`: left the window): the toast button or close cross
+    /// under it takes the hover state and the hand. A frame is asked for only when what is
+    /// hovered changes; the move itself does not repaint.
+    fn toast_hover(&mut self, pos: Option<ferrum_gfx::Point>, cx: &mut Cx) {
+        if self.toasts.list.is_empty() && self.toasts.hover.is_none() {
+            return;
+        }
+        let hit = pos.and_then(|p| self.toasts.hit_at(self.toast_area(), &self.m, p));
+        if self.toasts.set_hover(hit) {
+            cx.set_cursor(if hit.is_some() { CursorIcon::Pointer } else { CursorIcon::Default });
+            cx.request_redraw();
+        }
+    }
+
     /// A mouse press at `pos` on a toast: close button, an action button (dismisses the
     /// toast, then runs the command) or the toast body (swallowed). Returns whether it hit.
     pub fn press_toast(&mut self, cx: &mut Cx, pos: ferrum_gfx::Point) -> bool {
@@ -378,6 +392,11 @@ impl Workbench {
         if self.quitting() && self.modal.is_none() {
             cx.request_redraw();
             return;
+        }
+        match ev {
+            Event::MouseMove { pos, .. } => self.toast_hover(Some(*pos), cx),
+            Event::MouseLeave => self.toast_hover(None, cx),
+            _ => {}
         }
         // An overlay on top of the welcome page: nothing under it is hovered (the overlay takes the
         // pointer, so no move would end it), and the hand goes with it.
@@ -1006,6 +1025,9 @@ impl Workbench {
                 // The page's rows, links and controls take a click: the hand (the same Pointer a link
                 // in the editor shows).
                 if super::welcome::hover_is_page(hover) {
+                    cursor = CursorIcon::Pointer;
+                }
+                if self.toasts.hover.is_some() {
                     cursor = CursorIcon::Pointer;
                 }
                 cx.set_cursor(cursor);

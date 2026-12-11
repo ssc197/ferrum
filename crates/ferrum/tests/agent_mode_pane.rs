@@ -459,3 +459,29 @@ fn at_and_the_plus_icon_in_agent_mode() {
     assert!(p["quickInput"].is_null() || p["quickInput"]["items"].is_null(), "no in-app list: {}", p["quickInput"]);
     assert_eq!(p["dialog"]["request"]["kind"], "files");
 }
+
+// ---- no keyboard ring before a key
+
+/// The state after the window opened in Agent Mode and nothing was pressed.
+fn started(e: &Env) -> Value {
+    agent(e, &format!("settle\nwait 400\nsettle\n{}", dump(e, "start.json")));
+    state(e, "start.json")
+}
+
+#[test]
+fn no_header_or_page_control_shows_a_focus_ring_before_a_key() {
+    // an agent that is ready
+    let e = setup(json!([]));
+    let st = started(&e);
+    assert!(st["agent"]["view"]["ring"].is_null(), "ready agent: {}", st["agent"]["view"]);
+    assert!(st["chromeFocus"]["part"].is_null(), "{}", st["chromeFocus"]);
+    // an agent whose program is not there: the page that says so
+    let e = env_with(
+        true,
+        "claude",
+        json!([]),
+        json!({ "ferrum.agent.customAgents": [{ "id": "fake", "name": "Fake Agent", "command": "/nonexistent/agent-bin", "args": [], "preferredMode": "default", "usesClientFs": false, "usesClientTerminal": false }] }),
+    );
+    let st = started(&e);
+    assert!(st["agent"]["view"]["ring"].is_null(), "missing agent: {}", st["agent"]["view"]);
+}

@@ -612,7 +612,7 @@ fn failed(wb: &mut Workbench, id: &str, error: &FetchError, after: After) {
     fail(wb, id, if cancelled { Level::Info } else { Level::Error }, &error.message());
     // A connection that waited for this file says so: it is still waiting, and asks again.
     if after == After::ResumeRemote {
-        server::download_ended(wb, id, cancelled, &error.message());
+        server::download_ended(wb, id, cancelled, &server::reason(error));
     }
     wb.update_builtin_status();
 }

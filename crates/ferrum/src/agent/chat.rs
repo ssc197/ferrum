@@ -1373,6 +1373,7 @@ impl SidebarView for ChatView {
                 let want = wb.agent.last_choice.clone().map(Act::ChooseAgent);
                 let at = want.and_then(|w| self.acts.iter().position(|(_, a)| *a == w));
                 self.focus_at(at);
+                self.mouse_focus = true;
             }
             self.mirror(wb, None);
             return;
@@ -3165,8 +3166,11 @@ impl ChatView {
             Screen::Blocked(super::Unavailable::Restricted) => Some(Act::Trust),
             Screen::Blocked(_) => None,
         };
-        let at = want.and_then(|w| self.acts.iter().position(|(_, a)| *a == w)).or_else(|| self.acts.iter().position(|(_, a)| a.focusable() && !matches!(a, Act::NewChat | Act::More | Act::History | Act::Follow | Act::ReviewTab)));
+        let header = |a: &Act| matches!(a, Act::NewChat | Act::More | Act::History | Act::Follow | Act::ReviewTab | Act::TitleRename | Act::ProjectChip | Act::Changes);
+        let at = want.and_then(|w| self.acts.iter().position(|(_, a)| *a == w)).or_else(|| self.acts.iter().position(|(_, a)| a.focusable() && !header(a)));
         self.focus_at(at);
+        // placed by the page, not by a key: no ring until a key moves the focus
+        self.mouse_focus = true;
     }
 
     /// A button of the welcome (no composer there, so its one primary action may be Rust);

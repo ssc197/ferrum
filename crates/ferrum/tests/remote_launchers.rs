@@ -692,6 +692,52 @@ fn tampered_server_download_is_refused() {
     assert!(toasts.iter().any(|t| t.as_str().is_some_and(|t| t.starts_with("The download failed."))), "{toasts:?}");
 }
 
+/// The prompt after a failed download of the server: what happened, in one short message with the
+/// way out, and the question again.
+fn failed_prompt(r: &Run) -> String {
+    let toasts = r.state["notifications"].as_array().unwrap();
+    toasts.iter().filter_map(|t| t.as_str()).find(|t| t.starts_with("The download failed.")).unwrap_or_else(|| panic!("no failed prompt: {toasts:?}")).to_string()
+}
+
+fn failed_with(fault: ferrum_components::fake_release::Fault) -> String {
+    let e = env();
+    record_trust(&e, Launcher::Ssh, false);
+    let c = comp(&e);
+    c.release.set_fault(&c.path, Some(fault));
+    let script = format!(
+        "wait-for 60000 /notifications contains \"{}\"\n\
+         cmd ferrum.components.install {{\"id\": \"server-x86_64\", \"then\": \"resumeRemote\"}}\n\
+         wait-for 60000 /notifications contains \"The download failed.\"\n\
+         settle",
+        needs_text(&c)
+    );
+    let r = run_comp(&e, &c, &script);
+    assert_eq!(r.code, 0, "{}", tail(&r.err));
+    assert_eq!(r.state["remote"]["state"], "needsServer", "{}", r.state["remote"]);
+    failed_prompt(&r)
+}
+
+#[test]
+fn a_missing_release_file_is_said_with_the_way_to_install_it() {
+    let text = failed_with(ferrum_components::fake_release::Fault::Status(404));
+    assert!(
+        text.starts_with(
+            "The download failed. The file was not found at the release (404). Use Install from File... with the file from the release page or the build's install-from-file folder. Ferrum still needs its server for "
+        ),
+        "{text}"
+    );
+    assert!(!text.contains("http") && !text.contains('?'), "{text}");
+}
+
+#[test]
+fn a_server_error_and_a_bad_checksum_say_what_to_do() {
+    use ferrum_components::fake_release::Fault;
+    let text = failed_with(Fault::Status(503));
+    assert!(text.starts_with("The download failed. The release server answered 503. Try again later, or use Install from File..."), "{text}");
+    let text = failed_with(Fault::Tamper);
+    assert!(text.starts_with("The download failed. The file did not match its checksum, so nothing was installed. Use Install from File..."), "{text}");
+}
+
 #[test]
 fn a_refused_copy_is_said_to_be_refused() {
     let e = env();
