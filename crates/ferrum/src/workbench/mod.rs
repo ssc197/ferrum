@@ -1991,6 +1991,9 @@ impl Workbench {
         // AI agents (reports itself whether anything visible changed).
         redraw |= crate::agent::on_wake(self, cx);
         redraw |= crate::vault::on_wake_all(self, cx);
+        redraw |= crate::agent::after_vault(self, cx);
+        #[cfg(debug_assertions)]
+        crate::agent::count_left_events(self);
         redraw |= crate::agent_mode::on_wake(self, cx);
         pt.mark("wake:agent");
         for i in 0..self.aux.views.len() {

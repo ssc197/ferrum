@@ -239,6 +239,9 @@ pub struct AgentService {
     pub attention: BTreeMap<String, Option<CardId>>,
     /// Paints of the chat view (tests: none while it is hidden).
     pub chat_paints: u64,
+    /// Debug builds: wakes that ended with a runtime's events not handled, which would wait
+    /// for an unrelated wake ([`count_left_events`]).
+    pub events_left: u64,
     /// Stops asked of subagents (pending, refused).
     pub subagent_stops: subagents::Stops,
     /// `Workbench::frame_count` of the last paint of the chat view (an anchored dropdown
@@ -437,6 +440,7 @@ impl Default for AgentService {
             chat_dirty: false,
             attention: BTreeMap::new(),
             chat_paints: 0,
+            events_left: 0,
             subagent_stops: Default::default(),
             chat_frame: 0,
             last_chat_frame_ms: 0,
@@ -1752,6 +1756,10 @@ fn answer_shown(wb: &mut Workbench, id: CardId, choice: &Choice, shown: Option<u
     }
     wb.toasts.dismiss_key(&id.toast_key());
     wb.agent.chat_dirty = true;
+    // what the answer set off is handled now, not at the window's next wake: a Vault card's
+    // decision goes to the service from here (the agent waits for it in silence: no output of
+    // its own would wake the window)
+    flush_events(wb, &card.conn);
 }
 
 /// The card of connection `conn`'s prompt `p`.
@@ -1782,6 +1790,9 @@ pub fn run_control(wb: &mut Workbench, what: &str) {
         _ => rt.resume(&mut host::AppHost { wb }),
     });
     wb.agent.chat_dirty = true;
+    // the calls Step or Resume let through are handled now (a Vault call goes to the service
+    // from here; its agent waits in silence), not at the window's next wake
+    flush_events(wb, &id);
 }
 
 /// [`push_extra`] into chat `session` of `conn` (not necessarily the one on screen).
@@ -2100,24 +2111,7 @@ pub fn on_wake(wb: &mut Workbench, cx: &mut Cx) -> bool {
     // the queue: the next message once nothing is in its way (no work when it is empty)
     send::pump(wb);
     status::update(wb, cx);
-    if wb.agent.chat_dirty {
-        if chat_visible(wb) {
-            match chat_frame_due(wb, now) {
-                0 => {
-                    wb.agent.chat_dirty = false;
-                    wb.agent.last_chat_frame_ms = now;
-                    wb.agent.chat_frames += 1;
-                    wb.agent.chat_layout_due = true;
-                    visible = true;
-                }
-                wait => arm_chat_frame(wb, cx, wait),
-            }
-        } else {
-            // Hidden: nothing to paint (the status item shows the activity).
-            wb.agent.chat_dirty = false;
-            wb.agent.chat_skipped += 1;
-        }
-    }
+    visible |= chat_frame(wb, cx, now);
     if wb.agent.repaint_armed && !wb.timers.list.iter().any(|t| t.1 == TIMER_REPAINT) {
         wb.agent.repaint_armed = false;
     }
@@ -2128,6 +2122,61 @@ pub fn on_wake(wb: &mut Workbench, cx: &mut Cx) -> bool {
         wb.timers.request(cx, Duration::from_millis(ms), TIMER_WORK);
     }
     visible
+}
+
+/// The chat's frame for what changed in it (`chat_dirty`): now, or a timer for when it is due;
+/// a hidden chat paints nothing. True when the chat is painted now.
+fn chat_frame(wb: &mut Workbench, cx: &mut Cx, now: u64) -> bool {
+    if !wb.agent.chat_dirty {
+        return false;
+    }
+    if !chat_visible(wb) {
+        // Hidden: nothing to paint (the status item shows the activity).
+        wb.agent.chat_dirty = false;
+        wb.agent.chat_skipped += 1;
+        return false;
+    }
+    match chat_frame_due(wb, now) {
+        0 => {
+            wb.agent.chat_dirty = false;
+            wb.agent.last_chat_frame_ms = now;
+            wb.agent.chat_frames += 1;
+            wb.agent.chat_layout_due = true;
+            true
+        }
+        wait => {
+            arm_chat_frame(wb, cx, wait);
+            false
+        }
+    }
+}
+
+/// The Vault's part of a wake runs after [`on_wake`] (`vault::on_wake_all`): the runtime
+/// events its answers set off (the card a request needs, a card's end, a call let through)
+/// are handled in this same wake, and the chat gets its frame for what changed, as
+/// [`on_wake`] gives it for the agents' own events. Left for a later wake, they would wait
+/// for one that may never come: an agent waiting for its tool's answer is silent. No work
+/// when nothing is left.
+pub fn after_vault(wb: &mut Workbench, cx: &mut Cx) -> bool {
+    if !wb.agent.installed || wb.agent.conns.is_empty() {
+        return false;
+    }
+    let ids: Vec<String> = wb.agent.conns.keys().cloned().collect();
+    // handling an event may set off another (bounded: what is still left goes with the next wake)
+    for _ in 0..4 {
+        let mut handled = false;
+        for id in &ids {
+            let events = with_rt(wb, id, |rt, _| rt.take_events()).unwrap_or_default();
+            if !events.is_empty() {
+                handled = true;
+                handle_events(wb, id, events);
+            }
+        }
+        if !handled {
+            break;
+        }
+    }
+    chat_frame(wb, cx, ferrum_agent::util::now_ms())
 }
 
 /// When the chat's next frame (the one that lays out streamed text) may come: 0 = now;
@@ -2278,6 +2327,15 @@ fn preload_announced(wb: &mut Workbench, id: &str, session: &str) {
         v
     };
     preload(wb, paths);
+}
+
+/// Debug builds: count a wake whose agents' and Vault's work left a runtime's events for a
+/// later wake (`eventsLeft` in the dump).
+#[cfg(debug_assertions)]
+pub fn count_left_events(wb: &mut Workbench) {
+    if wb.agent.conns.values().any(|c| c.rt.as_ref().is_some_and(AgentRuntime::has_events)) {
+        wb.agent.events_left += 1;
+    }
 }
 
 /// The runtime's events of connection `id` now, in this wake: a local call the Vault endpoint
@@ -3229,6 +3287,7 @@ pub fn dump(wb: &Workbench) -> Value {
         "rssKb": std::fs::read_to_string("/proc/self/status").ok().and_then(|s| s.lines().find(|l| l.starts_with("VmRSS:")).and_then(|l| l.split_whitespace().nth(1)?.parse::<u64>().ok())),
         "chatSkipped": a.chat_skipped,
         "chatPaints": a.chat_paints,
+        "eventsLeft": a.events_left,
         "subagentStops": a.subagent_stops.len(),
         "attention": a.attention.keys().collect::<Vec<_>>(),
         "chatVisible": chat_visible(wb),

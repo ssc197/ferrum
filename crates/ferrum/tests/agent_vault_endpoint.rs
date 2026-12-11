@@ -1544,6 +1544,46 @@ fn a_write_waits_on_the_card_and_is_sent_only_after_allow_once() {
     nothing_leaked(&e, &out);
 }
 
+/// Allow Once on a local request's card sends the decision at the click: the agent's client
+/// waits in silence (nothing else wakes the window), so the window handles no wake after the
+/// click (`hold`) and the decision has still gone to the service.
+#[test]
+fn allow_once_on_a_local_request_is_sent_without_another_wake() {
+    let srv = server();
+    let e = setup(json!([[bg(quiet("GET", "/staging-api/echo")), join(), {"text": "done"}]]), &srv.origin(), false, None);
+    let s = format!("{}{PAST_GUARD}{}hold 2000\n{}{}{}", until_cards(1), allow(1), dump(&e, "h.json"), turn_done(0), dump(&e, "a.json"));
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    let h = state(&e, "h.json");
+    assert_eq!((hub_of(&h)["waiting"].clone(), hub_of(&h)["decides"].clone()), (json!(0), json!(1)), "the decision went out at the click: {}", hub_of(&h));
+    assert_eq!(srv.requests().len(), 1, "exactly the approved request");
+    let r = answers(&e);
+    assert_eq!(r.len(), 1, "{r:?}");
+    assert_eq!(status(&r[0]), 200, "{}", r[0]);
+    let a = state(&e, "a.json");
+    assert_eq!(card(&a, 0)["answer"], "Allowed once and sent", "{}", card(&a, 0));
+    nothing_leaked(&e, &out);
+}
+
+/// What the Vault's answers set off in the chat's runtime is handled in the same wake: the
+/// card a local request needs is in the chat at the end of the wake that brought the
+/// service's answer (the agent's client waits in silence, so no other wake would bring it),
+/// and the allowed answer's end of the card too. No wake of the run ends with runtime events
+/// left for a later one (`/agent/eventsLeft`, counted by debug builds).
+#[test]
+fn no_wake_leaves_the_vaults_runtime_events_for_a_later_one() {
+    let srv = server();
+    let e = setup(json!([[bg(quiet("GET", "/staging-api/echo")), join(), {"text": "done"}]]), &srv.origin(), false, None);
+    let s = format!("{}{PAST_GUARD}{}{}{}", until_cards(1), allow(1), turn_done(0), dump(&e, "a.json"));
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    let a = state(&e, "a.json");
+    assert_eq!(card(&a, 0)["answer"], "Allowed once and sent", "{}", card(&a, 0));
+    assert_eq!(status(&answers(&e)[0]), 200);
+    assert_eq!(a["agent"]["eventsLeft"], 0, "a wake left the runtime's events for a later one");
+    nothing_leaked(&e, &out);
+}
+
 #[test]
 fn deny_answers_403_with_the_sentence_and_sends_nothing() {
     let srv = server();
