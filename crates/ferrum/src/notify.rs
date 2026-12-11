@@ -128,6 +128,16 @@ pub struct Notifications {
     /// The toast with keyboard focus (`notifications.focusToasts`): Enter shows more,
     /// Up / Down move, Escape leaves. Join cards are never focused.
     pub focused: Option<u64>,
+    /// The toast and the button or close cross the pointer is over.
+    pub hover: Option<(u64, ToastHit)>,
+}
+
+/// What of a toast the pointer is over.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ToastHit {
+    Close,
+    /// An action button: the index into `Toast::actions`.
+    Button(usize),
 }
 
 const MAX_TOASTS: usize = 4;
@@ -163,7 +173,35 @@ pub fn label_elided(button: Rect, label_w: f32, m: &Metrics) -> bool {
     label_w + m.px(28.0) > button.w + 0.5
 }
 
+/// The fill and text colour of a toast button: the first is the primary one; a button under
+/// the pointer takes the hover fill of its kind.
+pub fn button_colors(th: &UiTheme, primary: bool, hot: bool) -> (Color, Color) {
+    match (primary, hot) {
+        (true, false) => (th.button_bg, th.button_fg),
+        (true, true) => (th.button_hover_bg, th.button_fg),
+        (false, false) => (th.button_secondary_bg, th.button_secondary_fg),
+        (false, true) => (th.button_secondary_hover_bg, th.button_secondary_fg),
+    }
+}
+
 impl Notifications {
+    /// What the pointer at `pos` is over: a toast's close cross or one of its buttons (join
+    /// cards included). Anything else of a toast is not.
+    pub fn hit_at(&self, area: Rect, m: &Metrics, pos: Point) -> Option<(u64, ToastHit)> {
+        let b = self.layout(area, m).into_iter().find(|b| b.rect.contains(pos))?;
+        if b.close.contains(pos) {
+            return Some((b.id, ToastHit::Close));
+        }
+        b.buttons.iter().find(|(r, _)| r.contains(pos)).map(|(_, i)| (b.id, ToastHit::Button(*i)))
+    }
+
+    /// Set what is hovered; true when it changed (the only time a repaint is due).
+    pub fn set_hover(&mut self, hover: Option<(u64, ToastHit)>) -> bool {
+        let changed = self.hover != hover;
+        self.hover = hover;
+        changed
+    }
+
     /// The tooltip of the toast's button at `pos` (one layout for both): the full label of
     /// an action button that shows it elided, or "Clear Notification" on the close button;
     /// the button's rect with it, and whether it is the close cross.
@@ -337,6 +375,9 @@ impl Notifications {
         let before = self.list.len();
         self.list.retain(|t| t.id != id);
         self.hidden.retain(|t| t.id != id);
+        if self.hover.is_some_and(|(h, _)| h == id) {
+            self.hover = None;
+        }
         if self.list.len() != before {
             self.revision += 1;
             self.refill();
@@ -383,6 +424,7 @@ impl Notifications {
         }
         self.list.clear();
         self.hidden.clear();
+        self.hover = None;
     }
 
     /// The text width of a plain toast `w` wide (padding 16, the 16 px icon and 12 px, the
@@ -557,7 +599,7 @@ impl Notifications {
         for b in &boxes {
             let Some(t) = self.list.iter().find(|t| t.id == b.id) else { continue };
             if let Some(card) = &t.card {
-                paint_card(scene, cx, b, t, card, th, m);
+                paint_card(scene, cx, b, t, card, self.hover, th, m);
                 continue;
             }
             let r = b.rect;
@@ -605,11 +647,14 @@ impl Notifications {
                 let ty = track.y + (track.h - th_h) * (t.scroll as f32 / max).min(1.0);
                 scene.fill_rounded(Rect::new(track.x, ty, track.w, th_h), track.w * 0.5, th.get("scrollbarSlider.background", th.desc_fg.fade(0.3)));
             }
-            icons::draw(scene, Icon::Close, b.close.inset(m.px(6.0)), th.icon_subtle);
+            let close_hot = self.hover == Some((t.id, ToastHit::Close));
+            crate::view_kit::icon_button(scene, th, b.close, close_hot, |sc, _, _| {
+                icons::draw(sc, Icon::Close, b.close.inset(m.px(6.0)), if close_hot { th.icon_fg } else { th.icon_subtle })
+            });
             for (i, (br, ai)) in b.buttons.iter().enumerate() {
                 let Some(a) = t.actions.get(*ai) else { continue };
                 // The first button is the primary (filled) one.
-                let (bg, fg) = if i == 0 { (th.button_bg, th.button_fg) } else { (th.button_secondary_bg, th.button_secondary_fg) };
+                let (bg, fg) = button_colors(th, i == 0, self.hover == Some((t.id, ToastHit::Button(*ai))));
                 scene.fill_rounded(*br, m.px(8.0), bg);
                 let lw = t.wrap.as_ref().and_then(|w| w.button_w.get(*ai).copied()).unwrap_or(0.0);
                 let l = if label_elided(*br, lw, m) {
@@ -646,6 +691,12 @@ impl Notifications {
                     "rect": b.map(|b| j(b.rect)),
                     "close": b.map(|b| j(b.close)),
                     "showMore": b.and_then(|b| b.show_more).map(j),
+                    "text": b.map(|b| j(b.text)),
+                    "hover": match self.hover {
+                        Some((id, ToastHit::Close)) if id == t.id => serde_json::json!("close"),
+                        Some((id, ToastHit::Button(i))) if id == t.id => serde_json::json!({ "button": i }),
+                        _ => serde_json::Value::Null,
+                    },
                     "buttonRects": b.map(|b| b.buttons.iter().map(|(r, _)| j(*r)).collect::<Vec<_>>()),
                     "buttonLabelW": t.wrap.as_ref().map(|w| w.button_w.clone()),
                 })
@@ -670,7 +721,8 @@ fn needs_answer(t: &Toast) -> bool {
 
 /// The join request card: attention border, elevation 2, the avatar and the
 /// request, the security code block, the buttons (primary, secondary, ghost).
-fn paint_card(scene: &mut Scene, cx: &mut Cx, b: &ToastBox, t: &Toast, card: &JoinCard, th: &UiTheme, m: &Metrics) {
+#[allow(clippy::too_many_arguments)]
+fn paint_card(scene: &mut Scene, cx: &mut Cx, b: &ToastBox, t: &Toast, card: &JoinCard, hover: Option<(u64, ToastHit)>, th: &UiTheme, m: &Metrics) {
     let r = b.rect;
     let pad = m.px(18.0);
     crate::view_kit::popup_box(scene, th, m, r, m.px(14.0), th.surface_raised, th.attention_border, 2);
@@ -682,7 +734,10 @@ fn paint_card(scene: &mut Scene, cx: &mut Cx, b: &ToastBox, t: &Toast, card: &Jo
     scene.draw_text_line(&title, Point::new(tx, a.y), m.px(20.0));
     let from = crate::view_kit::ellipsize(cx, &card.from, FontId::UI, m.px(12.0), tw, th.desc_fg);
     scene.draw_text_line(&from, Point::new(tx, a.y + m.px(20.0)), m.px(16.0));
-    icons::draw(scene, Icon::Close, b.close.inset(m.px(5.0)), th.icon_subtle);
+    let close_hot = hover == Some((t.id, ToastHit::Close));
+    crate::view_kit::icon_button(scene, th, b.close, close_hot, |sc, _, _| {
+        icons::draw(sc, Icon::Close, b.close.inset(m.px(5.0)), if close_hot { th.icon_fg } else { th.icon_subtle })
+    });
     // The code block: radius 10, padding 10 12, the code right-aligned in the mono face.
     let blk = Rect::new(r.x + pad, a.bottom() + m.px(14.0), r.w - pad * 2.0, m.px(46.0));
     scene.fill_rounded(blk, m.px(10.0), th.editor_bg);
@@ -694,12 +749,13 @@ fn paint_card(scene: &mut Scene, cx: &mut Cx, b: &ToastBox, t: &Toast, card: &Jo
     let n = b.buttons.len();
     for (i, (br, ai)) in b.buttons.iter().enumerate() {
         let Some(act) = t.actions.get(*ai) else { continue };
-        let (bg, fg) = if i == 0 {
-            (Some(th.button_bg), th.button_fg)
-        } else if i + 1 == n && n > 1 {
-            (None, th.desc_fg)
+        let hot = hover == Some((t.id, ToastHit::Button(*ai)));
+        let (bg, fg) = if i + 1 == n && n > 1 && i != 0 {
+            // the ghost button: no fill until the pointer is over it
+            (hot.then(|| th.list_hover_bg.lerp(th.fg, 0.12)), if hot { th.fg } else { th.desc_fg })
         } else {
-            (Some(th.button_secondary_bg), th.button_secondary_fg)
+            let (bg, fg) = button_colors(th, i == 0, hot);
+            (Some(bg), fg)
         };
         if let Some(bg) = bg {
             scene.fill_rounded(*br, m.px(8.0), bg);
@@ -713,6 +769,24 @@ fn paint_card(scene: &mut Scene, cx: &mut Cx, b: &ToastBox, t: &Toast, card: &Jo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_hovered_button_takes_the_hover_fill_of_its_kind_in_every_theme() {
+        for name in ferrum_syntax::Theme::BUILTIN_NAMES {
+            let th = UiTheme::new(ferrum_syntax::Theme::builtin(name).expect("built in"));
+            let (rest, _) = button_colors(&th, true, false);
+            let (hot, fg) = button_colors(&th, true, true);
+            assert_eq!(rest, th.button_bg, "{name}");
+            assert_eq!(hot, th.button_hover_bg, "{name}");
+            assert_ne!(rest, hot, "{name}: the primary button shows no hover");
+            assert_eq!(fg, th.button_fg, "{name}");
+            let (rest, _) = button_colors(&th, false, false);
+            let (hot, _) = button_colors(&th, false, true);
+            assert_eq!(rest, th.button_secondary_bg, "{name}");
+            assert_eq!(hot, th.button_secondary_hover_bg, "{name}");
+            assert_ne!(rest, hot, "{name}: the secondary button shows no hover");
+        }
+    }
 
     fn keys(n: &Notifications) -> Vec<String> {
         n.list.iter().map(|t| t.key.clone().unwrap_or_else(|| t.message.clone())).collect()
