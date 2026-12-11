@@ -55,6 +55,29 @@ pub fn prompt(wb: &mut Workbench, label: &str, id: &str, size: u64, found: Found
     wb.toasts.push_keyed(TOAST, Level::Info, &text, actions(id, true), true);
 }
 
+/// Where the file can be had when the download does not work.
+const WAY_OUT: &str = "Use Install from File... with the file from the release page or the build's install-from-file folder.";
+
+/// What the prompt says of a failed download of the server: short, with the way out, and never a
+/// web address, a query or a path of this computer.
+pub fn reason(error: &ferrum_components::fetch::FetchError) -> String {
+    use ferrum_components::fetch::FetchError as E;
+    match error {
+        E::Status(404) => format!("The file was not found at the release (404). {WAY_OUT}"),
+        E::Status(n) => format!("The release server answered {n}. Try again later, or {}", lower_first(WAY_OUT)),
+        E::Network(_) => format!("Ferrum could not reach the release server. Check the connection, or {}", lower_first(WAY_OUT)),
+        E::Mismatch => format!("The file did not match its checksum, so nothing was installed. {WAY_OUT}"),
+        E::Redirect(_) => "The download was redirected somewhere Ferrum does not download from. Nothing was installed.".to_string(),
+        E::Store(_) => "Ferrum could not save the download. Nothing was installed.".to_string(),
+        other => other.message(),
+    }
+}
+
+fn lower_first(s: &str) -> String {
+    let mut c = s.chars();
+    c.next().map_or_else(String::new, |f| f.to_lowercase().chain(c).collect())
+}
+
 /// The download that was to resume the connection ended without the file: `cancelled`, or failed
 /// with `reason` (also shown as its own notice). The connection stays as it is, asks again, and
 /// says so.
@@ -106,4 +129,28 @@ pub fn resume(wb: &mut Workbench, id: &str) {
     crate::host::start(r, &waker, test_mode);
     wb.toasts.dismiss_key(TOAST);
     wb.update_builtin_status();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ferrum_components::fetch::FetchError as E;
+
+    #[test]
+    fn a_failed_download_is_said_briefly_with_the_way_out() {
+        for e in [E::Status(404), E::Status(503), E::Network("error sending request for url (https://h/f?token=abc)".into()), E::Mismatch] {
+            let t = reason(&e);
+            assert!(t.contains("Install from File..."), "{t}");
+            assert!(!t.contains("http") && !t.contains("token") && !t.contains('?'), "{t}");
+        }
+        assert!(reason(&E::Network("x".into())).starts_with("Ferrum could not reach the release server. Check the connection, or use Install from File..."));
+    }
+
+    #[test]
+    fn no_path_of_this_computer_is_shown() {
+        for e in [E::Store("cannot write /home/u/.local/x".into()), E::Redirect("to https://evil/x?k=1".into())] {
+            let t = reason(&e);
+            assert!(!t.contains('/') && !t.contains('?'), "{t}");
+        }
+    }
 }
