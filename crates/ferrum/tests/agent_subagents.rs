@@ -119,6 +119,40 @@ fn a_stop_the_agent_refuses_leaves_the_row_running_with_an_error() {
     assert_eq!((&r["state"], &r["stopError"], &r["stop"]["enabled"]), (&json!("running"), &json!("Could not stop this subagent"), &json!(true)), "{r}");
 }
 
+/// A stop the agent has not answered yet: the button is disabled, and a click on it neither asks
+/// again nor opens or closes the row under it.
+#[test]
+fn a_click_on_the_disabled_stop_button_does_nothing() {
+    let e = env_claude(json!({"turns": [running_turn("look")], "stop_task": "silent"}));
+    let s = format!(
+        "{OPEN_CLAUDE}{SUBMIT}wait-for 20000 {ROW}/state == \"running\"\nsettle\nclick-at {ROW}/stop/rect\nwait-for 20000 {ROW}/stop/enabled == false\nsettle\n\
+         click-at {ROW}/stop/rect\nsettle\n{}",
+        dump(&e, "a.json")
+    );
+    run_script(&e, &s);
+    let a = state(&e, "a.json");
+    let r = row(&a);
+    assert_eq!((&r["state"], &r["stop"]["enabled"], &r["expanded"]), (&json!("running"), &json!(false), &json!(false)), "{r}");
+    assert_eq!(a["agent"]["subagentStops"], 1, "{}", a["agent"]["subagentStops"]);
+}
+
+/// A stop still unanswered when every agent stops (here: trust revoked) is forgotten with its
+/// agent: an answer of the same id from a later agent is not taken for it.
+#[test]
+fn a_pending_stop_goes_with_its_agent() {
+    let e = env_claude(json!({"turns": [running_turn("look")], "stop_task": "silent"}));
+    let s = format!(
+        "{OPEN_CLAUDE}{SUBMIT}wait-for 20000 {ROW}/state == \"running\"\nsettle\nclick-at {ROW}/stop/rect\nwait-for 20000 {ROW}/stop/enabled == false\n{}\
+         cmd workbench.trust.set {{\"trusted\": false}}\nwait-for 20000 /agent/conns/0 == null\nsettle\n{}",
+        dump(&e, "a.json"),
+        dump(&e, "b.json")
+    );
+    run_script(&e, &s);
+    let (a, b) = (state(&e, "a.json"), state(&e, "b.json"));
+    assert_eq!(a["agent"]["subagentStops"], 1, "the stop is pending: {}", a["agent"]["subagentStops"]);
+    assert_eq!(b["agent"]["subagentStops"], 0, "{}", b["agent"]["subagentStops"]);
+}
+
 /// A subagent that finished: Done with its time, the dot in the success colour's state, no stop
 /// button, no running line; opened, its steps and its answer.
 #[test]

@@ -60,7 +60,8 @@
 //!
 //! A `stop_task` control request is answered at once: success, then `task_notification`
 //! with `status: "stopped"` for its task. The script's top-level `"stop_task"`: `"accept_only"`
-//! (success, no notification), `"error"` (an error answer).
+//! (success, no notification), `"error"` (an error answer), `"silent"` (no answer at all: the
+//! request stays unanswered and the task runs on).
 //!
 //! `"unique_rids": true`: the `mcp_message` request ids are `mcp-<pid>-<n>` (processes of
 //! several chats write one log). `"init_delay_ms": n`: each process answers `initialize` n ms
@@ -694,6 +695,9 @@ impl Fake {
                     "stop_task" => {
                         let task = v.pointer("/request/task_id").cloned().unwrap_or(Value::Null);
                         let how = self.script.get("stop_task").and_then(Value::as_str).unwrap_or("ok").to_string();
+                        if how == "silent" {
+                            return;
+                        }
                         match how.as_str() {
                             "error" => self.emit(json!({"type":"control_response","response":{"subtype":"error","request_id":rid,"error":"No task with that id is running"}})),
                             how => {

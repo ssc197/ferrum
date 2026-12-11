@@ -36,6 +36,15 @@ pub struct Stops {
 }
 
 impl Stops {
+    /// How many stops are remembered (dump-state).
+    pub fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.map.is_empty()
+    }
+
     pub fn get(&self, conn: &str, session: &str, launch: &str) -> Option<Stop> {
         self.map.get(&(conn.to_string(), session.to_string(), launch.to_string())).copied()
     }

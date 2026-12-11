@@ -1051,6 +1051,9 @@ pub fn stop_all(wb: &mut Workbench, why: &str) {
     }
     wb.agent.terms.kill_all();
     wb.agent.cards.clear();
+    // a stop still unanswered goes with its agent (a later agent's request of the same id is
+    // another request)
+    wb.agent.subagent_stops = Default::default();
     for t in wb.toasts.list.iter().filter_map(|t| t.key.clone()).filter(|k| k.starts_with("agent.permission.")).collect::<Vec<_>>() {
         wb.toasts.dismiss_key(&t);
     }
@@ -3226,6 +3229,7 @@ pub fn dump(wb: &Workbench) -> Value {
         "rssKb": std::fs::read_to_string("/proc/self/status").ok().and_then(|s| s.lines().find(|l| l.starts_with("VmRSS:")).and_then(|l| l.split_whitespace().nth(1)?.parse::<u64>().ok())),
         "chatSkipped": a.chat_skipped,
         "chatPaints": a.chat_paints,
+        "subagentStops": a.subagent_stops.len(),
         "attention": a.attention.keys().collect::<Vec<_>>(),
         "chatVisible": chat_visible(wb),
         "awaySince": a.away_since,
