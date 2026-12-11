@@ -79,6 +79,17 @@ fn safe_start(b: &[u8], c: usize) -> Option<bool> {
     Some(after != b'.' && after != b')')
 }
 
+/// Does the line before the one starting at `i` hold a pipe? A table is never cut after a
+/// line with one (the rows of a table stay in one unit).
+fn prev_line_has_pipe(b: &[u8], i: usize) -> bool {
+    if i == 0 {
+        return false;
+    }
+    let before = &b[..i - 1];
+    let start = before.iter().rposition(|&c| c == b'\n').map_or(0, |p| p + 1);
+    before[start..].contains(&b'|')
+}
+
 /// The next final cuts in `text` after the state `st` (each with the state after it), at
 /// most `max` (the scan stops there: a frame scans only as far as it lays out).
 fn cuts(text: &str, mut st: Seg, plain: bool, max: usize) -> Vec<(usize, Seg)> {
@@ -118,6 +129,7 @@ fn cuts(text: &str, mut st: Seg, plain: bool, max: usize) -> Vec<(usize, Seg)> {
                         if p && i > st.unit_start
                             && i - st.unit_start >= MD_PIECE
                             && i + LOOKAHEAD <= b.len()
+                            && !prev_line_has_pipe(b, i)
                         {
                             st = Seg {
                                 unit_start: i,
@@ -165,7 +177,7 @@ fn cuts(text: &str, mut st: Seg, plain: bool, max: usize) -> Vec<(usize, Seg)> {
                 continue;
             }
             let p = safe_start(b, i) == Some(true);
-            if p && i > st.unit_start && i - st.unit_start >= MD_PIECE && i + LOOKAHEAD <= b.len() {
+            if p && i > st.unit_start && i - st.unit_start >= MD_PIECE && i + LOOKAHEAD <= b.len() && !prev_line_has_pipe(b, i) {
                 st = Seg {
                     unit_start: i,
                     ..st
@@ -187,6 +199,12 @@ fn cuts(text: &str, mut st: Seg, plain: bool, max: usize) -> Vec<(usize, Seg)> {
             let mut c = i.max(st.unit_start + MD_PIECE).max(1);
             while c < stop {
                 if b[c - 1] == b' ' {
+                    // a line with a pipe may be a table row: no cut inside it
+                    let line_start = b[..c].iter().rposition(|&x| x == b'\n').map_or(0, |p| p + 1);
+                    if b[line_start..(c + LOOKAHEAD).min(stop)].contains(&b'|') {
+                        c = stop;
+                        break;
+                    }
                     match safe_start(b, c) {
                         None => {
                             undecided = true;
@@ -486,6 +504,9 @@ mod tests {
         "[ref]: http://y\n",
         LONG_WORD,
         "0 1 2 3 4 5 6 7 8 9 ",
+        "\n| a | b |\n|---|:-:|\n| 1 | two words |\n",
+        "x | y\n--- | ---\n",
+        " | ",
     ];
 
     fn random_md(r: &mut Rng, n: usize) -> String {

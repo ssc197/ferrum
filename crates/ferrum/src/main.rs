@@ -71,6 +71,14 @@ fn main() {
         // SAFETY: single-threaded here (no thread has been started: the argument vector above
         // is all that ran), so nothing reads the environment concurrently.
         unsafe { std::env::remove_var("FERRUM_VAULT_URL") };
+        // macOS: started from Finder / the Dock, the PATH is launchd's, without the folders
+        // the user's shell adds (`~/.local/bin`, Homebrew): take the login shell's, so agents
+        // (Claude Code, Codex), language servers and tools are found as in the terminal.
+        // SAFETY: still single-threaded, as above.
+        #[cfg(target_os = "macos")]
+        unsafe {
+            ferrum_platform::login_path::adopt()
+        };
         // `ferrum --run-routine <id>`: run one routine headlessly and exit (the OS scheduler
         // and the window start it; `ferrum::routines::headless`).
         if argv.get(1).is_some_and(|a| a == ferrum::routines::headless::ARG) {

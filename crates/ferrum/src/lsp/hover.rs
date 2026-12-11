@@ -269,6 +269,12 @@ pub fn dump(s: &LspState) -> Value {
                         sp.iter().map(|x| x.text.as_str()).collect::<String>()
                     }
                     Block::Code { text, .. } => text.clone(),
+                    Block::Table { header, rows, .. } => {
+                        let row = |cells: &[Vec<crate::lsp::markdown::Span>]| {
+                            cells.iter().map(|c| c.iter().map(|x| x.text.as_str()).collect::<String>()).collect::<Vec<_>>().join("\t")
+                        };
+                        std::iter::once(row(header)).chain(rows.iter().map(|r| row(r))).collect::<Vec<_>>().join("\n")
+                    }
                     Block::Rule => "---".into(),
                 })
                 .collect();

@@ -492,6 +492,8 @@ struct Painted {
     catchup_banner: Option<Rect>,
     catchup: Vec<Value>,
     queued: Vec<Value>,
+    /// The tables in the visible messages: body rows, columns, rect.
+    tables: Vec<Value>,
     /// Agent Mode: the header, its project chip, the empty state,
     /// the change cards.
     agent_header: Option<Value>,
@@ -3140,6 +3142,7 @@ impl ChatView {
             "catchupBanner": p.catchup_banner.map(rj),
             "catchup": p.catchup,
             "queued": p.queued,
+            "tables": p.tables,
             "cards": self.shown_cards,
             "agentHeader": p.agent_header,
             "empty": p.empty,

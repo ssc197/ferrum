@@ -27,6 +27,8 @@ pub mod fsx;
 #[cfg(feature = "keystore")]
 pub mod keystore;
 pub mod logfilter;
+#[cfg(unix)]
+pub mod login_path;
 pub mod loopback_peer;
 pub mod net;
 pub mod open;
