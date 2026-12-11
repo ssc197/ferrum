@@ -193,6 +193,8 @@ impl ChatView {
                 // asked, not answered: disabled (no action)
                 let q = m.px(8.0);
                 scene.fill_rounded(Rect::new((stop_r.x + (stop_r.w - q) * 0.5).round(), (stop_r.y + (stop_r.h - q) * 0.5).round(), q, q), m.px(1.5), th.icon_subtle.fade(0.4));
+                // a click on it is not a click on the row under it
+                self.covers.push((self.acts.len(), stop_r));
             } else {
                 self.icon_act(scene, wb, stop_r, Act::StopSubagent(id.to_string()), false, |s, rr, c| {
                     let q = m.px(8.0);
