@@ -103,6 +103,23 @@ pub fn label(state: SubagentState, background: bool, end_unknown: bool) -> &'sta
     }
 }
 
+/// A length of time as text: `42s`, `1m 5s`, `1h 2m`.
+pub fn duration_text(ms: u64) -> String {
+    let s = ms / 1000;
+    match s {
+        0..=59 => format!("{s}s"),
+        60..=3599 => format!("{}m {}s", s / 60, s % 60),
+        _ => format!("{}h {}m", s / 3600, (s % 3600) / 60),
+    }
+}
+
+/// Milliseconds until the elapsed-time text of a running subagent next changes when it has run
+/// `elapsed_ms`: the next second for its first minute, then the next minute.
+pub fn next_text_change_ms(elapsed_ms: u64) -> u64 {
+    let step = if elapsed_ms < 60_000 { 1000 } else { 60_000 };
+    step - elapsed_ms % step
+}
+
 /// What a running subagent last reported about its work.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SubagentProgress {
@@ -252,6 +269,31 @@ impl SubagentRun {
         label(self.state, self.background, self.end_unknown)
     }
 
+    /// How long it has run at `now` (the runtime's clock, milliseconds), while its elapsed
+    /// time is shown: a running one that reports its end, or an ended one that reported when.
+    /// Not for a stopped one, or one started in the background whose end is not reported.
+    pub fn elapsed_ms(&self, now: u64) -> Option<u64> {
+        match self.state {
+            SubagentState::Running if self.background && self.end_unknown => None,
+            SubagentState::Running => Some(now.saturating_sub(self.started_ms)),
+            SubagentState::Done | SubagentState::Failed => self.ended_ms.map(|e| e.saturating_sub(self.started_ms)),
+            SubagentState::Stopped => None,
+        }
+    }
+
+    /// The state with its time: `Running · 42s`, `Done · 1m 5s`, `Stopped`.
+    pub fn state_text(&self, now: u64) -> String {
+        match self.elapsed_ms(now) {
+            Some(ms) => format!("{} \u{b7} {}", self.label(), duration_text(ms)),
+            None => self.label().to_string(),
+        }
+    }
+
+    /// Its elapsed time is still counting (the row's text changes with the clock).
+    pub fn is_counting(&self) -> bool {
+        self.state == SubagentState::Running && self.elapsed_ms(0).is_some()
+    }
+
     /// Take what a launching call's marker says (`now`: the runtime's clock, used when the
     /// marker carries no time).
     pub(crate) fn apply(&mut self, info: &SubagentInfo, now: u64) {
@@ -383,6 +425,33 @@ mod tests {
         for s in [SubagentState::Running, SubagentState::Done, SubagentState::Failed, SubagentState::Stopped] {
             assert_eq!(SubagentState::parse(s.as_str()), Some(s));
         }
+    }
+
+    #[test]
+    fn durations_and_state_texts_read_as_the_row_shows_them() {
+        assert_eq!([0, 999, 42_000, 59_999, 60_000, 65_000, 3_599_000, 3_720_000].map(duration_text), ["0s", "0s", "42s", "59s", "1m 0s", "1m 5s", "59m 59s", "1h 2m"]);
+        let mut r = SubagentRun { started_ms: 1000, ..Default::default() };
+        assert_eq!(r.state_text(43_000), "Running \u{b7} 42s");
+        assert!(r.is_counting());
+        r.background = true;
+        assert_eq!(r.state_text(66_000), "Running in the background \u{b7} 1m 5s");
+        r.end_unknown = true;
+        assert_eq!((r.state_text(66_000).as_str(), r.is_counting()), ("Started in the background", false));
+        r.end_unknown = false;
+        r.apply(&SubagentInfo { state: Some(SubagentState::Done), ended_ms: Some(66_000), ..Default::default() }, 70_000);
+        assert_eq!((r.state_text(99_000).as_str(), r.is_counting()), ("Done \u{b7} 1m 5s", false));
+        let failed = SubagentRun { state: SubagentState::Failed, started_ms: 0, ended_ms: Some(12_000), ..Default::default() };
+        assert_eq!(failed.state_text(0), "Failed \u{b7} 12s");
+        let stopped = SubagentRun { state: SubagentState::Stopped, ended_ms: Some(5), ..Default::default() };
+        assert_eq!(stopped.state_text(0), "Stopped");
+        // an end whose time is unknown shows no time
+        assert_eq!(SubagentRun { state: SubagentState::Done, ..Default::default() }.state_text(0), "Done");
+    }
+
+    #[test]
+    fn the_text_changes_each_second_for_a_minute_then_each_minute() {
+        assert_eq!([0, 1, 999, 1000, 59_500, 59_999].map(next_text_change_ms), [1000, 999, 1, 1000, 500, 1]);
+        assert_eq!([60_000, 61_000, 119_999, 125_000].map(next_text_change_ms), [60_000, 59_000, 1, 55_000]);
     }
 
     #[test]

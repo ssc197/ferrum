@@ -31,6 +31,7 @@ pub mod review;
 pub mod send;
 pub mod settings;
 mod status;
+pub mod subagents;
 pub mod termchat;
 pub mod welcome;
 
@@ -238,6 +239,8 @@ pub struct AgentService {
     pub attention: BTreeMap<String, Option<CardId>>,
     /// Paints of the chat view (tests: none while it is hidden).
     pub chat_paints: u64,
+    /// Stops asked of subagents (pending, refused).
+    pub subagent_stops: subagents::Stops,
     /// `Workbench::frame_count` of the last paint of the chat view (an anchored dropdown
     /// closes when its chat is not on screen).
     pub chat_frame: u64,
@@ -434,6 +437,7 @@ impl Default for AgentService {
             chat_dirty: false,
             attention: BTreeMap::new(),
             chat_paints: 0,
+            subagent_stops: Default::default(),
             chat_frame: 0,
             last_chat_frame_ms: 0,
             repaint_armed: false,
@@ -2604,7 +2608,7 @@ fn handle_events(wb: &mut Workbench, id: &str, events: Vec<RuntimeEvent>) {
             }
             RuntimeEvent::Notice(n) => push_extra(wb, id, Extra::Notice(n)),
             RuntimeEvent::ExtDone { req, result } => {
-                if !customize::slash::ext_done(wb, id, req, &result) {
+                if !subagents::ext_done(wb, id, req, &result) && !customize::slash::ext_done(wb, id, req, &result) {
                     history::ext_done(wb, id, req, result)
                 }
             }

@@ -491,7 +491,7 @@ fn the_project_gate_says_when_the_installed_claude_cannot_apply_the_limits() {
 }
 
 /// A subagent the turn waited for: its calls and its text are no rows of the chat; the state
-/// lists them under the call that started it, and the expanded row shows them.
+/// lists them under the call that started it, and the expanded subagent row shows them.
 #[test]
 fn a_subagents_steps_and_answer_are_listed_under_its_row() {
     let turn = json!([
@@ -504,8 +504,8 @@ fn a_subagents_steps_and_answer_are_listed_under_its_row() {
     ]);
     let e = env_claude(json!({"turns": [turn]}));
     // (the row is painted before the first dump: a remote agent's turn may end before a frame)
-    let painted = "settle\nwait-for 10000 /agent/view/forge/tools/0/row != null\n";
-    let expand = "click-at /agent/view/forge/tools/0/row\nsettle\n";
+    let painted = "settle\nwait-for 10000 /agent/view/forge/subagents/0/row != null\n";
+    let expand = "click-at /agent/view/forge/subagents/0/row\nsettle\n";
     let s = format!("{OPEN_CLAUDE}{SUBMIT}{}{painted}{}{expand}{}", turn_done(0), dump(&e, "a.json"), dump(&e, "b.json"));
     let (code, out) = run(&e, &s, &[&p(&e.ws)]);
     assert_eq!(code, 0, "{out}");
@@ -518,13 +518,14 @@ fn a_subagents_steps_and_answer_are_listed_under_its_row() {
     let tools: Vec<&Value> = conn["transcript"].as_array().unwrap().iter().filter(|t| t.get("tool").is_some()).collect();
     assert_eq!(tools.len(), 1, "the step is no row of its own: {tools:?}");
     assert_eq!(tools[0]["tool"], "task1");
-    // collapsed: one painted row; expanded: its steps and the start of its answer
-    let rows = a["agent"]["view"]["forge"]["tools"].as_array().cloned().unwrap_or_default();
+    // collapsed: one painted subagent row; expanded: its steps and its answer
+    let rows = a["agent"]["view"]["forge"]["subagents"].as_array().cloned().unwrap_or_default();
     assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["expanded"], false, "{rows:?}");
     let b = state(&e, "b.json");
-    let row = &b["agent"]["view"]["forge"]["tools"][0];
-    assert_eq!((&row["id"], &row["expanded"]), (&json!("task1"), &json!(true)), "{row}");
-    let lines: Vec<&str> = row["agentLines"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
-    assert!(lines.contains(&"Search for parse_line"), "the step's title: {lines:?}");
-    assert!(lines.contains(&"The parser is small."), "the answer: {lines:?}");
+    let row = &b["agent"]["view"]["forge"]["subagents"][0];
+    assert_eq!((&row["id"], &row["expanded"], &row["steps"]), (&json!("task1"), &json!(true), &json!(1)), "{row}");
+    let step = b["agent"]["view"]["forge"]["tools"].as_array().unwrap().iter().find(|t| t["id"] == "sub1").cloned().unwrap_or_else(|| panic!("the step is a tool row: {b}"));
+    assert!(step["texts"].to_string().contains("Search for parse_line"), "the step's title: {step}");
+    assert_eq!(row["answer"], "The parser is small.", "the answer: {row}");
 }

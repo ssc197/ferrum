@@ -1760,6 +1760,7 @@ impl Workbench {
             TIMER_TOOLTIP => self.tooltip_fired(cx),
             TIMER_VAULT_IDLE_LOCK => crate::vault::idle_lock_fired(self, cx),
             crate::collab::presence::TIMER_FLAG => crate::collab::presence::flag_timer(self, cx),
+            crate::agent::subagents::TIMER_SUBAGENT => crate::agent::subagents::timer_fired(cx),
             TIMER_LANE_STATUS => {
                 self.lane_status(cx, true);
                 cx.request_redraw();

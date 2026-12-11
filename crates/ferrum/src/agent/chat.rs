@@ -34,6 +34,7 @@ mod ask;
 pub(crate) mod at_files;
 mod centre;
 mod select;
+mod subagent;
 
 use super::{CardId, Extra, VIEW_ID};
 use select::{RowKey, SelLine, SelPress, SelRow, Sel, Span, Src};
@@ -87,6 +88,12 @@ enum Act {
     Attach,
     RemoveAttachment(usize),
     ToggleTool(String),
+    /// A subagent row's "Show more" / "Show less" of its task text.
+    ToggleTask(String),
+    /// A subagent row's stop button, by its launching call's id.
+    StopSubagent(String),
+    /// The "N subagents running" line: show (and open) the first running row.
+    GoToSubagent(String),
     ToggleThought(usize),
     Open(PathBuf, u32),
     /// A card button: the prompt and the option's identity (never a position).
@@ -340,6 +347,14 @@ pub struct ChatView {
     marks: MarkCache,
     pressed: Option<(usize, Duration)>,
     expanded_tools: HashSet<String>,
+    /// Subagent rows whose task text is shown whole ("Show more").
+    expanded_tasks: HashSet<String>,
+    /// The subagent row the "N subagents running" line asked to be shown: the next layout
+    /// scrolls to it.
+    reveal: Option<String>,
+    /// When each running subagent row on screen started (this paint): what the elapsed-time
+    /// timer is armed for.
+    counting_seen: Vec<u64>,
     expanded_thoughts: HashSet<usize>,
     activity_open: bool,
     activity_scroll: f32,
@@ -465,6 +480,10 @@ struct Painted {
     /// The tool rows as painted: whose account each is (`source`: `ferrum`
     /// from a record, `agent`), what its status column holds and the texts it painted.
     tools: Vec<Value>,
+    /// The subagent rows as painted: state, elapsed time, sections, stop button.
+    subagents: Vec<Value>,
+    /// The "N subagents running" line as painted.
+    subagent_line: Option<Value>,
     /// The text the conversation's selection covers (test mode only).
     sel_text: String,
     /// The Activity rows as painted: text, label, column mark.
@@ -524,6 +543,9 @@ impl ChatView {
             marks: MarkCache::default(),
             pressed: None,
             expanded_tools: HashSet::new(),
+            expanded_tasks: HashSet::new(),
+            reveal: None,
+            counting_seen: Vec::new(),
             expanded_thoughts: HashSet::new(),
             activity_open: true,
             activity_scroll: 0.0,
@@ -854,6 +876,15 @@ fn entry_account(wb: &Workbench, conn: &str, e: &Entry) -> Option<crate::vault::
     }
 }
 
+/// The subagent that activity entry `e` of connection `conn` is the launching call of.
+fn entry_subagent<'a>(wb: &'a Workbench, conn: &str, e: &Entry) -> Option<&'a ferrum_agent::subagent::SubagentRun> {
+    let Kind::Tool { .. } = &e.kind else { return None };
+    let id = e.tool_call.as_deref()?;
+    let rt = wb.agent.rt(conn)?;
+    let session = rt.turn(e.turn)?.session.clone();
+    rt.session(&session)?.subagents.get(id)
+}
+
 /// Who an activity row's account is: the record's, the agent's claim, or the entry's provenance.
 fn entry_label(wb: &Workbench, conn: &str, e: &Entry) -> &'static str {
     match entry_account(wb, conn, e) {
@@ -869,6 +900,10 @@ fn entry_label(wb: &Workbench, conn: &str, e: &Entry) -> &'static str {
 pub fn entry_text(wb: &Workbench, conn: &str, e: &Entry) -> Option<String> {
     if let (Some(a), Kind::Tool { title, .. }) = (entry_account(wb, conn, e), &e.kind) {
         return Some(crate::vault::hub::account_text(&a, title));
+    }
+    // the call that started a subagent: the subagent's row, as the chat shows it
+    if let Some(run) = entry_subagent(wb, conn, e) {
+        return Some(format!("{} \u{2014} {}", subagent::title(run), run.state_text(ferrum_agent::util::now_ms())));
     }
     Some(match &e.kind {
         Kind::Read { path, lines, total_lines, source, .. } => {
@@ -1048,6 +1083,7 @@ impl ChatView {
             Act::ProjectChip => "Project".to_string(),
             Act::TitleRename => "Rename (F2)".to_string(),
             Act::Copy(_) => "Copy".to_string(),
+            Act::StopSubagent(_) => super::subagents::STOP_TIP.to_string(),
             Act::Queue(_, q) => match q {
                 super::send::QueueAction::Edit => "Edit".to_string(),
                 super::send::QueueAction::Remove => "Remove".to_string(),
@@ -1249,6 +1285,7 @@ impl SidebarView for ChatView {
         // centred column. The IDE paints as before.
         let rect = crate::agent_mode::layout::column(wb, super::review::below_header(&m, rect));
         self.painted = Painted { header, ..Default::default() };
+        self.counting_seen.clear();
         self.queued_tips.clear();
         let agent_mode = centre::is_agent(wb);
         if agent_mode {
@@ -1728,6 +1765,9 @@ impl SidebarView for ChatView {
             bottom = row.y - m.px(8.0);
         }
 
+        // ---- the subagents that run (also after the agent's own turn ended)
+        bottom = self.paint_running_line(wb, scene, cx, rect, bottom);
+
         // ---- Peek
         if wb.agent.follow.mode == super::follow::Mode::Peek
             && let Some(p) = wb.agent.follow.peek.clone()
@@ -1773,6 +1813,8 @@ impl SidebarView for ChatView {
         self.transcript_rect = tr;
         scene.push_clip(tr);
         self.paint_transcript(wb, scene, cx, tr, now);
+        // the one timer of the elapsed times on screen (none when no running row is shown)
+        super::subagents::arm(wb, cx, &self.counting_seen);
         wb.agent.last_key_ms = wb.agent.last_key_ms.max(self.key_seen_ms);
         if self.skipped_for_key {
             // the key won this frame: the chat frame follows once typing pauses
@@ -2949,6 +2991,22 @@ impl ChatView {
                     self.expanded_tools.insert(id);
                 }
             }
+            Act::ToggleTask(id) => {
+                if !self.expanded_tasks.remove(&id) {
+                    self.expanded_tasks.insert(id);
+                }
+            }
+            Act::StopSubagent(id) => {
+                let sel = wb.agent.selected.clone();
+                if let Some(sid) = wb.agent.current().map(|(_, _, s)| s.to_string()) {
+                    super::subagents::stop(wb, &sel, &sid, &id);
+                }
+            }
+            Act::GoToSubagent(id) => {
+                self.expanded_tools.insert(id.clone());
+                self.reveal = Some(id);
+                self.stick_bottom = false;
+            }
             Act::ToggleThought(i) => {
                 if !self.expanded_thoughts.remove(&i) {
                     self.expanded_thoughts.insert(i);
@@ -3075,6 +3133,8 @@ impl ChatView {
             "notices": p.notices,
             "proposals": p.proposals,
             "tools": p.tools,
+            "subagents": p.subagents,
+            "subagentLine": p.subagent_line,
             "activity": p.activity,
             "catchupBanner": p.catchup_banner.map(rj),
             "catchup": p.catchup,
@@ -3908,6 +3968,8 @@ impl ChatView {
         let mut laid: HashMap<usize, MdLayout> = HashMap::new();
         // the key proposal rows laid out (their paint uses the same layout)
         let mut props: HashMap<usize, PropRow> = HashMap::new();
+        // the subagent rows' layouts
+        let mut plans: HashMap<usize, subagent::Plan> = HashMap::new();
         let code_pad = m.px(8.0);
         let mut prev_agent = false;
         let mut header_for: HashSet<usize> = HashSet::new();
@@ -3948,12 +4010,26 @@ impl ChatView {
                             m.px(24.0)
                         }
                     }
+                    TranscriptItem::Tool(id) if sess.subagents.contains_key(id) => {
+                        let whr = subagent::Where { conn: &sel, session: &sid, live: rto.is_some(), at: *i };
+                        match self.subagent_plan(cx, wb, sess, &whr, id, cw) {
+                            Some(plan) => {
+                                if let Some(l) = plan.answer() {
+                                    laid.insert(ri, l.clone());
+                                }
+                                let h = plan.h;
+                                plans.insert(ri, plan);
+                                h
+                            }
+                            None => m.px(24.0),
+                        }
+                    }
                     TranscriptItem::Tool(id) => {
                         let mut h = m.px(24.0);
                         if self.expanded_tools.contains(id) {
                             // the record of a live chat's call (a chat from History has none)
                             let rec = rto.and_then(|_| crate::vault::hub::claim(wb, &sel, &sid, id, *i));
-                            h += expanded_count(rec.as_deref(), sess.tool_calls.get(id), &subagent_lines(sess, id, &|step, name| crate::vault::hub::account(wb, &sel, &sid, step, name))) as f32 * m.px(18.0) + m.px(20.0);
+                            h += expanded_count(rec.as_deref(), sess.tool_calls.get(id), &[]) as f32 * m.px(18.0) + m.px(20.0);
                         }
                         h
                     }
@@ -4049,6 +4125,13 @@ impl ChatView {
         // A pending request already on screen holds the scroll: new output below it never
         // moves it (a move would re-arm its guard, see below).
         let hold = wb.agent.cards.values().any(|c| c.conn == sel && c.session == sid && c.answer.is_none() && c.shown_at.is_some());
+        // the "N subagents running" line asked for a row: its top at the top of the view
+        if let Some(id) = self.reveal.take()
+            && let Some(at) = rows.iter().position(|r| matches!(r, Row::Item(i) if matches!(&sess.transcript[*i], TranscriptItem::Tool(t) if *t == id)))
+        {
+            self.stick_bottom = false;
+            self.scroll = heights[..at].iter().sum::<f32>();
+        }
         if self.stick_bottom && !hold {
             self.scroll = max;
         }
@@ -4173,13 +4256,18 @@ impl ChatView {
                                 self.md_row(scene, wb, ri, l, x + m.px(12.0), y + m.px(24.0), cw - m.px(12.0), gap, code_pad, tr, x + cw);
                             }
                         }
+                        TranscriptItem::Tool(id) if plans.contains_key(&ri) => {
+                            let whr = subagent::Where { conn: &sel, session: &sid, live: rto.is_some(), at: *i };
+                            if let Some(plan) = plans.get(&ri) {
+                                self.paint_subagent_row(wb, scene, cx, Rect::new(x, y, cw, h), tr, sess, &whr, id, ri, plan);
+                            }
+                        }
                         TranscriptItem::Tool(id) => {
                             let tc = sess.tool_calls.get(id).cloned().unwrap_or_default();
                             // the first row of the id takes the chat's record of the call; a live
                             // chat only (a chat from History has none)
                             let rec = rto.and_then(|_| crate::vault::hub::claim(wb, &sel, &sid, id, *i));
-                            let sub = if self.expanded_tools.contains(id) { subagent_lines(sess, id, &|step, name| crate::vault::hub::account(wb, &sel, &sid, step, name)) } else { Vec::new() };
-                            self.paint_tool_row(wb, scene, cx, Rect::new(x, y, cw, h), id, Some(&tc), rec.as_deref(), &sub);
+                            self.paint_tool_row(wb, scene, cx, Rect::new(x, y, cw, h), id, Some(&tc), rec.as_deref(), &[]);
                         }
                     },
                     Row::Extra(Extra::VaultCall(rec)) => {
@@ -4391,7 +4479,7 @@ impl ChatView {
     /// agent report. A row named like a Ferrum tool without a record is the agent's claim: a
     /// hollow mark, "Reported by the agent", then its title. Every other row: its status glyph.
     #[allow(clippy::too_many_arguments)]
-    /// `sub`: the lines of a subagent's row ([`subagent_lines`]), shown first in the agent's block.
+    /// `sub`: extra lines shown first in the agent's block (none for the rows of today's callers).
     fn paint_tool_row(&mut self, wb: &Workbench, scene: &mut Scene, cx: &mut Cx, r: Rect, id: &str, tc: Option<&ferrum_agent::protocol::ToolCallFields>, rec: Option<&crate::vault::hub::Record>, sub: &[(String, char)]) {
         let th = &wb.theme;
         let m = wb.m;
@@ -5471,36 +5559,6 @@ fn card_height(cx: &mut Cx, wb: &Workbench, c: &super::Card, cw: f32) -> f32 {
     }
     h + m.px(14.0) + m.px(4.0)
 }
-/// What the expanded row of a call that started a subagent lists before the call's own
-/// details: the subagent's state, the titles of its last steps, the first lines of its answer.
-/// `account`: a step's account when it is a Vault call (`vault::hub::account` by step id and
-/// tool name), shown as every other surface shows it.
-type StepAccount<'a> = dyn Fn(&str, Option<&str>) -> Option<crate::vault::hub::Account> + 'a;
-fn subagent_lines(sess: &ferrum_agent::runtime::SessionState, id: &str, account: &StepAccount) -> Vec<(String, char)> {
-    const STEPS: usize = 10;
-    const ANSWER: usize = 6;
-    let Some(run) = sess.subagents.get(id) else { return vec![] };
-    let mut out = vec![(run.label().to_string(), 'h')];
-    let skipped = run.dropped_steps as usize + run.steps.len().saturating_sub(STEPS);
-    if skipped > 0 {
-        out.push((format!("\u{2026} {skipped} earlier steps"), 'h'));
-    }
-    for step in run.steps.iter().skip(run.steps.len().saturating_sub(STEPS)) {
-        let tc = sess.tool_calls.get(step);
-        let title = tc.and_then(|t| t.title.as_deref()).unwrap_or("Tool");
-        // a Vault call: Ferrum's record of it, or the agent's claim, never its title as fact
-        let text = match account(step, tc.and_then(|t| t.name.as_deref())) {
-            Some(a) => crate::vault::hub::account_text(&a, title),
-            None => ferrum_agent::policy::reveal(&crate::vault::cards::one_line(title)),
-        };
-        out.push((text.chars().take(200).collect(), ' '));
-    }
-    for l in run.answer.lines().filter(|l| !l.trim().is_empty()).take(ANSWER) {
-        out.push((ferrum_agent::policy::reveal(l).chars().take(200).collect(), ' '));
-    }
-    out
-}
-
 /// Expanded tool row content: diff lines ('+', '-', ' '), command, output, text.
 fn tool_detail_lines(tc: Option<&ferrum_agent::protocol::ToolCallFields>) -> Vec<(String, char)> {
     let Some(tc) = tc else { return vec![] };
@@ -6265,7 +6323,7 @@ mod icon_tip_tests {
             &body[..body.find("\n    }\n").expect("end of act_tip")]
         };
         let mut seen = Vec::new();
-        for (file, src) in [("chat.rs", chat), ("chat/select.rs", include_str!("chat/select.rs")), ("chat/centre.rs", include_str!("chat/centre.rs"))] {
+        for (file, src) in [("chat.rs", chat), ("chat/select.rs", include_str!("chat/select.rs")), ("chat/centre.rs", include_str!("chat/centre.rs")), ("chat/subagent.rs", include_str!("chat/subagent.rs"))] {
             let src = src.split("#[cfg(test)]").next().unwrap();
             for line in src.lines().filter(|l| l.contains("icon_act(")) {
                 let rest = &line[line.find("icon_act(").unwrap()..];
@@ -6280,35 +6338,5 @@ mod icon_tip_tests {
         for n in ["Follow", "NewChat", "More", "Attach", "Queue", "GaugeClose", "CatchupDismiss", "Copy"] {
             assert!(seen.iter().any(|s| s == n), "the scan did not see {n}: {seen:?}");
         }
-    }
-}
-
-#[cfg(test)]
-mod subagent_line_tests {
-    use super::*;
-    use ferrum_agent::runtime::{SessionState, TranscriptItem};
-
-    fn step(id: &str, name: &str, title: &str) -> ferrum_agent::protocol::ToolCallFields {
-        let mut f = ferrum_agent::protocol::ToolCallFields::parse(&json!({"toolCallId": id, "title": title, "status": "completed"})).unwrap();
-        f.name = Some(name.into());
-        f
-    }
-
-    /// A step that is a Vault call is shown by its account (the agent's claim here), like the
-    /// tool row, the Activity list and Review show it; any other step by its title.
-    #[test]
-    fn a_vault_step_of_a_subagent_is_shown_by_its_account() {
-        let mut s = SessionState::default();
-        s.transcript.push(TranscriptItem::Tool("task1".into()));
-        s.tool_calls.insert("v1".into(), step("v1", "mcp__ferrum__fetch", "Fetch stage"));
-        s.tool_calls.insert("r1".into(), step("r1", "Read", "Read a.txt"));
-        let mut run = ferrum_agent::subagent::SubagentRun::default();
-        run.steps.extend(["v1".to_string(), "r1".to_string()]);
-        s.subagents.insert("task1".into(), run);
-        let acct = |_: &str, name: Option<&str>| name.is_some_and(|n| n.starts_with("mcp__ferrum__")).then_some(crate::vault::hub::Account::Claim);
-        let lines: Vec<String> = subagent_lines(&s, "task1", &acct).into_iter().map(|l| l.0).collect();
-        assert!(lines.contains(&format!("{REPORTED}: Fetch stage")), "{lines:?}");
-        assert!(lines.contains(&"Read a.txt".to_string()), "{lines:?}");
-        assert!(!lines.contains(&"Fetch stage".to_string()), "{lines:?}");
     }
 }

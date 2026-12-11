@@ -252,15 +252,7 @@ impl CustomView {
                 continue;
             }
             if items.is_empty() {
-                out.push(Row::Empty(match sec {
-                    Section::Mcp => "No MCP servers. Add one with +.",
-                    Section::Skills => "No skills. Create one with +.",
-                    Section::Plugins => "No plugins installed.",
-                    Section::Commands => "No slash commands.",
-                    Section::Subagents => "No subagents.",
-                    Section::Hooks => "No hooks.",
-                    Section::Instructions => "No CLAUDE.md or AGENTS.md.",
-                }));
+                out.push(Row::Empty(empty_text(sec)));
             }
             for (it, st) in items {
                 out.push(Row::Item(Box::new(it.clone()), st.clone()));
@@ -1449,4 +1441,34 @@ fn secondary_button(scene: &mut Scene, cx: &mut Cx, th: &crate::theme::UiTheme, 
 #[allow(dead_code)]
 fn show_name(s: Show) -> &'static str {
     s.name()
+}
+
+/// What a section with no items says.
+pub(crate) fn empty_text(sec: Section) -> &'static str {
+    match sec {
+        Section::Mcp => "No MCP servers. Add one with +.",
+        Section::Skills => "No skills. Create one with +.",
+        Section::Plugins => "No plugins installed.",
+        Section::Commands => "No slash commands.",
+        Section::Subagents => "No subagent definitions. Claude Code's built-in subagents are always available.",
+        Section::Hooks => "No hooks.",
+        Section::Instructions => "No CLAUDE.md or AGENTS.md.",
+    }
+}
+
+#[cfg(test)]
+mod empty_text_tests {
+    use super::*;
+
+    /// A section without definitions says what it lacks; Subagents also says the built-in ones
+    /// are there.
+    #[test]
+    fn the_subagents_section_without_definitions_names_the_built_in_ones() {
+        assert_eq!(empty_text(Section::Subagents), "No subagent definitions. Claude Code's built-in subagents are always available.");
+        assert_eq!(empty_text(Section::Skills), "No skills. Create one with +.");
+        for sec in Section::ALL {
+            let t = empty_text(sec);
+            assert!(t.ends_with('.') && t.chars().next().is_some_and(char::is_uppercase), "{t}");
+        }
+    }
 }
