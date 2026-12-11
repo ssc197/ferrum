@@ -274,3 +274,18 @@ fn a_running_row_out_of_view_costs_nothing_until_the_running_line_brings_it_back
     assert_eq!(row(&c)["expanded"], true, "{}", row(&c));
     assert!(timers(&c).contains(&TIMER), "{}", c["timers"]);
 }
+
+/// Agent Mode's chat shows the same row and the same "N subagents running" line.
+#[test]
+fn agent_mode_shows_the_subagent_row_and_the_running_line() {
+    let e = env_claude(json!({"turns": [running_turn("look")]}));
+    let s = format!(
+        "{OPEN_CLAUDE}{SUBMIT}wait-for 20000 {ROW}/state == \"running\"\nsettle\n{}",
+        dump(&e, "a.json")
+    );
+    let (code, out) = run_local(&e, &s, &["--agent", &p(&e.ws)]);
+    assert_eq!(code, 0, "{out}");
+    let a = state(&e, "a.json");
+    assert_eq!(row(&a)["title"], "Subagent: Explore the parser", "{}", row(&a));
+    assert_eq!(view(&a)["subagentLine"]["text"], "1 subagent running", "{}", view(&a)["subagentLine"]);
+}
