@@ -180,6 +180,43 @@ fn missing_folders_and_ferrums_own_data_are_refused() {
 }
 
 #[test]
+#[cfg(target_os = "linux")]
+fn process_and_device_files_are_refused() {
+    let e = claude(
+        json!([[
+            open(json!({"path": "/proc/self/environ"}), 41),
+            open(json!({"path": "data/env"}), 42),
+            open(json!({"path": "/dev/null"}), 43),
+            open(json!({"path": "/sys/kernel/mm/transparent_hugepage/enabled"}), 44),
+            {"text": "done"}
+        ]]),
+        json!({"ferrum.features.vault": false}),
+    );
+    // a link inside the project to Ferrum's own environment
+    std::os::unix::fs::symlink("/proc/self/environ", e.ws.join("data/env")).unwrap();
+    let a = ok(&e, &one_turn(&e));
+    for id in 41..=44 {
+        assert_eq!(code_of(&e, id).as_deref(), Some("not_a_file"), "call {id}");
+    }
+    assert!(a["active"].is_null() || a["active"]["path"].is_null(), "nothing opened: {}", a["active"]);
+}
+
+#[test]
+fn the_answer_carries_no_text_of_the_file() {
+    let e = claude(json!([[open(json!({"path": "data/out.json"}), 41), {"text": "done"}]]), json!({"ferrum.features.vault": false}));
+    ok(&e, &format!("{OPEN_CLAUDE}{SUBMIT}{}settle\nwait-for 15000 /active/loaded == true\nsettle\n{}", turn_done(0), dump(&e, "a.json")));
+    let (body, err) = tool_answer(&e, &json!(41)).expect("answered");
+    assert!(!err, "{body}");
+    let keys: Vec<&String> = body.as_object().expect("an object").keys().collect();
+    assert_eq!(keys.len(), 3, "opened, readOnly, in: {body}");
+    assert!(!body.to_string().contains("\"b\""), "{body}");
+    // nothing of the file in anything the agent got back
+    let log = std::fs::read_to_string(e.root.join("bin/claude.log")).expect("the fake's log");
+    assert!(log.contains("opened"), "the log holds the answer");
+    assert!(!log.contains("\\\"b\\\": 2") && !log.contains("\"b\": 2"), "the file's text reached the agent");
+}
+
+#[test]
 fn a_sixth_open_in_one_turn_is_refused() {
     let calls: Vec<Value> = (41..=46).map(|id| open(json!({"path": "data/out.json"}), id)).chain([json!({"text": "done"})]).collect();
     let e = claude(json!([calls]), json!({"ferrum.features.vault": false}));

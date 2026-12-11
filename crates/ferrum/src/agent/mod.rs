@@ -1066,7 +1066,7 @@ pub fn stop_all(wb: &mut Workbench, why: &str) {
     termchat::stop_all(wb, why);
     // the vault service lets go of every chat's calls
     crate::vault::hub::all_ended(wb);
-    wb.agent.open_file = Default::default();
+    open_file::all_ended(wb);
     for (_, mut c) in std::mem::take(&mut wb.agent.conns) {
         drop(c.rt.take()); // AgentConnection::drop: close stdin, bounded kill
     }

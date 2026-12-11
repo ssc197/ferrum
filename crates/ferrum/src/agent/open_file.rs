@@ -25,7 +25,7 @@ use std::path::{Path, PathBuf};
 use ferrum_agent::activity::TurnId;
 use ferrum_agent::bridge::claude::hub::HubServer;
 use ferrum_agent::editor_tools::{self as et, OpenArgs};
-use ferrum_agent::policy::{FsProbe, Policy, StdFs, ViewRefusal};
+use ferrum_agent::policy::{FsProbe, PathRules, Policy, StdFs, ViewRefusal};
 use ferrum_agent::runtime::McpReqId;
 use ferrum_gfx::Cx;
 use serde_json::{Value, json};
@@ -102,8 +102,28 @@ pub fn started(wb: &mut Workbench, conn: &str) {
 pub fn conn_ended(wb: &mut Workbench, conn: &str) {
     let s = &mut wb.agent.open_file;
     s.conns.remove(conn);
-    s.queue.retain(|p| p.conn != conn);
     s.turns.retain(|(c, _), _| c != conn);
+    let (gone, kept): (Vec<Pending>, Vec<Pending>) = std::mem::take(&mut s.queue).into_iter().partition(|p| p.conn == conn);
+    s.queue = kept;
+    release(wb, &gone);
+}
+
+/// Every agent stopped: the waiting calls go (their connections with them).
+pub fn all_ended(wb: &mut Workbench) {
+    let gone = std::mem::take(&mut wb.agent.open_file.queue);
+    wb.agent.open_file = Default::default();
+    release(wb, &gone);
+}
+
+/// The documents calls that went loaded for the pane (and nothing else shows) are closed.
+fn release(wb: &mut Workbench, gone: &[Pending]) {
+    for p in gone {
+        if let Some((doc, true)) = p.doc
+            && wb.docs.get(doc).is_some_and(|d| d.views == 0 && !d.is_dirty())
+        {
+            wb.drop_doc(doc);
+        }
+    }
 }
 
 /// The setting or the window changed: every Claude Code connection gets what holds now (the
@@ -138,25 +158,33 @@ pub fn on_request(wb: &mut Workbench, conn: &str, req: McpReqId, turn: TurnId, m
         Ok(a) => a,
         Err(why) => return refuse(wb, conn, req, &id, "bad_request", &why),
     };
+    // the connection's turns still running (one per chat): the others' counts go
+    let running: HashSet<u64> = wb.agent.rt(conn).map(|rt| rt.turns().iter().filter(|t| t.is_running()).map(|t| t.id.0).collect()).unwrap_or_default();
     let s = &mut wb.agent.open_file;
-    // the turns of this connection before this one are done: their counts go
-    s.turns.retain(|(c, t), _| c != conn || *t >= turn.0);
-    let n = s.turns.entry((conn.to_string(), turn.0)).or_insert(0);
-    *n += 1;
-    if *n > et::MAX_OPENS_PER_TURN {
+    if count_call(&mut s.turns, conn, turn.0, |t| running.contains(&t)) > et::MAX_OPENS_PER_TURN {
         return refuse(wb, conn, req, &id, "rate_limited", et::TOO_MANY);
     }
     s.queue.push(Pending { conn: conn.to_string(), req, id, args, doc: None, checked: None });
     (wb.waker)();
 }
 
+/// One more call of prompt turn `turn` of `conn`: its count with this call. The counts of the
+/// connection's turns `running` says ended go; a turn still running (another chat's) keeps its
+/// count.
+fn count_call(turns: &mut HashMap<(String, u64), u32>, conn: &str, turn: u64, running: impl Fn(u64) -> bool) -> u32 {
+    turns.retain(|(c, t), _| c != conn || *t == turn || running(*t));
+    let n = turns.entry((conn.to_string(), turn)).or_insert(0);
+    *n += 1;
+    *n
+}
+
 /// The runtime ended call `req` of `conn` (Stop, the turn's end, the agent gone). True: it was
 /// one of this tool's.
 pub fn cancelled(wb: &mut Workbench, conn: &str, req: McpReqId) -> bool {
-    let q = &mut wb.agent.open_file.queue;
-    let before = q.len();
-    q.retain(|p| !(p.conn == conn && p.req == req));
-    q.len() != before
+    let (gone, kept): (Vec<Pending>, Vec<Pending>) = std::mem::take(&mut wb.agent.open_file.queue).into_iter().partition(|p| p.conn == conn && p.req == req);
+    wb.agent.open_file.queue = kept;
+    release(wb, &gone);
+    !gone.is_empty()
 }
 
 enum Step {
@@ -199,7 +227,7 @@ fn absolute(wb: &Workbench, path: &str) -> Option<PathBuf> {
         return Some(p.to_path_buf());
     }
     let mut rel = path;
-    while let Some(r) = rel.strip_prefix("./").or_else(|| rel.strip_prefix(".\\").filter(|_| !matches!(rules, ferrum_agent::policy::PathRules::Posix))) {
+    while let Some(r) = rel.strip_prefix("./").or_else(|| rel.strip_prefix(".\\").filter(|_| !matches!(rules, PathRules::Posix))) {
         rel = r;
     }
     let root = hostfs::root(wb)?;
@@ -235,7 +263,9 @@ fn step(wb: &mut Workbench, cx: &mut Cx, p: &mut Pending) -> Step {
         return Step::Done(et::tool_result(&p.id, &opened(&real, read_only, "editor", line)));
     }
     // Agent Mode: the text in the side pane, once the document store loaded it
-    let (doc, ours) = match p.doc {
+    // a document closed meanwhile (another call that loaded it is done, or its tab closed) is
+    // opened again
+    let (doc, ours) = match p.doc.filter(|(d, _)| wb.docs.get(*d).is_some()) {
         Some(d) => d,
         None => {
             let d = match hostfs::doc_of(wb, &real) {
@@ -288,6 +318,23 @@ fn pane_text(text: &str) -> String {
 
 type Refusal = (&'static str, &'static str);
 
+/// A path that never names a file to show, refused before anything is asked of it. Windows:
+/// device names, the device namespaces, pipes and alternate data streams
+/// (`winpath::io_refusal`), a part ending in a dot or a space. Elsewhere: anything under
+/// `/proc`, `/sys` or `/dev` (a process's environment, memory or open files; devices).
+fn special_path(rules: PathRules, p: &Path) -> bool {
+    let s = p.to_string_lossy();
+    let windows = match rules {
+        PathRules::Host => cfg!(windows),
+        PathRules::Windows => true,
+        PathRules::Posix => false,
+    };
+    if windows {
+        return ferrum_platform::winpath::io_refusal(&s).is_some() || s.split(['\\', '/']).any(|c| c.ends_with('.') || c.ends_with(' '));
+    }
+    ["/proc", "/sys", "/dev"].iter().any(|d| s.strip_prefix(d).is_some_and(|rest| rest.is_empty() || rest.starts_with('/')))
+}
+
 /// The path's facts: `Ok(Some((real path, read-only)))`, `Ok(None)` while a remote host has not
 /// reported them (asked for now), or a refusal.
 fn check(wb: &Workbench, args: &OpenArgs) -> Result<Option<(PathBuf, bool)>, Refusal> {
@@ -296,6 +343,9 @@ fn check(wb: &Workbench, args: &OpenArgs) -> Result<Option<(PathBuf, bool)>, Ref
     let rules = hostfs::rules(wb);
     if rules.has_dot_components(&abs) {
         return Err(("bad_path", et::BAD_PATH));
+    }
+    if special_path(rules, &abs) {
+        return Err(("not_a_file", et::NOT_A_FILE));
     }
     let remote = if hostfs::folder_is_remote(wb) {
         let Some(r) = hostfs::remote(wb) else { return Err(("not_available", et::NOT_AVAILABLE)) };
@@ -319,6 +369,10 @@ fn check(wb: &Workbench, args: &OpenArgs) -> Result<Option<(PathBuf, bool)>, Ref
     };
     if !facts.exists {
         return Err(("not_found", et::NOT_FOUND));
+    }
+    // a link's target is held to the same rule
+    if special_path(rules, &facts.real) {
+        return Err(("not_a_file", et::NOT_A_FILE));
     }
     // what the real path is (a link's target)
     let Some(info) = hostfs::info(wb, &facts.real) else { return Ok(None) };
@@ -353,4 +407,42 @@ pub fn dump(wb: &Workbench) -> Value {
         "opened": s.opened,
         "refused": s.refused,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_turn_still_running_keeps_its_count_when_another_chat_calls() {
+        let mut turns = HashMap::new();
+        let running = |t: u64| t == 5 || t == 6;
+        for _ in 0..et::MAX_OPENS_PER_TURN {
+            count_call(&mut turns, "c", 5, running);
+        }
+        // another chat of the connection, in its own turn
+        assert_eq!(count_call(&mut turns, "c", 6, running), 1);
+        assert_eq!(count_call(&mut turns, "c", 5, running), et::MAX_OPENS_PER_TURN + 1, "the first chat's turn is still counted");
+        // an ended turn's count goes; another connection's stays
+        count_call(&mut turns, "d", 2, |_| false);
+        assert_eq!(count_call(&mut turns, "c", 7, |t| t == 7), 1);
+        assert!(!turns.contains_key(&("c".to_string(), 5)) && !turns.contains_key(&("c".to_string(), 6)));
+        assert!(turns.contains_key(&("d".to_string(), 2)));
+    }
+
+    #[test]
+    fn device_and_process_paths_are_special() {
+        for p in ["/proc/self/environ", "/proc/1234/fd/3", "/proc", "/sys/kernel/x", "/dev/null", "/dev/fd/0"] {
+            assert!(special_path(PathRules::Posix, Path::new(p)), "{p}");
+        }
+        for p in ["/home/u/proc/x", "/devices/a.txt", "/w/data/out.json", "/procfs"] {
+            assert!(!special_path(PathRules::Posix, Path::new(p)), "{p}");
+        }
+        for p in [r"\\.\pipe\x", r"\\?\GLOBALROOT\Device\x", r"C:\w\CON", r"C:\w\nul.txt", r"C:\w\a.txt:secret", r"C:\w\a.txt::$DATA", r"C:\w\vault.bin.", r"C:\w\vault.bin ", r"\\.\C:\w\a.txt"] {
+            assert!(special_path(PathRules::Windows, Path::new(p)), "{p}");
+        }
+        for p in [r"C:\w\out.json", r"\\?\C:\w\out.json", r"\\server\share\out.json"] {
+            assert!(!special_path(PathRules::Windows, Path::new(p)), "{p}");
+        }
+    }
 }
