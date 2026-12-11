@@ -506,7 +506,11 @@ impl ChatView {
                 "text": self.painted.sel_text,
             }),
         };
-        json!({"selection": sel, "lines": lines, "textFocus": self.text_focus, "codeBlocks": self.code_blocks.iter().map(|r| json!([r.x, r.y, r.w, r.h])).collect::<Vec<_>>()})
+        let mut v = json!({"selection": sel, "lines": lines, "textFocus": self.text_focus, "codeBlocks": self.code_blocks.iter().map(|r| json!([r.x, r.y, r.w, r.h])).collect::<Vec<_>>()});
+        if let (Some(o), Value::Object(l)) = (v.as_object_mut(), self.links.dump()) {
+            o.extend(l);
+        }
+        v
     }
 
     /// A painted Markdown row: its lines recorded for hit testing, the selection's highlight
@@ -524,6 +528,10 @@ impl ChatView {
         let c = if self.focused { wb.theme.selection } else { wb.theme.inactive_selection };
         let hl = range.as_ref().map(|r| (&self.sel_lines[start..], r, c));
         ChatView::paint_md(scene, wb, parts, x, y, w, gap, pad, clip, hl);
+        if let Some((_, key)) = self.sel_keys.get(ri).copied().flatten() {
+            self.links.collect(key, parts, x, y, gap, pad, clip);
+            self.links.paint_hover(scene, wb, key, clip);
+        }
         // the code blocks: where they are, and the copy button of the one under the pointer
         let mut by = y;
         for (l, code) in parts.blocks() {

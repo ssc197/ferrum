@@ -33,6 +33,7 @@ use serde_json::{Value, json};
 mod ask;
 pub(crate) mod at_files;
 mod centre;
+mod links;
 mod select;
 mod subagent;
 
@@ -363,6 +364,8 @@ pub struct ChatView {
     /// press that may become a drag, whether the transcript (not the box) has the keys.
     sel: Option<Sel>,
     sel_press: Option<SelPress>,
+    /// The clickable targets of the last paint, the hovered one, the one a press began on.
+    links: links::Links,
     text_focus: bool,
     /// The focused action was set by a press of the mouse: it has no keyboard ring until a key moves the focus.
     mouse_focus: bool,
@@ -554,6 +557,7 @@ impl ChatView {
             cache: HashMap::new(),
             sel: None,
             sel_press: None,
+            links: Default::default(),
             text_focus: false,
             mouse_focus: false,
             sel_lines: Vec::new(),
@@ -1958,6 +1962,8 @@ impl SidebarView for ChatView {
                 if !self.under_popup(*pos) && self.code_hover_at(*pos) {
                     cx.request_redraw();
                 }
+                // a web address or a path under the pointer: the hand, an underline, a tooltip
+                self.link_hover_at(wb, cx, *pos);
                 let h = self.act_at(*pos);
                 if h != self.hover {
                     self.hover = h;
@@ -2012,6 +2018,7 @@ impl SidebarView for ChatView {
                     _ => (1, false),
                 };
                 let text_down = in_view && (hit.is_none() || on_text_act) && self.sel_down(wb, *pos, clicks, shift, on_text_act);
+                self.link_down(*pos, clicks, shift, text_down && hit.is_none());
                 if !text_down {
                     self.clear_sel();
                     if hit.is_some() || in_view {
@@ -2047,11 +2054,19 @@ impl SidebarView for ChatView {
                     self.input.event(ev, cx);
                 }
                 // the end of a drag over text: no button acts on the release
+                let pressed_text = self.sel_press.is_some();
                 if self.sel_up() {
+                    self.links.down = None;
                     self.pressed = None;
                     cx.request_redraw();
                     return true;
                 }
+                // a click (no movement) on a web address or a path acts
+                if pressed_text && self.link_up(wb, cx, *pos) {
+                    self.pressed = None;
+                    return true;
+                }
+                self.links.down = None;
                 if let Some((i, at)) = self.pressed.take()
                     && self.acts.get(i).is_some_and(|(r, _)| r.contains(*pos))
                 {
@@ -2473,6 +2488,14 @@ impl SidebarView for ChatView {
         }
         if let Some((r, t)) = self.queued_tips.iter().find(|(r, _)| r.contains(pos)) {
             return Some(crate::tooltip::Target::new(*r, t.clone(), crate::tooltip::Place::Above));
+        }
+        // a web address or a path of the conversation (an act lies over it where one is)
+        if self.act_at(pos).is_none()
+            && self.transcript_rect.contains(pos)
+            && !self.under_popup(pos)
+            && let Some((r, t)) = self.links.tip_at(pos)
+        {
+            return Some(crate::tooltip::Target::new(r, t.to_string(), crate::tooltip::Place::Below));
         }
         // the topmost act, as a click finds it (the catch-up banner's Dismiss lies over the banner's own act)
         let (r, a) = &self.acts[self.act_at(pos)?];
@@ -3983,6 +4006,7 @@ impl ChatView {
         // the selection's rows: each row's key (the rows that hold text) and, while a selection
         // exists, their sources; the lines are recorded as the rows are painted
         self.sel_lines.clear();
+        self.links.clear();
         self.sel_keys.clear();
         self.row_keys.clear();
         self.sel_rows.clear();

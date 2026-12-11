@@ -27,6 +27,19 @@ pub fn validate_url(url: &str) -> Result<&str, String> {
     Ok(url)
 }
 
+/// [`validate_url`], and also a `mailto:` address (the same character rules, at most 2048
+/// bytes, an address after the scheme).
+pub fn validate_link(url: &str) -> Result<&str, String> {
+    let is_mail = url.get(..7).is_some_and(|s| s.eq_ignore_ascii_case("mailto:"));
+    if !is_mail {
+        return validate_url(url);
+    }
+    if url.len() > 2048 || url.len() == 7 || url.chars().any(|c| c.is_whitespace() || c.is_control() || matches!(c, '"' | '\\' | '<' | '>' | '^' | '`')) {
+        return Err("the link contains characters that cannot be opened safely".to_string());
+    }
+    Ok(url)
+}
+
 /// A platform's way to hand `target` to the default handler.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Launch {
@@ -78,6 +91,12 @@ pub fn open_folder(dir: &Path) -> io::Result<()> {
 /// Open an http(s) URL in the default browser.
 pub fn open_url(url: &str) -> io::Result<()> {
     let url = validate_url(url).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    imp::open(std::ffi::OsStr::new(url))
+}
+
+/// Open an http(s) or `mailto:` link with the default handler.
+pub fn open_link(url: &str) -> io::Result<()> {
+    let url = validate_link(url).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
     imp::open(std::ffi::OsStr::new(url))
 }
 
@@ -134,6 +153,17 @@ mod tests {
         for bad in ["file:///C:/Windows/System32/calc.exe", "C:\\x.exe", "javascript:alert(1)", "https://a b", "https://x\"&calc", "https://x\\y", "https://", "http:///etc", "ms-settings:privacy", "https://a\nb", "\\\\srv\\share"] {
             assert!(validate_url(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn links_also_allow_mail_addresses() {
+        for ok in ["https://example.com/a", "mailto:me@example.com", "MAILTO:me@example.com?subject=hi"] {
+            assert!(validate_link(ok).is_ok(), "{ok}");
+        }
+        for bad in ["mailto:", "mailto:a b@c", "mailto:a\\b", "file:///etc/passwd", "ms-settings:privacy", "javascript:alert(1)"] {
+            assert!(validate_link(bad).is_err(), "{bad}");
+        }
+        assert!(validate_url("mailto:me@example.com").is_err(), "the web-only check is unchanged");
     }
 
     #[test]

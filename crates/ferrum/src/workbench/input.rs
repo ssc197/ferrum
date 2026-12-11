@@ -1014,7 +1014,10 @@ impl Workbench {
                         }
                     }
                 }
-                if l.sidebar_content.contains(pos) || l.panel_content.contains(pos) || l.aux.contains(pos) {
+                // the chat sets it again when its target is still under the pointer; where it was
+                // is told to the view that held it, so it also hears the pointer leave
+                self.agent.open_file.link_was = std::mem::take(&mut self.agent.open_file.link_hover);
+                if l.sidebar_content.contains(pos) || l.panel_content.contains(pos) || l.aux.contains(pos) || self.agent.open_file.link_was {
                     self.route_to_views(ev, pos, cx);
                 } else if self.mode == crate::agent_mode::WindowMode::Agent {
                     // Agent Mode's nav gets the move also where no view takes it (the
@@ -1027,7 +1030,7 @@ impl Workbench {
                 if super::welcome::hover_is_page(hover) {
                     cursor = CursorIcon::Pointer;
                 }
-                if self.toasts.hover.is_some() {
+                if self.toasts.hover.is_some() || self.agent.open_file.link_hover {
                     cursor = CursorIcon::Pointer;
                 }
                 cx.set_cursor(cursor);
@@ -1417,11 +1420,11 @@ impl Workbench {
             if l.pane.contains(pos) || (matches!(ev, Event::MouseUp { .. } | Event::MouseMove { .. }) && l.pane.w > 0.0) {
                 crate::agent_mode::pane::pointer(self, ev, cx);
             }
-        } else if l.sidebar_content.contains(pos) || (matches!(ev, Event::MouseUp { .. }) && l.sidebar.w > 0.0) {
+        } else if l.sidebar_content.contains(pos) || ((matches!(ev, Event::MouseUp { .. }) || (matches!(ev, Event::MouseMove { .. }) && self.agent.open_file.link_was)) && l.sidebar.w > 0.0) {
             let i = self.sidebar.active;
             super::views::with_sidebar(self, i, |v, wb| v.event(wb, ev, cx, l.sidebar_content));
         }
-        if l.panel_content.contains(pos) || (matches!(ev, Event::MouseUp { .. }) && l.panel.h > 0.0) {
+        if l.panel_content.contains(pos) || ((matches!(ev, Event::MouseUp { .. }) || (matches!(ev, Event::MouseMove { .. }) && self.agent.open_file.link_was)) && l.panel.h > 0.0) {
             let i = self.panel.active;
             super::views::with_panel(self, i, |v, wb| v.event(wb, ev, cx, l.panel_content));
         }

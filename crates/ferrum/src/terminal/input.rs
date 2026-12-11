@@ -38,6 +38,21 @@ pub fn open_uri(uri: &str) -> bool {
     true
 }
 
+/// Like [`open_uri`], for a link of the chat: `mailto:` addresses too.
+pub fn open_link(uri: &str) -> bool {
+    if ferrum_platform::open::validate_link(uri).is_err() {
+        return false;
+    }
+    let uri = uri.to_string();
+    std::thread::spawn(move || {
+        if let Err(e) = ferrum_platform::open::open_link(&uri) {
+            // never the address: it is the program's text
+            log::warn!("opening a link failed: {}", e.kind());
+        }
+    });
+    true
+}
+
 impl TerminalView {
     /// The geometry the active surface was last painted with, for an event in `rect`.
     fn surface_geo(&self, rect: Rect) -> SurfaceGeo {

@@ -32,7 +32,7 @@
 @vault = ferrum-vault:* ferrum:vault_ui ferrum:vault_canary ferrum:vault_scale ferrum:agent_vault* ferrum:features ferrum:lib:vault ferrum-agent:vault_runtime ferrum-agent:claude_bridge
 
 # The chat panel and the conversation in it (IDE chat and the pieces Agent Mode shares).
-@chat = ferrum:chat_select ferrum:chat_popups ferrum:chat_pickers ferrum:agent_ux ferrum:agent_energy ferrum:agent_vault_cards ferrum:agent_follow ferrum:agent_review ferrum:agent_history ferrum:agent_slash ferrum:agent_queue ferrum:agent_attach ferrum:agent_ask ferrum:agent_inline ferrum:agent_handoff ferrum:agent_auto_mode ferrum:forge_chat ferrum:agent_cards_extreme ferrum:agent_typing
+@chat = ferrum:chat_select ferrum:chat_links ferrum:chat_popups ferrum:chat_pickers ferrum:agent_ux ferrum:agent_energy ferrum:agent_vault_cards ferrum:agent_follow ferrum:agent_review ferrum:agent_history ferrum:agent_slash ferrum:agent_queue ferrum:agent_attach ferrum:agent_ask ferrum:agent_inline ferrum:agent_handoff ferrum:agent_auto_mode ferrum:forge_chat ferrum:agent_cards_extreme ferrum:agent_typing
 
 # Agent Mode (the chat-only window) and its launchers.
 @agentmode = ferrum:agent_mode* ferrum:forge_agent_mode
@@ -71,7 +71,7 @@
 @components = ferrum-components:* ferrum-grammar-pack:* ferrum:components ferrum:components_font ferrum:components_grammars ferrum:forge_components ferrum:extensions_view ferrum:lib:components
 
 # The look: every suite that paints the window and so uses the shared widgets and the renderer.
-@ui = ferrum:forge_* ferrum:settings_ui ferrum:tooltips ferrum:title_bar_narrow ferrum:layout_controls ferrum:explorer_header ferrum:narrow_text ferrum:dialogs ferrum:brand_icons ferrum:extensions_view ferrum:chat_popups ferrum:chat_select ferrum:chat_pickers ferrum:agent_mode_pane ferrum:agent_mode_nav ferrum:agent_mode_firstrun ferrum:toast_hover ferrum:vault_ui ferrum:vault_scale ferrum:lib:view_kit ferrum:lib:dropdown ferrum:lib:modal
+@ui = ferrum:forge_* ferrum:settings_ui ferrum:tooltips ferrum:title_bar_narrow ferrum:layout_controls ferrum:explorer_header ferrum:narrow_text ferrum:dialogs ferrum:brand_icons ferrum:extensions_view ferrum:chat_popups ferrum:chat_select ferrum:chat_links ferrum:chat_pickers ferrum:agent_mode_pane ferrum:agent_mode_nav ferrum:agent_mode_firstrun ferrum:toast_hover ferrum:vault_ui ferrum:vault_scale ferrum:lib:view_kit ferrum:lib:dropdown ferrum:lib:modal
 
 # The feature switches (agents, collaboration, vault, remote, language servers) and the command list.
 @features = ferrum:features ferrum:extensions_view ferrum:lib:commands ferrum:lib:features
@@ -110,6 +110,7 @@ crates/ferrum-platform/*                -> @platform ferrum-text:lib ferrum-work
 # ---------------------------------------------------------------- rules: the app (crates/ferrum/src)
 
 crates/ferrum/src/vault/*               -> ferrum:vault_ui ferrum:vault_canary ferrum:vault_scale ferrum:agent_vault* ferrum:agent_open_file ferrum:features ferrum:lib:vault
+crates/ferrum/src/agent/open_file.rs    -> ferrum:agent_open_file ferrum:chat_links ferrum:agent_mode_pane
 crates/ferrum/src/agent/chat*           -> @chat
 crates/ferrum/src/agent/customize/*     -> ferrum:agent_customize ferrum:agent_slash ferrum:narrow_text ferrum:lib:agent
 crates/ferrum/src/agent/history*        -> ferrum:agent_history ferrum:chat_pickers ferrum:agent_mode_nav ferrum:lib:agent
@@ -123,6 +124,8 @@ crates/ferrum/src/host/*                -> @remote
 crates/ferrum/src/terminal/*            -> @terminal
 crates/ferrum/src/scm/*                 -> @scm
 crates/ferrum/src/search_view/*         -> ferrum:scm_search ferrum:lib:search_view
+crates/ferrum/src/lsp/markdown.rs       -> ferrum:lib:markdown ferrum:chat_links ferrum:chat_select ferrum:forge_chat ferrum:lsp
+crates/ferrum/src/lsp/md_targets.rs     -> ferrum:lib:md_targets ferrum:chat_links
 crates/ferrum/src/lsp/*                 -> @lsp
 crates/ferrum/src/journal/*             -> @journal
 crates/ferrum/src/components/*          -> @components

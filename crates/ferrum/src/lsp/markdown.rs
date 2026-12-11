@@ -19,6 +19,8 @@ pub struct Span {
     pub strike: bool,
     /// Explicit color (e.g. active parameter in signature help).
     pub color: Option<Color>,
+    /// The address of a `[text](address)` link or an autolink (`None`: a link without one).
+    pub url: Option<String>,
 }
 
 impl Span {
@@ -352,12 +354,15 @@ pub fn inline(src: &str) -> Vec<Span> {
             b'[' => {
                 if let Some(close) = rest.find("](")
                     && let Some(end) = rest[close..].find(')')
-                    && !rest[1..close].contains('\n')
+                    && !rest[1..close].contains(['\n', ']'])
                 {
                     push(&mut out, &mut cur);
                     let text = &rest[1..close];
+                    // the address without a title (`(url "title")`)
+                    let url = rest[close + 2..close + end].split_whitespace().next().unwrap_or("").to_string();
                     for mut s in inline(text) {
                         s.link = true;
+                        s.url = Some(url.clone()).filter(|u| !u.is_empty());
                         s.bold |= bold;
                         s.italic |= italic;
                         out.push(s);
@@ -394,7 +399,7 @@ pub fn inline(src: &str) -> Vec<Span> {
             b'<' if rest.starts_with("<http") => {
                 if let Some(end) = rest.find('>') {
                     push(&mut out, &mut cur);
-                    out.push(Span { text: rest[1..end].to_string(), link: true, ..Default::default() });
+                    out.push(Span { text: rest[1..end].to_string(), link: true, url: Some(rest[1..end].to_string()), ..Default::default() });
                     cur = style(bold, italic, strike);
                     i += end + 1;
                 } else {
@@ -450,6 +455,42 @@ pub struct Laid {
     pub item: bool,
     /// The tables among the blocks (where each is, relative to the content origin).
     pub tables: Vec<TableInfo>,
+    /// The web addresses and file paths that can be clicked, in text order.
+    pub targets: Vec<Target>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TargetKind {
+    Url,
+    File,
+}
+
+/// A clickable part of the text: where it is shown (a part on each line it wraps over) and what
+/// it opens. Found when the text is laid out; nothing is looked up on disk.
+#[derive(Clone, Debug)]
+pub struct Target {
+    pub kind: TargetKind,
+    /// The text as shown.
+    pub text: String,
+    /// The address, or the path as written (without a line suffix).
+    pub dest: String,
+    pub line: Option<u32>,
+    pub col: Option<u32>,
+    /// The text's colour (what an underline is drawn in).
+    pub color: Color,
+    /// Per line: (index in [`Laid::lines`], x from the line's x, right x, underline y from the
+    /// line's top).
+    pub segs: Vec<(usize, f32, f32, f32)>,
+}
+
+impl Target {
+    /// The parts' rectangles with their underline's y, relative to the content origin.
+    pub fn rects<'a>(&'a self, laid: &'a Laid) -> impl Iterator<Item = (Rect, f32)> + 'a {
+        self.segs.iter().filter_map(|&(i, x0, x1, ul)| {
+            let l = laid.lines.get(i)?;
+            Some((Rect::new(l.x + x0, l.y, (x1 - x0).max(1.0), l.h), l.y + ul))
+        })
+    }
 }
 
 /// A laid-out table: its body rows (the header not counted), columns and rectangle.
@@ -510,6 +551,71 @@ fn span_text(spans: &[Span], st: &Style<'_>) -> (String, Vec<(Range<usize>, Text
     (text, runs)
 }
 
+/// A clickable part found in a paragraph's text.
+struct Found4 {
+    range: Range<usize>,
+    kind: TargetKind,
+    dest: String,
+    line: Option<u32>,
+    col: Option<u32>,
+    color: Color,
+}
+
+/// The clickable parts of `spans` (their text is `text`, `runs` the style of each): links with
+/// an allowed address, code spans and words that are an address or a path.
+fn find_targets(spans: &[Span], runs: &[(Range<usize>, TextStyle)], text: &str) -> Vec<Found4> {
+    use super::md_targets::{self as mt, Found};
+    let mut out: Vec<Found4> = Vec::new();
+    let mut group: Option<(String, Range<usize>, Color)> = None;
+    let flush = |g: &mut Option<(String, Range<usize>, Color)>, out: &mut Vec<Found4>| {
+        let Some((u, r, color)) = g.take() else { return };
+        if r.is_empty() {
+            return;
+        }
+        let u = u.trim();
+        if mt::url_allowed(u) {
+            out.push(Found4 { range: r, kind: TargetKind::Url, dest: u.to_string(), line: None, col: None, color });
+        } else if let Some(p) = mt::path_ref(u, true) {
+            out.push(Found4 { range: r, kind: TargetKind::File, dest: p.path, line: p.line, col: p.col, color });
+        }
+    };
+    let add = |out: &mut Vec<Found4>, at: usize, range: Range<usize>, f: Found, color: Color| {
+        let range = at + range.start..at + range.end;
+        out.push(match f {
+            Found::Url(u) => Found4 { range, kind: TargetKind::Url, dest: u, line: None, col: None, color },
+            Found::File(p) => Found4 { range, kind: TargetKind::File, dest: p.path, line: p.line, col: p.col, color },
+        });
+    };
+    for (s, (r, style)) in spans.iter().zip(runs) {
+        let r = r.start.min(text.len())..r.end.min(text.len());
+        if s.link && let Some(u) = &s.url {
+            match &mut group {
+                Some((gu, gr, _)) if gu == u && gr.end == r.start => gr.end = r.end,
+                _ => {
+                    flush(&mut group, &mut out);
+                    group = Some((u.clone(), r, style.color));
+                }
+            }
+            continue;
+        }
+        flush(&mut group, &mut out);
+        if s.link || r.is_empty() || !text.is_char_boundary(r.start) || !text.is_char_boundary(r.end) {
+            continue;
+        }
+        if s.code {
+            if let Some((rr, f)) = mt::code_target(&text[r.clone()]) {
+                add(&mut out, r.start, rr, f, style.color);
+            }
+        } else {
+            for (rr, f) in mt::scan(&text[r.clone()]) {
+                add(&mut out, r.start, rr, f, style.color);
+            }
+        }
+    }
+    flush(&mut group, &mut out);
+    out
+}
+
 /// Shape `spans` and wrap them to `max_w`; returns lines (x relative to `x0`).
 #[allow(clippy::too_many_arguments)]
 pub fn wrap_spans(
@@ -549,6 +655,17 @@ fn wrap_spans_min(
         return;
     }
     let full = cx.text().shape_line(&text, font, size, &runs);
+    let found = find_targets(spans, &runs, &text);
+    let first_target = out.targets.len();
+    out.targets.extend(found.iter().map(|f| Target {
+        kind: f.kind,
+        text: text[f.range.clone()].to_string(),
+        dest: f.dest.clone(),
+        line: f.line,
+        col: f.col,
+        color: f.color,
+        segs: Vec::new(),
+    }));
     let tbase = out.text.len();
     out.text.push_str(text.trim_end());
     let mut start = 0usize;
@@ -591,6 +708,13 @@ fn wrap_spans_min(
         let shaped = cx.text().shape_line(seg, font, size, &seg_runs);
         let x = x0 + if first { 0.0 } else { hang };
         out.width = out.width.max(x + shaped.width());
+        for (k, f) in found.iter().enumerate() {
+            let (a, b) = (f.range.start.max(start), f.range.end.min(start + seg_len));
+            if a < b {
+                let ul = shaped.baseline_in(line_h) + 1.5;
+                out.targets[first_target + k].segs.push((out.lines.len(), shaped.x_for_index(a - start), shaped.x_for_index(b - start), ul));
+            }
+        }
         out.lines.push(LLine { shaped, x, y: *y, h: line_h, off: tbase + start });
         *y += line_h;
         first = false;
@@ -757,6 +881,14 @@ fn lay_table(
         for (c, l) in cells.into_iter().enumerate() {
             let base = out.text.len();
             let inner = widths[c] - padx * 2.0;
+            // the cell's targets point at the cell's lines: they move with them
+            let line_base = out.lines.len();
+            out.targets.extend(l.targets.into_iter().map(|mut t| {
+                for g in &mut t.segs {
+                    g.0 += line_base;
+                }
+                t
+            }));
             for ln in l.lines {
                 let dx = match align.get(c).copied().unwrap_or_default() {
                     Align::Left => 0.0,
@@ -928,6 +1060,42 @@ mod tests {
         assert!(sp.iter().any(|s| s.link && s.text == "hash map"));
         assert!(sp.iter().any(|s| s.link && s.code && s.text == "Vec"));
         assert!(sp.iter().any(|s| s.text.contains("a[0]")));
+    }
+
+    #[test]
+    fn links_keep_their_address() {
+        let b = parse("[docs](https://x.y/a \"title\") and <https://z.w/b> and [ref] and [`code`](src/a.rs#L3)\n\n[ref]: https://q");
+        let Block::Para(sp) = &b[0] else { panic!("{b:?}") };
+        assert!(sp.iter().any(|s| s.link && s.text == "docs" && s.url.as_deref() == Some("https://x.y/a")));
+        assert!(sp.iter().any(|s| s.link && s.url.as_deref() == Some("https://z.w/b")));
+        assert!(sp.iter().any(|s| s.link && s.text == "ref" && s.url.is_none()), "a reference link has no address here");
+        assert!(sp.iter().any(|s| s.link && s.code && s.url.as_deref() == Some("src/a.rs#L3")));
+    }
+
+    #[test]
+    fn targets_come_from_links_code_spans_and_words() {
+        let spans = parse("See [docs](https://x.y/a) and `src/a.rs:4`, then https://z.w/b. [bad](javascript:x) [f](src/m.rs#L9) [ref]");
+        let Block::Para(sp) = &spans[0] else { panic!() };
+        let mut text = String::new();
+        let mut runs = Vec::new();
+        for s in sp {
+            let a = text.len();
+            text.push_str(&s.text);
+            runs.push((a..text.len(), TextStyle::color(Color::rgb(0xffffff))));
+        }
+        let found = find_targets(sp, &runs, &text);
+        let got: Vec<(TargetKind, &str, &str)> = found.iter().map(|f| (f.kind, &text[f.range.clone()], f.dest.as_str())).collect();
+        assert_eq!(
+            got,
+            vec![
+                (TargetKind::Url, "docs", "https://x.y/a"),
+                (TargetKind::File, "src/a.rs:4", "src/a.rs"),
+                (TargetKind::Url, "https://z.w/b", "https://z.w/b"),
+                (TargetKind::File, "f", "src/m.rs"),
+            ]
+        );
+        assert_eq!(found[1].line, Some(4));
+        assert_eq!(found[3].line, Some(9));
     }
 
     type Parts<'a> = (&'a [Align], &'a [Vec<Span>], &'a [Vec<Vec<Span>>]);

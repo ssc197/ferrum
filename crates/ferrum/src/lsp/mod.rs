@@ -31,6 +31,7 @@ pub mod folding;
 pub mod hover;
 pub mod limits;
 pub mod markdown;
+pub mod md_targets;
 pub mod links;
 pub mod nav;
 pub mod problems;

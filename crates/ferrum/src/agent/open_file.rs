@@ -17,6 +17,9 @@
 //!   asked for and the call waits for the wake its answer brings. Agent Mode's pane waits for the
 //!   document store's background load. No timer: a call that waits ends with its turn
 //!   ([`cancelled`]).
+//! * **A click in the chat** ([`open_clicked`]) goes through the same queue and the same checks
+//!   ([`check`]); it differs only in who it is for: no per-turn limit, the opened tab takes the
+//!   focus, and a refusal is a short toast instead of an answer to an agent.
 //! * Nothing of a call (no path, no text) is logged.
 
 use std::collections::{HashMap, HashSet};
@@ -42,13 +45,22 @@ pub const OUTSIDE_READ_ONLY: &str = "Outside the project folder: opened read-onl
 /// A call waiting to be done.
 struct Pending {
     conn: String,
-    req: McpReqId,
+    /// The agent's call (`None`: a click of the user's).
+    req: Option<McpReqId>,
     id: Value,
     args: OpenArgs,
+    /// The column of a click's target.
+    col: Option<u32>,
     /// Agent Mode: the document loading for the pane, and whether this call opened it.
     doc: Option<(DocId, bool)>,
     /// The checked facts once known: (the real path, read-only).
     checked: Option<(PathBuf, bool)>,
+}
+
+impl Pending {
+    fn user(&self) -> bool {
+        self.req.is_none()
+    }
 }
 
 #[derive(Default)]
@@ -61,6 +73,12 @@ pub struct OpenFiles {
     /// Counts for dump-state.
     opened: u64,
     refused: u64,
+    /// The addresses clicked in the chat (the last 16; scripted runs start no browser).
+    pub clicked_urls: Vec<String>,
+    /// The pointer is over a clickable target of the chat: the window shows the pointing hand.
+    pub link_hover: bool,
+    /// [`link_hover`](Self::link_hover) as it was before the window's latest pointer move.
+    pub link_was: bool,
 }
 
 /// The tool may be given to Claude Code in this window now.
@@ -164,7 +182,7 @@ pub fn on_request(wb: &mut Workbench, conn: &str, req: McpReqId, turn: TurnId, m
     if count_call(&mut s.turns, conn, turn.0, |t| running.contains(&t)) > et::MAX_OPENS_PER_TURN {
         return refuse(wb, conn, req, &id, "rate_limited", et::TOO_MANY);
     }
-    s.queue.push(Pending { conn: conn.to_string(), req, id, args, doc: None, checked: None });
+    s.queue.push(Pending { conn: conn.to_string(), req: Some(req), id, args, col: None, doc: None, checked: None });
     (wb.waker)();
 }
 
@@ -181,7 +199,7 @@ fn count_call(turns: &mut HashMap<(String, u64), u32>, conn: &str, turn: u64, ru
 /// The runtime ended call `req` of `conn` (Stop, the turn's end, the agent gone). True: it was
 /// one of this tool's.
 pub fn cancelled(wb: &mut Workbench, conn: &str, req: McpReqId) -> bool {
-    let (gone, kept): (Vec<Pending>, Vec<Pending>) = std::mem::take(&mut wb.agent.open_file.queue).into_iter().partition(|p| p.conn == conn && p.req == req);
+    let (gone, kept): (Vec<Pending>, Vec<Pending>) = std::mem::take(&mut wb.agent.open_file.queue).into_iter().partition(|p| p.conn == conn && p.req == Some(req));
     wb.agent.open_file.queue = kept;
     release(wb, &gone);
     !gone.is_empty()
@@ -189,6 +207,8 @@ pub fn cancelled(wb: &mut Workbench, conn: &str, req: McpReqId) -> bool {
 
 enum Step {
     Done(Value),
+    /// Refused, with the code of the refusal.
+    Refused(String, Value),
     Wait,
 }
 
@@ -204,18 +224,52 @@ pub fn on_wake(wb: &mut Workbench, cx: &mut Cx) -> bool {
             Step::Wait => wb.agent.open_file.queue.push(p),
             // the connection is gone: nobody to answer
             Step::Done(Value::Null) => {}
+            Step::Refused(code, message) => {
+                changed = true;
+                wb.agent.open_file.refused += 1;
+                match p.req {
+                    Some(req) => answer(wb, &p.conn, req, message),
+                    None => refused_toast(wb, &p.args.path, &code),
+                }
+            }
             Step::Done(message) => {
                 changed = true;
-                if message.pointer("/result/isError") == Some(&json!(true)) {
-                    wb.agent.open_file.refused += 1;
-                } else {
-                    wb.agent.open_file.opened += 1;
+                wb.agent.open_file.opened += 1;
+                if let Some(req) = p.req {
+                    answer(wb, &p.conn, req, message);
                 }
-                answer(wb, &p.conn, p.req, message);
             }
         }
     }
     changed
+}
+
+/// The user clicked a path in the chat (`line`, `col`: 1-based, when the text had them): the
+/// file opens like an agent's `open_file` call would (the editor, or Agent Mode's pane), after
+/// the same refusals. No limit per turn, and the tab takes the focus. The answer comes with the
+/// frame that has the file's facts: a toast when it is refused.
+pub fn open_clicked(wb: &mut Workbench, cx: &mut Cx, path: &str, line: Option<u32>, col: Option<u32>) {
+    let mut path = path.to_string();
+    if path.starts_with("~/") || path.starts_with("~\\") {
+        match (hostfs::folder_is_remote(wb), dirs::home_dir()) {
+            (false, Some(h)) => path = hostfs::rules(wb).join(&h, &path[2..]).to_string_lossy().into_owned(),
+            // the remote host's home is not known here
+            _ => return refused_toast(wb, &path, "not_found"),
+        }
+    }
+    wb.agent.open_file.queue.push(Pending { conn: String::new(), req: None, id: Value::Null, args: OpenArgs { path, line }, col, doc: None, checked: None });
+    on_wake(wb, cx);
+}
+
+/// The toast for a click that was refused: only the file's name, never the path.
+fn refused_toast(wb: &mut Workbench, path: &str, code: &str) {
+    let name = et::file_name(path);
+    let text = match code {
+        "not_found" => format!("File not found: {name}"),
+        "too_large" => format!("This file is too large to open: {name}"),
+        _ => "Ferrum does not open this file".to_string(),
+    };
+    wb.notify(crate::notify::Level::Warning, &text);
 }
 
 /// `path` as the agent wrote it, made absolute against the chat's folder by the host's rules:
@@ -235,8 +289,8 @@ fn absolute(wb: &Workbench, path: &str) -> Option<PathBuf> {
 }
 
 fn step(wb: &mut Workbench, cx: &mut Cx, p: &mut Pending) -> Step {
-    let err = |code: &str, why: &str| Step::Done(et::tool_error(&p.id, code, why));
-    if wb.agent.rt(&p.conn).is_none() {
+    let err = |code: &str, why: &str| Step::Refused(code.to_string(), et::tool_error(&p.id, code, why));
+    if !p.user() && wb.agent.rt(&p.conn).is_none() {
         // the connection is gone: nobody to answer (dropped)
         return Step::Done(Value::Null);
     }
@@ -251,7 +305,8 @@ fn step(wb: &mut Workbench, cx: &mut Cx, p: &mut Pending) -> Step {
     let line = p.args.line;
     if !crate::agent_mode::is_agent(wb) {
         let was_open = hostfs::doc_of(wb, &real).is_some();
-        let opts = crate::workbench::OpenOptions { preview: false, focus: false, goto: line.map(|l| (l, 1)), ..Default::default() };
+        // the agent's call leaves the keyboard where it is; a click is the user's own action
+        let opts = crate::workbench::OpenOptions { preview: false, focus: p.user(), goto: line.map(|l| (l, p.col.unwrap_or(1))), ..Default::default() };
         hostfs::open_in_editor(wb, cx, &real, opts);
         let Some(d) = hostfs::doc_of(wb, &real) else { return err("not_opened", et::NOT_OPENED) };
         if read_only
@@ -406,6 +461,7 @@ pub fn dump(wb: &Workbench) -> Value {
         "waiting": s.queue.len(),
         "opened": s.opened,
         "refused": s.refused,
+        "clickedUrls": s.clicked_urls,
     })
 }
 
