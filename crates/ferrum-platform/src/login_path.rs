@@ -93,7 +93,7 @@ pub fn capture(shell: &str, home: &Path) -> Result<String, String> {
 }
 
 /// The user's login shell: `$SHELL`, else the user database's.
-#[cfg(unix)]
+#[cfg(target_os = "macos")]
 fn user_shell() -> Option<String> {
     if let Some(s) = std::env::var("SHELL").ok().filter(|s| s.starts_with('/')) {
         return Some(s);
