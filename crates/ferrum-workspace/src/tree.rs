@@ -1190,6 +1190,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[cfg_attr(target_os = "macos", ignore = "APFS refuses file names that are not UTF-8 (EILSEQ)")]
     fn non_utf8_names_keep_real_path_identity() {
         use std::os::unix::ffi::OsStrExt;
         let d = tempfile::tempdir().unwrap();

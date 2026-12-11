@@ -7,11 +7,23 @@
 #   ferrum-<version>-macos-<arch>.dmg      only with --dmg: a compressed disk image with Ferrum.app and a link
 #                                          to /Applications
 #
-# Usage: scripts/package-macos.sh [--check] [--dmg] [--bin PATH] [--no-build] [--out DIR] [--target-dir DIR]
+# Usage: scripts/package-macos.sh (--components DIR | --dev-no-components) [--check] [--dmg] [--bin PATH]
+#                                 [--no-build] [--out DIR] [--target-dir DIR]
+#   --components DIR      DIR holds components.tsv, written by scripts/release-components.sh (on Linux, from the
+#                         same commit). Its server-x86_64 and server-aarch64 lines become the component list
+#                         compiled into the binary (FERRUM_COMPONENTS_MANIFEST): the remote server that SSH, WSL
+#                         and container windows install is downloaded from the release and checked against
+#                         them. The grammars and the symbols font are inside the macOS binary, so their lines
+#                         are left out. Fails unless DIR has both server lines.
+#   --dev-no-components   build a DEVELOPMENT package with no component list (a warning says so): it can
+#                         download nothing, so remote windows need FERRUM_SERVER_BIN. One of the two flags is
+#                         required: a package without a list is never produced by accident.
 #   --check               after writing, verify the bundle: Info.plist parses and names the executable and
 #                         icon, the icon and licences are there, the binary is a Mach-O for this machine's
 #                         architecture, the ad-hoc signature verifies, and the PACKAGED binary runs once in
-#                         script mode (no window, fresh isolated profile) and writes a state dump.
+#                         script mode (no window, fresh isolated profile) and writes a state dump; with
+#                         --components, scripts/check-built-manifest.sh also proves the packaged binary
+#                         carries exactly the server lines.
 #                         Exit non-zero on the first failure. Touches nothing outside temporary directories.
 #   --dmg                 also write a .dmg (hdiutil)
 #   --bin PATH            use this ferrum binary instead of building target/release/ferrum
@@ -20,9 +32,8 @@
 #   --target-dir DIR      cargo target directory (default <repo>/target)
 #
 # The binary is built with the default features (`cargo build --release -p ferrum --locked`): grammars and the
-# symbols font are inside it, and there is no component list (the remote server is not downloaded by a
-# build from source; see "Build the remote server" in README.md). It is built for this machine's architecture
-# only: no universal binary.
+# symbols font are inside it (macOS cannot load grammar libraries from files). It is built for this machine's
+# architecture only: no universal binary. With --bin or --no-build the binary must already carry the list.
 # The bundle is signed AD-HOC (codesign --sign -) so the bundle's signature matches its contents; that is
 # not a Developer ID signature and the app is not notarized. On another Mac, Gatekeeper blocks it until
 # it is opened with right-click > Open (or the quarantine attribute is removed).
@@ -35,6 +46,8 @@ OUT="$REPO/dist"
 TARGET_DIR="$REPO/target"
 BIN=""
 BUILD=1
+COMPONENTS=""
+DEV_NO_COMPONENTS=0
 CHECK=0
 DMG=0
 
@@ -44,6 +57,10 @@ while [ $# -gt 0 ]; do
     --no-build) BUILD=0; shift;;
     --out) [ $# -ge 2 ] || { echo "--out needs a directory" >&2; exit 2; }; OUT="$2"; shift 2;;
     --target-dir) [ $# -ge 2 ] || { echo "--target-dir needs a directory" >&2; exit 2; }; TARGET_DIR="$2"; shift 2;;
+    --components)
+      { [ $# -ge 2 ] && [ -n "$2" ]; } || { echo "--components needs a non-empty directory" >&2; exit 2; }
+      COMPONENTS="$2"; shift 2;;
+    --dev-no-components) DEV_NO_COMPONENTS=1; shift;;
     --check) CHECK=1; shift;;
     --dmg) DMG=1; shift;;
     -h|--help) sed -n '2,/^set -euo pipefail/{/^set -euo pipefail/!p;}' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0;;
@@ -51,6 +68,12 @@ while [ $# -gt 0 ]; do
   esac
 done
 
+if [ -n "$COMPONENTS" ] && [ "$DEV_NO_COMPONENTS" = 1 ]; then
+  echo "--components and --dev-no-components exclude each other" >&2; exit 2
+fi
+if [ -z "$COMPONENTS" ] && [ "$DEV_NO_COMPONENTS" = 0 ]; then
+  echo "pass --components DIR (a release: the server download list) or --dev-no-components (a development package)" >&2; exit 2
+fi
 [ "$(uname -s)" = Darwin ] || { echo "scripts/package-macos.sh runs on macOS only" >&2; exit 1; }
 for tool in iconutil plutil codesign ditto lipo; do
   command -v "$tool" > /dev/null || { echo "$tool not found (install the Xcode command line tools: xcode-select --install)" >&2; exit 1; }
@@ -60,19 +83,34 @@ VERSION="$(sed -n 's/^version *= *"\(.*\)"/\1/p' "$REPO/crates/ferrum/Cargo.toml
 [ -n "$VERSION" ] || { echo "no version in crates/ferrum/Cargo.toml" >&2; exit 1; }
 ARCH="$(uname -m)"   # arm64 or x86_64
 
-if [ -z "$BIN" ]; then
-  if [ "$BUILD" = 1 ]; then
-    echo "==> cargo build --release -p ferrum --locked"
-    (cd "$REPO" && CARGO_TARGET_DIR="$TARGET_DIR" cargo build --release -p ferrum --locked)
-  fi
-  BIN="$TARGET_DIR/release/ferrum"
-fi
-[ -x "$BIN" ] || { echo "no ferrum binary at $BIN" >&2; exit 1; }
-
 mkdir -p "$OUT"
 OUT="$(cd "$OUT" && pwd -P)"
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/ferrum-package-macos.XXXXXX")"
 trap 'rm -rf "$WORK"' EXIT
+
+# The macOS list: the two server lines of the release's components.tsv, nothing else.
+MANIFEST=""
+if [ -n "$COMPONENTS" ]; then
+  [ -f "$COMPONENTS/components.tsv" ] || { echo "no components.tsv in $COMPONENTS (run scripts/release-components.sh on Linux)" >&2; exit 1; }
+  [ ! -e "$COMPONENTS/.incomplete" ] || { echo "$COMPONENTS is marked .incomplete (built with --no-aarch64): not for a release" >&2; exit 1; }
+  MANIFEST="$WORK/components-macos.tsv"
+  awk -F '\t' '$1 == "server-x86_64" || $1 == "server-aarch64"' "$COMPONENTS/components.tsv" > "$MANIFEST"
+  for id in server-x86_64 server-aarch64; do
+    grep -q "^$id"$'\t' "$MANIFEST" || { echo "$COMPONENTS/components.tsv has no $id line" >&2; exit 1; }
+  done
+  echo "==> component list: $(cut -f2 "$MANIFEST" | tr '\n' ' ')"
+else
+  echo "WARNING: --dev-no-components: a DEVELOPMENT package with no component list (no server download)" >&2
+fi
+
+if [ -z "$BIN" ]; then
+  if [ "$BUILD" = 1 ]; then
+    echo "==> cargo build --release -p ferrum --locked"
+    (cd "$REPO" && CARGO_TARGET_DIR="$TARGET_DIR" FERRUM_COMPONENTS_MANIFEST="$MANIFEST" cargo build --release -p ferrum --locked)
+  fi
+  BIN="$TARGET_DIR/release/ferrum"
+fi
+[ -x "$BIN" ] || { echo "no ferrum binary at $BIN" >&2; exit 1; }
 
 APP="$WORK/Ferrum.app"
 echo "==> Ferrum.app ($VERSION, $ARCH)"
@@ -178,5 +216,15 @@ if [ "$CHECK" = 1 ]; then
     "$A/Contents/MacOS/ferrum" --no-render --script "$D/script.txt" > "$D/run.log" 2>&1 \
     || { tail -n 20 "$D/run.log" >&2; fail "the packaged binary did not run cleanly in script mode"; }
   [ -s "$D/state.json" ] || { tail -n 20 "$D/run.log" >&2; fail "the packaged binary wrote no state dump"; }
+  if [ -n "$MANIFEST" ]; then
+    # check-built-manifest.sh calls `timeout`, which macOS does not have: a stand-in on PATH.
+    if ! command -v timeout > /dev/null; then
+      mkdir -p "$WORK/shim"
+      printf '#!/bin/sh\nsecs="${1%%s}"; shift\nexec perl -e '"'"'alarm shift; exec @ARGV or die "exec: $!"'"'"' "$secs" "$@"\n' > "$WORK/shim/timeout"
+      chmod 755 "$WORK/shim/timeout"
+      PATH="$WORK/shim:$PATH"
+    fi
+    "$REPO/scripts/check-built-manifest.sh" "$A/Contents/MacOS/ferrum" "$MANIFEST" || fail "the packaged binary does not carry the server list"
+  fi
   echo "check passed"
 fi
