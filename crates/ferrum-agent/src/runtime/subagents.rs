@@ -113,11 +113,13 @@ impl SessionState {
                 }
             }
         }
-        // a launching call that is a row of the transcript has a run
+        // a launching call that is a row of the transcript has a run: one is started for a
+        // call seen now for the first time (a call already known without a run is a row the
+        // transcript dropped, or one shown flat)
         if run.is_none()
             && let Some(m) = &marker
         {
-            if !self.subagents.contains_key(&id) && self.subagents.len() < MAX_RUNS && self.tool_calls.contains_key(&id) {
+            if !known && !self.subagents.contains_key(&id) && self.subagents.len() < MAX_RUNS && self.tool_calls.contains_key(&id) {
                 let full = self.tool_calls.get(&id).and_then(|t| t.subagent.clone()).unwrap_or_default();
                 let mut r = SubagentRun { started_ms: full.started_ms.unwrap_or(now), turn, ..Default::default() };
                 r.apply(&full, now);
@@ -335,6 +337,23 @@ mod tests {
         // what arrives for it afterwards is flat
         s.store_tool_call(child("c3", "task1"), true, 3, None, 1 << 20);
         assert_eq!(rows(&s), ["c3"]);
+    }
+
+    /// A later update of a launching call whose row was trimmed starts no run of its own: the
+    /// calls of its subagent stay rows of the chat, never steps under a row that is gone.
+    #[test]
+    fn an_update_of_a_trimmed_launch_starts_no_hidden_run() {
+        let mut s = SessionState::default();
+        let max = 400;
+        s.store_tool_call(launch("task1"), true, 1, None, max);
+        push_transcript(&mut s, TranscriptItem::User("u".repeat(500)), max);
+        assert!(s.subagents.is_empty());
+        s.store_tool_call(call(json!({"toolCallId": "task1", "status": "in_progress", "_meta": {"ferrum": {"subagent": {"state": "running", "background": true}}}})), false, 2, None, 1 << 20);
+        assert!(s.subagents.is_empty(), "no run for a row that is gone");
+        s.store_tool_call(child("c1", "task1"), true, 3, None, 1 << 20);
+        assert_eq!(rows(&s), ["c1"]);
+        assert_eq!(s.tool_calls["c1"].title.as_deref(), Some("\u{21b3} Read c1"));
+        assert!(!s.subagent_text("task1", false, Some("m"), "text"), "its text is shown as before");
     }
 
     #[test]
