@@ -55,6 +55,8 @@
 //!   stdin keeps being read and the turn goes on or ends: output after `result`, or during
 //!   the next turn.
 //! - `{"wait_stop_task": [steps]}`: waits for a `stop_task` control request, then the steps.
+//! - `{"no_result": true}`: the turn gets no `result` of its own (the CLI took its prompt
+//!   into a cycle that ended with another result).
 //!
 //! A `stop_task` control request is answered at once: success, then `task_notification`
 //! with `status: "stopped"` for its task. The script's top-level `"stop_task"`: `"accept_only"`
@@ -337,6 +339,8 @@ impl Fake {
                         write_line(line);
                     }
                 });
+            } else if s.get("no_result").is_some() {
+                self.result_sent = true;
             } else if let Some(then) = s.get("wait_stop_task").and_then(Value::as_array) {
                 self.waiting = Some((Wait::StopTask(then.clone()), steps));
                 return;

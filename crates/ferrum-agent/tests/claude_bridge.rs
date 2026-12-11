@@ -1233,3 +1233,69 @@ fn the_end_of_a_step_dropped_from_its_run_still_reaches_activity() {
     let e = h.rt.activity().entries().iter().find(|e| e.tool_call.as_deref() == Some("e1")).cloned().expect("the edit's entry");
     assert_eq!(e.status, ferrum_agent::activity::Status::Failed, "{e:?}");
 }
+
+/// The first turn starts a subagent in the background that ends while the turn still runs;
+/// the turn's own result follows. The next prompt is then taken by Claude Code into the cycle
+/// it starts by itself for that end: `second` is what the CLI does for it.
+fn folded_prompt(second: Vec<Value>) -> (H, String) {
+    let mut first = background_start();
+    first.push(json!({"task_end":{"task":"a1","tool_use":"task1","status":"completed"}}));
+    first.push(json!({"text":"Started it"}));
+    let mut h = start(json!({"turns":[first, second]}), |_| {});
+    let sid = h.session();
+    h.rt.prompt(&sid, "explore in the background").unwrap();
+    assert_eq!(h.turn_end().0, Some(StopReason::EndTurn));
+    h.state_until("the end", &sid, |s| s.subagents["task1"].state == SubagentState::Done);
+    (h, sid)
+}
+
+/// A prompt the CLI took into its own cycle gets no result of its own; Claude Code's report
+/// that it is idle ends the turn, with the cycle's result.
+#[test]
+fn a_prompt_taken_into_a_task_cycle_ends_when_the_cli_is_idle() {
+    let (mut h, sid) = folded_prompt(vec![
+        json!({"notification_cycle":{"task":"a1","text":"Both done."}}),
+        json!({"emit":{"type":"system","subtype":"session_state_changed","state":"idle","session_id":"$SID"}}),
+        json!({"no_result":true}),
+    ]);
+    h.rt.prompt(&sid, "and the other one?").unwrap();
+    assert_eq!(h.turn_end().0, Some(StopReason::EndTurn));
+    assert!(h.agent_text(&sid).ends_with("Both done."), "{}", h.agent_text(&sid));
+}
+
+/// The same without any idle report: the turn waits, and stopping it ends it at once.
+#[test]
+fn a_prompt_taken_into_a_task_cycle_ends_when_it_is_stopped() {
+    let (mut h, sid) = folded_prompt(vec![json!({"notification_cycle":{"task":"a1","text":"Both done."}}), json!({"no_result":true})]);
+    h.rt.prompt(&sid, "and the other one?").unwrap();
+    h.state_until("the cycle's text", &sid, |s| s.transcript.iter().any(|t| matches!(t, TranscriptItem::Agent { text, .. } if text.contains("Both done."))));
+    assert!(!h.events.iter().any(|e| matches!(e, RuntimeEvent::TurnEnded { .. })), "{:?}", h.events);
+    h.rt.cancel(&sid);
+    assert_eq!(h.turn_end().0, Some(StopReason::Cancelled));
+    assert!(h.cli_got(|v| v["request"]["subtype"] == "interrupt"));
+}
+
+/// Claude Code says it is idle while a subagent the turn waits for still runs: the turn goes
+/// on until its own result.
+#[test]
+fn idle_while_a_foreground_subagent_runs_does_not_end_the_turn() {
+    let turn = json!([
+        {"agent_launch":{"id":"task1","description":"Explore the parser"}},
+        {"task_started":{"task":"a1","tool_use":"task1"}},
+        {"emit":{"type":"system","subtype":"session_state_changed","state":"running","session_id":"$SID"}},
+        {"emit":{"type":"system","subtype":"session_state_changed","state":"idle","session_id":"$SID"}},
+        {"wait_stop_task":[
+            {"agent_result":{"id":"task1","task":"a1","text":"stopped"}},
+            {"text":"After the subagent"}
+        ]}
+    ]);
+    let mut h = start(json!({"turns":[turn]}), |_| {});
+    let sid = h.session();
+    h.rt.prompt(&sid, "explore").unwrap();
+    h.state_until("the task", &sid, |s| s.subagents.get("task1").is_some_and(|r| r.task_id.as_deref() == Some("a1")));
+    let req = h.rt.stop_subagent(&sid, "task1").unwrap();
+    h.until("the stop's answer", Duration::from_secs(10), |e| matches!(e, RuntimeEvent::ExtDone { req: r, .. } if *r == req.0));
+    assert!(!h.events.iter().any(|e| matches!(e, RuntimeEvent::TurnEnded { .. })), "ended before the subagent: {:?}", h.events);
+    assert_eq!(h.turn_end().0, Some(StopReason::EndTurn));
+    assert!(h.agent_text(&sid).ends_with("After the subagent"), "{}", h.agent_text(&sid));
+}

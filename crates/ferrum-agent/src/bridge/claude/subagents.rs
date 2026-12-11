@@ -150,6 +150,12 @@ impl Subs {
         self.tasks.values().any(|t| !t.state.is_ended() && t.background) || self.launches.values().any(|l| !l.state.is_ended() && !l.end_unknown)
     }
 
+    /// Does a subagent run that its turn waits for (not one in the background, nor one asked
+    /// to be)?
+    fn foreground_running(&self) -> bool {
+        self.launches.values().any(|l| !l.state.is_ended() && !l.background && !l.hinted && !l.end_unknown)
+    }
+
     pub(super) fn is_launch(&self, id: &str) -> bool {
         self.launches.contains_key(id)
     }
@@ -608,6 +614,36 @@ impl ClaudeBridge {
                 if changed {
                     out.extend(s.subs.marker_update(sid, &lid, false));
                 }
+            }
+            _ => self.counters.ignored_system += 1,
+        }
+    }
+
+    /// `system/session_state_changed`: Claude Code says whether it runs. Idle ends an open
+    /// turn whose end the CLI may otherwise never report (its prompt was taken into a cycle
+    /// the CLI started by itself), as its result would: with that cycle's result when one
+    /// came, else as a plain end. Only once the CLI was seen running for the turn (or that
+    /// result came), so an idle report of what ran before the prompt ends nothing, and never
+    /// while a subagent the turn waits for runs. With no turn open it only says no cycle runs.
+    pub(super) fn cli_session_state(&mut self, sid: &str, v: &Value, out: &mut Vec<ClaudeOut>) {
+        let Some(s) = self.sessions.get_mut(sid) else { return };
+        match str_of(v, "state") {
+            Some("running") => {
+                if let Some(t) = s.turn.as_mut() {
+                    t.saw_running = true;
+                }
+            }
+            Some("idle") => {
+                let Some(t) = s.turn.as_ref() else {
+                    s.cycle_running = false;
+                    return;
+                };
+                if !(t.saw_running || t.skipped_cycle.is_some()) || s.subs.foreground_running() {
+                    return;
+                }
+                let r = t.skipped_cycle.clone().unwrap_or_else(|| json!({ "type": "result", "subtype": "success", "is_error": false, "stop_reason": "end_turn" }));
+                self.cli_result(sid, &r, out);
+                self.ask_context_usage(sid, out);
             }
             _ => self.counters.ignored_system += 1,
         }

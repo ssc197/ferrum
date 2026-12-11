@@ -310,6 +310,12 @@ struct Turn {
     /// Written while a cycle Claude Code started by itself ran (or its result had not come):
     /// the CLI may take the prompt into that cycle, whose result then ends this turn.
     joined_cycle: bool,
+    /// The result of a cycle Claude Code started by itself that came while this turn was
+    /// open and was not taken as its end: the CLI may have taken the prompt into that cycle,
+    /// so its idle report (or a stop) ends the turn with it.
+    skipped_cycle: Option<Value>,
+    /// Claude Code reported it was running while this turn was open (`session_state_changed`).
+    saw_running: bool,
     auth_failed: bool,
     /// Context use from the last assistant message (input + cache + output tokens).
     used: Option<u64>,
@@ -912,7 +918,7 @@ impl ClaudeBridge {
         let tick = self.tick;
         let Some(s) = self.sessions.get_mut(sid) else { return };
         let Some(child) = s.child else { return };
-        s.turn = Some(Turn { req, cancelling: false, joined_cycle: s.cycle_running, auth_failed: false, used: None });
+        s.turn = Some(Turn { req, cancelling: false, joined_cycle: s.cycle_running, skipped_cycle: None, saw_running: false, auth_failed: false, used: None });
         s.has_conversation = true;
         s.last_used = tick;
         out.push(ClaudeOut::ToChild { child, line: prompt::user_line(content) });
@@ -1450,7 +1456,11 @@ impl ClaudeBridge {
                         self.ask_context_usage(sid, &mut out);
                     }
                     // (an open turn keeps its stream state until its own result)
-                    Some(false) => {}
+                    Some(false) => {
+                        if let Some(t) = s.turn.as_mut() {
+                            t.skipped_cycle = Some(v.clone());
+                        }
+                    }
                     None => s.turn_streams_done(),
                 }
             }
@@ -1552,7 +1562,13 @@ impl ClaudeBridge {
                     .unwrap_or_default();
                 self.became_ready(sid, out);
             }
-            Ctl::Interrupt => {}
+            Ctl::Interrupt => {
+                // a stopped turn whose prompt the CLI may have taken into a cycle that already
+                // ended: no result follows the interrupt, so the turn is answered now
+                if s.turn.as_ref().is_some_and(|t| t.cancelling && t.skipped_cycle.is_some()) {
+                    self.cli_result(sid, &json!({ "type": "result", "subtype": "error_during_execution", "is_error": true }), out);
+                }
+            }
             Ctl::SetMode { req, mode } => {
                 if ok {
                     // every mode the CLI confirms is shown as the current mode
@@ -2090,6 +2106,7 @@ impl ClaudeBridge {
                     ));
                 }
             }
+            "session_state_changed" => self.cli_session_state(sid, v, out),
             "task_started" | "task_progress" | "task_updated" | "task_notification" | "background_tasks_changed" => {
                 let subtype = str_of(v, "subtype").unwrap_or("");
                 self.cli_task(sid, subtype, v, out)
