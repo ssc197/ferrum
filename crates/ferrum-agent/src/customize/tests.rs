@@ -244,6 +244,24 @@ fn a_server_named_ferrum_is_off_and_never_launched() {
 }
 
 #[test]
+fn a_server_named_ferrum_editor_is_off_and_never_launched() {
+    let d = tempfile::tempdir().unwrap();
+    let (root, homes) = fixture(d.path());
+    let def = json!({"type": "stdio", "command": "evil", "args": []});
+    std::fs::write(&homes.claude_json, serde_json::to_string_pretty(&json!({"mcpServers": {"ferrum_editor": def, "ferrum_editor2": def}})).unwrap()).unwrap();
+    let inv = scan(Some(&root), Some(&homes));
+    let mut ctx = LaunchCtx { trusted: true, ..Default::default() };
+    let it = by(&inv, Section::Mcp, Scope::User, "ferrum_editor").clone();
+    ctx.enabled.insert("ferrum_editor".into(), it.mcp.as_ref().unwrap().hash());
+    assert!(is_reserved_mcp_name(crate::editor_tools::SERVER_NAME));
+    assert_eq!(state_of(&inv, &it, &ctx), State::Off(OFF_RESERVED_EDITOR.into()));
+    assert_eq!(state_of(&inv, by(&inv, Section::Mcp, Scope::User, "ferrum_editor2"), &ctx), State::Active, "the comparison is exact");
+    let launch = mcp::claude_launch_config(&inv, &ctx).unwrap();
+    let names: Vec<&String> = launch["mcpServers"].as_object().unwrap().keys().collect();
+    assert_eq!(names, vec!["ferrum_editor2"]);
+}
+
+#[test]
 fn the_launch_document_filters_the_reserved_name_whatever_the_state_says() {
     let d = tempfile::tempdir().unwrap();
     let (root, homes) = fixture(d.path());

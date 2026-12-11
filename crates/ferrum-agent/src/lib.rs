@@ -32,6 +32,7 @@ pub mod connection;
 pub mod contain;
 pub mod customize;
 pub mod diff;
+pub mod editor_tools;
 pub mod follow;
 pub mod fuzzy;
 pub mod glob;

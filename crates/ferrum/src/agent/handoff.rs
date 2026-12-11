@@ -258,7 +258,7 @@ fn finish(wb: &mut Workbench, cx: &mut Cx) {
     if crate::agent_mode::is_agent(wb) {
         // Agent Mode: the document in the side pane with its actions; the pane is the
         // prompt, so no sticky notification
-        crate::agent_mode::pane::open_doc(wb, cx, crate::agent_mode::pane::Doc { title: "Handoff".into(), text, handoff: Some(path) });
+        crate::agent_mode::pane::open_doc(wb, cx, crate::agent_mode::pane::Doc { title: "Handoff".into(), text, file: None, code: None, line: None, handoff: Some(path) });
         wb.agent.chat_dirty = true;
         return;
     }

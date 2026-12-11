@@ -22,6 +22,7 @@ pub const KEYS: &[&str] = &[
     "ferrum.agent.allowShellCommandLines",
     "ferrum.agent.follow",
     "ferrum.agent.vendorLogos",
+    "ferrum.agent.openFileTool",
     "ferrum.agent.inlineChat.agent",
     "ferrum.agent.claude",
     "ferrum.agent.claude.allowPersistentRules",
@@ -56,6 +57,9 @@ pub struct AgentSettings {
     /// `ferrum.agent.vendorLogos` (user layer only, default true): Claude Code and Codex show
     /// their own logos; false: Ferrum's drawn marks (`mark::set_vendor_logos`).
     pub vendor_logos: bool,
+    /// `ferrum.agent.openFileTool` (user layer only, default true): the built-in agents get the
+    /// editor tools' `open_file` (`agent::open_file`).
+    pub open_file_tool: bool,
     pub inline_agent: Option<String>,
     /// Hidden fallback (`ferrum.agent.codex.transport`): `"acp-adapter"` runs Codex through
     /// the Node ACP adapter instead of the built-in bridge (`"native"`, the default).
@@ -93,6 +97,7 @@ impl Default for AgentSettings {
             raw: json!({}),
             follow: FollowDefault::Off,
             vendor_logos: true,
+            open_file_tool: true,
             inline_agent: None,
             codex_transport: None,
             claude_transport: None,
@@ -126,6 +131,7 @@ impl AgentSettings {
             _ => FollowDefault::Off,
         };
         out.vendor_logos = get("ferrum.agent.vendorLogos").and_then(|v| v.as_bool()).unwrap_or(true);
+        out.open_file_tool = get("ferrum.agent.openFileTool").and_then(|v| v.as_bool()).unwrap_or(true);
         out.inline_agent = get("ferrum.agent.inlineChat.agent").and_then(|v| v.as_str().map(str::to_string));
         out.codex_transport = get("ferrum.agent.codex.transport").and_then(|v| v.as_str().map(str::to_string));
         out.claude_transport = get("ferrum.agent.claude.transport").and_then(|v| v.as_str().map(str::to_string));
@@ -256,6 +262,25 @@ mod tests {
         // not a boolean: the default
         std::fs::write(&user, r#"{"ferrum.agent.vendorLogos": "no"}"#).unwrap();
         assert!(AgentSettings::from_user(&Settings::load(user.clone(), Some(&dir))).vendor_logos);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_open_file_tool_is_on_unless_the_user_turns_it_off() {
+        let dir = std::env::temp_dir().join(format!("ferrum-open-file-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join(".vscode")).unwrap();
+        let user = dir.join("user.json");
+        std::fs::write(&user, "{}").unwrap();
+        assert!(AgentSettings::default().open_file_tool);
+        assert!(AgentSettings::from_user(&Settings::load(user.clone(), Some(&dir))).open_file_tool);
+        // a project's settings file cannot turn it off (or on)
+        std::fs::write(dir.join(".vscode/settings.json"), r#"{"ferrum.agent.openFileTool": false}"#).unwrap();
+        assert!(AgentSettings::from_user(&Settings::load(user.clone(), Some(&dir))).open_file_tool);
+        assert!(crate::trust::is_restricted_key("ferrum.agent.openFileTool"));
+        std::fs::write(&user, r#"{"ferrum.agent.openFileTool": false}"#).unwrap();
+        assert!(!AgentSettings::from_user(&Settings::load(user.clone(), Some(&dir))).open_file_tool);
+        std::fs::write(dir.join(".vscode/settings.json"), r#"{"ferrum.agent.openFileTool": true}"#).unwrap();
+        assert!(!AgentSettings::from_user(&Settings::load(user.clone(), Some(&dir))).open_file_tool);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

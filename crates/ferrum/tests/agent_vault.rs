@@ -81,7 +81,7 @@ fn on_when_verified_without_any_variable() {
     assert!(!inits.is_empty(), "the fake was started: {out}");
     for i in &inits {
         let servers = i.pointer("/request/sdkMcpServers").cloned().unwrap_or(Value::Null);
-        assert_eq!(servers, json!(["ferrum"]), "the hub server, with no test switch: {i}");
+        assert_eq!(servers, json!(["ferrum", "ferrum_editor"]), "the hub server (then the editor tools' own), with no test switch: {i}");
     }
     assert_eq!(hub_of(&a)["enabled"], true, "{}", hub_of(&a));
     assert_eq!(hub_of(&a)["why"], Value::Null, "{}", hub_of(&a));
@@ -212,7 +212,7 @@ fn list_summary_through_the_chat() {
     let (code, out) = run_vault(&e, &one_turn(&e));
     assert_eq!(code, 0, "{out}");
     let inits = initializes(&e);
-    assert!(inits.iter().any(|i| i.pointer("/request/sdkMcpServers") == Some(&json!(["ferrum"]))), "the hub is named: {inits:?}");
+    assert!(inits.iter().any(|i| i.pointer("/request/sdkMcpServers") == Some(&json!(["ferrum", "ferrum_editor"]))), "the hub is named: {inits:?}");
     let v = ok_answer(&e, 41);
     assert_eq!(v["off_in_this_folder"], 0, "{v}");
     assert_eq!(v["templates"][0]["name"], "catalogs", "{v}");

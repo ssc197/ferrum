@@ -2929,7 +2929,7 @@ impl ChatView {
             // Agent Mode: the handoff document in the side pane
             Act::OpenHandoff(p) if centre::is_agent(wb) => {
                 let text = super::handoff::current_text(wb, &p).unwrap_or_default();
-                crate::agent_mode::pane::open_doc(wb, cx, crate::agent_mode::pane::Doc { title: "Handoff".into(), text, handoff: None });
+                crate::agent_mode::pane::open_doc(wb, cx, crate::agent_mode::pane::Doc { title: "Handoff".into(), text, file: None, code: None, line: None, handoff: None });
             }
             Act::OpenHandoff(p) => {
                 wb.open_file(cx, &p, OpenOptions::default());

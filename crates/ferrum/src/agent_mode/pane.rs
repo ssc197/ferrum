@@ -56,6 +56,13 @@ pub enum Kind {
 pub struct Doc {
     pub title: String,
     pub text: String,
+    /// A file an agent opened (`agent::open_file`): its path; the header's Open in Editor opens it.
+    pub file: Option<PathBuf>,
+    /// The text is shown as it is, one code block in this language (a file's extension),
+    /// never read as Markdown.
+    pub code: Option<String>,
+    /// The line (1 is the first) the pane scrolls to when the document is shown.
+    pub line: Option<u32>,
     /// The handoff document's path: the pane shows its four actions.
     pub handoff: Option<PathBuf>,
 }
@@ -131,6 +138,8 @@ pub struct Pane {
     doc_scroll: f32,
     doc_h: f32,
     doc_laid: Option<(String, f32, markdown::Laid)>,
+    /// The line to scroll to at the document's next layout ([`Doc::line`]).
+    doc_goto: Option<u32>,
     pub sheet: Option<Sheet>,
     sheet_rect: Rect,
     sheet_close: Rect,
@@ -220,6 +229,7 @@ pub fn open_review(wb: &mut Workbench, cx: &mut Cx, turn: Option<ferrum_agent::a
 
 /// The pane on a read-only document.
 pub fn open_doc(wb: &mut Workbench, cx: &mut Cx, doc: Doc) {
+    wb.am.pane.doc_goto = doc.line;
     wb.am.pane.kind = Some(Kind::Doc(doc));
     wb.am.pane.doc_scroll = 0.0;
     wb.am.pane.doc_laid = None;
@@ -273,12 +283,11 @@ pub fn task_ended(wb: &mut Workbench, cx: &mut Cx, tag: &str) {
 fn activate(wb: &mut Workbench, cx: &mut Cx, b: Btn) {
     match b {
         Btn::Back | Btn::Close => close(wb, cx),
-        Btn::OpenInEditor => {
-            if let Some(Kind::Review { file: Some(f) }) = wb.am.pane.kind.clone() {
-                // the path as it is, never a lossy spelling of it
-                super::open_path_in_editor(wb, cx, &f, Default::default());
-            }
-        }
+        Btn::OpenInEditor => match wb.am.pane.kind.clone() {
+            // the path as it is, never a lossy spelling of it
+            Some(Kind::Review { file: Some(f) }) | Some(Kind::Doc(Doc { file: Some(f), .. })) => super::open_path_in_editor(wb, cx, &f, Default::default()),
+            _ => {}
+        },
         Btn::Continue => {
             wb.run_command(cx, "workbench.action.chat.continueHandoff", &json!({}));
         }
@@ -374,7 +383,7 @@ pub fn paint(wb: &mut Workbench, scene: &mut Scene, cx: &mut Cx, th: &UiTheme) {
     }
     let (title, file) = match &kind {
         Kind::Review { file } => (file.as_ref().and_then(|f| f.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "Changes".into()), file.clone()),
-        Kind::Doc(d) => (d.title.clone(), None),
+        Kind::Doc(d) => (d.title.clone(), d.file.clone()),
     };
     if file.is_some() {
         let r2 = Rect::new(right - b, by, b, b);
@@ -461,13 +470,24 @@ fn paint_doc(wb: &mut Workbench, scene: &mut Scene, cx: &mut Cx, content: Rect, 
     let fresh = wb.am.pane.doc_laid.as_ref().is_none_or(|(t, lw, _)| *t != d.text || (*lw - w).abs() > 0.5);
     if fresh {
         let st = markdown::Style { th: &th, m: &m, fg: th.editor_fg, default_lang: None };
-        let laid = markdown::layout(cx, &markdown::parse(&d.text), &st, w);
+        // a file is its text as it is (one code block), never Markdown
+        let blocks = match &d.code {
+            Some(lang) => vec![markdown::Block::Code { lang: lang.clone(), text: d.text.clone() }],
+            None => markdown::parse(&d.text),
+        };
+        let laid = markdown::layout(cx, &blocks, &st, w);
         wb.am.pane.doc_laid = Some((d.text.clone(), w, laid));
     }
     let Some((_, _, laid)) = wb.am.pane.doc_laid.as_ref() else { return };
     let h = laid.height + pad * 2.0;
     wb.am.pane.doc_h = h;
     let max = (h - content.h).max(0.0);
+    // the line asked for, once: its row near the top
+    if let Some(n) = wb.am.pane.doc_goto.take()
+        && let Some(l) = laid.lines.get((n as usize).saturating_sub(1))
+    {
+        wb.am.pane.doc_scroll = (l.y - m.px(24.0)).max(0.0);
+    }
     wb.am.pane.doc_scroll = wb.am.pane.doc_scroll.clamp(0.0, max);
     markdown::paint(scene, laid, Point::new(content.x + pad, content.y + pad - wb.am.pane.doc_scroll), 0.0, content);
 }
@@ -633,13 +653,21 @@ pub fn dump(wb: &Workbench) -> Value {
     let stats = review_stats(wb).map(|(n, a, d)| format!("{n} file{} \u{b7} +{a} \u{2212}{d}", if n == 1 { "" } else { "s" }));
     let (k, title, file, text) = match kind {
         Kind::Review { file } => ("review", "Changes".to_string(), file.as_ref().map(|f| f.display().to_string()), None),
-        Kind::Doc(d) => ("doc", d.title.clone(), None, Some(d.text.clone())),
+        Kind::Doc(d) => ("doc", d.title.clone(), d.file.as_ref().map(|f| f.display().to_string()), Some(d.text.clone())),
+    };
+    let line = match kind {
+        Kind::Doc(d) => d.line,
+        Kind::Review { .. } => None,
     };
     json!({
         "kind": k,
         "title": title,
         "file": file,
         "text": text,
+        // a document is never edited in the pane
+        "readOnly": matches!(kind, Kind::Doc(_)),
+        "line": line,
+        "scroll": p.doc_scroll,
         "rect": rect_json(wb.layout.pane),
         "width": wb.layout.pane.w,
         "replacesCentre": replaces_centre(wb),

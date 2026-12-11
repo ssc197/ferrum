@@ -2132,15 +2132,18 @@ fn refresh(wb: &mut Workbench, choice: bool) {
     let servers = servers_for(wb);
     let conns: Vec<String> = hub(wb).attached.keys().cloned().collect();
     for conn in conns {
+        // the editor tools' server (`agent::open_file`) stays after the Vault's in the cell
+        let cell = crate::agent::open_file::with_editor(wb, &conn, servers.clone());
         let (lost, told) = {
             let Some(a) = hub(wb).attached.get_mut(&conn) else { continue };
-            a.cell.set(servers.clone());
+            a.cell.set(cell);
             let lost = a.on && servers.is_empty();
             a.on = !servers.is_empty();
             a.told |= a.on;
             (lost, a.told)
         };
         let names: Vec<String> = if told { vec![RESERVED_SERVER.to_string()] } else { Vec::new() };
+        let names = crate::agent::open_file::names_with_editor(wb, &conn, names);
         if lost {
             // Vault in Agent Mode went off: said so; the window switched to Agent Mode: said so;
             // anything else as Vault off

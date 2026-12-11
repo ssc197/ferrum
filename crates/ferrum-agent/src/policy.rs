@@ -385,6 +385,15 @@ pub fn is_within(child: &Path, root: &Path) -> bool {
     }
 }
 
+/// Why [`Policy::view_check`] refuses a path.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ViewRefusal {
+    /// Not absolute, a `.` or `..` part, or it could not be located.
+    Path(String),
+    /// In the editor's own data folders or a credential store.
+    Private(String),
+}
+
 /// The engine: config + the user's grants for this session + per-turn counters.
 #[derive(Clone, Debug)]
 pub struct Policy {
@@ -450,7 +459,30 @@ impl Policy {
         })
     }
 
+    /// What the editor may SHOW of `path` (the editor tools' `open_file`: never written): the
+    /// path resolved as for a read (absolute, no `.` or `..` part, links followed to the real
+    /// location), refused in the editor's own data folders and the credential stores. A path
+    /// outside the workspace folders is not refused here (`root` is then `None`).
+    pub fn view_check(&self, fs: &dyn FsProbe, path: &Path) -> Result<PathFacts, ViewRefusal> {
+        let f = self.resolve(fs, path).map_err(ViewRefusal::Path)?;
+        match self.private_location(&f) {
+            Some(why) => Err(ViewRefusal::Private(why)),
+            None => Ok(f),
+        }
+    }
+
     fn denied_location(&self, f: &PathFacts) -> Option<String> {
+        if let Some(why) = self.private_location(f) {
+            return Some(why);
+        }
+        if f.root.is_none() {
+            return Some(format!("`{}` is outside the workspace folders", f.real.display()));
+        }
+        None
+    }
+
+    /// The editor's own data folders and the credential stores below the home folder.
+    fn private_location(&self, f: &PathFacts) -> Option<String> {
         let rules = self.cfg.rules;
         let is_within = |a: &Path, b: &Path| rules.is_within(a, b);
         for d in &self.cfg.editor_dirs {
@@ -465,9 +497,6 @@ impl Policy {
                     return Some(format!("`{}` is a credential store", f.requested.display()));
                 }
             }
-        }
-        if f.root.is_none() {
-            return Some(format!("`{}` is outside the workspace folders", f.real.display()));
         }
         None
     }
@@ -1121,6 +1150,29 @@ mod tests {
             home: Some(PathBuf::from("/home/u")),
             ..Default::default()
         })
+    }
+
+    #[test]
+    fn view_check_refuses_private_places_and_lets_outside_files_through() {
+        let (p, f) = (policy(), fs().dir("/tmp").file("/tmp/out.json").file("/state/vault.bin").link("/w/v", "/state"));
+        // inside the folder: its root and relative path
+        let inside = p.view_check(&f, Path::new("/w/src/a.rs")).unwrap();
+        assert_eq!(inside.root, Some((PathBuf::from("/w"), "src/a.rs".to_string())));
+        // outside the folder: shown, with no root (the app opens it read-only)
+        let outside = p.view_check(&f, Path::new("/tmp/out.json")).unwrap();
+        assert!(outside.exists && outside.root.is_none());
+        // the editor's own data folder, directly or through a link, and a credential store
+        assert!(matches!(p.view_check(&f, Path::new("/state/vault.bin")), Err(ViewRefusal::Private(why)) if why.contains("editor's own data folder")));
+        assert!(matches!(p.view_check(&f, Path::new("/w/v/vault.bin")), Err(ViewRefusal::Private(why)) if why.contains("editor's own data folder")));
+        assert!(matches!(p.view_check(&f, Path::new("/home/u/.ssh/id_rsa")), Err(ViewRefusal::Private(why)) if why.contains("credential store")));
+        assert!(matches!(p.view_check(&f, Path::new("/w/escape/id_rsa")), Err(ViewRefusal::Private(_))));
+        // relative and dotted paths are refused (the caller joins and cleans first)
+        assert!(matches!(p.view_check(&f, Path::new("src/a.rs")), Err(ViewRefusal::Path(_))));
+        assert!(matches!(p.view_check(&f, Path::new("/w/src/../../home/u/.ssh/id_rsa")), Err(ViewRefusal::Path(_))));
+        // a missing file resolves (exists: false): the caller refuses it
+        assert!(!p.view_check(&f, Path::new("/w/src/missing.rs")).unwrap().exists);
+        // the read rules are unchanged: outside the folder is still denied for a read
+        assert!(matches!(p.check_read(&f, Path::new("/tmp/out.json")).0, Verdict::Deny(why) if why.contains("outside")));
     }
 
     #[test]

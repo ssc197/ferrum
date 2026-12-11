@@ -509,14 +509,17 @@ impl State {
 pub const RESERVED_MCP_NAME: &str = "ferrum";
 /// Off because the name is Ferrum's own.
 pub const OFF_RESERVED: &str = "The name ferrum is reserved for Ferrum's own tools.";
+/// Off because the name is the editor tools' server's.
+pub const OFF_RESERVED_EDITOR: &str = "The name ferrum_editor is reserved for Ferrum's own tools.";
 /// The reserved name's reason when Ferrum's safe launch is not in force (project settings on):
 /// Claude Code loads its own servers then, and Ferrum attaches nothing.
 pub const OFF_RESERVED_UNMANAGED: &str = "Claude Code loads this server itself. Ferrum's own tools are not attached.";
 
-/// `ferrum` and every `ferrum__...` name (exact, case-sensitive): Ferrum's tool names split on
-/// the first `__`, so `ferrum__x` would read as the server `ferrum`.
+/// `ferrum`, every `ferrum__...` name and the editor tools' server `ferrum_editor` (exact,
+/// case-sensitive): Ferrum's tool names split on the first `__`, so `ferrum__x` would read as
+/// the server `ferrum`.
 pub fn is_reserved_mcp_name(name: &str) -> bool {
-    name == RESERVED_MCP_NAME || name.starts_with("ferrum__")
+    name == RESERVED_MCP_NAME || name.starts_with("ferrum__") || name == crate::editor_tools::SERVER_NAME
 }
 /// Off because Ferrum's safe launch keeps project MCP servers out.
 pub const OFF_PROJECT_MCP: &str = "Project MCP servers are not loaded with Ferrum's safe launch. Turn it on for this project to load exactly this server.";
@@ -565,7 +568,8 @@ fn claude_rank(s: Scope) -> u8 {
 /// The state of `item` in `inv` for the launch `ctx`.
 pub fn state_of(inv: &Inventory, item: &Item, ctx: &LaunchCtx) -> State {
     if item.agent == Agent::Claude && item.section == Section::Mcp && is_reserved_mcp_name(&item.name) {
-        return State::Off((if ctx.claude_project_settings { OFF_RESERVED_UNMANAGED } else { OFF_RESERVED }).into());
+        let own = if item.name == crate::editor_tools::SERVER_NAME { OFF_RESERVED_EDITOR } else { OFF_RESERVED };
+        return State::Off((if ctx.claude_project_settings { OFF_RESERVED_UNMANAGED } else { own }).into());
     }
     if let Some(e) = item.diags.iter().find(|d| d.error) {
         return State::Error(if e.line > 0 { format!("line {}: {}", e.line, e.message) } else { e.message.clone() });

@@ -280,7 +280,7 @@ fn the_endpoint_works_with_the_hub_gate_off() {
     assert_eq!(code, 0, "{out}");
     let inits = initializes(&e);
     assert!(!inits.is_empty());
-    assert!(inits.iter().all(|i| i.pointer("/request/sdkMcpServers").and_then(Value::as_array).is_none_or(|a| a.is_empty())), "the hub is not attached: {inits:?}");
+    assert!(inits.iter().all(|i| i.pointer("/request/sdkMcpServers") == Some(&json!(["ferrum_editor"]))), "the hub is not attached (the editor tools' server is its own): {inits:?}");
     assert_eq!(chat_has_variable(&e), vec![true], "the address is given all the same");
     let n = notes(&e);
     assert_eq!(n.len(), 1, "{n:?}");
@@ -301,7 +301,7 @@ fn the_endpoint_works_with_the_hub_attached_too() {
     let (code, out) = run(&e, &one_turn(&e));
     assert_eq!(code, 0, "{out}");
     let inits = initializes(&e);
-    assert!(inits.iter().all(|i| i.pointer("/request/sdkMcpServers") == Some(&json!(["ferrum"]))), "the hub is attached: {inits:?}");
+    assert!(inits.iter().all(|i| i.pointer("/request/sdkMcpServers") == Some(&json!(["ferrum", "ferrum_editor"]))), "the hub is attached: {inits:?}");
     assert_eq!(chat_has_variable(&e), vec![true], "and the variable is set");
     let n = notes(&e);
     assert_eq!(n.len(), 1, "{n:?}");
@@ -1237,7 +1237,7 @@ fn a_folder_that_loads_the_project_s_settings_gets_no_address() {
     assert_eq!(chat_has_variable(&e), vec![false], "no address while the project's settings load");
     assert!(notes(&e).iter().all(|n| !n.contains("FERRUM_VAULT_URL")), "no note of the address: {:?}", notes(&e));
     let inits = initializes(&e);
-    assert!(inits.iter().all(|i| i.pointer("/request/sdkMcpServers") == Some(&json!(["ferrum"]))), "the hub's door is not changed: {inits:?}");
+    assert!(inits.iter().all(|i| i.pointer("/request/sdkMcpServers") == Some(&json!(["ferrum", "ferrum_editor"]))), "the hub's door is not changed: {inits:?}");
     let a = state(&e, "a.json");
     let d = details_of(&a);
     assert!(d.iter().any(|l| l == ferrum::vault::view::PROJECT_SETTINGS_DETAILS), "the view says why: {d:?}");
@@ -2063,7 +2063,7 @@ fn a_card_with_the_local_door_only() {
     assert_eq!(code, 0, "{out}");
     let inits = initializes(&e);
     assert!(!inits.is_empty());
-    assert!(inits.iter().all(|i| i.pointer("/request/sdkMcpServers").and_then(Value::as_array).is_none_or(|a| a.is_empty())), "the hub is not attached: {inits:?}");
+    assert!(inits.iter().all(|i| i.pointer("/request/sdkMcpServers") == Some(&json!(["ferrum_editor"]))), "the hub is not attached (the editor tools' server is its own): {inits:?}");
     let a = state(&e, "a.json");
     assert_eq!((hub_of(&a)["enabled"].clone(), hub_of(&a)["attached"].clone()), (json!(false), json!([])), "{}", hub_of(&a));
     let r = answers(&e);

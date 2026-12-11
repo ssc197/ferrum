@@ -33,6 +33,7 @@ use serde_json::{Map, Value, json};
 use super::launch::{CliFeatures, LaunchLimits};
 use super::{ChildId, ClaudeBridge, ClaudeOut, Proc, code, control_answer, control_answer_raw, control_error, notify, rpc_error, str_of};
 use crate::customize::is_reserved_mcp_name;
+use crate::editor_tools;
 use crate::protocol::{MAX_MCP_LINE, MAX_MCP_MESSAGE, MCP_METHOD, compact_len};
 
 /// Claude Code reaches Ferrum's hub through SDK-type MCP servers on its control channel.
@@ -161,6 +162,9 @@ pub struct State {
     /// The hub tools' `tool_use`s not paired yet, oldest first: one per (session, id), at most
     /// [`MAX_ROWS`] (the oldest dropped).
     pub(super) unpaired: VecDeque<Unpaired>,
+    /// (session, tool use id) → the `open_file` input's path (the editor tools' row), at most
+    /// [`MAX_ROWS`].
+    editor_rows: HashMap<(String, String), Value>,
     next: u64,
     pub counters: HubCounters,
 }
@@ -192,6 +196,7 @@ impl State {
         self.eligible.remove(sid);
         self.attached.remove(sid);
         self.rows.retain(|(s, _), _| s != sid);
+        self.editor_rows.retain(|(s, _), _| s != sid);
         self.unpaired.retain(|u| u.sid != sid);
     }
 
@@ -285,6 +290,27 @@ impl State {
         self.unpaired.retain(|u| !(u.sid == sid && u.tool_use_id == tool_use_id));
         let v = self.rows.remove(&(sid.to_string(), tool_use_id.to_string()))?;
         tool_row_done(str_of(&v, "name")?, &v["input"], result_text)
+    }
+
+    /// The title of an `open_file` call of the attached editor tools' server (`Open <file>`),
+    /// remembering its path for the result's row. `None`: not that tool, or the server is not
+    /// attached to the session.
+    pub(super) fn editor_row_for(&mut self, sid: &str, tool_use_id: &str, name: &str, input: &Value) -> Option<String> {
+        if name != editor_tools::CLAUDE_OPEN_FILE || !self.attached(sid).iter().any(|s| s.name == editor_tools::SERVER_NAME) {
+            return None;
+        }
+        if self.editor_rows.len() >= MAX_ROWS {
+            self.editor_rows.clear();
+        }
+        let path = input.get("path").filter(|p| p.is_string()).map(|p| json!(shown(Some(p), ROW_CHARS))).unwrap_or(Value::Null);
+        self.editor_rows.insert((sid.to_string(), tool_use_id.to_string()), json!({ "path": path }));
+        Some(editor_tools::row_title(input))
+    }
+
+    /// The title of an `open_file` call's result: `Opened <file>` or `Could not open <file>`.
+    pub(super) fn editor_row_done(&mut self, sid: &str, tool_use_id: &str, is_error: bool) -> Option<String> {
+        let input = self.editor_rows.remove(&(sid.to_string(), tool_use_id.to_string()))?;
+        Some(editor_tools::row_done(&input, is_error))
     }
 
     /// A user message with more blocks than the bridge reads: a result past them could answer
@@ -442,6 +468,22 @@ pub fn auto_allow(req: &Value, attached: &[HubServer]) -> bool {
         && server.get("name").and_then(Value::as_str) == Some(RESERVED_SERVER)
         && server.get("source").and_then(Value::as_str) == Some("sdk")
         && attached.iter().any(|s| s.name == RESERVED_SERVER)
+        && req.get("requires_user_interaction").and_then(Value::as_bool) != Some(true)
+        && req.get("default_to_no").and_then(Value::as_bool) != Some(true)
+        && req.get("matched_ask_rule").is_none()
+}
+
+/// True when the permission request is for the editor tools' `open_file`, from the SDK server
+/// Ferrum registered under [`editor_tools::SERVER_NAME`] (`source: "sdk"`), with that server
+/// attached, nothing asking for an interaction or a decline by default, and no ask rule of the
+/// user's matched. The tool only shows a file; the app checks every call.
+pub fn editor_auto_allow(req: &Value, attached: &[HubServer]) -> bool {
+    let Some(server) = req.get("mcp_server").and_then(Value::as_object) else { return false };
+    str_of(req, "subtype") == Some("can_use_tool")
+        && str_of(req, "tool_name") == Some(editor_tools::CLAUDE_OPEN_FILE)
+        && server.get("name").and_then(Value::as_str) == Some(editor_tools::SERVER_NAME)
+        && server.get("source").and_then(Value::as_str) == Some("sdk")
+        && attached.iter().any(|s| s.name == editor_tools::SERVER_NAME)
         && req.get("requires_user_interaction").and_then(Value::as_bool) != Some(true)
         && req.get("default_to_no").and_then(Value::as_bool) != Some(true)
         && req.get("matched_ask_rule").is_none()
@@ -750,7 +792,7 @@ impl ClaudeBridge {
     /// byte for byte; nothing is shown (Ferrum's card inside the call decides).
     pub(super) fn hub_auto_allow(&mut self, sid: &str, rid: &str, req: &Value, input_raw: &str, tool_use_id: &str, out: &mut Vec<ClaudeOut>) -> bool {
         let Some(child) = self.sessions.get(sid).and_then(|s| s.child) else { return false };
-        if !auto_allow(req, self.hub.attached(sid)) {
+        if !auto_allow(req, self.hub.attached(sid)) && !editor_auto_allow(req, self.hub.attached(sid)) {
             return false;
         }
         self.hub.counters.allowed += 1;

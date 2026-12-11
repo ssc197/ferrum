@@ -233,7 +233,7 @@ fn a_chat_started_after_vault_went_off_has_no_ferrum_server() {
     let (code, out) = run_vault(&e, &s);
     assert_eq!(code, 0, "{out}");
     ok_answer(&e, 41);
-    assert_eq!(told(&e), vec![json!(["ferrum"]), json!([])], "the second process is told nothing");
+    assert_eq!(told(&e), vec![json!(["ferrum", "ferrum_editor"]), json!(["ferrum_editor"])], "the second process is told no Vault server");
     let a = state(&e, "a.json");
     assert_eq!(hub_of(&a)["attached"], json!([]), "{}", hub_of(&a));
     assert_eq!(hub_of(&a)["sent"], 1, "{}", hub_of(&a));
@@ -250,7 +250,7 @@ fn turning_vault_on_reaches_the_next_chat() {
     let s = format!("{OPEN_CLAUDE}{}{}{}{}{NEW_CHAT}{}{}{}", submit("first"), turn_done(0), vault_switch(&e, true), unlock_lines(), submit("second"), turn_done(1), dump(&e, "a.json"));
     let (code, out) = run_vault(&e, &s);
     assert_eq!(code, 0, "{out}");
-    assert_eq!(told(&e), vec![json!([]), json!(["ferrum"])], "the second process is told the server");
+    assert_eq!(told(&e), vec![json!(["ferrum_editor"]), json!(["ferrum", "ferrum_editor"])], "the second process is told the server");
     let v = ok_answer(&e, 42);
     assert_eq!(v["templates"][0]["name"], "catalogs", "{v}");
     let a = state(&e, "a.json");
@@ -291,7 +291,7 @@ fn hosting_a_collaboration_session_takes_the_hub_and_gives_it_back() {
     let r = mcp_response(&e, &json!(44)).unwrap_or_else(|| panic!("no answer to 44"));
     assert_eq!(r.pointer("/response/response/mcp_response/error/message").and_then(Value::as_str), Some("Ferrum's tools are not available in this window"), "{r}");
     ok_answer(&e, 43);
-    assert_eq!(told(&e), vec![json!(["ferrum"]), json!([]), json!(["ferrum"])]);
+    assert_eq!(told(&e), vec![json!(["ferrum", "ferrum_editor"]), json!([]), json!(["ferrum", "ferrum_editor"])]);
     let b = state(&e, "b.json");
     assert_eq!((hub_of(&b)["servers"].clone(), hub_of(&b)["attached"].clone()), (json!(0), json!([])), "{}", hub_of(&b));
     let a = state(&e, "a.json");
@@ -651,7 +651,7 @@ fn an_agent_mode_window_on_a_trusted_folder_has_no_hub() {
     assert_eq!(a["mode"], "agent", "the window is in Agent Mode");
     let h = hub_of(&a);
     assert_eq!((h["servers"].clone(), h["attached"].clone(), h["sent"].clone()), (json!(0), json!([]), json!(0)), "{h}");
-    assert_eq!(told(&e), vec![json!([])], "the process is told no server");
+    assert_eq!(told(&e), vec![json!(["ferrum_editor"])], "the process is told no Vault server (the editor tools' server is its own)");
     assert!(srv.requests().is_empty(), "the fake server received nothing");
 }
 
@@ -688,7 +688,7 @@ fn switching_to_agent_mode_detaches_and_back_attaches() {
     ok_answer(&e, 43);
     let a = state(&e, "a.json");
     assert_eq!(hub_of(&a)["attached"], json!(["claude-code"]), "{}", hub_of(&a));
-    assert_eq!(told(&e).last(), Some(&json!(["ferrum"])), "the chat after the switch back is told the server");
+    assert_eq!(told(&e).last(), Some(&json!(["ferrum", "ferrum_editor"])), "the chat after the switch back is told the server");
 }
 
 /// A read in flight when the window switches to Agent Mode ends as Vault-off does: the agent
@@ -845,7 +845,7 @@ fn agent_mode_on_a_trusted_folder_attaches_only_when_turned_on() {
     assert_eq!(hub_of(&c)["servers"], 1, "turned on: {}", hub_of(&c));
     let v = ok_answer(&e, 41);
     assert_eq!(v["status"], 200, "the read allowed by rule ran: {v}");
-    assert_eq!(told(&e), vec![json!(["ferrum"])], "the chat's process is told the server");
+    assert_eq!(told(&e), vec![json!(["ferrum", "ferrum_editor"])], "the chat's process is told the server");
     let d = state(&e, "d.json");
     assert_eq!(hub_of(&d)["waiting"], 1, "{}", hub_of(&d));
     let o = state(&e, "o.json");
@@ -881,7 +881,7 @@ fn a_settings_or_file_edit_does_not_turn_agent_mode_on() {
     assert_eq!((agent_mode_of(&a)["on"].clone(), agent_mode_of(&a)["seen"].clone()), (json!(false), json!(false)), "{}", agent_mode_of(&a));
     let h = hub_of(&a);
     assert_eq!((h["servers"].clone(), h["attached"].clone(), h["sent"].clone()), (json!(0), json!([]), json!(0)), "{h}");
-    assert_eq!(told(&e), vec![json!([])], "the process is told no server");
+    assert_eq!(told(&e), vec![json!(["ferrum_editor"])], "the process is told no Vault server (the editor tools' server is its own)");
 }
 
 /// Vault in Agent Mode on, a chat without a project (its scratch folder): no hub, the template's
@@ -921,7 +921,7 @@ fn a_scratch_chat_never_gets_the_hub() {
     let t = rows.iter().find(|r| r["key"] == "t:catalogs").expect("the template row");
     assert_eq!((t["switch"]["enabled"].clone(), t["switch"]["reason"].clone()), (json!(false), json!(SCRATCH_SENTENCE)), "{t}");
     assert!(rows.iter().any(|r| r["kind"] == "Detail" && r["text"] == SCRATCH_SENTENCE), "the details say it: {rows:?}");
-    assert_eq!(told(&e), vec![json!([])], "the process is told no server");
+    assert_eq!(told(&e), vec![json!(["ferrum_editor"])], "the process is told no Vault server (the editor tools' server is its own)");
     assert!(srv.requests().is_empty());
 }
 

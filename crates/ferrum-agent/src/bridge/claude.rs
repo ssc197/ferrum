@@ -35,6 +35,8 @@ pub mod tools;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
+mod editor_tests;
+#[cfg(test)]
 mod hub_tests;
 #[cfg(test)]
 mod vault_tests;
@@ -2178,6 +2180,8 @@ impl ClaudeBridge {
         if let Mapped::Call { fields, .. } = &mut m {
             if let Some(row) = self.hub.row_for(sid, id, name, input) {
                 fields["title"] = json!(row);
+            } else if let Some(row) = self.hub.editor_row_for(sid, id, name, input) {
+                fields["title"] = json!(row);
             }
             // a proposal's row shows no argument, the hub attached or not
             hub::hide_input(name, fields);
@@ -2295,6 +2299,8 @@ impl ClaudeBridge {
                 u["_meta"] = json!({ "claudeCode": { "parentToolUseId": p } });
             }
             if let Some(row) = self.hub.row_done(sid, id, &text) {
+                u["title"] = json!(row);
+            } else if let Some(row) = self.hub.editor_row_done(sid, id, is_error) {
                 u["title"] = json!(row);
             }
             // the result of a call that started a subagent: its end, or (in the background)

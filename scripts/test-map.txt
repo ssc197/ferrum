@@ -109,14 +109,14 @@ crates/ferrum-platform/*                -> @platform ferrum-text:lib ferrum-work
 
 # ---------------------------------------------------------------- rules: the app (crates/ferrum/src)
 
-crates/ferrum/src/vault/*               -> ferrum:vault_ui ferrum:vault_canary ferrum:vault_scale ferrum:agent_vault* ferrum:features ferrum:lib:vault
+crates/ferrum/src/vault/*               -> ferrum:vault_ui ferrum:vault_canary ferrum:vault_scale ferrum:agent_vault* ferrum:agent_open_file ferrum:features ferrum:lib:vault
 crates/ferrum/src/agent/chat*           -> @chat
 crates/ferrum/src/agent/customize/*     -> ferrum:agent_customize ferrum:agent_slash ferrum:narrow_text ferrum:lib:agent
 crates/ferrum/src/agent/history*        -> ferrum:agent_history ferrum:chat_pickers ferrum:agent_mode_nav ferrum:lib:agent
 crates/ferrum/src/agent/review.rs       -> ferrum:agent_review ferrum:agent_follow ferrum:lib:agent
 crates/ferrum/src/agent/remote.rs       -> ferrum:agent_remote ferrum:agent_remote_container ferrum:agent_remote_ssh ferrum:agent_mode_remote ferrum:lib:agent
 crates/ferrum/src/agent/*               -> @agents
-crates/ferrum/src/agent_mode/*          -> @agentmode ferrum:agent_ux ferrum:lib:agent_mode
+crates/ferrum/src/agent_mode/*          -> @agentmode ferrum:agent_ux ferrum:agent_open_file ferrum:lib:agent_mode
 crates/ferrum/src/routines/*            -> ferrum:agent_routines ferrum:agent_customize ferrum-agent:routines_run
 crates/ferrum/src/collab/*              -> @collab
 crates/ferrum/src/host/*                -> @remote
@@ -251,6 +251,7 @@ manual chat: Open History from the chat header and open an old chat.
 manual agents: Send a message to an agent and watch it answer; press Stop in the middle of another.
 manual agents: Let an agent ask for permission and answer Allow, then Deny on the next one.
 manual agents: Open Review after a turn that changed files and Keep one change.
+manual agents: Ask Claude Code to open a file in Ferrum: it opens as a tab (in Agent Mode in the side pane), read-only when outside the folder.
 
 manual agentmode: Start Ferrum in Agent Mode and open a chat without a project.
 manual agentmode: Use the button that switches between Agent Mode and the editor, both ways.

@@ -106,6 +106,22 @@ pub fn open_in_editor(wb: &mut Workbench, cx: &mut ferrum_gfx::Cx, p: &Path, opt
     }
 }
 
+/// This machine's file at `real` is one of the vault's own files under another name (a hard
+/// link; the agents' `open_file` never shows it): only asked when the file has more than one
+/// name, then compared by identity with each file of the vault's directories (the current one
+/// and the one before the rename). A local window only.
+pub fn is_vault_file(real: &Path) -> bool {
+    use ferrum_platform::fsid;
+    if fsid::link_count(real).unwrap_or(1) <= 1 {
+        return false;
+    }
+    let Ok(id) = fsid::path_id(real) else { return true };
+    let config = ferrum_workspace::settings::config_dir();
+    [ferrum_vault::store::DIR_NAME, ferrum_vault::store::LEGACY_DIR_NAME].iter().any(|d| {
+        std::fs::read_dir(config.join(d)).into_iter().flatten().flatten().take(256).any(|e| fsid::path_id(&e.path()).is_ok_and(|v| v == id))
+    })
+}
+
 /// What is at a path.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Info {

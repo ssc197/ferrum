@@ -345,6 +345,7 @@ pub static SCHEMA: &[SettingDef] = &[
     )
     .user_only()
     .labeled(&[("read-only", "Read-only"), ("ask", "Manual"), ("auto-edit", "Auto-edit"), ("auto-sandboxed", "Auto (sandboxed)")]),
+    d("ferrum.agent.openFileTool", Agents, "Let Claude Code open a file in Ferrum for you to see (an editor tab, or the side pane in Agent Mode). It never changes the file; files outside the project folder open read-only.", Bool).user_only(),
     d("ferrum.agent.vendorLogos", Agents, "Show Claude Code and Codex with their own logos. When off, Ferrum's drawn marks are used.", Bool).user_only(),
     d("ferrum.agent.claude.allowPersistentRules", Agents, "Keep an \"Always allow\" rule Claude Code would save beyond the session.", Bool).user_only(),
     d("ferrum.agent.handoff.confirm", Agents, "Ask before an automatic handoff.", Bool).user_only(),

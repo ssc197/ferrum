@@ -210,6 +210,8 @@ pub fn default_settings() -> Value {
         m.insert("ferrum.vault.agentsProposeKeys".to_string(), Value::Bool(true));
         // user layer only (read by `agent::settings`): the vendor logos of the agent marks
         m.insert("ferrum.agent.vendorLogos".to_string(), Value::Bool(true));
+        // user layer only (read by `agent::settings`): the agents' tool that opens a file in Ferrum
+        m.insert("ferrum.agent.openFileTool".to_string(), Value::Bool(true));
         for key in ["agents", "terminalAgents", "collaboration", "vault", "remote", "languageServers"] {
             m.insert(format!("ferrum.features.{key}"), Value::Bool(true));
         }

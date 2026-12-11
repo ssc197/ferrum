@@ -26,6 +26,7 @@ pub mod hostfs;
 pub mod inline;
 pub mod menu;
 pub mod modes;
+pub mod open_file;
 pub mod remote;
 pub mod review;
 pub mod send;
@@ -226,6 +227,8 @@ pub struct AgentService {
     /// Documents the agent service keeps open without a tab (files an agent announced it
     /// will write: their history must exist before the write lands).
     pub kept: BTreeSet<crate::docs::DocId>,
+    /// The agents' `open_file` calls and the connections told its server.
+    pub open_file: open_file::OpenFiles,
     pub follow: follow::Follow,
     pub review: review::ReviewState,
     pub inline: inline::InlineState,
@@ -432,6 +435,7 @@ impl Default for AgentService {
             skipped_told: false,
             skipped_lines: Vec::new(),
             kept: BTreeSet::new(),
+            open_file: Default::default(),
             follow: Default::default(),
             review: Default::default(),
             inline: Default::default(),
@@ -598,7 +602,12 @@ pub fn reload_settings(wb: &mut Workbench) {
     }
     // the agent marks: Claude Code's and Codex's logos, or Ferrum's drawn marks
     crate::mark::set_vendor_logos(s.vendor_logos);
+    let open_file_changed = wb.agent.settings.open_file_tool != s.open_file_tool;
     wb.agent.settings = s;
+    // the agents' `open_file` turned on or off: what each Claude Code process is told
+    if open_file_changed {
+        open_file::refresh(wb);
+    }
     // the registry gives the ids as the settings hold them; the list keeps
     // them revealed, the notice quotes them
     wb.agent.term.skipped_custom = skipped.iter().map(|(id, why)| (ferrum_agent::policy::reveal(id), why.clone())).collect();
@@ -847,6 +856,8 @@ pub fn start(wb: &mut Workbench, id: &str) -> Result<(), String> {
     let mut connection_cfg = ConnectionConfig::default();
     // The Vault: the servers Ferrum hosts for this connection (Claude Code's native bridge only)
     let mut hub: Option<(ferrum_agent::bridge::claude::hub::HubCell, Vec<ferrum_agent::bridge::claude::hub::HubServer>)> = None;
+    // the editor tools' server given with it (`open_file`)
+    let mut editor: Option<ferrum_agent::bridge::claude::hub::HubServer> = None;
     let mut spec = match &remote {
         Some(r) => {
             let program_name = match &entry.kind {
@@ -913,7 +924,9 @@ pub fn start(wb: &mut Workbench, id: &str) -> Result<(), String> {
                 // the `ferrum` server, only when the hub may be attached now (checked again
                 // at every call)
                 let servers = crate::vault::hub::servers_for(wb);
-                opts.claude.hub.set(servers.clone());
+                // and after it the editor tools' server, on its own condition (`open_file`)
+                editor = open_file::server_for(wb);
+                opts.claude.hub.set(servers.iter().cloned().chain(editor.clone()).collect());
                 hub = Some((opts.claude.hub.clone(), servers));
             }
             ferrum_agent::bridge::spawn_native(*bridge, &spec, &opts, connection_cfg.max_message_bytes)
@@ -954,7 +967,7 @@ pub fn start(wb: &mut Workbench, id: &str) -> Result<(), String> {
     rc.restrictive_modes = if entry.quirks.restrictive_modes.is_empty() { entry.quirks.preferred_mode.iter().cloned().collect() } else { entry.quirks.restrictive_modes.clone() };
     rc.uses_client_fs = entry.quirks.uses_client_fs;
     // `_ferrum/mcp` stays closed unless this connection's process was told the server
-    rc.mcp_servers = hub.as_ref().map(|(_, s)| s.iter().map(|x| x.name.clone()).collect()).unwrap_or_default();
+    rc.mcp_servers = hub.as_ref().map(|(_, s)| s.iter().chain(editor.iter()).map(|x| x.name.clone()).collect()).unwrap_or_default();
     // The local address: only Claude Code through
     // Ferrum's own bridge (it takes the address in its exact shape and keeps it off the wire), in
     // a local window or a remote one (whose server relays it; the window's
@@ -1011,6 +1024,9 @@ pub fn start(wb: &mut Workbench, id: &str) -> Result<(), String> {
         crate::vault::hub::codex_started(wb, id, folder.clone());
     }
     crate::vault::hub::started(wb, id, hub.as_ref().map(|(c, _)| c.clone()), hub.as_ref().map(|(_, s)| s.as_slice()).unwrap_or(&[]), folder, local_door);
+    if hub.is_some() {
+        open_file::started(wb, id);
+    }
     wb.agent.chat_dirty = true;
     Ok(())
 }
@@ -1050,6 +1066,7 @@ pub fn stop_all(wb: &mut Workbench, why: &str) {
     termchat::stop_all(wb, why);
     // the vault service lets go of every chat's calls
     crate::vault::hub::all_ended(wb);
+    wb.agent.open_file = Default::default();
     for (_, mut c) in std::mem::take(&mut wb.agent.conns) {
         drop(c.rt.take()); // AgentConnection::drop: close stdin, bounded kill
     }
@@ -2096,6 +2113,8 @@ pub fn on_wake(wb: &mut Workbench, cx: &mut Cx) -> bool {
     if follow::tick(wb, cx) {
         visible = true;
     }
+    // the agents' `open_file` calls received above (or waiting on a load)
+    visible |= open_file::on_wake(wb, cx);
     inline::poll(wb, cx);
     // Away tracking for the catch-up banner.
     let now = ferrum_agent::util::now_ms();
@@ -2648,6 +2667,10 @@ fn handle_events(wb: &mut Workbench, id: &str, events: Vec<RuntimeEvent>) {
                 wb.agent.chat_dirty = true;
             }
             // The Vault: the hub's tool calls (`vault::hub`: Claude Code only, re-checked here)
+            // the editor tools' `open_file` (`open_file`: never the Vault's)
+            RuntimeEvent::McpRequest { req, turn, server, local: false, message, .. } if server == ferrum_agent::editor_tools::SERVER_NAME => open_file::on_request(wb, id, req, turn, message),
+            RuntimeEvent::McpNotification { server, .. } if server == ferrum_agent::editor_tools::SERVER_NAME => {}
+            RuntimeEvent::McpCancelled { req, .. } if open_file::cancelled(wb, id, req) => {}
             RuntimeEvent::McpRequest { req, session, received, turn, server, local, tool_use, message } => {
                 // how long Pause held it: the agent's wait began when the runtime received it
                 let held = wb.agent.rt(id).map_or(0, |rt| rt.now_ms().saturating_sub(received));
@@ -2704,6 +2727,7 @@ fn handle_events(wb: &mut Workbench, id: &str, events: Vec<RuntimeEvent>) {
                 send::pause_all(wb, id, &format!("Waiting: {} stopped", wb.agent.display_name(id)));
                 wb.agent.terms.kill_all();
                 crate::vault::hub::conn_ended(wb, id);
+                open_file::conn_ended(wb, id);
             }
         }
     }
@@ -3281,6 +3305,7 @@ pub fn dump(wb: &Workbench) -> Value {
         "follow": follow::dump(wb),
         "review": review::dump(wb),
         "inline": inline::dump(wb),
+        "openFile": open_file::dump(wb),
         "chatFrames": a.chat_frames,
         "chatBehind": a.chat_behind,
         "chatCatchUpMs": a.chat_catch_up_ms,

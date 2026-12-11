@@ -833,7 +833,7 @@ fn a_project_server_named_ferrum_cannot_borrow_the_auto_allow() {
     }
     let inits = initializes(&e);
     assert!(!inits.is_empty(), "the initialize was logged");
-    assert!(inits.iter().all(|i| i.pointer("/request/sdkMcpServers") == Some(&json!(["ferrum"]))), "only the hub, as an SDK server: {inits:?}");
+    assert!(inits.iter().all(|i| i.pointer("/request/sdkMcpServers") == Some(&json!(["ferrum", "ferrum_editor"]))), "only the hub and the editor tools' server, as SDK servers: {inits:?}");
     let c = card(&b, 0);
     assert!(c["connection"].is_null(), "Claude Code's own card, not the hub's: {c}");
     assert!(c["answer"].is_null(), "it waits for the user");
