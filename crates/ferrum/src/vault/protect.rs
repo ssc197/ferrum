@@ -100,10 +100,10 @@ pub const UNFINISHED_KEPT: &str = "An unfinished change of protection is beside 
 /// Start Over's sentence for the replaced vault: the file there may be another window's vault.
 pub const REPLACED_MOVED: &str = "The file there now is not the vault this window had: if another Ferrum window made it or turned its passphrase off, its keys are moved aside with it. Use This Vault... keeps it instead.";
 
-/// Start Over's sentence for the replaced vault when the next vault's key goes to the store: the
-/// other vault's store item is replaced by the next key saved here.
+/// Start Over's sentence for the replaced vault when the next vault's key may go to the store:
+/// the other vault's store item is kept (the next vault gets an item of its own).
 pub fn replaced_lost(store: &str) -> String {
-    format!("The file there now is not the vault this window had: if another Ferrum window made it or turned its passphrase off, it is moved aside with its keys, and the next key saved here replaces its key in {store}, so it can then never be opened. Use This Vault... keeps it instead.")
+    format!("The file there now is not the vault this window had: if another Ferrum window made it or turned its passphrase off, it is moved aside with its keys, and its key stays in {store}, so it can still be opened. Use This Vault... keeps it instead.")
 }
 
 /// `s` with its first letter in upper case (a store's name at the start of a sentence).
@@ -198,8 +198,8 @@ pub fn next_form(state: &VaultState, kind: Option<KeyKind>, form_changed: bool, 
 pub fn start_over_notes(form_changed: bool, recoverable: bool, next: NextForm) -> Vec<String> {
     let mut out = Vec::new();
     if form_changed {
-        // a passphrase vault next keeps the store's items: the other vault stays openable; any
-        // other next vault's first key replaces the other vault's item
+        // the other vault stays openable either way: a passphrase vault next leaves the store's
+        // items, and a key-store vault next gets an item of its own
         out.push(if next == NextForm::Passphrase { REPLACED_MOVED.to_string() } else { replaced_lost(store()) });
     }
     if recoverable {
@@ -787,9 +787,9 @@ mod tests {
         }
     }
 
-    /// Start Over in a replaced vault: where the next vault is a passphrase vault, the other
-    /// window's vault is moved aside and stays openable; where its key goes to the store, saving
-    /// the next key makes the other one unreadable, and the dialog says so.
+    /// Start Over in a replaced vault: the other window's vault is moved aside and stays
+    /// openable; where the next vault's key goes to the store, it gets an entry of its own and
+    /// the other vault's entry is kept, and the dialog says so (never that it is replaced).
     #[test]
     fn start_over_notes_say_what_becomes_of_a_replaced_vault() {
         let n = start_over_notes(true, false, NextForm::Passphrase);
@@ -799,7 +799,7 @@ mod tests {
             let n = start_over_notes(true, false, next);
             assert_eq!(n[0], replaced_lost(store()), "{next:?}");
             assert!(!n.contains(&REPLACED_MOVED.to_string()), "{next:?}");
-            assert!(n[0].contains("can then never be opened"), "{next:?}");
+            assert!(n[0].contains("can still be opened") && !n[0].contains("never be opened") && !n[0].contains("replaces"), "{next:?}");
         }
         assert!(start_over_notes(false, false, NextForm::Unchanged).is_empty());
         // (m3) the unfinished change's sentence says Start Over ends that way out

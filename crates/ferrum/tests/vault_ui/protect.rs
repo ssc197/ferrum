@@ -1450,11 +1450,11 @@ fn on_off_on_through_the_ui_keeps_every_key() {
     assert!(!out.contains(CANARY));
 }
 
-/// Start Over in a replaced vault where no store is offered: the next vault's first key replaces
-/// the other vault's store item, so the dialog says that vault can then never be opened (where a store is offered the next vault is a passphrase vault and the other one stays
-/// openable: `start_over_notes`' unit test).
+/// Start Over in a replaced vault where no store is offered: the other vault's store item is
+/// kept (a new vault never writes over another vault's item), so the dialog says that vault can
+/// still be opened (the sentences for each next form: `start_over_notes`' unit test).
 #[test]
-fn start_over_of_a_replaced_vault_without_a_store_says_it_is_lost() {
+fn start_over_of_a_replaced_vault_without_a_store_says_its_key_is_kept() {
     let e = env();
     seed_passphrase_key(&e);
     let (bin, _) = planted(&e);
@@ -1470,6 +1470,7 @@ fn start_over_of_a_replaced_vault_without_a_store_says_it_is_lost() {
     let m = &state(&e, "m.json")["modal"];
     let d = m["detail"].as_str().unwrap_or_default();
     assert!(d.contains(&p::replaced_lost(store())), "{d}");
+    assert!(d.contains("can still be opened") && !d.contains("never be opened"), "{d}");
     assert!(!d.contains(p::REPLACED_MOVED), "{d}");
     assert_eq!(m["default"], "Cancel");
     assert_eq!(state(&e, "b.json")["vault"]["file"]["state"], "failed", "Escape: nothing moved");
