@@ -28,6 +28,8 @@ pub mod fsx;
 pub mod keystore;
 #[cfg(all(windows, feature = "hello"))]
 pub mod hello;
+#[cfg(any(test, all(windows, feature = "hello")))]
+mod hello_front;
 pub mod logfilter;
 #[cfg(unix)]
 pub mod login_path;
