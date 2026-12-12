@@ -172,6 +172,9 @@ key. The agent names a stored key and Ferrum makes the HTTP request itself: it a
 the address stored with it, asks you before every change, and masks the key in the answer. Agent access is
 per folder: an agent can use a key only in a trusted folder where you switched that key on, no repository
 file can switch it on, and chats in Agent Mode get no Vault access unless you turn that on.
+On Windows you can choose how the vault unlocks: its key in Windows Credential Manager (the default), a
+passphrase, or Windows Hello (your PIN, face or fingerprint, with a recovery key). Windows Hello is built but
+not yet tested on Windows.
 
 Checked against the real Claude Code on Linux (WSL) only; not run against the real Codex, on Windows or on
 macOS.

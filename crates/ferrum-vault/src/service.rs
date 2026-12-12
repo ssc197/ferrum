@@ -41,6 +41,9 @@ use crate::openapi::{self, OpenApiError, Reduced};
 use crate::seal::{self, Drift, Sealed, SealedInstance, UNREADABLE_ROW, sealable};
 use crate::secret::{Bound, SecretId, SecretSource, SecretValue, check_secret_value};
 use crate::store::{CONNECTIONS_FILE, VaultDir, FOLDERS_FILE, StoreError};
+use crate::recovery::RecoveryKey;
+use crate::user_key::{Hardware, NoUserKey, UserKey, UserKeyError};
+use crate::vault_file::{Leave, Presence};
 use crate::vault_file::{self, Change, KdfParams, KeyKind, LegacyKey, NewKey, Switched, Unlock, VAULT_FILE, VaultFile, VaultFileError};
 use serde_json::Value;
 
@@ -67,6 +70,10 @@ pub struct ServiceConfig {
     pub os_roots: bool,
     /// For the engine's `User-Agent`.
     pub version: String,
+    /// Windows Hello, where it is offered (Windows); None: not offered, and the Windows
+    /// Hello commands refuse. A Windows Hello vault met where it is None opens only with its
+    /// recovery key.
+    pub user_key: Option<Arc<dyn UserKey>>,
 }
 
 /// The OS key item's account: `vault-key-v1`, or `vault-key-v1:<16 hex of FNV-1a 64 of the
@@ -129,6 +136,11 @@ pub struct Snapshot {
     /// Lock When Idle of the open passphrase vault, in minutes (None: never, locked, or a
     /// key-store vault).
     pub auto_lock: Option<u32>,
+    /// Windows Hello is offered here (`ServiceConfig::user_key`).
+    pub user_key_offered: bool,
+    /// A Windows Hello vault: where its key lives, as Windows reported it when it was made (the
+    /// header only, open or locked). None for another kind.
+    pub user_key_hardware: Option<Hardware>,
     /// References (as text) that have a previous value to restore. Empty while the vault is not open.
     pub previous: BTreeSet<String>,
     /// Every difference between the files and the sealed copy (`seal::drift`), for the
@@ -180,6 +192,19 @@ pub enum Command {
     StopRequiringPassphrase { current: SecretValue },
     /// Try again to delete the old key's store item (the Vault view's Try Again).
     RemoveLeftoverKey,
+    /// Windows Hello opens the vault from now on. From a key-store vault (opened from the
+    /// store), from a passphrase vault (`current`: its passphrase, checked against the file), or
+    /// again on an open Windows Hello vault (a new credential and recovery key). `recovery`: the
+    /// recovery key the user saw and confirmed. Asks Windows Hello twice (make, sign).
+    RequireUserKey { recovery: RecoveryKey, current: Option<SecretValue> },
+    /// Open a Windows Hello vault (asks Windows Hello). The user's own command only.
+    UnlockWithUserKey,
+    /// Open a Windows Hello vault with its recovery key (Windows Hello lost).
+    RecoverWithRecoveryKey { key: RecoveryKey },
+    /// Turn Windows Hello off: to a new passphrase (`passphrase`), else to the OS store.
+    /// The open vault; the user shows they are there first: a new Windows Hello signature, or
+    /// `recovery`.
+    StopRequiringUserKey { passphrase: Option<SecretValue>, recovery: Option<RecoveryKey> },
     /// Lock When Idle for a passphrase vault: None = never; Some(5 | 15 | 60). Needs the open vault.
     SetAutoLock { minutes: Option<u32> },
     /// The user confirmed the dialog for a passphrase vault that became a key-store vault outside this service.
@@ -408,6 +433,9 @@ pub enum FailureCode {
     Reopen,
     /// The vault does not open; see [`VaultState::Failed`].
     VaultFailed,
+    /// Windows Hello did not sign (cancelled, not set up, its key gone, failed); the message
+    /// says which. Nothing changed.
+    UserKey,
     /// A name, a value or a template that is not allowed; the message says why.
     Invalid,
     /// The template or instance no longer exists.
@@ -1197,6 +1225,10 @@ fn needs_the_open_vault(c: &Command) -> bool {
         | Command::RequirePassphrase { .. }
         | Command::StopRequiringPassphrase { .. }
         | Command::RemoveLeftoverKey
+        | Command::RequireUserKey { .. }
+        | Command::UnlockWithUserKey
+        | Command::RecoverWithRecoveryKey { .. }
+        | Command::StopRequiringUserKey { .. }
         | Command::SetAutoLock { .. }
         | Command::StartOverWithPassphrase { .. }
         | Command::SaveTemplate { .. }
@@ -1719,6 +1751,8 @@ struct State {
     last_user_use: Option<SystemTime>,
     /// This run turned the passphrase off (its kept file stays for this run).
     turned_off: bool,
+    /// A Windows Hello vault's hardware, from its header (`Snapshot::user_key_hardware`).
+    hardware: Option<Hardware>,
     /// The id and generation of the kept passphrase copy this run's own last "off" wrote: the
     /// one copy below the floor that recovery takes, only while the vault is
     /// still that off's key-store descendant. None again once recovery took it,
@@ -1850,6 +1884,7 @@ impl State {
             recoverable: false,
             last_user_use: None,
             turned_off: false,
+            hardware: None,
             kept_of_this_run: None,
             store_opened: false,
             kept_at_load: None,
@@ -1961,6 +1996,10 @@ impl State {
             Command::RequirePassphrase { new } => done(self.require_passphrase(&new)),
             Command::StopRequiringPassphrase { current } => done(self.stop_requiring_passphrase(&current)),
             Command::RemoveLeftoverKey => done(self.remove_leftover_key()),
+            Command::RequireUserKey { recovery, current } => done(self.require_user_key(&recovery, current.as_ref())),
+            Command::UnlockWithUserKey => done(self.unlock_with_user_key()),
+            Command::RecoverWithRecoveryKey { key } => done(self.recover_with_recovery_key(&key)),
+            Command::StopRequiringUserKey { passphrase, recovery } => done(self.stop_requiring_user_key(passphrase.as_ref(), recovery.as_ref())),
             Command::SetAutoLock { minutes } => done(self.set_auto_lock(minutes)),
             Command::AcceptKeyStoreVault => done(self.accept_key_store_vault()),
             Command::StartOver => done(self.start_over()),
@@ -2078,7 +2117,7 @@ impl State {
     /// minutes, the strictest offered: the vault opens, locks when idle, and SetAutoLock repairs it.
     fn auto_lock(&self) -> Option<u32> {
         let g = self.slot.read().unwrap_or_else(|e| e.into_inner());
-        let stored = g.vault.as_ref().filter(|v| v.kind() == KeyKind::Passphrase).and_then(VaultFile::auto_lock_minutes)?;
+        let stored = g.vault.as_ref().filter(|v| v.kind() != KeyKind::KeyStore).and_then(VaultFile::auto_lock_minutes)?;
         Some(if matches!(stored, 5 | 15 | 60) { stored } else { 5 })
     }
 
@@ -2115,7 +2154,7 @@ impl State {
         match self.kind {
             None => return Err(fail(FailureCode::NoVault, "the vault is not set up yet")),
             Some(KeyKind::KeyStore) => return Err(invalid(AUTO_LOCK_NEEDS_PASSPHRASE)),
-            Some(KeyKind::Passphrase) => {}
+            Some(KeyKind::Passphrase | KeyKind::UserKey) => {}
         }
         if !matches!(minutes, None | Some(5 | 15 | 60)) {
             return Err(invalid(AUTO_LOCK_VALUES));
@@ -2579,6 +2618,8 @@ impl State {
             recoverable: self.recoverable,
             idle_lock_at: self.idle_lock_at(),
             auto_lock: self.auto_lock(),
+            user_key_offered: self.cfg.user_key.is_some(),
+            user_key_hardware: if self.kind == Some(KeyKind::UserKey) { self.hardware } else { None },
             previous,
             drift,
             agent_mode,
@@ -2941,12 +2982,14 @@ impl State {
                 if self.form.is_none() {
                     self.form = k;
                 }
+                self.hardware = if k == Some(KeyKind::UserKey) { VaultFile::probe_user_key(&root).ok().flatten() } else { None };
                 match k {
-                    Some(KeyKind::KeyStore) if self.form == Some(KeyKind::Passphrase) => self.form_changed = true,
-                    // the passphrase form again: it asks for the passphrase, as any passphrase vault
-                    // and seen is enough to expect one (a window that never unlocked it)
-                    Some(KeyKind::Passphrase) => {
-                        self.form = Some(KeyKind::Passphrase);
+                    // a key-store file where this run knew a passphrase or Windows Hello vault
+                    Some(KeyKind::KeyStore) if strong(self.form) => self.form_changed = true,
+                    // the passphrase (or Windows Hello) form again: it asks for the user, as any such
+                    // vault, and seen is enough to expect one (a window that never unlocked it)
+                    Some(f @ (KeyKind::Passphrase | KeyKind::UserKey)) => {
+                        self.form = Some(f);
                         self.form_changed = false;
                         // turned on again (here or elsewhere): an earlier off's kept copy is old now
                         self.kept_of_this_run = None;
@@ -3013,7 +3056,7 @@ impl State {
     /// the lock is taken only when such a file looks to be there.
     fn clear_pending(&mut self, root: &Path) {
         if std::fs::symlink_metadata(root.join(vault_file::PENDING_REKEY_FILE)).is_err()
-            || !matches!(VaultFile::probe(root), Ok(Some(KeyKind::Passphrase)))
+            || !matches!(VaultFile::probe(root), Ok(Some(KeyKind::Passphrase | KeyKind::UserKey)))
             || !VaultFile::unfinished(root).is_ok_and(|u| u.pending_key_store)
         {
             return;
@@ -3118,11 +3161,17 @@ impl State {
     /// file goes through here.
     fn open_file(&mut self, unlock: Unlock, keep_legacy: bool, explicit: bool) -> Result<VaultFile, Failure> {
         let root = self.dir()?.root().to_path_buf();
-        let pass = matches!(unlock, Unlock::Passphrase(_));
+        // the user is there (a passphrase, Windows Hello or the recovery key), not the store
+        let pass = !matches!(unlock, Unlock::KeyStore(_));
+        let wrong = match unlock {
+            Unlock::Recovery(_) => (FailureCode::Invalid, WRONG_RECOVERY_KEY),
+            Unlock::UserKey(_) => (FailureCode::UserKey, HELLO_DID_NOT_OPEN),
+            _ => (FailureCode::WrongPassphrase, "the passphrase does not open the vault"),
+        };
         // The form memory, beside `reprobe`'s check: while this run knows a
-        // passphrase vault, nothing is opened from the store (`AcceptKeyStoreVault` and this
-        // service's own "off" change the memory first).
-        if !pass && (self.form_changed || self.form == Some(KeyKind::Passphrase)) {
+        // passphrase or Windows Hello vault, nothing is opened from the store (`AcceptKeyStoreVault`
+        // and this service's own "off" change the memory first).
+        if !pass && (self.form_changed || strong(self.form)) {
             self.close_vault();
             self.form_changed = true;
             self.failed = Some(FORM_CHANGED.into());
@@ -3131,7 +3180,9 @@ impl State {
         }
         let v = match VaultFile::open_with_legacy(&root, unlock, keep_legacy) {
             Ok(v) => v,
-            Err(VaultFileError::WrongKey) if pass => return Err(fail(FailureCode::WrongPassphrase, "the passphrase does not open the vault")),
+            Err(VaultFileError::WrongKey) if pass => return Err(fail(wrong.0, wrong.1)),
+            // cancelled, not set up, its key gone: nothing changed, the vault stays locked
+            Err(VaultFileError::UserKey(e)) => return Err(user_key_failure(&e)),
             Err(e) => {
                 self.store_failed = !pass && matches!(e, VaultFileError::NoKey | VaultFileError::KeyStore(_));
                 // No store item opens vault.bin and a passphrase file of an
@@ -3250,7 +3301,8 @@ impl State {
                 let v = self.open_file(Unlock::KeyStore(&*ks), keep, explicit)?;
                 self.put_vault(v)
             }
-            Some(KeyKind::Passphrase) => Err(fail(FailureCode::VaultLocked, LOCKED)),
+            // never opened on the way to something else: the user's own Unlock asks for them
+            Some(KeyKind::Passphrase | KeyKind::UserKey) => Err(fail(FailureCode::VaultLocked, LOCKED)),
         }
     }
 
@@ -3260,10 +3312,11 @@ impl State {
         self.kind = Some(v.kind());
         // the form this run last accepted (an open or a creation of this run's)
         self.form = Some(v.kind());
-        if v.kind() == KeyKind::Passphrase {
-            // the vault goes on in the passphrase form: an earlier off's kept copy is old now
+        if v.kind() != KeyKind::KeyStore {
+            // the vault goes on in the passphrase (or Windows Hello) form: an earlier off's kept copy is old now
             self.kept_of_this_run = None;
         }
+        self.hardware = v.user_key_hardware();
         self.form_changed = false;
         // a new open: nothing settled yet
         self.key_leftover = None;
@@ -3403,6 +3456,7 @@ impl State {
                 let v = self.open_file(Unlock::Passphrase(pass), false, true)?;
                 self.put_vault(v)?;
             }
+            Some(KeyKind::UserKey) => return Err(invalid(UNLOCKS_WITH_HELLO)),
         }
         // The old key's store items a marked vault names go now; the
         // unlock stands whatever the settle answers
@@ -3418,6 +3472,7 @@ impl State {
         match self.kind {
             None => return Err(fail(FailureCode::NoVault, "the vault is not set up yet")),
             Some(KeyKind::KeyStore) => return Err(invalid("the vault is kept by the system keyring, not a passphrase")),
+            Some(KeyKind::UserKey) => return Err(invalid(UNLOCKS_WITH_HELLO)),
             Some(KeyKind::Passphrase) => {}
         }
         // the old passphrase is the user's own authentication: explicit
@@ -3555,6 +3610,7 @@ impl State {
         match self.kind {
             None => return Err(fail(FailureCode::NoVault, "the vault is not set up yet")),
             Some(KeyKind::Passphrase) => return Err(invalid("the vault already needs a passphrase; use Change Passphrase")),
+            Some(KeyKind::UserKey) => return Err(invalid("the vault unlocks with Windows Hello; turn Windows Hello off to use a passphrase")),
             Some(KeyKind::KeyStore) => {}
         }
         self.store_failed = false;
@@ -3600,7 +3656,7 @@ impl State {
         }
         match self.kind {
             None => return Err(fail(FailureCode::NoVault, "the vault is not set up yet")),
-            Some(KeyKind::KeyStore) => return Err(invalid("the vault does not need a passphrase")),
+            Some(KeyKind::KeyStore | KeyKind::UserKey) => return Err(invalid("the vault does not need a passphrase")),
             Some(KeyKind::Passphrase) => {}
         }
         // the passphrase is the user's own authentication: explicit, as Change Passphrase
@@ -3650,6 +3706,183 @@ impl State {
         match &self.key_leftover {
             Some(why) => Err(fail(FailureCode::Io, format!("the old key's keyring entry is still there: {why}"))),
             None => Ok(()),
+        }
+    }
+
+    // --- Windows Hello ------------------------------------------------
+
+    fn user_key(&self) -> Result<Arc<dyn UserKey>, Failure> {
+        self.cfg.user_key.clone().ok_or_else(|| invalid(HELLO_NOT_OFFERED))
+    }
+
+    /// `RequireUserKey` (see [`Command::RequireUserKey`]). Windows Hello must be set up; the
+    /// vault is opened as each form opens explicitly (the store, the passphrase typed now, or a
+    /// Windows Hello vault already open), then the conversion of `vault_file::protect::hello`.
+    fn require_user_key(&mut self, recovery: &RecoveryKey, current: Option<&SecretValue>) -> Result<(), Failure> {
+        let uk = self.user_key()?;
+        if let Some(why) = &self.failed {
+            return Err(fail(FailureCode::VaultFailed, why.clone()));
+        }
+        match uk.available() {
+            Ok(true) => {}
+            Ok(false) => return Err(fail(FailureCode::UserKey, HELLO_NOT_SET_UP)),
+            Err(e) => return Err(user_key_failure(&e)),
+        }
+        let from = self.kind;
+        match from {
+            None => return Err(fail(FailureCode::NoVault, "the vault is not set up yet")),
+            Some(KeyKind::KeyStore) => {
+                self.store_failed = false;
+                if let Err(f) = self.need_vault_as(false, false) {
+                    if std::mem::take(&mut self.store_failed) {
+                        return Err(fail(FailureCode::NoKeyStore, NO_KEY_STORE));
+                    }
+                    return Err(f);
+                }
+            }
+            Some(KeyKind::Passphrase) => {
+                let Some(pass) = current else { return Err(invalid("the current passphrase is needed")) };
+                // the passphrase is the user's own authentication: explicit, as Change Passphrase
+                let v = self.open_file(Unlock::Passphrase(pass), false, true)?;
+                self.put_vault(v)?;
+            }
+            Some(KeyKind::UserKey) => {
+                if !self.is_open() {
+                    return Err(fail(FailureCode::VaultLocked, LOCKED));
+                }
+            }
+        }
+        self.deferred_first()?;
+        self.settle_open();
+        let (ks, clock) = (self.cfg.keystore.clone(), self.cfg.clock.clone());
+        let current = current.filter(|_| from == Some(KeyKind::Passphrase));
+        match self.convert(|v| v.require_user_key(&*uk, recovery, current, &*ks, &*clock))? {
+            Ok(Switched::Done(left)) => {
+                self.form = Some(KeyKind::UserKey);
+                self.form_changed = false;
+                self.kept_of_this_run = None;
+                self.key_leftover = match left {
+                    vault_file::Leftover::Kept(why) => Some(why),
+                    _ => None,
+                };
+                self.hardware = self.slot.read().unwrap_or_else(|e| e.into_inner()).vault.as_ref().and_then(VaultFile::user_key_hardware);
+                self.switched(false);
+                Ok(())
+            }
+            Ok(Switched::Reopen) => {
+                self.form = Some(KeyKind::UserKey);
+                self.kept_of_this_run = None;
+                self.switched(true);
+                Err(fail(FailureCode::Reopen, REOPEN_HELLO))
+            }
+            Err(e) => Err(self.hello_failure(e, from == Some(KeyKind::Passphrase))),
+        }
+    }
+
+    /// `UnlockWithUserKey`: the user's Unlock of a Windows Hello vault.
+    fn unlock_with_user_key(&mut self) -> Result<(), Failure> {
+        let uk = self.user_key()?;
+        if let Some(why) = &self.failed {
+            return Err(fail(FailureCode::VaultFailed, why.clone()));
+        }
+        if self.is_open() {
+            return Ok(());
+        }
+        match self.kind {
+            None => return Err(fail(FailureCode::NoVault, "the vault is not set up yet")),
+            Some(KeyKind::UserKey) => {}
+            Some(_) => return Err(invalid("the vault does not unlock with Windows Hello")),
+        }
+        let v = self.open_file(Unlock::UserKey(&*uk), false, true)?;
+        self.put_vault(v)?;
+        self.settle_open();
+        Ok(())
+    }
+
+    /// `RecoverWithRecoveryKey`: the user's Unlock of a Windows Hello vault with its recovery key
+    /// (works where Windows Hello is not offered too). A notice says what to do next.
+    fn recover_with_recovery_key(&mut self, key: &RecoveryKey) -> Result<(), Failure> {
+        if let Some(why) = &self.failed {
+            return Err(fail(FailureCode::VaultFailed, why.clone()));
+        }
+        match self.kind {
+            None => return Err(fail(FailureCode::NoVault, "the vault is not set up yet")),
+            Some(KeyKind::UserKey) => {}
+            Some(_) => return Err(invalid("the vault has no recovery key")),
+        }
+        if !self.is_open() {
+            let v = self.open_file(Unlock::Recovery(key), false, true)?;
+            self.put_vault(v)?;
+            self.settle_open();
+        }
+        log::info!("vault: opened with its recovery key");
+        self.notice(RECOVERED_WITH_KEY.into());
+        Ok(())
+    }
+
+    /// `StopRequiringUserKey` (see [`Command::StopRequiringUserKey`]).
+    fn stop_requiring_user_key(&mut self, passphrase: Option<&SecretValue>, recovery: Option<&RecoveryKey>) -> Result<(), Failure> {
+        // the recovery key turns it off where Windows Hello is not offered too
+        let uk: Arc<dyn UserKey> = match (self.cfg.user_key.clone(), recovery) {
+            (Some(u), _) => u,
+            (None, Some(_)) => Arc::new(NoUserKey),
+            (None, None) => return Err(invalid(HELLO_NOT_OFFERED)),
+        };
+        if let Some(p) = passphrase {
+            check_secret_value(p.expose()).map_err(|e| invalid(format!("the passphrase is {e}")))?;
+        } else {
+            // to the store: where the switch is offered (the store answers)
+            self.offered()?;
+        }
+        if let Some(why) = &self.failed {
+            return Err(fail(FailureCode::VaultFailed, why.clone()));
+        }
+        match self.kind {
+            None => return Err(fail(FailureCode::NoVault, "the vault is not set up yet")),
+            Some(KeyKind::UserKey) => {}
+            Some(_) => return Err(invalid("the vault does not use Windows Hello")),
+        }
+        if !self.is_open() {
+            return Err(fail(FailureCode::VaultLocked, LOCKED));
+        }
+        self.deferred_first()?;
+        self.settle_open();
+        let (ks, clock, both) = (self.cfg.keystore.clone(), self.cfg.clock.clone(), self.keep_legacy());
+        let presence = match recovery {
+            Some(k) => Presence::Recovery(k),
+            None => Presence::UserKey(&*uk),
+        };
+        let to = match passphrase {
+            Some(p) => Leave::Passphrase(p, KdfParams::DEFAULT),
+            None => Leave::KeyStore { ks: &*ks, both_names: both },
+        };
+        let next = if passphrase.is_some() { KeyKind::Passphrase } else { KeyKind::KeyStore };
+        match self.convert(|v| v.stop_requiring_user_key(&presence, to, &*uk, &*clock))? {
+            Ok(Switched::Done(_)) => {
+                self.form = Some(next);
+                self.form_changed = false;
+                self.key_leftover = None;
+                self.hardware = None;
+                self.switched(false);
+                Ok(())
+            }
+            Ok(Switched::Reopen) => {
+                self.form = Some(next);
+                self.hardware = None;
+                self.switched(true);
+                Err(fail(FailureCode::Reopen, if next == KeyKind::Passphrase { REOPEN_ON } else { REOPEN_OFF }))
+            }
+            Err(VaultFileError::WrongKey) if recovery.is_some() => Err(fail(FailureCode::Invalid, WRONG_RECOVERY_KEY)),
+            Err(e) => Err(self.hello_failure(e, false)),
+        }
+    }
+
+    /// A Windows Hello switch's error, named for the user.
+    fn hello_failure(&mut self, e: VaultFileError, wrong_key_is_passphrase: bool) -> Failure {
+        match e {
+            VaultFileError::UserKey(e) => user_key_failure(&e),
+            VaultFileError::WrongKey if !wrong_key_is_passphrase => fail(FailureCode::UserKey, HELLO_DID_NOT_OPEN),
+            e => self.switch_failure(e, wrong_key_is_passphrase),
         }
     }
 
@@ -3759,7 +3992,7 @@ impl State {
             return Err(fail(FailureCode::NoVault, "the vault is not set up yet"));
         }
         let header = VaultFile::probe(&root);
-        let passphrase_known = matches!(header, Ok(Some(KeyKind::Passphrase))) || self.form == Some(KeyKind::Passphrase) || self.form_changed;
+        let passphrase_known = matches!(header, Ok(Some(KeyKind::Passphrase | KeyKind::UserKey))) || strong(self.form) || self.form_changed;
         let store_known = matches!(header, Ok(Some(KeyKind::KeyStore))) || (matches!(header, Ok(None)) && self.form == Some(KeyKind::KeyStore));
         if store_known && !passphrase_known {
             return Err(invalid("the vault is kept by the system keyring, not a passphrase: use Start Over"));
@@ -5592,7 +5825,7 @@ pub const RECOVERED_FROM_KEPT: &str = "The vault was restored as it was when the
 /// A passphrase vault this run knew is now a key-store vault this service did not write.
 /// It names both innocent causes, Start Over in another window first (the only one in a build
 /// without the switch).
-pub const FORM_CHANGED: &str = "vault.bin was replaced by a vault that does not need your passphrase. If you used Start Over or turned the passphrase off in another Ferrum window, this is that vault; if you did neither, do not use it.";
+pub const FORM_CHANGED: &str = "vault.bin was replaced by a vault that does not need your passphrase or Windows Hello. If you used Start Over or turned the passphrase or Windows Hello off in another Ferrum window, this is that vault; if you did neither, do not use it.";
 /// `SetAutoLock` on a key-store vault (Lock When Idle is the passphrase vault's).
 pub const AUTO_LOCK_NEEDS_PASSPHRASE: &str = "Lock When Idle needs a passphrase vault.";
 /// `SetAutoLock` with a value it does not offer.
@@ -5600,6 +5833,36 @@ const AUTO_LOCK_VALUES: &str = "Lock When Idle is never, 5, 15 or 60 minutes.";
 /// The switch's commands where it is not offered (`ServiceConfig::protection_switch`).
 const NOT_OFFERED: &str = "Changing how the vault is protected is not available on this system.";
 const NO_KEY_STORE: &str = "the vault's key could not be read from the system keyring";
+/// A form the user must be there for: a passphrase or Windows Hello.
+fn strong(form: Option<KeyKind>) -> bool {
+    matches!(form, Some(KeyKind::Passphrase | KeyKind::UserKey))
+}
+
+/// Windows Hello did not sign: in words for the user, nothing changed.
+fn user_key_failure(e: &UserKeyError) -> Failure {
+    let m = match e {
+        UserKeyError::Cancelled => "Windows Hello was cancelled. Nothing changed.".to_string(),
+        UserKeyError::NotFound => HELLO_KEY_GONE.to_string(),
+        UserKeyError::NotAvailable(_) => HELLO_NOT_SET_UP.to_string(),
+        e => format!("{e}. Nothing changed."),
+    };
+    fail(FailureCode::UserKey, m)
+}
+
+/// Windows Hello is not offered (not Windows).
+pub const HELLO_NOT_OFFERED: &str = "Windows Hello is offered on Windows only. Use the vault's recovery key.";
+/// Windows Hello is not set up (no PIN).
+pub const HELLO_NOT_SET_UP: &str = "Windows Hello is not set up on this computer. Set up a Windows Hello PIN in Windows Settings > Accounts > Sign-in options, then try again.";
+/// The vault's Windows Hello key is not on this computer any more.
+pub const HELLO_KEY_GONE: &str = "The vault's Windows Hello key is not on this computer any more (a PIN reset, or another computer). Unlock with the recovery key.";
+/// Windows Hello signed, but the result does not open the vault.
+pub const HELLO_DID_NOT_OPEN: &str = "Windows Hello did not open the vault. Unlock with the recovery key.";
+pub const WRONG_RECOVERY_KEY: &str = "That recovery key does not open the vault.";
+/// `Unlock` with a passphrase on a Windows Hello vault.
+pub const UNLOCKS_WITH_HELLO: &str = "The vault unlocks with Windows Hello, not a passphrase.";
+/// After `RecoverWithRecoveryKey`.
+pub const RECOVERED_WITH_KEY: &str = "The vault was opened with its recovery key. Set up Windows Hello again from the Vault menu to get a new recovery key, or turn Windows Hello off.";
+const REOPEN_HELLO: &str = "the vault now unlocks with Windows Hello; unlock it to finish";
 const REOPEN_ON: &str = "the vault now needs your passphrase; unlock it to finish";
 const REOPEN_OFF: &str = "the vault's key is now in the system keyring, but the new vault file could not be read back; open the vault again to finish";
 /// `vault.bin` disappeared while this run had it.
@@ -7054,6 +7317,7 @@ mod tests {
             protection_switch: false, // (the new ServiceConfig member; no switch here)
             os_roots: false,
             version: "test".into(),
+            user_key: None,
         };
         let (tx, rx) = mpsc::channel();
         let (me, _) = mpsc::channel();

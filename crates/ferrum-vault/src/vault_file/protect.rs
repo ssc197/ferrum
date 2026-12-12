@@ -162,7 +162,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use super::{
-    Entry, Header, Key, KeyKind, KdfParams, key_from_item, MAGIC, PENDING_REKEY_FILE, Plain, SALT_LEN, Stamp, VAULT_FILE, VaultFile, VaultFileError, WriteLock, derive, key_to_item, new_id, random, read_file, seal, unseal,
+    Entry, Header, Key, KeyKind, KdfParams, key_from_item, MAGIC, MAX_HEADER, PENDING_REKEY_FILE, Plain, SALT_LEN, Stamp, VAULT_FILE, VaultFile, VaultFileError, WriteLock, derive, key_to_item, new_id, random, read_file, seal, unseal,
     write_atomic,
 };
 use zeroize::Zeroizing;
@@ -220,7 +220,7 @@ fn header_at(path: &Path) -> Result<Option<Header>, VaultFileError> {
         Err(e) => return Err(e.into()),
     };
     let mut b = Vec::with_capacity(64);
-    (&mut f).take(6 + SALT_LEN as u64 + 12).read_to_end(&mut b)?;
+    (&mut f).take(MAX_HEADER as u64).read_to_end(&mut b)?;
     Header::parse(&b).map(|(h, _)| Some(h))
 }
 
@@ -552,7 +552,8 @@ impl VaultFile {
         Ok(Unfinished { pending_passphrase, pending_key_store, kept })
     }
 
-    /// 5.6 load rule: under `vault.lock`, read `vault.bin`'s header again; if it is kind 2, remove a pending file.
+    /// The load rule: under `vault.lock`, read `vault.bin`'s header again; if it is kind 2 (or kind 3), remove a
+    /// key-store pending file.
     /// No key, no store. True when one was removed.
     ///
     /// Only a key-store (kind 1) pending file is removed: what a crashed "off" or a planted
@@ -564,7 +565,7 @@ impl VaultFile {
         let _held = WriteLock::take(dir)?;
         #[cfg(feature = "test-hooks")]
         test_hooks::run_after_lock();
-        if !matches!(header_at(&dir.join(VAULT_FILE)), Ok(Some(h)) if h.kind == KeyKind::Passphrase) {
+        if !matches!(header_at(&dir.join(VAULT_FILE)), Ok(Some(h)) if matches!(h.kind, KeyKind::Passphrase | KeyKind::UserKey)) {
             return Ok(false);
         }
         let pending = dir.join(PENDING_REKEY_FILE);
@@ -601,6 +602,9 @@ impl VaultFile {
         let vault = dir.join(VAULT_FILE);
         match header_at(&vault) {
             Ok(Some(h)) if h.kind == KeyKind::Passphrase => return Err(VaultFileError::Refused("vault.bin is a passphrase vault: unlock it".into())),
+            // A Windows Hello vault opens with Windows Hello or its recovery key: never replaced
+            // by a passphrase copy here.
+            Ok(Some(h)) if h.kind == KeyKind::UserKey => return Err(VaultFileError::Refused("vault.bin is a Windows Hello vault: unlock it with Windows Hello or its recovery key".into())),
             Ok(_) | Err(VaultFileError::Damaged(_)) => {}
             Err(e) => return Err(e),
         }
@@ -728,13 +732,13 @@ impl VaultFile {
         add_mark(&mut next.store_leftover, fingerprint(key_to_item(&self.key).as_bytes()))?;
         let salt: [u8; SALT_LEN] = random()?;
         let key = derive(new, &salt, kdf)?;
-        let header = Header { kind: KeyKind::Passphrase, kdf: Some((salt, kdf)) };
+        let header = Header::passphrase(salt, kdf);
         let written = header;
         #[cfg(feature = "test-hooks")]
         let header = if test_hooks::take_resalt() {
-            Header { kind: KeyKind::Passphrase, kdf: Some((random()?, kdf)) }
+            Header::passphrase(random()?, kdf)
         } else if test_hooks::take_heavier() {
-            Header { kind: KeyKind::Passphrase, kdf: Some((salt, KdfParams { m_kib: kdf.m_kib * 2, ..kdf })) }
+            Header::passphrase(salt, KdfParams { m_kib: kdf.m_kib * 2, ..kdf })
         } else {
             header
         };
@@ -894,7 +898,7 @@ impl VaultFile {
         if both_names || ks.legacy().is_none() {
             next.store_leftover.clear();
         }
-        let written = Header { kind: KeyKind::KeyStore, kdf: None };
+        let written = Header::KEY_STORE;
         let bytes = seal(&k2, &written, &next)?;
         #[cfg(feature = "test-hooks")]
         let bytes = match test_hooks::take_alter_pending() {
@@ -1497,3 +1501,6 @@ pub mod test_hooks {
         super::remove_stale_temporaries(dir, &held)
     }
 }
+
+mod hello;
+pub use hello::{Leave, Presence};

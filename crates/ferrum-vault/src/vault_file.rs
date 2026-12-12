@@ -3,8 +3,11 @@
 //!
 //! ```text
 //! vault.bin = "FRVT" | version u8 = 1 | key_kind u8 | kdf params (key_kind 2 only: salt[16],
-//!             m_kib u32, t u32, p u32; little endian) | nonce[24] | XChaCha20-Poly1305
-//!             ciphertext + tag
+//!             m_kib u32, t u32, p u32; little endian) | user key fields (key_kind 3 only, below)
+//!             | nonce[24] | XChaCha20-Poly1305 ciphertext + tag
+//!
+//! key_kind 3 fields: cred_id[16] | hardware u8 | challenge[32] | hello_salt[16] | hello_nonce[24]
+//!             | hello_wrap[48] | rec_salt[16] | rec_nonce[24] | rec_wrap[48]
 //! ```
 //!
 //! * Everything before the nonce is the associated data; a new random nonce on every write.
@@ -12,6 +15,12 @@
 //!   base64. `key_kind` 2: the key is `Argon2id(passphrase, salt, m, t, p)`; the parameters
 //!   are bounded before any derivation, so a tampered header cannot make Ferrum allocate
 //!   gigabytes.
+//! * `key_kind` 3 (Windows Hello): the 32-byte key F is random and stored nowhere. The
+//!   header carries it twice, each XChaCha20-Poly1305-wrapped: under HKDF-SHA256 of the user
+//!   key's signature of `challenge` with the credential `cred_id` ([`crate::user_key`]), and
+//!   under HKDF-SHA256 of the recovery key ([`crate::recovery`]). The header is the associated
+//!   data of the content, so a changed field fails to decrypt. `hardware` is where the user key
+//!   lives as Windows reported it when it was made (0 unknown, 1 TPM, 2 software).
 //! * Plaintext: JSON `{"generation": n, "sealed": {...}?, "secrets": {"<id>": {"v": "<value>", "prev":
 //!   "<value>"?, "changed": "<date>"}}}`. `sealed` is the copy of the security model
 //!   ([`crate::seal`]); a vault written before the sealed copy existed has none (and opens unchanged). It lives only in wiped-on-drop buffers: the
@@ -66,12 +75,14 @@ use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::keystore::{KeyStore, KeyStoreError};
+use crate::recovery::RecoveryKey;
+use crate::user_key::{Challenge, CredId, Hardware, UserKey, UserKeyError};
 use crate::seal::Sealed;
 use crate::secret::{Bound, SecretId, SecretSource, SecretValue, check_secret_value};
 
 mod protect;
 
-pub use protect::{KEPT_PASSPHRASE_FILE, Leftover, Recovered, RecoveredFrom, RecoveryFloor, Switched, Unfinished};
+pub use protect::{KEPT_PASSPHRASE_FILE, Leave, Leftover, Presence, Recovered, RecoveredFrom, RecoveryFloor, Switched, Unfinished};
 pub(crate) use protect::store_key_item_for;
 #[cfg(feature = "test-hooks")]
 pub use protect::test_hooks;
@@ -85,6 +96,13 @@ const MAGIC: &[u8; 4] = b"FRVT";
 const VERSION: u8 = 1;
 const KIND_KEYSTORE: u8 = 1;
 const KIND_PASSPHRASE: u8 = 2;
+const KIND_USER_KEY: u8 = 3;
+/// A wrapped 32-byte key: the key and its tag.
+const WRAP_LEN: usize = 32 + 16;
+/// key_kind 3's fields after the kind byte.
+const USER_FIELDS_LEN: usize = 16 + 1 + 32 + SALT_LEN + NONCE_LEN + WRAP_LEN + SALT_LEN + NONCE_LEN + WRAP_LEN;
+/// The longest header of any kind (key_kind 3's); a probe reads this much.
+const MAX_HEADER: usize = 6 + USER_FIELDS_LEN;
 const SALT_LEN: usize = 16;
 const NONCE_LEN: usize = 24;
 const TAG_LEN: usize = 16;
@@ -98,6 +116,8 @@ pub enum KeyKind {
     KeyStore,
     /// The key is derived from a passphrase typed once per run.
     Passphrase,
+    /// The key is wrapped under the user's key (Windows Hello) and a recovery key.
+    UserKey,
 }
 
 /// Argon2id cost (salt not included: a new one is drawn for every passphrase).
@@ -124,6 +144,10 @@ impl KdfParams {
 pub enum Unlock<'a> {
     KeyStore(&'a dyn KeyStore),
     Passphrase(&'a SecretValue),
+    /// A Windows Hello vault: asks the user (a signature of the vault's credential).
+    UserKey(&'a dyn UserKey),
+    /// A Windows Hello vault, opened with its recovery key.
+    Recovery(&'a RecoveryKey),
 }
 
 /// The key of a new vault, or the new key of [`VaultFile::rekey`].
@@ -167,6 +191,8 @@ pub enum VaultFileError {
     /// copy was put back. Nothing is read from it.
     Replaced,
     KeyStore(KeyStoreError),
+    /// Windows Hello did not sign (cancelled, not available, the credential is gone, failed).
+    UserKey(UserKeyError),
     Io(io::Error),
     /// A change or an operation that is not allowed (a bad value, no previous value, a
     /// vault that exists already).
@@ -183,6 +209,7 @@ impl fmt::Display for VaultFileError {
             VaultFileError::Damaged(s) => write!(f, "the vault file is damaged: {s}"),
             VaultFileError::Replaced => f.write_str("vault.bin was replaced by an older copy"),
             VaultFileError::KeyStore(e) => write!(f, "{e}"),
+            VaultFileError::UserKey(e) => write!(f, "{e}"),
             VaultFileError::Io(e) => write!(f, "{e}"),
             VaultFileError::Refused(s) => f.write_str(s),
         }
@@ -320,6 +347,34 @@ type Key = Zeroizing<[u8; 32]>;
 struct Header {
     kind: KeyKind,
     kdf: Option<([u8; SALT_LEN], KdfParams)>,
+    /// key_kind 3 only.
+    user: Option<UserFields>,
+}
+
+/// key_kind 3's header fields (see the module docs).
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct UserFields {
+    cred: CredId,
+    hardware: u8,
+    challenge: Challenge,
+    hello_salt: [u8; SALT_LEN],
+    hello_nonce: [u8; NONCE_LEN],
+    hello_wrap: [u8; WRAP_LEN],
+    rec_salt: [u8; SALT_LEN],
+    rec_nonce: [u8; NONCE_LEN],
+    rec_wrap: [u8; WRAP_LEN],
+}
+
+impl Header {
+    const KEY_STORE: Header = Header { kind: KeyKind::KeyStore, kdf: None, user: None };
+
+    fn passphrase(salt: [u8; SALT_LEN], p: KdfParams) -> Header {
+        Header { kind: KeyKind::Passphrase, kdf: Some((salt, p)), user: None }
+    }
+
+    fn user_key(u: UserFields) -> Header {
+        Header { kind: KeyKind::UserKey, kdf: None, user: Some(u) }
+    }
 }
 
 impl Header {
@@ -327,6 +382,19 @@ impl Header {
         let mut h = Vec::with_capacity(34);
         h.extend_from_slice(MAGIC);
         h.push(VERSION);
+        if let Some(u) = &self.user {
+            h.push(KIND_USER_KEY);
+            h.extend_from_slice(&u.cred);
+            h.push(u.hardware);
+            h.extend_from_slice(&u.challenge);
+            h.extend_from_slice(&u.hello_salt);
+            h.extend_from_slice(&u.hello_nonce);
+            h.extend_from_slice(&u.hello_wrap);
+            h.extend_from_slice(&u.rec_salt);
+            h.extend_from_slice(&u.rec_nonce);
+            h.extend_from_slice(&u.rec_wrap);
+            return h;
+        }
         match self.kdf {
             None => h.push(KIND_KEYSTORE),
             Some((salt, p)) => {
@@ -349,7 +417,42 @@ impl Header {
             return Err(VaultFileError::Damaged(format!("vault file version {} is not supported", b[4])));
         }
         match b[5] {
-            KIND_KEYSTORE => Ok((Header { kind: KeyKind::KeyStore, kdf: None }, 6)),
+            KIND_KEYSTORE => Ok((Header::KEY_STORE, 6)),
+            KIND_USER_KEY => {
+                if b.len() < MAX_HEADER {
+                    return Err(VaultFileError::Damaged("the header is cut short".into()));
+                }
+                let mut o = 6;
+                let mut take = |n: usize| {
+                    let s = &b[o..o + n];
+                    o += n;
+                    s
+                };
+                let mut u = UserFields {
+                    cred: [0; 16],
+                    hardware: 0,
+                    challenge: [0; 32],
+                    hello_salt: [0; SALT_LEN],
+                    hello_nonce: [0; NONCE_LEN],
+                    hello_wrap: [0; WRAP_LEN],
+                    rec_salt: [0; SALT_LEN],
+                    rec_nonce: [0; NONCE_LEN],
+                    rec_wrap: [0; WRAP_LEN],
+                };
+                u.cred.copy_from_slice(take(16));
+                u.hardware = take(1)[0];
+                u.challenge.copy_from_slice(take(32));
+                u.hello_salt.copy_from_slice(take(SALT_LEN));
+                u.hello_nonce.copy_from_slice(take(NONCE_LEN));
+                u.hello_wrap.copy_from_slice(take(WRAP_LEN));
+                u.rec_salt.copy_from_slice(take(SALT_LEN));
+                u.rec_nonce.copy_from_slice(take(NONCE_LEN));
+                u.rec_wrap.copy_from_slice(take(WRAP_LEN));
+                if Hardware::from_byte(u.hardware).is_none() {
+                    return Err(VaultFileError::Damaged(format!("unknown hardware value {}", u.hardware)));
+                }
+                Ok((Header::user_key(u), o))
+            }
             KIND_PASSPHRASE => {
                 if b.len() < 6 + SALT_LEN + 12 {
                     return Err(VaultFileError::Damaged("the header is cut short".into()));
@@ -360,7 +463,7 @@ impl Header {
                 let o = 6 + SALT_LEN;
                 let p = KdfParams { m_kib: u(o), t: u(o + 4), p: u(o + 8) };
                 p.check()?;
-                Ok((Header { kind: KeyKind::Passphrase, kdf: Some((salt, p)) }, o + 12))
+                Ok((Header::passphrase(salt, p), o + 12))
             }
             k => Err(VaultFileError::Damaged(format!("unknown key kind {k}"))),
         }
@@ -400,6 +503,120 @@ fn key_from_item(item: &[u8]) -> Result<Key, VaultFileError> {
     let mut key: Key = Zeroizing::new([0u8; 32]);
     key.copy_from_slice(&out[..32]);
     Ok(key)
+}
+
+/// HKDF-SHA256 of `ikm` with `salt` and `info`: a 32-byte key.
+fn hkdf32(ikm: &[u8], salt: &[u8; SALT_LEN], info: &[u8]) -> Result<Key, VaultFileError> {
+    struct Len32;
+    impl ring::hkdf::KeyType for Len32 {
+        fn len(&self) -> usize {
+            32
+        }
+    }
+    let prk = ring::hkdf::Salt::new(ring::hkdf::HKDF_SHA256, salt).extract(ikm);
+    let mut out: Key = Zeroizing::new([0u8; 32]);
+    prk.expand(&[info], Len32).and_then(|okm| okm.fill(&mut out[..])).map_err(|_| VaultFileError::Refused("key derivation failed".into()))?;
+    Ok(out)
+}
+
+const HELLO_INFO: &[u8] = b"ferrum-vault hello v1";
+const RECOVERY_INFO: &[u8] = b"ferrum-vault recovery v1";
+
+/// The associated data of a wrap: what it is for and the credential.
+fn wrap_aad(what: &[u8], cred: &CredId) -> Vec<u8> {
+    let mut a = Vec::with_capacity(32 + what.len());
+    a.extend_from_slice(b"ferrum-vault wrap: ");
+    a.extend_from_slice(what);
+    a.extend_from_slice(cred);
+    a
+}
+
+/// Wrap `f` under `kek`: a new nonce and the 48 wrapped bytes.
+fn wrap_key(kek: &Key, f: &Key, aad: &[u8]) -> Result<([u8; NONCE_LEN], [u8; WRAP_LEN]), VaultFileError> {
+    let nonce: [u8; NONCE_LEN] = random()?;
+    let mut buf = Zeroizing::new(Vec::with_capacity(WRAP_LEN));
+    buf.extend_from_slice(&f[..]);
+    XChaCha20Poly1305::new(chacha20poly1305::Key::from_slice(&kek[..]))
+        .encrypt_in_place(XNonce::from_slice(&nonce), aad, &mut *buf)
+        .map_err(|_| VaultFileError::Refused("encryption failed".into()))?;
+    let mut out = [0u8; WRAP_LEN];
+    out.copy_from_slice(&buf);
+    Ok((nonce, out))
+}
+
+/// Unwrap a key wrapped by [`wrap_key`]; `WrongKey` when `kek` is not the one.
+fn unwrap_key(kek: &Key, nonce: &[u8; NONCE_LEN], wrapped: &[u8; WRAP_LEN], aad: &[u8]) -> Result<Key, VaultFileError> {
+    let mut buf = Zeroizing::new(wrapped.to_vec());
+    XChaCha20Poly1305::new(chacha20poly1305::Key::from_slice(&kek[..]))
+        .decrypt_in_place(XNonce::from_slice(nonce), aad, &mut *buf)
+        .map_err(|_| VaultFileError::WrongKey)?;
+    let mut f: Key = Zeroizing::new([0u8; 32]);
+    f.copy_from_slice(&buf[..32]);
+    Ok(f)
+}
+
+/// The Windows Hello wrap key: from the user key's signature of the header's challenge.
+fn hello_kek(signature: &[u8], u: &UserFields) -> Result<Key, VaultFileError> {
+    hkdf32(signature, &u.hello_salt, HELLO_INFO)
+}
+
+/// The recovery wrap key.
+fn recovery_kek(rk: &RecoveryKey, u: &UserFields) -> Result<Key, VaultFileError> {
+    hkdf32(rk.bytes(), &u.rec_salt, RECOVERY_INFO)
+}
+
+/// F of a key_kind 3 header from the user key (asks the user).
+fn key_from_user_key(u: &UserFields, uk: &dyn UserKey) -> Result<Key, VaultFileError> {
+    let sig = uk.sign(&u.cred, &u.challenge).map_err(VaultFileError::UserKey)?;
+    let kek = hello_kek(&sig, u)?;
+    unwrap_key(&kek, &u.hello_nonce, &u.hello_wrap, &wrap_aad(b"hello", &u.cred))
+}
+
+/// F of a key_kind 3 header from the recovery key.
+fn key_from_recovery(u: &UserFields, rk: &RecoveryKey) -> Result<Key, VaultFileError> {
+    let kek = recovery_kek(rk, u)?;
+    unwrap_key(&kek, &u.rec_nonce, &u.rec_wrap, &wrap_aad(b"recovery", &u.cred))
+}
+
+/// A new key_kind 3 header for the key `f`: a new credential `cred` made with `uk` (asks the
+/// user), its signature of a new challenge (asks again), and both wraps. The credential is
+/// deleted again when anything after its making fails. Returns the header and the signature's
+/// wrap key (for the verify step, so it needs no third prompt).
+fn new_user_header(f: &Key, uk: &dyn UserKey, rk: &RecoveryKey) -> Result<(Header, Key), VaultFileError> {
+    let cred: CredId = random()?;
+    let hardware = uk.create(&cred).map_err(VaultFileError::UserKey)?;
+    let built = (|| {
+        let challenge: Challenge = random()?;
+        let sig = uk.sign(&cred, &challenge).map_err(VaultFileError::UserKey)?;
+        let mut u = UserFields {
+            cred,
+            hardware: hardware.to_byte(),
+            challenge,
+            hello_salt: random()?,
+            hello_nonce: [0; NONCE_LEN],
+            hello_wrap: [0; WRAP_LEN],
+            rec_salt: random()?,
+            rec_nonce: [0; NONCE_LEN],
+            rec_wrap: [0; WRAP_LEN],
+        };
+        let hk = hello_kek(&sig, &u)?;
+        (u.hello_nonce, u.hello_wrap) = wrap_key(&hk, f, &wrap_aad(b"hello", &cred))?;
+        let rkek = recovery_kek(rk, &u)?;
+        (u.rec_nonce, u.rec_wrap) = wrap_key(&rkek, f, &wrap_aad(b"recovery", &cred))?;
+        Ok((Header::user_key(u), hk))
+    })();
+    if built.is_err() {
+        drop_credential(uk, &cred);
+    }
+    built
+}
+
+/// Delete the credential `cred`, best effort (logged).
+fn drop_credential(uk: &dyn UserKey, cred: &CredId) {
+    match uk.delete(cred) {
+        Ok(_) => {}
+        Err(e) => log::warn!("vault: the Windows Hello key {} could not be removed ({e})", uk.name(cred)),
+    }
 }
 
 /// Encrypt `plain` under `key` with `header`: the whole file's bytes.
@@ -687,7 +904,7 @@ impl VaultFile {
             Err(e) => return Err(e.into()),
         };
         let mut b = Vec::with_capacity(64);
-        (&mut f).take(6 + SALT_LEN as u64 + 12).read_to_end(&mut b)?;
+        (&mut f).take(MAX_HEADER as u64).read_to_end(&mut b)?;
         Header::parse(&b).map(|(h, _)| Some(h.kind))
     }
 
@@ -724,11 +941,11 @@ impl VaultFile {
                 let k: Key = Zeroizing::new(random()?);
                 ks.store(key_to_item(&k).as_bytes()).map_err(VaultFileError::KeyStore)?;
                 stored = Some(ks);
-                (k, Header { kind: KeyKind::KeyStore, kdf: None })
+                (k, Header::KEY_STORE)
             }
             NewKey::Passphrase(pass, p) => {
                 let salt: [u8; SALT_LEN] = random()?;
-                (derive(pass, &salt, p)?, Header { kind: KeyKind::Passphrase, kdf: Some((salt, p)) })
+                (derive(pass, &salt, p)?, Header::passphrase(salt, p))
             }
         };
         let plain = Plain { id: Some(new_id()?), created: Some(now_nanos()), sealed: Some(sealed), ..Plain::default() };
@@ -775,9 +992,17 @@ impl VaultFile {
             }
         }
         let file = Loaded { bytes: &bytes, header, hlen, stamp };
-        match (&unlock, header.kdf) {
-            (Unlock::KeyStore(ks), None) => Self::open_keystore(dir, *ks, &file, keep_legacy),
-            (Unlock::Passphrase(pass), Some((salt, p))) => Self::open_with(dir, derive(pass, &salt, p)?, &file),
+        if header.kind == KeyKind::UserKey && std::fs::symlink_metadata(dir.join(PENDING_REKEY_FILE)).is_ok() {
+            // The same load rule beside a Windows Hello vault.
+            if let Err(e) = Self::clear_pending_beside_passphrase(dir) {
+                log::warn!("vault: the pending file beside the Windows Hello vault was left for a later load ({e})");
+            }
+        }
+        match (&unlock, header.kind, header.kdf, header.user) {
+            (Unlock::KeyStore(ks), KeyKind::KeyStore, None, None) => Self::open_keystore(dir, *ks, &file, keep_legacy),
+            (Unlock::Passphrase(pass), KeyKind::Passphrase, Some((salt, p)), None) => Self::open_with(dir, derive(pass, &salt, p)?, &file),
+            (Unlock::UserKey(uk), KeyKind::UserKey, None, Some(u)) => Self::open_with(dir, key_from_user_key(&u, *uk)?, &file),
+            (Unlock::Recovery(rk), KeyKind::UserKey, None, Some(u)) => Self::open_with(dir, key_from_recovery(&u, rk)?, &file),
             _ => Err(VaultFileError::WrongKind),
         }
     }
@@ -872,7 +1097,7 @@ impl VaultFile {
         let Ok(mut f) = ferrum_platform::private::open_private_read(&self.dir.join(VAULT_FILE)) else { return OnDisk::Other };
         let Ok(stamp) = stamp_of(&f) else { return OnDisk::Other };
         let mut b = Vec::with_capacity(64);
-        if (&mut f).take(6 + SALT_LEN as u64 + 12).read_to_end(&mut b).is_err() {
+        if (&mut f).take(MAX_HEADER as u64).read_to_end(&mut b).is_err() {
             return OnDisk::Other;
         }
         match Header::parse(&b) {
@@ -1028,7 +1253,7 @@ impl VaultFile {
         drop(f);
         let (bytes, stamp) = read_file(&path)?;
         let (header, hlen) = Header::parse(&bytes)?;
-        if header.kind != self.header.kind || (header.kind == KeyKind::Passphrase && header.kdf != self.header.kdf) {
+        if header.kind != self.header.kind || (header.kind != KeyKind::KeyStore && header != self.header) {
             // Rotated or re-protected by another process: this handle's key is stale.
             return Err(VaultFileError::WrongKey);
         }
@@ -1189,7 +1414,7 @@ impl VaultFile {
             NewKey::Passphrase(pass, p) => {
                 let salt: [u8; SALT_LEN] = random()?;
                 let key = derive(pass, &salt, p)?;
-                let header = Header { kind: KeyKind::Passphrase, kdf: Some((salt, p)) };
+                let header = Header::passphrase(salt, p);
                 let bytes = seal(&key, &header, &next)?;
                 write_atomic(&self.dir, VAULT_FILE, &bytes)?;
                 self.key = key;
@@ -1197,7 +1422,7 @@ impl VaultFile {
             }
             NewKey::KeyStore(ks) => {
                 let key: Key = Zeroizing::new(random()?);
-                let header = Header { kind: KeyKind::KeyStore, kdf: None };
+                let header = Header::KEY_STORE;
                 let bytes = seal(&key, &header, &next)?;
                 write_atomic(&self.dir, PENDING_REKEY_FILE, &bytes)?;
                 let pending = self.dir.join(PENDING_REKEY_FILE);

@@ -9,7 +9,8 @@ description = "Ferrum Vault, headless: the encrypted vault file for API keys and
 # `chacha20poly1305` (XChaCha20-Poly1305), `zeroize`,
 # `getrandom`, `base64` and `serde_json` are the versions already in the tree. `argon2` is
 # the passphrase vault's key derivation. The OS key store is `ferrum-platform`'s
-# `keystore` feature (Windows Credential Manager, macOS Keychain, Linux Secret Service).
+# `keystore` feature (Windows Credential Manager, macOS Keychain, Linux Secret Service), and
+# Windows Hello is its `hello` feature (Windows only).
 #
 # The engine: HTTPS is ureq (blocking, no async runtime) on rustls with the ring
 # provider, `default-features = false`: no gzip (nothing is decompressed, so nothing can hide
@@ -27,7 +28,7 @@ base64 = "0.22"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 log = "0.4"
-ferrum-platform = { path = "../ferrum-platform", features = ["keystore"] }
+ferrum-platform = { path = "../ferrum-platform", features = ["keystore", "hello"] }
 ureq = { version = "3.5", default-features = false, features = ["rustls-no-provider"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-native-certs = "0.8"

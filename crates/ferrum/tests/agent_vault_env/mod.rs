@@ -76,6 +76,7 @@ pub fn seed_vault_with(cfg: &Path, seed: &Seed) {
         protection_switch: false, // (the new ServiceConfig member; no switch here)
         os_roots: false,
         version: "test".into(),
+        user_key: None,
     };
     let (s, rx) = Service::start(config, Arc::new(|| {}));
     let mut f = Svc { s, rx };

@@ -237,7 +237,7 @@ impl Fx {
             let now = SystemTime::now();
             if by >= 0 { now + Duration::from_millis(by as u64) } else { now - Duration::from_millis(by.unsigned_abs()) }
         });
-        let config = ServiceConfig { config_dir: cfg.to_path_buf(), keystore: store.clone(), clock: Arc::new(SystemClock::new()), wall, kdf: KDF, protection_switch: switch, os_roots: false, version: "test".into() }; // (the new ServiceConfig member wall, settable here)
+        let config = ServiceConfig { config_dir: cfg.to_path_buf(), keystore: store.clone(), clock: Arc::new(SystemClock::new()), wall, kdf: KDF, protection_switch: switch, os_roots: false, version: "test".into(), user_key: None }; // (the new ServiceConfig member wall, settable here)
         Service::start(config, Arc::new(move || {
             w.fetch_add(1, Ordering::SeqCst);
         }))

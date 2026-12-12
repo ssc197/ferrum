@@ -21,6 +21,10 @@ keystore = ["dep:security-framework", "windows-sys/Win32_Security_Credentials"]
 # allow-list does not cover (Linux ships the
 # passphrase vault only). Kept so enabling it is one feature away.
 keystore-secret-service = ["keystore", "dep:dbus-secret-service"]
+# Windows Hello (`hello`, the Vault's 5.7 user key): the WinRT KeyCredentialManager through the
+# `windows` crate (already in Cargo.lock through another dependency). Only `ferrum-vault` turns it
+# on, and it does something on Windows only.
+hello = ["dep:windows", "dep:zeroize"]
 
 [dependencies]
 log = "0.4"
@@ -36,6 +40,8 @@ security-framework = { version = "3", optional = true }
 libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
+zeroize = { version = "1", optional = true }
+windows = { version = "0.62", optional = true, features = ["Foundation", "Security_Credentials", "Security_Cryptography", "Storage_Streams"] }
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_NetworkManagement_IpHelper",

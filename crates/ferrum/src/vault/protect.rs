@@ -317,6 +317,10 @@ pub fn status(wb: &Workbench) -> Option<String> {
         return None;
     }
     let s = wb.agent.custom.vault.snap.as_deref()?;
+    // Windows Hello: its own sentence (also where no store is offered), the wait for it first
+    if let Some(t) = super::hello::status(wb) {
+        return Some(t);
+    }
     if wb.agent.custom.vault.switching && offered(wb) {
         return Some(SWITCHING.into());
     }
@@ -335,7 +339,14 @@ pub fn entries(wb: &Workbench) -> Vec<MenuEntry> {
     match wb.agent.custom.vault.snap.as_deref() {
         // (nothing while the switch runs: the form is about to change)
         Some(_) if wb.agent.custom.vault.switching => Vec::new(),
-        Some(s) if !guest(wb) => menu_entries(&s.vault, s.kind, offered(wb)),
+        Some(s) if !guest(wb) => {
+            let mut v = menu_entries(&s.vault, s.kind, offered(wb));
+            // Windows Hello's entries before Lock (Lock stays last)
+            let at = v.iter().position(|e| matches!(e, MenuEntry::Item { command, .. } if command == "vault.lock")).unwrap_or(v.len());
+            let hello = super::hello::entries(wb);
+            v.splice(at..at, hello);
+            v
+        }
         _ => Vec::new(),
     }
 }
@@ -436,7 +447,7 @@ fn lock_when_idle(wb: &mut Workbench, cx: &mut Cx, a: &Value) {
                 let t = unlock::failed_sentence(wb, why);
                 wb.notify(Level::Error, &t)
             }
-            (_, Some(KeyKind::Passphrase)) => unlock::with_vault_or(wb, cx, |wb, _| open_idle_menu(wb), |_| {}),
+            (_, Some(KeyKind::Passphrase | KeyKind::UserKey)) => unlock::with_vault_or(wb, cx, |wb, _| open_idle_menu(wb), |_| {}),
             _ => wb.notify(Level::Info, ferrum_vault::service::AUTO_LOCK_NEEDS_PASSPHRASE),
         }
     });
@@ -445,7 +456,7 @@ fn lock_when_idle(wb: &mut Workbench, cx: &mut Cx, a: &Value) {
 /// The Lock When Idle menu at the view's "..." button (or where the pointer is), the current
 /// choice checked; each entry carries this menu's fresh token.
 fn open_idle_menu(wb: &mut Workbench) {
-    let Some(current) = wb.agent.custom.vault.snap.as_deref().filter(|s| matches!(s.vault, VaultState::Open) && s.kind == Some(KeyKind::Passphrase)).map(|s| s.auto_lock) else { return };
+    let Some(current) = wb.agent.custom.vault.snap.as_deref().filter(|s| matches!(s.vault, VaultState::Open) && matches!(s.kind, Some(KeyKind::Passphrase | KeyKind::UserKey))).map(|s| s.auto_lock) else { return };
     let token = {
         use std::hash::{BuildHasher, Hasher};
         let mut h = std::collections::hash_map::RandomState::new().build_hasher();

@@ -85,6 +85,12 @@ pub enum Asking {
     Unlock,
     /// Change Passphrase: the current one.
     Old,
+    /// Unlock with Windows Hello... on a passphrase vault: the current passphrase (`hello`).
+    HelloCurrent,
+    /// The last group of the recovery key shown (`hello`).
+    RecoveryConfirm,
+    /// Unlock with Recovery Key... (`hello`).
+    RecoveryKey,
 }
 
 impl Asking {
@@ -96,6 +102,9 @@ impl Asking {
             Asking::Recover => "recover",
             Asking::Unlock => "unlock",
             Asking::Old => "old",
+            Asking::HelloCurrent => "helloCurrent",
+            Asking::RecoveryConfirm => "recoveryConfirm",
+            Asking::RecoveryKey => "recoveryKey",
         }
     }
 }
@@ -275,6 +284,26 @@ fn need(wb: &mut Workbench, cx: &mut Cx, job: Option<Job>) {
     let Some((state, kind)) = vault(wb) else { return abort(&job, wb) };
     match state {
         VaultState::Locked if kind == Some(KeyKind::Passphrase) => ask_unlock(wb, job, UNLOCK_PROMPT),
+        // Windows asks (its own prompt); the action runs once it is open
+        VaultState::Locked if kind == Some(KeyKind::UserKey) => {
+            let (run, stop) = (job.clone(), job);
+            let on_cancel = run.is_some();
+            super::hello::unlock(
+                wb,
+                cx,
+                Box::new(move |wb, cx| {
+                    if let Some(j) = run {
+                        j.run(wb, cx);
+                    }
+                }),
+                Box::new(move |wb| {
+                    if on_cancel && !st(wb).closing {
+                        wb.notify(Level::Info, LOCKED);
+                    }
+                    abort(&stop, wb);
+                }),
+            );
+        }
         // a key-store vault replaced in another window: opened explicitly (the service takes
         // the new vault's key from the keyring; the passphrase is not read)
         VaultState::Locked if st(wb).elsewhere => {
@@ -447,6 +476,7 @@ fn change_passphrase(wb: &mut Workbench, cx: &mut Cx) {
         Some((VaultState::None { .. }, _)) => set_passphrase(wb, cx),
         Some((_, Some(KeyKind::KeyStore))) => wb.notify(Level::Info, KEYRING_VAULT),
         Some((_, Some(KeyKind::Passphrase))) => ask_change(wb, OLD_PROMPT),
+        Some((_, Some(KeyKind::UserKey))) => wb.notify(Level::Info, ferrum_vault::service::UNLOCKS_WITH_HELLO),
         Some((_, None)) | None => {}
     }
 }
@@ -653,6 +683,11 @@ fn state_rows(v: Option<(VaultState, Option<KeyKind>)>, elsewhere: bool, flags: 
         }
         Some((VaultState::Locked, _)) if elsewhere => vec![banner_row(super::ELSEWHERE.into()), link(UNLOCK_LINK, "vault.unlock")],
         Some((VaultState::Locked, Some(KeyKind::Passphrase))) => vec![banner_row(LOCKED.into()), link(UNLOCK_LINK, "vault.unlock")],
+        Some((VaultState::Locked, Some(KeyKind::UserKey))) => vec![
+            banner_row(LOCKED.into()),
+            link(super::hello::UNLOCK_LINK, "vault.unlock"),
+            link(super::hello::RECOVERY_TITLE, "vault.unlockWithRecoveryKey"),
+        ],
         Some((VaultState::Failed(why), _)) => vec![
             banner_row(failed_text(&why)),
             link(OPEN_FOLDER_LINK, "vault.openFolder"),

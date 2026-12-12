@@ -1992,7 +1992,7 @@ fn card_of_a_placeholder_host(port: u16) -> CardFacts {
     use std::sync::Arc;
     use std::time::Duration;
     let d = tempfile::tempdir().unwrap();
-    let config = ServiceConfig { config_dir: d.path().to_path_buf(), keystore: Arc::new(MemoryKeyStore::unavailable("no keyring in the tests")), clock: Arc::new(SystemClock::new()), wall: Arc::new(std::time::SystemTime::now), protection_switch: false, kdf: KdfParams { m_kib: 64, t: 1, p: 1 }, os_roots: false, version: "test".into() };
+    let config = ServiceConfig { config_dir: d.path().to_path_buf(), keystore: Arc::new(MemoryKeyStore::unavailable("no keyring in the tests")), clock: Arc::new(SystemClock::new()), wall: Arc::new(std::time::SystemTime::now), protection_switch: false, kdf: KdfParams { m_kib: 64, t: 1, p: 1 }, os_roots: false, version: "test".into(), user_key: None }; // (merge of main: the passphrase lane's ServiceConfig members wall and protection_switch, no switch here)
     let (s, rx) = Service::start(config, Arc::new(|| {}));
     let run = |c: Command| -> Outcome {
         let id = s.send(c);
