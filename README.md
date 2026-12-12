@@ -161,7 +161,8 @@ Linux under WSL; what was checked against the real agents or on Windows is said 
 - **Debugging**: no debugger.
 - **Notebooks**: none.
 - **macOS**: tested on macOS on an Apple Silicon Mac (M1, macOS 27.2.1): quick tests of the main features
-  passed. Longer use, remote windows (SSH and WSL) and the Keychain-backed Vault have not been tried. The `.app`,
+  passed, including the Vault with its key in the macOS Keychain. Longer use and remote windows (SSH and WSL)
+  have not been tried. The `.app`,
   zip and DMG from `scripts/package-macos.sh` are signed ad-hoc only (no Developer ID, not notarized), and
   there is no Intel (x86_64) build. Known gaps are listed under "macOS" below.
 - **Windows**: the Windows zip and MSI are built and used by the author on Windows 11; the automated tests
@@ -175,8 +176,8 @@ Linux under WSL; what was checked against the real agents or on Windows is said 
 - **Collaboration** (shared editing sessions on a LAN or over SSH): the code is in the tree, off by default,
   and has no relay server. Treat it as experimental. Agents inside a shared session are designed, not built.
 - **Vault**: storing MCP server tokens and multi-step plans are designed, not built. On Linux the vault is
-  unlocked with a passphrase only (no Secret Service support). The code that would keep the Vault's key in the
-  macOS Keychain is written, but it has never run (the Mac build was only launched).
+  unlocked with a passphrase only (no Secret Service support). On macOS the Vault's key is kept in the macOS
+  Keychain (tested on one Mac: the key is stored as a "Ferrum Vault" item and agent requests went through it).
   Codex support was tested against a stand-in program only, and does not work in remote windows.
 - **Terminal in chat**: a terminal chat's screen is kept in memory only. After Ferrum restarts, the chat is
   listed in History without its screen. In a remote window an ended terminal chat keeps its last screen only.
@@ -325,13 +326,12 @@ File watching: the editor's watcher (FSEvents, through `notify`) reported the wr
 state, and `cargo test -p ferrum-workspace --lib` passes on the Mac (112 passed; three tests that create
 file names that are not UTF-8 are skipped on macOS, because APFS refuses such names).
 
-Quick tests of the main features passed on this Mac. Not tested: long sessions, remote, WSL and SSH windows,
-and the Vault and Keychain. Not done: no Developer ID signing or notarization (`scripts/package-macos.sh` signs ad-hoc
+Quick tests of the main features passed on this Mac, including the Vault with its key in the macOS Keychain and
+an optional passphrase. Not tested: long sessions, remote, WSL and SSH windows. Not done: no Developer ID signing or notarization (`scripts/package-macos.sh` signs ad-hoc
 only), no Intel (x86_64) build, and `cargo test --workspace` was not run.
 Known gaps: the agent's folder snapshots have no watcher on macOS (they walk the folder each turn, which is
 correct but slower on big folders); the file dialogs use Linux desktop services, so Ferrum's built-in dialog
-opens; grammar libraries cannot be loaded from files (the macOS build carries them inside); the Vault's
-Keychain code has never run. A build from source has no server download list (see "Build the remote
+opens; grammar libraries cannot be loaded from files (the macOS build carries them inside). A build from source has no server download list (see "Build the remote
 server"); the release package has one.
 
 ### Build the remote server (optional)
