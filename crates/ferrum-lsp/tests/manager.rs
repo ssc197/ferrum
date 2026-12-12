@@ -1,0 +1,317 @@
+mod common;
+
+use std::time::{Duration, Instant};
+
+use common::*;
+use crossbeam_channel::Receiver;
+use ferrum_lsp::manager::ServerStatus;
+use ferrum_lsp::{LspEvent, LspManager, ManagerEvent, ManagerOptions, ServerConfig};
+use serde_json::{json, Value};
+
+struct Mt {
+    m: LspManager,
+    rx: Receiver<()>,
+    buf: Vec<ManagerEvent>,
+}
+
+impl Mt {
+    fn new(cfgs: Vec<ServerConfig>, opts: ManagerOptions) -> Mt {
+        let (w, rx) = waker();
+        Mt { m: LspManager::with_options(cfgs, w, opts), rx, buf: vec![] }
+    }
+
+    fn wait<T>(&mut self, mut f: impl FnMut(&ManagerEvent) -> Option<T>) -> T {
+        let deadline = Instant::now() + TIMEOUT;
+        loop {
+            self.buf.extend(self.m.poll());
+            if let Some(i) = self.buf.iter().position(|e| f(e).is_some()) {
+                let e = self.buf.remove(i);
+                return f(&e).unwrap();
+            }
+            let rem = deadline.saturating_duration_since(Instant::now());
+            assert!(!rem.is_zero(), "timeout; buffered: {:?}", self.buf);
+            let _ = self.rx.recv_timeout(rem);
+        }
+    }
+
+    fn drain_now(&mut self) {
+        self.buf.extend(self.m.poll());
+    }
+}
+
+fn fast() -> ManagerOptions {
+    ManagerOptions {
+        max_restarts: 3,
+        backoff_base: Duration::from_millis(20),
+        backoff_max: Duration::from_millis(200),
+        shutdown_timeout: Duration::from_secs(10),
+    }
+}
+
+#[test]
+fn lazy_start_and_sharing() {
+    let mut mt = Mt::new(vec![fake_config(&[])], fast());
+    assert_eq!(mt.m.servers().count(), 0);
+    let a = uri("/tmp/a.fake");
+    let b = uri("/tmp/b.fake");
+    // unknown language: no server
+    assert!(mt.m.did_open(&root(), &a, "unknown", 1, "").is_none());
+    assert_eq!(mt.m.servers().count(), 0);
+    let k1 = mt.m.did_open(&root(), &a, "fake", 1, "one").unwrap();
+    let k2 = mt.m.did_open(&root(), &b, "fake", 1, "two").unwrap();
+    assert_eq!(k1, k2);
+    assert_eq!(mt.m.servers().count(), 1);
+    // a different root gets its own server
+    let other_root = std::env::temp_dir();
+    let k3 = mt.m.did_open(&other_root, &uri("/tmp/c.fake"), "fake", 1, "").unwrap();
+    assert_ne!(k1, k3);
+    assert_eq!(mt.m.servers().count(), 2);
+    mt.wait(|e| matches!(e, ManagerEvent::ServerStarted { restart: false, .. }).then_some(()));
+    mt.wait(|e| matches!(e, ManagerEvent::Lsp { event: LspEvent::Initialized { .. }, .. }).then_some(()));
+    assert_eq!(mt.m.server_for_uri(&a), Some(&k1));
+    let c = mt.m.client(&k1).unwrap();
+    let id = c.request_raw("fake/received", Value::Null);
+    let r = mt.wait(|e| match e {
+        ManagerEvent::Lsp { event: LspEvent::Response { id: i, result, .. }, .. } if *i == id => Some(result.clone()),
+        _ => None,
+    });
+    let methods: Vec<_> = r.unwrap().as_array().unwrap().iter().map(|m| m["method"].as_str().unwrap_or("").to_string()).collect();
+    assert_eq!(methods.iter().filter(|m| *m == "textDocument/didOpen").count(), 2);
+    mt.m.did_close(&a);
+    assert!(mt.m.server_for_uri(&a).is_none());
+}
+
+#[test]
+fn missing_binary_reported_once_without_retry_storm() {
+    let cfg = ServerConfig {
+        command: "no-such-language-server-binary".into(),
+        language_ids: vec!["fake".into()],
+        ..Default::default()
+    };
+    let mut mt = Mt::new(vec![cfg], fast());
+    let key = mt.m.did_open(&root(), &uri("/tmp/a.fake"), "fake", 1, "").unwrap();
+    let cmd = mt.wait(|e| match e {
+        ManagerEvent::ServerNotInstalled { command, .. } => Some(command.clone()),
+        _ => None,
+    });
+    assert_eq!(cmd, "no-such-language-server-binary");
+    assert_eq!(mt.m.status(&key), Some(ServerStatus::NotInstalled));
+    for i in 0..5 {
+        mt.m.did_open(&root(), &uri(&format!("/tmp/{i}.fake")), "fake", 1, "");
+    }
+    std::thread::sleep(Duration::from_millis(100)); // negative check: let any retry surface
+    mt.drain_now();
+    assert!(mt.buf.is_empty(), "unexpected events: {:?}", mt.buf);
+    // edits are ignored quietly
+    mt.m.did_change(&uri("/tmp/a.fake"), 2, vec![], String::new);
+}
+
+#[test]
+fn crash_restarts_with_backoff_and_reopens() {
+    let mut mt = Mt::new(vec![fake_config(&[])], fast());
+    let u = uri("/tmp/a.fake");
+    let key = mt.m.did_open(&root(), &u, "fake", 1, "text").unwrap();
+    mt.wait(|e| matches!(e, ManagerEvent::Lsp { event: LspEvent::Initialized { .. }, .. }).then_some(()));
+    mt.m.client(&key).unwrap().request_raw("fake/crash", Value::Null);
+    mt.wait(|e| matches!(e, ManagerEvent::Lsp { event: LspEvent::ServerExited { expected: false, .. }, .. }).then_some(()));
+    let (attempt, delay) = mt.wait(|e| match e {
+        ManagerEvent::ServerRestarting { attempt, delay, .. } => Some((*attempt, *delay)),
+        _ => None,
+    });
+    assert_eq!((attempt, delay), (1, Duration::from_millis(20)));
+    let docs = mt.wait(|e| match e {
+        ManagerEvent::ServerStarted { restart: true, documents, .. } => Some(documents.clone()),
+        _ => None,
+    });
+    assert_eq!(docs, vec![u.clone()]);
+    // app re-sends the document, then the server works again
+    mt.m.did_open(&root(), &u, "fake", 2, "text2");
+    let id = mt.m.client(&key).unwrap().request_raw("fake/echo", json!("again"));
+    let r = mt.wait(|e| match e {
+        ManagerEvent::Lsp { event: LspEvent::Response { id: i, result, .. }, .. } if *i == id => Some(result.clone()),
+        _ => None,
+    });
+    assert_eq!(r.unwrap(), json!("again"));
+    assert_eq!(mt.m.status(&key), Some(ServerStatus::Running));
+}
+
+#[test]
+fn gives_up_after_max_restarts_with_growing_backoff() {
+    let mut mt = Mt::new(vec![fake_config(&[("FAKE_LSP_ALWAYS_CRASH", "1")])], fast());
+    let key = mt.m.did_open(&root(), &uri("/tmp/a.fake"), "fake", 1, "").unwrap();
+    let mut delays = vec![];
+    for attempt in 1..=3 {
+        let d = mt.wait(|e| match e {
+            ManagerEvent::ServerRestarting { attempt: a, delay, .. } if *a == attempt => Some(*delay),
+            _ => None,
+        });
+        delays.push(d);
+    }
+    assert_eq!(delays, [Duration::from_millis(20), Duration::from_millis(40), Duration::from_millis(80)]);
+    mt.wait(|e| matches!(e, ManagerEvent::ServerFailed { .. }).then_some(()));
+    assert_eq!(mt.m.status(&key), Some(ServerStatus::GivenUp));
+    assert!(mt.m.client(&key).is_none());
+    // no further restarts
+    mt.buf.clear();
+    std::thread::sleep(Duration::from_millis(150));
+    mt.drain_now();
+    assert!(!mt.buf.iter().any(|e| matches!(e, ManagerEvent::ServerStarted { .. } | ManagerEvent::ServerRestarting { .. })));
+}
+
+#[test]
+fn shutdown_blocking_stops_servers_cleanly() {
+    let path = std::env::temp_dir().join(format!("ferrum-lsp-mgr-exit-{}", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let mut mt = Mt::new(vec![fake_config(&[("FAKE_LSP_EXIT_FILE", path.to_str().unwrap())])], fast());
+    mt.m.did_open(&root(), &uri("/tmp/a.fake"), "fake", 1, "");
+    mt.wait(|e| matches!(e, ManagerEvent::Lsp { event: LspEvent::Initialized { .. }, .. }).then_some(()));
+    mt.m.shutdown_blocking(Duration::from_secs(10)); // blocks until the server is gone
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "clean");
+    assert!(mt.m.servers().all(|(k, _)| mt.m.client(k).is_none()));
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn drop_shuts_servers_down_in_background() {
+    let path = std::env::temp_dir().join(format!("ferrum-lsp-mgr-bg-{}", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    {
+        let mut mt = Mt::new(vec![fake_config(&[("FAKE_LSP_EXIT_FILE", path.to_str().unwrap())])], fast());
+        mt.m.did_open(&root(), &uri("/tmp/a.fake"), "fake", 1, "");
+        mt.wait(|e| matches!(e, ManagerEvent::Lsp { event: LspEvent::Initialized { .. }, .. }).then_some(()));
+    }
+    let deadline = Instant::now() + TIMEOUT;
+    while std::fs::read_to_string(&path).unwrap_or_default().is_empty() {
+        assert!(Instant::now() < deadline, "server never shut down");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "clean");
+    let _ = std::fs::remove_file(&path);
+}
+
+/// A server that never answers: dropping the manager must not wait for it,
+/// yet the process must still be killed (and reaped) afterwards.
+#[cfg(target_os = "linux")]
+#[test]
+fn drop_does_not_block_on_unresponsive_server_but_still_kills_it() {
+    let pidfile = std::env::temp_dir().join(format!("ferrum-lsp-mgr-hang-{}", std::process::id()));
+    let _ = std::fs::remove_file(&pidfile);
+    let cfg = ServerConfig {
+        command: "sh".into(),
+        args: vec!["-c".into(), format!("echo $$ > {}; exec sleep 60", pidfile.display())],
+        language_ids: vec!["fake".into()],
+        ..Default::default()
+    };
+    let opts = ManagerOptions { shutdown_timeout: Duration::from_millis(300), ..fast() };
+    let mut mt = Mt::new(vec![cfg], opts);
+    mt.m.did_open(&root(), &uri("/tmp/a.fake"), "fake", 1, "");
+    let deadline = Instant::now() + TIMEOUT;
+    let pid: u32 = loop {
+        if let Ok(s) = std::fs::read_to_string(&pidfile)
+            && let Ok(p) = s.trim().parse()
+        {
+            break p;
+        }
+        assert!(Instant::now() < deadline, "pid file never written");
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    let proc_dir = std::path::PathBuf::from(format!("/proc/{pid}"));
+    assert!(proc_dir.exists());
+    drop(mt);
+    // The unresponsive server is still running when the drop returns: shutdown (and the kill
+    // after `shutdown_timeout`) continues on a detached thread. No time threshold.
+    assert!(
+        std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|s| !s.contains(") Z")),
+        "drop blocked until the server was gone"
+    );
+    while proc_dir.exists() {
+        assert!(Instant::now() < deadline, "unresponsive server was never killed");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let _ = std::fs::remove_file(&pidfile);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn shutdown_blocking_kills_unresponsive_server_before_returning() {
+    let pidfile = std::env::temp_dir().join(format!("ferrum-lsp-mgr-hang2-{}", std::process::id()));
+    let _ = std::fs::remove_file(&pidfile);
+    let cfg = ServerConfig {
+        command: "sh".into(),
+        args: vec!["-c".into(), format!("echo $$ > {}; exec sleep 60", pidfile.display())],
+        language_ids: vec!["fake".into()],
+        ..Default::default()
+    };
+    let mut mt = Mt::new(vec![cfg], fast());
+    mt.m.did_open(&root(), &uri("/tmp/a.fake"), "fake", 1, "");
+    let deadline = Instant::now() + TIMEOUT;
+    let pid: u32 = loop {
+        if let Ok(s) = std::fs::read_to_string(&pidfile)
+            && let Ok(p) = s.trim().parse()
+        {
+            break p;
+        }
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    mt.m.shutdown_blocking(Duration::from_millis(200));
+    assert!(!std::path::Path::new(&format!("/proc/{pid}")).exists());
+    let _ = std::fs::remove_file(&pidfile);
+}
+
+#[test]
+fn framing_error_restarts_the_server() {
+    let mut mt = Mt::new(vec![fake_config(&[])], fast());
+    let key = mt.m.did_open(&root(), &uri("/tmp/a.fake"), "fake", 1, "").unwrap();
+    mt.wait(|e| matches!(e, ManagerEvent::Lsp { event: LspEvent::Initialized { .. }, .. }).then_some(()));
+    mt.m.client(&key).unwrap().request_raw("fake/script", json!({"actions": [{"raw": "Content-Length: zz\r\n\r\n"}]}));
+    mt.wait(|e| matches!(e, ManagerEvent::Lsp { event: LspEvent::Error(_), .. }).then_some(()));
+    mt.wait(|e| matches!(e, ManagerEvent::ServerRestarting { .. }).then_some(()));
+    mt.wait(|e| matches!(e, ManagerEvent::ServerStarted { restart: true, .. }).then_some(()));
+}
+
+#[test]
+fn settings_reach_server() {
+    let mut mt = Mt::new(vec![fake_config(&[])], fast());
+    mt.m.set_settings(json!({"fake": {"a": 1}}));
+    let key = mt.m.did_open(&root(), &uri("/tmp/a.fake"), "fake", 1, "").unwrap();
+    mt.wait(|e| matches!(e, ManagerEvent::Lsp { event: LspEvent::Initialized { .. }, .. }).then_some(()));
+    let id = mt.m.client(&key).unwrap().request_raw("fake/received", Value::Null);
+    let r = mt.wait(|e| match e {
+        ManagerEvent::Lsp { event: LspEvent::Response { id: i, result, .. }, .. } if *i == id => Some(result.clone()),
+        _ => None,
+    });
+    let v = r.unwrap();
+    let cfg = v.as_array().unwrap().iter().find(|m| m["method"] == "workspace/didChangeConfiguration").unwrap();
+    assert_eq!(cfg["params"]["settings"], json!({"fake": {"a": 1}}));
+}
+
+/// The command check runs before the spawn: a refusal is reported once and nothing runs;
+/// an accepted check spawns the program it returns (an absolute path).
+#[test]
+fn command_check_refuses_or_resolves_before_spawning() {
+    let mut mt = Mt::new(vec![fake_config(&[])], fast());
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<std::path::PathBuf>::new()));
+    let s2 = seen.clone();
+    mt.m.set_command_check(std::sync::Arc::new(move |_cfg, root| {
+        s2.lock().unwrap().push(root.to_path_buf());
+        Err(ferrum_lsp::ProgramError::Refused("not allowed here".into()))
+    }));
+    let key = mt.m.did_open(&root(), &uri("/tmp/a.fake"), "fake", 1, "").unwrap();
+    let reason = mt.wait(|e| match e {
+        ManagerEvent::ServerRefused { reason, .. } => Some(reason.clone()),
+        _ => None,
+    });
+    assert_eq!(reason, "not allowed here");
+    assert_eq!(mt.m.status(&key), Some(ServerStatus::GivenUp));
+    assert!(mt.m.client(&key).is_none(), "nothing was spawned");
+    assert_eq!(seen.lock().unwrap().as_slice(), &[root()]);
+    // Accepting: the returned program is what runs.
+    let mut mt = Mt::new(vec![fake_config(&[])], fast());
+    let real = fake_config(&[]).command;
+    mt.m.set_command_check(std::sync::Arc::new(move |cfg, _| Ok(std::path::PathBuf::from(&cfg.command))));
+    let key = mt.m.did_open(&root(), &uri("/tmp/a.fake"), "fake", 1, "").unwrap();
+    mt.wait(|e| matches!(e, ManagerEvent::Lsp { event: LspEvent::Initialized { .. }, .. }).then_some(()));
+    assert!(mt.m.client(&key).is_some());
+    assert!(std::path::Path::new(&real).is_absolute());
+}

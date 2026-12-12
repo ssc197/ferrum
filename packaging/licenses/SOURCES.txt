@@ -1,0 +1,9 @@
+Licence texts committed for scripts/third-party-notices.sh (it is offline: it reads these, it fetches nothing).
+musl-1.2.5-COPYRIGHT.txt              https://git.musl-libc.org/cgit/musl/plain/COPYRIGHT?h=v1.2.5  (musl 1.2.5: the libc.a of the rustc 1.100.0 x86_64-unknown-linux-musl self-contained directory reports 1.2.5)
+tree-sitter-cpp-0.23.4-LICENSE.txt    https://raw.githubusercontent.com/tree-sitter/tree-sitter-cpp/v0.23.4/LICENSE
+tree-sitter-html-0.23.2-LICENSE.txt   https://raw.githubusercontent.com/tree-sitter/tree-sitter-html/v0.23.2/LICENSE
+tree-sitter-json-0.24.8-LICENSE.txt   https://raw.githubusercontent.com/tree-sitter/tree-sitter-json/v0.24.8/LICENSE
+tree-sitter-md-0.5.4-LICENSE.txt      https://raw.githubusercontent.com/tree-sitter-grammars/tree-sitter-markdown/v0.5.4/LICENSE
+tree-sitter-toml-ng-0.7.0-LICENSE.txt https://raw.githubusercontent.com/tree-sitter-grammars/tree-sitter-toml/v0.7.0/LICENSE
+tree-sitter-typescript-0.23.2-LICENSE.txt https://raw.githubusercontent.com/tree-sitter/tree-sitter-typescript/v0.23.2/LICENSE
+Name format: <crate>-<version>-LICENSE.txt, used for a crate that ships no licence file. Update a file when Cargo.lock moves the crate.

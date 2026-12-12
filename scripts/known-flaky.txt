@@ -1,0 +1,12 @@
+# Tests that failed once under machine load and passed when run alone (scripts/test-changed.sh re-runs a
+# failed test once with --test-threads=1 and lists it as "flaky under load" when it then passes).
+# One line per entry: <crate>:<test binary><TAB><test name or ->  # where it was seen. Added by hand; nothing
+# reads this file but people and the "already in known-flaky.txt" note of the runner.
+# A flaky test is a bug in the test or the code, not a licence to ignore a red run: fix it when you can.
+ferrum:agent_vault_notices	a_session_ready_that_replaces_the_current_chat_ends_it	# timing; flaked at load 13+
+ferrum-server:agents	-	# a snapshot test with a 50 ms bound; failed at load 14.8
+# Seen on other branches (not in this tree yet): ferrum-term notify test (load 14), the ferrum-server parent_death ETXTBSY copy-then-exec race.
+ferrum:agent_energy	typing_latency_is_unaffected_by_an_activity_flood	# CPU p95 against a quiet tail; failed twice in a full run, passed alone
+ferrum:agent_vault_hostile	two_records_under_one_id_both_show	# failed once at load ~10 (one row instead of two at dump time); passes alone
+ferrum-agent:lib	connection::watermark_tests::caught_up_waits_for_the_inspection_stage_and_the_ui	# failed once in a long serial run under load (connection.rs:964, the event not yet queued when polled); passes alone 5/5 and in the lib suite 3/3
+ferrum:agent_mode_nav	two_thousand_chats_paint_only_the_visible_rows_and_search_within_budget	# a search median of 17.96 ms against a 15 ms budget once under load; passes alone 12/12

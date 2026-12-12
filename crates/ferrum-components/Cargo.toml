@@ -1,0 +1,29 @@
+[package]
+name = "ferrum-components"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/ssc197/ferrum"
+description = "Ferrum optional components, headless: the compiled-in manifest (TSV), streaming SHA-256, download sources (release, mirror, folder)"
+
+# Every dependency below is already in Cargo.lock at a compatible version, so no new crate is
+# pulled. HTTPS is ureq on rustls with the ring
+# provider and the OS trust store, exactly as `ferrum-vault` (no `rustls` feature of
+# ureq: it pulls `webpki-roots`, which scripts/check-licenses.sh rejects).
+[dependencies]
+ureq = { version = "3.5", default-features = false, features = ["rustls-no-provider"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-native-certs = "0.8"
+ring = "0.17"
+url = "2.5"
+crossbeam-channel = "0.5"
+getrandom = "0.3"
+log = "0.4"
+ferrum-platform = { path = "../ferrum-platform" }
+
+# The Windows system proxy (Internet Options), as `ferrum-vault`.
+[target.'cfg(windows)'.dependencies]
+ureq = { version = "3.5", default-features = false, features = ["rustls-no-provider", "win-system-proxy"] }
+
+[dev-dependencies]
+tempfile = "3"

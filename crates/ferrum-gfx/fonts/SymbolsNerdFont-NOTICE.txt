@@ -1,0 +1,115 @@
+Symbols Nerd Font Mono: attribution notice
+==========================================
+
+Ferrum compiles one unmodified file into its binary as the terminal's symbol fallback:
+
+  SymbolsNerdFontMono-Regular.ttf (2,610,012 bytes)
+    sha256 fe471e538392f51910faab985fa8e192a39dd3426125edd15b71b3680df0e749
+  from the official Nerd Fonts release v3.5.1 (2026-08-21):
+    https://github.com/ryanoasis/nerd-fonts/releases/download/v3.5.1/NerdFontsSymbolsOnly.tar.xz
+    (archive sha256 01172f37db8543edb102e5cb5c64101c9f4686630804d49b419aa07b23a69996)
+
+Ferrum does not change the font. Nerd Fonts built it from the icon sets listed below; as
+Nerd Fonts states, the glyphs were rescaled and repositioned to fit a monospaced cell
+(and a few defective source glyphs repaired), so each set is included in modified form.
+
+The font as a whole
+-------------------
+Nerd Fonts, Copyright (c) 2014 Ryan L McIntyre. MIT License: SymbolsNerdFont-LICENSE.txt
+(the licence file of the release archive). https://github.com/ryanoasis/nerd-fonts
+
+The icon sets in the font, each under its own licence
+------------------------------------------------------
+
+Licensed under the Creative Commons Attribution 4.0 International licence (CC BY 4.0),
+https://creativecommons.org/licenses/by/4.0/ (full text: SymbolsNerdFont-CC-BY-4.0.txt).
+No warranties are given. Changes: rescaled, repositioned and subset into a font by Nerd
+Fonts as described above.
+
+  * Codicons 0.0.45, Copyright (c) Microsoft Corporation.
+    https://github.com/microsoft/vscode-codicons
+    Nerd Fonts also repaired glyphs U+EA91 and U+EBF0.
+  * Font Awesome Free 6.5.1 icons, Copyright (c) 2022 Fonticons, Inc.
+    https://fontawesome.com  https://github.com/FortAwesome/Font-Awesome
+    Icons taken from the SVG release (CC BY 4.0); Nerd Fonts subset them and added the
+    Font Awesome 7.3.1 solid "volume" icon.
+
+Licensed under the Apache License, Version 2.0
+(full text: SymbolsNerdFont-Apache-2.0.txt):
+
+  * Material Design Icons (MaterialDesign-Font, fetched 2022-10-06), by the Pictogrammers
+    icon group. https://pictogrammers.com  https://github.com/Templarian/MaterialDesign-Font
+    Changes: rescaled and repositioned by Nerd Fonts; glyph U+F1522 repaired.
+
+Licensed under the SIL Open Font License 1.1 (full text with the Pomicons copyright:
+SymbolsNerdFont-OFL-1.1.txt):
+
+  * Pomicons 1.001, Copyright (c) 2021, Gabriele Lana, with Reserved Font Name Pomicons.
+    https://github.com/gabrielelana/pomicons
+  * Weather Icons 2.0.10, by Erik Flowers (font by Lukas Bischoff).
+    https://github.com/erikflowers/weather-icons
+
+Licensed under the MIT License (the permission notice below applies to each):
+
+  * Devicons 2.17.0, Copyright (c) 2015 konpa. https://github.com/devicons/devicon
+  * Seti-UI 0.8.1 icons ("Seti and original"), Copyright (c) 2014 Jesse Weed.
+    https://github.com/jesseweed/seti-ui
+  * Octicons 18.3.0, Copyright (c) 2023 GitHub Inc. https://github.com/primer/octicons
+  * Font Awesome Extension 0.0.3, by Andre Gava. https://github.com/AndreLZGava/font-awesome-extension
+  * Powerline Symbols, Copyright 2013 Kim Silkebaekken and other contributors.
+    https://github.com/powerline/powerline
+  * Powerline Extra Symbols 1.200, Copyright (c) 2016 Ryan L McIntyre.
+    https://github.com/ryanoasis/powerline-extra-symbols
+  * IEC Power Symbols, Copyright (c) 2013 Joe Loughry. https://github.com/jloughry/Unicode
+  * Hack extra glyphs, Copyright 2018 Source Foundry Authors. https://github.com/source-foundry/Hack
+
+    Permission is hereby granted, free of charge, to any person obtaining a copy of this
+    software and associated documentation files (the "Software"), to deal in the Software
+    without restriction, including without limitation the rights to use, copy, modify,
+    merge, publish, distribute, sublicense, and/or sell copies of the Software, and to
+    permit persons to whom the Software is furnished to do so, subject to the following
+    conditions:
+
+    The above copyright notice and this permission notice shall be included in all copies
+    or substantial portions of the Software.
+
+    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED,
+    INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+    PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT
+    HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF
+    CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR
+    THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+Released under the Unlicense:
+
+  * Font Logos 1.3.0, by Lukas W. https://github.com/lukas-w/font-logos
+
+    This is free and unencumbered software released into the public domain.
+
+    Anyone is free to copy, modify, publish, use, compile, sell, or distribute this
+    software, either in source code form or as a compiled binary, for any purpose,
+    commercial or non-commercial, and by any means.
+
+    In jurisdictions that recognize copyright laws, the author or authors of this
+    software dedicate any and all copyright interest in the software to the public
+    domain. We make this dedication for the benefit of the public at large and to the
+    detriment of our heirs and successors. We intend this dedication to be an overt act
+    of relinquishment in perpetuity of all present and future rights to this software
+    under copyright law.
+
+    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED,
+    INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+    PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS BE LIABLE FOR
+    ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR
+    OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR
+    OTHER DEALINGS IN THE SOFTWARE.
+
+    For more information, please refer to <http://unlicense.org>
+
+Also credited
+-------------
+The Git logo that several of these sets draw is by Jason Long, licensed under the
+Creative Commons Attribution 3.0 Unported licence,
+https://creativecommons.org/licenses/by/3.0/ (credited as upstream Codicons asks).
+
+Ferrum's use of these icons does not imply endorsement by any of the authors above.

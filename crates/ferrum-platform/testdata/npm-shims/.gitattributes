@@ -1,0 +1,2 @@
+# Real npm shims (cmd-shim / npm), kept byte for byte (CRLF).
+*.cmd -text

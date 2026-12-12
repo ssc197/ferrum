@@ -1,0 +1,17 @@
+[package]
+name = "ferrum-term"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/ssc197/ferrum"
+
+[dependencies]
+alacritty_terminal = { version = "0.26", default-features = false }
+polling = "3.8"
+bitflags = "2"
+log = "0.4"
+anyhow = "1"
+ferrum-platform = { path = "../ferrum-platform" }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

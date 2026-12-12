@@ -1,0 +1,48 @@
+# Licences a third-party crate of this workspace may be used under (SPDX identifiers, one
+# per line). Read by scripts/check-licenses.sh. A crate passes when its licence
+# expression can be satisfied with these: for "A OR B" one side must be listed, for
+# "A AND B" both; "A WITH <exception>" counts as A (an exception only adds permissions).
+#
+# Permissive, as the project's licence (MIT OR Apache-2.0) allows (the project's list):
+MIT
+Apache-2.0
+BSD-2-Clause
+# BSD-3-Clause: accepted for `subtle` and `curve25519-dalek` (collaboration's cipher);
+# the tree already shipped `tiny-skia` and
+# `encoding_rs` under it.
+BSD-3-Clause
+ISC
+Zlib
+Unicode-3.0
+Unicode-DFS-2016
+# Already in the tree before the check existed, as the only licence of a crate:
+#   BSL-1.0  clipboard-win, error-code (Windows clipboard)
+#   CC0-1.0  notify (file watching)
+#   MPL-2.0  nucleo-matcher (fuzzy matching), option-ext (through dirs)
+BSL-1.0
+CC0-1.0
+MPL-2.0
+
+# Bundled assets (not crates): one line per file,
+#   <path from the repository root> <SPDX licence expression> <licence file>...
+# The expression may contain spaces ("MIT AND CC-BY-4.0"); every token after it that
+# contains a "/" is a licence or notice file that ships next to the asset. Every font
+# file under a listed asset directory must be listed. An asset's expression is checked
+# against the crate licences above plus the [asset-licenses] list below, which applies
+# to these files only and does not cover Ferrum's MIT code.
+[asset-licenses]
+# OFL-1.1: Inter and JetBrains Mono; also two
+# icon sets of the Symbols Nerd Font.
+OFL-1.1
+# CC-BY-4.0 and Unlicense: icon sets of the Symbols Nerd Font (Codicons and Font Awesome;
+# Font Logos), accepted with an attribution notice.
+CC-BY-4.0
+Unlicense
+[assets]
+crates/ferrum-gfx/fonts/InterVariable.ttf OFL-1.1 crates/ferrum-gfx/fonts/OFL-Inter.txt
+crates/ferrum-gfx/fonts/JetBrainsMono-Regular.ttf OFL-1.1 crates/ferrum-gfx/fonts/OFL-JetBrainsMono.txt
+crates/ferrum-gfx/fonts/JetBrainsMono-Italic.ttf OFL-1.1 crates/ferrum-gfx/fonts/OFL-JetBrainsMono.txt
+crates/ferrum-gfx/fonts/JetBrainsMono-Bold.ttf OFL-1.1 crates/ferrum-gfx/fonts/OFL-JetBrainsMono.txt
+crates/ferrum-gfx/fonts/JetBrainsMono-BoldItalic.ttf OFL-1.1 crates/ferrum-gfx/fonts/OFL-JetBrainsMono.txt
+# Nerd Fonts v3.5.1 "Symbols Nerd Font Mono" (font: MIT; icon sets: see the NOTICE).
+crates/ferrum-gfx/fonts/SymbolsNerdFontMono-Regular.ttf MIT AND Apache-2.0 AND CC-BY-4.0 AND OFL-1.1 AND Unlicense crates/ferrum-gfx/fonts/SymbolsNerdFont-LICENSE.txt crates/ferrum-gfx/fonts/SymbolsNerdFont-NOTICE.txt crates/ferrum-gfx/fonts/SymbolsNerdFont-Apache-2.0.txt crates/ferrum-gfx/fonts/SymbolsNerdFont-CC-BY-4.0.txt crates/ferrum-gfx/fonts/SymbolsNerdFont-OFL-1.1.txt

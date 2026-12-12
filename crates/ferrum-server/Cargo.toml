@@ -1,0 +1,45 @@
+[package]
+name = "ferrum-server"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/ssc197/ferrum"
+description = "Headless Ferrum server for remote (WSL) development: hosts the workspace, LSP and terminal services behind ferrum-remote-proto"
+
+[[bin]]
+name = "ferrum-server"
+path = "src/main.rs"
+
+# The scripted fake language server of ferrum-lsp, built here too so the end-to-end tests
+# of this crate can point the hosted LspManager at it (only `CARGO_BIN_EXE_*` of the crate
+# under test is available to its tests). Same source file, nothing copied.
+[[bin]]
+name = "ferrum-server-fake-lsp"
+path = "../ferrum-lsp/src/bin/fake_lsp_server.rs"
+test = false
+doc = false
+
+[dependencies]
+anyhow = "1"
+crossbeam-channel = "0.5"
+log = "0.4"
+serde_json = "1"
+globset = "0.4"
+ignore = "0.4"
+ferrum-remote-proto = { path = "../ferrum-remote-proto" }
+ferrum-workspace = { path = "../ferrum-workspace" }
+ferrum-lsp = { path = "../ferrum-lsp" }
+ferrum-term = { path = "../ferrum-term" }
+ferrum-text = { path = "../ferrum-text" }
+ferrum-platform = { path = "../ferrum-platform" }
+# Agents inside the distribution: the project-configuration scan, folder snapshots, the
+# program policy and the supervised spawn (reaper, containment) are the editor's own code.
+# Without the default `syntax` feature: no tree-sitter, no C code in the static server.
+ferrum-agent = { path = "../ferrum-agent", default-features = false }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+ferrum-remote = { path = "../ferrum-remote" }
+tempfile = "3"

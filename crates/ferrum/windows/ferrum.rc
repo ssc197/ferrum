@@ -1,0 +1,34 @@
+// Ferrum application icon and version resource. build.rs fills in the @...@ tokens
+// from Cargo.toml (version) and compiles the result with rc.exe when it is available.
+#include <winver.h>
+
+1 ICON "@ICON@"
+
+1 VERSIONINFO
+FILEVERSION     @MAJOR@,@MINOR@,@PATCH@,0
+PRODUCTVERSION  @MAJOR@,@MINOR@,@PATCH@,0
+FILEFLAGSMASK   VS_FFI_FILEFLAGSMASK
+FILEFLAGS       0
+FILEOS          VOS_NT_WINDOWS32
+FILETYPE        VFT_APP
+FILESUBTYPE     VFT2_UNKNOWN
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "CompanyName",      "Ferrum\0"
+            VALUE "FileDescription",  "Ferrum code editor\0"
+            VALUE "FileVersion",      "@VERSION@\0"
+            VALUE "InternalName",     "ferrum\0"
+            VALUE "LegalCopyright",   "Copyright (C) Ferrum contributors. MIT OR Apache-2.0.\0"
+            VALUE "OriginalFilename", "ferrum.exe\0"
+            VALUE "ProductName",      "Ferrum\0"
+            VALUE "ProductVersion",   "@VERSION@\0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 0x04B0
+    END
+END

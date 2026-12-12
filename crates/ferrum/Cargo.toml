@@ -1,0 +1,69 @@
+[package]
+name = "ferrum"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/ssc197/ferrum"
+description = "A fast, native code editor written in Rust. VS Code's feel, no Electron, no GPU needed, near-zero idle CPU. Windows-first with WSL, Claude Code and Codex built in."
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "ferrum"
+path = "src/main.rs"
+
+[dependencies]
+ferrum-gfx = { path = "../ferrum-gfx", default-features = false }
+ferrum-text = { path = "../ferrum-text" }
+ferrum-syntax = { path = "../ferrum-syntax", default-features = false }
+ferrum-workspace = { path = "../ferrum-workspace" }
+ferrum-term = { path = "../ferrum-term" }
+ferrum-lsp = { path = "../ferrum-lsp" }
+anyhow = "1"
+log = { version = "0.4", features = ["std"] }
+crossbeam-channel = "0.5"
+serde_json = "1"
+dirs = "7"
+ferrum-platform = { path = "../ferrum-platform" }
+ferrum-remote = { path = "../ferrum-remote" }
+ferrum-agent = { path = "../ferrum-agent", default-features = false, features = ["syntax"] }
+# Vault: the vault file, the request engine and the log.
+ferrum-vault = { path = "../ferrum-vault" }
+zeroize = "1"
+# Collaboration: sessions, the gateway, the guest's transport.
+ferrum-collab = { path = "../ferrum-collab" }
+ferrum-remote-proto = { path = "../ferrum-remote-proto" }
+# Optional components: the manifest, the store and the download thread.
+ferrum-components = { path = "../ferrum-components" }
+# The grammars as components: a `tree_sitter::Language` from a loaded library's export.
+# The same version as ferrum-syntax's (one Cargo.lock entry).
+tree-sitter = "0.27"
+
+# Loading a verified grammar library (components/grammar_native.rs): only where one is ever loaded.
+[target.'cfg(any(target_os = "linux", windows))'.dependencies]
+libloading = "0.8"
+
+# The fake terminal agent (src/bin/ferrum-fake-term-agent.rs, a test program) and the term_env
+# test harness: tty size, raw mode, signals.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+winreg = "0.56"
+
+[features]
+default = ["gpu", "bundled-symbols-font", "bundled-grammars"]
+# The wgpu renderer; without it the GPU backend falls back to the CPU renderer.
+gpu = ["ferrum-gfx/gpu"]
+# The symbols (icon) font inside the binary; without it the font is a downloadable component.
+bundled-symbols-font = ["ferrum-gfx/bundled-symbols-font"]
+# The tree-sitter grammars inside the binary; without it they are downloadable components
+# (supplied through ferrum-syntax's GrammarSource).
+bundled-grammars = ["ferrum-syntax/bundled-grammars", "ferrum-agent/bundled-grammars"]
+# Embed the static Linux `ferrum-server` (built by scripts/build-server.sh) so the Windows
+# build can install it into WSL distributions (see build.rs).
+embed-server = []
+
+[dev-dependencies]
+tempfile = "3"

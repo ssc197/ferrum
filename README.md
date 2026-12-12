@@ -1,0 +1,439 @@
+<p align="center"><img src="assets/brand/png/ferrum-128.png" width="96" height="96" alt="The Ferrum icon: a white letter F on a rust-coloured rounded square"></p>
+<h1 align="center">Ferrum</h1>
+
+Ferrum: an agent-first code editor written in Rust. Claude Code and Codex built in through its own Agent Client Protocol (ACP) client and bridges, written in Rust from scratch: no Node.js, no plugin, no adapter to install. Keys kept out of the agent's reach. VS Code's feel, no Electron, no GPU needed, near-zero idle CPU. Runs on Windows, Linux and macOS, with Windows as the main target and WSL built in.
+
+Status: alpha. Expect bugs and missing pieces.
+
+<p align="center"><img src="assets/screenshots/editor.png" width="100%" alt="The Ferrum editor in the default Ferrum Forge theme with a small Rust project open: the Explorer, two tabs, a highlighted Rust file with the minimap, a terminal with git output and the status bar showing the branch main"></p>
+
+## Why Ferrum
+
+- **Agents built in, natively.** Ferrum speaks the Agent Client Protocol (ACP) through its own client, written
+  in Rust. Claude Code and Codex connect through built-in bridges that run inside Ferrum and talk to the `claude`
+  and `codex` programs you installed: no Node.js, no plugin, no adapter to download. Any other ACP agent can be
+  added in the settings.
+- **Idle means idle.** Ferrum redraws only when something changes. It has no render loop, and no timer runs
+  while nothing is pending. Tests count wakeups and fail when an idle window is not at zero. The one exception
+  is the caret blink, which stops after 10 seconds.
+- **No GPU needed.** Ferrum has its own CPU renderer. It is the default on Windows and inside WSL. On Linux with
+  a native GPU driver the GPU renderer is used; `FERRUM_RENDERER=software` forces the CPU one.
+- **Its own GUI, in Rust.** No framework underneath. Ferrum uses no GUI toolkit and no web technology: no
+  Electron, Qt, GTK, egui or web view. Layout, widgets, text, menus and rendering are Ferrum's own Rust code.
+  Rendering is in the `ferrum-gfx` crate: a CPU rasterizer that draws every pixel itself, and a GPU renderer
+  on wgpu (Vulkan, OpenGL or Metal). Ferrum uses small libraries for the window (winit), GPU access (wgpu),
+  font shaping (cosmic-text) and the terminal (alacritty_terminal). All of Ferrum's own code is Rust. Two dependencies bring C: the tree-sitter grammars
+  and the TLS crypto.
+- **Native and small.** One program: no Node, no browser engine. The Linux release binary is 39.3 MB without
+  its optional components.
+- **Familiar to VS Code users.** VS Code-style layout, the same default keybindings, command palette and
+  `settings.json` names for the commands Ferrum has. VS Code colour theme files load.
+- **Keys stay out of the agent's reach.** The agent asks for a key by name; Ferrum makes the request and adds
+  the key. The key is never in the agent's chat, files, environment or command output.
+- **WSL-first on Windows.** The editor runs on Windows. A small server runs inside your WSL distribution and
+  does the file, git, language-server and terminal work there. Typing never crosses the link.
+- **Two modes, one window.** The editor with the agent chat beside it, and Agent Mode: a chat list and the
+  chat, with no editor on screen. Ctrl+Alt+E switches in both directions at any time, in the same window and
+  process, with no restart; the chat you are in, its agent session and a running turn carry on.
+
+Memory, measured for this README on 2026-12-09: a release build from source on Ubuntu 24.04 under WSL2, a
+real window drawn by the CPU renderer, idle for 20 seconds, the folder not trusted (so no language server and
+no agent ran), three runs each, lowest to highest:
+
+| State | Resident (RSS) | Proportional (PSS) | Private, not file-backed |
+|---|---|---|---|
+| Agent Mode, no project | 37.0 to 38.1 MB | 32.4 to 33.5 MB | 3.9 to 4.0 MB |
+| Editor, this repository open | 40.1 to 41.9 MB | 33.5 to 34.9 MB | 5.9 to 6.0 MB |
+| Editor, this repository open, one 6,228-line Rust file shown | 57.5 to 59.7 MB | 50.9 to 52.8 MB | 20.8 to 21.2 MB |
+
+About 24 to 29 MB of each resident figure is file-backed pages, mostly the program file itself, and about
+9 MB is the window's shared buffers. Memory was not measured on Windows. Start-up time was measured early in
+development on one machine, not since, so this README gives no figure for it.
+
+## Features
+
+Every line describes code that is in the tree today. The limits are in "What is not there yet".
+
+**Editor**
+- VS Code-style layout, default keybindings, command palette and `settings.json` names. VS Code themes load.
+- Multiple cursors, an undo tree, find and replace, word wrap, folding, a minimap, split editors.
+- Syntax highlighting (tree-sitter) for Bash, C, C++, CSS, Go, HTML, JavaScript, JSON, Markdown, Python,
+  Rust, TOML, TSX, TypeScript and YAML.
+- Explorer, Quick Open, search and replace across a folder, Settings, four built-in themes, a terminal.
+- Source Control for git: status, staging, inline diff.
+- Language servers (LSP): diagnostics, completion, hover, signature help, go to definition, rename,
+  formatting, code actions. You install the servers yourself.
+- Crash recovery: unsaved changes are journaled and offered again after a crash. On by default.
+- Workspace trust: an untrusted folder starts no language server and no agent.
+
+<p align="center"><img src="assets/screenshots/editor-light.png" width="80%" alt="The same editor window in the built-in Ferrum Light theme"></p>
+
+**AI agents** (more in "Built-in AI agents")
+- Claude Code and Codex in a chat. Any other agent that speaks the Agent Client Protocol (ACP) can be added
+  in the user setting `ferrum.agent.customAgents`: an `id`, a `name` and the `command` that starts it.
+- Permission cards for what the agent asks to do. Pickers for the agent's own mode, model and effort.
+- Review: the files a turn changed, with a diff per hunk. Revert a hunk, a file or the whole turn.
+- Follow-up messages: a message sent while the agent works is queued and sent when the turn ends. Send Now
+  puts it into the running turn (Claude Code and Codex).
+- Follow the agent: an editor group at the side, or a peek in the chat, shows the file the agent is reading
+  or writing. Off until you turn it on.
+- Handoff: a meter shows how full the agent's context is. "Start Fresh with Handoff" asks the agent for short
+  notes, adds Ferrum's own record of the chat, lets you edit the document and starts a new chat with it,
+  instead of letting the old chat be compacted. The old chat stays in History, read-only.
+- History: the past chats of a folder are listed and can be resumed. The open chat returns after a restart.
+- Agent Customizations: one view of the MCP servers, skills, plugins, commands, subagents, hooks and
+  instruction files that Claude Code and Codex load. It shows them and changes them: add and test an MCP
+  server, create a skill, command or subagent, switch Claude Code's items on and off. Codex has fewer actions.
+- Routines (prompts that run on a schedule), `@` files, dropped files, pasted images, the agent's `/`
+  commands, and inline chat in the editor with Ctrl+I.
+- Worktree disk space: Source Control lists the repository's git worktrees with their size on disk and
+  whether each is safe to delete, and cleans them up. When the worktrees of Claude Code and Codex pass 15 GB
+  (a setting), the status bar and one notification say so.
+
+<p align="center"><img src="assets/screenshots/chat-review.png" width="100%" alt="Review beside the editor: the file an agent's turn changed, what Ferrum computed about the turn, and the added lines as a diff with Keep, Revert This Turn, Revert File, Mark Reviewed and Revert buttons; the editor shows the same lines marked"></p>
+
+**Agent Mode**
+- The same window as a chat list, the chat, and file changes as cards with a diff. No editor is on screen
+  and none of its services run (language servers, git, file index).
+- A chat without a project gets a private scratch folder. Ctrl+Alt+E switches to the editor, keeping the chat.
+- Switch at any time: Ctrl+Alt+E in both directions, the "Agent mode" button in the editor's title bar and
+  "Open in editor" in Agent Mode's, or the commands "Switch to Agent Mode" and "Open in Editor" in the command
+  palette. `ferrum --agent` starts a window in Agent Mode, `ferrum --ide` in the editor. The window and the
+  process stay the same, and so do the folder, the chat, its agent session and a turn that is running. The
+  first switch to the editor starts the editor's services for the folder and restores its tabs; switching
+  back stops them again, keeps files with unsaved changes open and leaves terminals running. A window in a
+  collaboration session cannot switch to Agent Mode.
+
+| The editor, with the chat beside it | Agent Mode, the same chat |
+|---|---|
+| <img src="assets/screenshots/chat.png" alt="The editor with the agent chat at the right: the question, the agent's answer, its Read and Edit tool rows, an answered permission card and the Activity list; the editor shows the lines the agent added to src/table.rs"> | <img src="assets/screenshots/agent-mode.png" alt="Agent Mode with the same chat: a chat list with three chats at the left, the conversation with a file-change card in the middle, and the Changes pane with the diff of src/table.rs at the right"> |
+
+**Vault**
+- API keys are kept in one encrypted file. An agent names a key; Ferrum makes the HTTP request, adds the key,
+  asks you before every change and masks the key in the answer. Access is per folder, off until you allow it.
+- What unlocks the file: on Windows its key is kept in Windows Credential Manager (the API keys themselves
+  are only in the file), or a passphrase if you choose. On Linux a passphrase, typed once per run.
+- Add a key with a name, an address (or a pasted `curl` line) and the key.
+- **Ask the agent to set up a key.** Tell Claude Code or Codex in chat what you need, for example "add a key
+  for the staging API". The agent fills in the name, the address and how the key is sent. Ferrum shows this as
+  a row in the chat, "Claude Code proposes a key", with the warning "The agent wrote this. Your key will be
+  sent to this address: check it." **Review in Add key…** opens Ferrum's Add key form with those fields filled
+  in. You type the key there and save. The agent never sees the key: later it uses the key by its name, and
+  Ferrum adds the key to the request. On by default; turn it off with "Agents may propose keys"
+  (`ferrum.vault.agentsProposeKeys`). A turn shows at most 3 proposals.
+
+<p align="center"><img src="assets/screenshots/vault.png" width="100%" alt="The Vault view with four keys named staging-api, payments-test, maps and search-index; the first is expanded and shows its address, how the key is sent, the allowed methods and the switch for agents in this folder. No key value is shown anywhere"></p>
+
+**Terminal in chat**
+- "Terminal" in the chat's agent menu runs your own shell in the chat area. Each terminal chat is listed in
+  History, and Review lists the files that changed in the folder while it ran.
+- An ended terminal chat keeps its screen and scrollback while Ferrum runs. The screen is never written to
+  disk: after a restart the chat is still listed, without its screen.
+
+<p align="center"><img src="assets/screenshots/terminal-chat.png" width="100%" alt="The Terminal entry running a shell in the chat area beside the editor, with the output of two commands"></p>
+
+**Remote**
+- Open a folder in WSL, on an SSH host or in a running container. A small server does the file, git,
+  language-server and terminal work there (see "Remote").
+
+**Light on resources**
+- Redraw only on change: no render loop, no idle timer. Tests fail when an idle window wakes up at all.
+- No GPU needed: the CPU renderer is the default on Windows and inside WSL. Memory: the table above.
+- No background network: no connection at start-up and no update check.
+
+**Optional features and components**: install or switch on only what you need
+- Six built-in features can each be switched off with no restart: Agents, Terminal in chat, Collaboration,
+  Vault, Remote development and Language servers. A switched-off feature has no commands, threads or
+  network use. Collaboration starts off; the others start on.
+- Components (syntax grammars, the symbols font, the remote server) are separate files in a release package,
+  downloaded only when you ask and checked against a SHA-256 compiled into the editor.
+- These are parts of Ferrum, not extensions: there is no extension system.
+
+**Collaboration** (experimental, off by default)
+- Share a window's folder over a LAN, a Tailscale network or SSH with one invite link; the host approves
+  each person. Guests browse, search, edit the same files together and follow each other's cursors.
+
+## What works today
+
+The list is under "Features". How far each feature was tested differs. Most testing is automated and ran on
+Linux under WSL; what was checked against the real agents or on Windows is said where it applies.
+
+## What is not there yet
+
+- **Extensions**: there is no extension system. Extensions from the VS Code Marketplace do not run. A
+  sandboxed extension system is on the roadmap and not started.
+- **Debugging**: no debugger.
+- **Notebooks**: none.
+- **macOS**: tested on macOS on an Apple Silicon Mac (M1, macOS 27.2.1): quick tests of the main features
+  passed, including the Vault with its key in the macOS Keychain. Longer use and remote windows (SSH and WSL)
+  have not been tried. The `.app`,
+  zip and DMG from `scripts/package-macos.sh` are signed ad-hoc only (no Developer ID, not notarized), and
+  there is no Intel (x86_64) build. Known gaps are listed under "macOS" below.
+- **Windows**: the Windows zip and MSI are built and used by the author on Windows 11; the automated tests
+  have not all been run there. In the one recorded run (the Vault group, 35 test programs) 24 passed, 3 had failing tests, 3 did not compile and 5 are Unix-only. Not verified on Windows yet: the loader for downloaded grammar libraries, crash recovery, and the
+  Vault's optional passphrase.
+- **Linux**: developed and tested on Linux under WSL. The `.deb` and `tar.gz` packages were built and checked
+  on one machine. A desktop session outside WSL (X11 or Wayland, with and without a GPU driver) has not been
+  tested. No AppImage or `.rpm`.
+- **SSH and containers**: tested against local stand-ins, not against real servers or Windows OpenSSH.
+  Remote hosts must run Linux (x86_64 or aarch64).
+- **Collaboration** (shared editing sessions on a LAN or over SSH): the code is in the tree, off by default,
+  and has no relay server. Treat it as experimental. Agents inside a shared session are designed, not built.
+- **Vault**: storing MCP server tokens and multi-step plans are designed, not built. On Linux the vault is
+  unlocked with a passphrase only (no Secret Service support). On macOS the Vault's key is kept in the macOS
+  Keychain (tested on one Mac: the key is stored as a "Ferrum Vault" item and agent requests went through it).
+  Codex support was tested against a stand-in program only, and does not work in remote windows.
+- **Terminal in chat**: a terminal chat's screen is kept in memory only. After Ferrum restarts, the chat is
+  listed in History without its screen. In a remote window an ended terminal chat keeps its last screen only.
+- **Memory**: the figures under "Why Ferrum" are one machine's. There is no figure for Windows, and none
+  for several windows open at once (each window is its own process).
+- **Handoff**: whether a handoff uses fewer tokens than compaction was worked out on a model only, not
+  measured on real sessions.
+- **Agent Customizations**: tested against stand-in programs; Codex items have fewer actions than Claude
+  Code's.
+- **Diff**: inline only, no side-by-side view.
+- **Text**: no fallback font for CJK or emoji.
+- **Releases**: builds are not code-signed, there is no auto-update, and prebuilt installers are not
+  published yet.
+
+## Built-in AI agents
+
+Claude Code and Codex are separate products. You install them and sign in to them yourself; Ferrum starts the
+one you installed, in your folder, and shows its work in a chat. Ferrum stores no API key or login for them.
+Any other agent that speaks the Agent Client Protocol can be added in the settings.
+
+An agent runs with your user's permissions. Ferrum relays its permission questions and lets you review and
+revert the file changes it made in the folder. It cannot confine the agent to the folder and cannot undo the
+commands it ran.
+
+**Agent Mode** is a second way to use the same window: a chat list, the chat, and file changes shown as cards
+with a diff, with no editor on screen. It starts none of the editor's services (language servers, git, file
+index) until you switch to the editor with Ctrl+Alt+E.
+
+**The Vault** keeps API keys in an encrypted file, so an agent can call an API for you without holding the
+key. The agent names a stored key and Ferrum makes the HTTP request itself: it adds the key, sends only to
+the address stored with it, asks you before every change, and masks the key in the answer. Agent access is
+per folder: an agent can use a key only in a trusted folder where you switched that key on, no repository
+file can switch it on, and chats in Agent Mode get no Vault access unless you turn that on.
+
+Checked against the real Claude Code on Linux (WSL) only; not run against the real Codex, on Windows or on
+macOS.
+
+## Install
+
+Prebuilt installers are not published yet, so for now build from source.
+
+The packaging is in the tree: an MSI and a portable zip for Windows, a `.deb` and a `tar.gz` for Linux.
+`packaging/guides/INSTALL.md` describes them, including what a first start asks and how to install on an
+offline machine; the packages ship it as `INSTALL.md`.
+
+## Build from source
+
+| System | Status | How to build |
+|---|---|---|
+| Windows 10 or 11, x64 | works, used daily by the author | [Windows](#windows) |
+| Linux, x86_64 | builds; tested under WSL only | [Linux](#linux) |
+| macOS | builds and launches; tested on one Apple Silicon Mac | [macOS](#macos) |
+
+No Rust toolchain version is pinned; the crates use the 2024 edition, so use a current stable Rust. A build
+with the default features carries the grammars and the symbols font inside the binary. It does not carry the
+remote server (see "Build the remote server").
+
+### Windows
+
+1. Install Rust from <https://rustup.rs> (`rustup-init.exe`, the default `stable-x86_64-pc-windows-msvc`).
+2. Install the Visual Studio Build Tools with the "Desktop development with C++" workload (the MSVC compiler,
+   the linker and the Windows SDK). The tree-sitter grammars are C and need it.
+3. Install Git for Windows.
+4. Clone, build and run, in PowerShell. Use a Windows drive: building across `\\wsl$` is very slow.
+
+   ```powershell
+   git clone https://github.com/ssc197/ferrum
+   cd ferrum
+   cargo build --release -p ferrum
+   .\target\release\ferrum.exe
+   ```
+
+   `.\build-windows.ps1` makes the same release build through the build script.
+5. A quick test: `cargo test -p ferrum-vault --lib`. `cargo test --workspace` does not pass on Windows today:
+   some test programs fail or do not compile there.
+
+Checked: the author builds and runs Ferrum this way on Windows 11. The quick test passed in the last recorded
+Windows run.
+
+### Linux
+
+To build you need a C compiler (the tree-sitter grammars and the `ring` crypto library contain C), git and
+Rust. No `-dev` packages, no `pkg-config` and no CMake are needed: the window-system libraries are loaded at
+run time. To run you need a Wayland or X11 session and these libraries, which a desktop system normally has.
+
+1. Install the packages. Debian or Ubuntu:
+
+   ```sh
+   sudo apt install build-essential git curl \
+     libxkbcommon0 libwayland-client0 libx11-6 libx11-xcb1 libxcb1
+   ```
+
+   Fedora: the same things (`gcc`, `git`, and the libxkbcommon, Wayland client, libX11 and libxcb
+   libraries). The Fedora package names were not checked.
+2. Install Rust: `curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh`, then open a new shell.
+3. Clone, build and run:
+
+   ```sh
+   git clone https://github.com/ssc197/ferrum
+   cd ferrum
+   cargo build --release -p ferrum
+   target/release/ferrum            # or: target/release/ferrum FOLDER, or: target/release/ferrum --agent
+   ```
+
+4. A quick test: `cargo test -p ferrum-text --lib`. For the tests that cover what you changed:
+   `scripts/test-changed.sh`.
+
+Inside WSL the window comes from WSLg and the CPU renderer is used. On Linux with a native GPU driver the GPU
+renderer is used (it loads Vulkan or EGL at run time); `FERRUM_RENDERER=software` forces the CPU renderer.
+
+Checked: on Ubuntu 24.04 under WSL2 with Rust 1.100, without `pkg-config`, CMake or clang installed:
+`cargo build --release -p ferrum` built, the window opened through WSLg, and `cargo test -p ferrum-text --lib`
+passed. The library list is what the running program had loaded there (a Wayland session). A plain X11
+session, a native GPU driver and other distributions were not tested, and X11 may need more libraries
+(libXcursor, libXi, libXrandr).
+
+### macOS
+
+1. Install the Xcode command line tools: `xcode-select --install`.
+2. Install Rust: `curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh`, then open a new shell.
+   (`brew install rust` also works; the check below used that.)
+3. Clone, build and run:
+
+   ```sh
+   git clone https://github.com/ssc197/ferrum
+   cd ferrum
+   cargo build --release -p ferrum
+   target/release/ferrum
+   ```
+
+4. A quick test: `cargo test -p ferrum-text --lib`.
+
+The GPU renderer uses Metal on macOS. `FERRUM_BACKEND=metal` is accepted.
+
+Checked (2026-12-11): on one Apple M1 Mac, macOS 27.2.1, arm64, with the Xcode command line tools and Rust
+1.100.1 from Homebrew (`brew install rust`; rustup was not used). `cargo build --release -p ferrum` built in
+about 4 minutes from clean, and `target/release/ferrum` is a 44 MB arm64 Mach-O. Launching it opened the
+window and chose the GPU renderer "Apple M1 (Metal, IntegratedGpu)"; startup to init took about 0.5 s and
+resident memory was about 100 MB after 10 s idle. `cargo test -p ferrum-text --lib`: 31 passed, 1 ignored.
+Two fixes were needed first: `crates/ferrum-gfx/Cargo.toml` now enables wgpu's `metal` feature on macOS
+(before that the app panicked at launch with "No wgpu backend feature that is implemented for the target
+platform was enabled"), and `backend_plan()` in `crates/ferrum-gfx/src/renderer.rs` now picks Metal on macOS.
+
+File watching: the editor's watcher (FSEvents, through `notify`) reported the wrong kind of change on macOS
+(a later write as "created", a replaced file as created or removed); it now decides the kind from the file's
+state, and `cargo test -p ferrum-workspace --lib` passes on the Mac (112 passed; three tests that create
+file names that are not UTF-8 are skipped on macOS, because APFS refuses such names).
+
+Quick tests of the main features passed on this Mac, including the Vault with its key in the macOS Keychain and
+an optional passphrase. Not tested: long sessions, remote, WSL and SSH windows. Not done: no Developer ID signing or notarization (`scripts/package-macos.sh` signs ad-hoc
+only), no Intel (x86_64) build, and `cargo test --workspace` was not run.
+Known gaps: the agent's folder snapshots have no watcher on macOS (they walk the folder each turn, which is
+correct but slower on big folders); the file dialogs use Linux desktop services, so Ferrum's built-in dialog
+opens; grammar libraries cannot be loaded from files (the macOS build carries them inside). A build from source has no server download list (see "Build the remote
+server"); the release package has one.
+
+### Build the remote server (optional)
+
+WSL, SSH and container windows need `ferrum-server`, a static Linux program. Build it on Linux or in WSL:
+
+```sh
+rustup target add x86_64-unknown-linux-musl
+scripts/build-server.sh              # prints the path, size and SHA-256 of the binary
+```
+
+A build from source has no download list, so point the editor at the server with the environment variable
+`FERRUM_SERVER_BIN` (`packaging/guides/WINDOWS.md` shows it for Windows).
+
+Checked: `scripts/build-server.sh` built a static x86_64 server on Ubuntu 24.04 under WSL2 for this README.
+Connecting with a server built this way was not tried again; the aarch64 server was not built.
+
+### Make an installer (optional)
+
+- Windows: `.\build-windows.ps1 -Package` writes a portable zip and an MSI to `dist\`. It needs WSL, where
+  it builds the Linux server and the other components, and for the MSI the WiX Toolset version 5
+  (`dotnet tool install --global wix --version 5.0.2`). Without WiX it still makes the zip.
+- Linux: `scripts/release-components.sh`, then `scripts/package-linux.sh --components dist/components --check`
+  writes a `tar.gz` and `.deb` packages to `dist/`. No AppImage or `.rpm`.
+- macOS: `scripts/package-macos.sh --components DIR --check` writes `Ferrum.app` (with the Ferrum icon) and a
+  zip to `dist/`; `--dmg` adds a disk image. DIR is the Linux `release-components.sh` output of the same
+  commit: its two server lines are built into the binary, so remote windows can download the server.
+  `--dev-no-components` makes a development package without them. The app is signed ad-hoc only (no
+  Developer ID, not notarized): on another Mac, macOS blocks the first start; allow it in System Settings >
+  Privacy & Security > Open Anyway. It is built for the Mac's own architecture only.
+
+Checked: the author builds the Windows zip and MSI on Windows 11. The Linux packages were built and checked on one
+machine earlier; `packaging/guides/INSTALL.md` describes the packages.
+`scripts/package-macos.sh --check --dmg` was run on one Apple M1 Mac (2026-12-11) and its check passed.
+
+## Remote
+
+- **WSL**: "Connect to WSL" in the editor, or `ferrum --remote wsl+Ubuntu /home/you/project` from Windows.
+- **SSH**: "Connect to Host..." lists the hosts of your `~/.ssh/config`. Ferrum uses the system `ssh` and
+  never handles your passwords, keys or host-key decisions.
+- **Containers**: "Attach to Running Container..." for Docker or Podman.
+
+All three use one small static Linux program, `ferrum-server`. A release build does not contain it. On the
+first connect Ferrum asks, downloads it on your machine (10.2 MB), checks its size and SHA-256 against the
+values compiled into the editor, copies it to `~/.ferrum-server/` on the host and starts it there. It talks
+to the editor only through that one connection's standard input and output: no listening port. It exits when
+the connection closes. An offline machine can install the server from a file.
+
+A build from source has no download list: see "Build the remote server". The download from the release
+page has not been verified yet.
+
+## Documentation
+
+- [Installing](packaging/guides/INSTALL.md) and [Windows](packaging/guides/WINDOWS.md): the user guides the
+  packages ship.
+- [The `ferrum` crate](crates/ferrum/README.md): how the editor's source is organised.
+
+## Security
+
+Please report security problems privately through GitHub's "Report a vulnerability" on this repository, not in
+a public issue. See [SECURITY.md](SECURITY.md).
+
+## Contributing
+
+Issues and pull requests are welcome. Ferrum is alpha, so expect things to move.
+
+Before you send a change, run the tests for what you touched: `scripts/test-changed.sh`. Running every test takes hours; the script picks the ones that cover
+your change.
+
+Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in the work by
+you, as defined in the Apache-2.0 license, shall be dual licensed as below, without any additional terms or
+conditions.
+
+## License
+
+Licensed under either of
+
+- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE) or <http://www.apache.org/licenses/LICENSE-2.0>)
+- MIT license ([LICENSE-MIT](LICENSE-MIT) or <http://opensource.org/licenses/MIT>)
+
+at your option.
+
+Third-party software, fonts and icons keep their own licenses: see
+[THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt).
+
+## Trademarks
+
+Ferrum is an independent project. It is not affiliated with, endorsed by or sponsored by Microsoft, Anthropic
+or OpenAI.
+
+"Visual Studio Code", "VS Code" and "Windows" are trademarks of Microsoft. "Claude" and "Claude Code" are
+trademarks of Anthropic. "Codex" is a trademark of OpenAI. The names appear here only to say what Ferrum works
+with or resembles.
+
+Ferrum shows the Claude Code and Codex logos beside the two built-in agents, only to identify them. The logos
+belong to their owners and are not covered by Ferrum's license. The setting `ferrum.agent.vendorLogos: false`
+replaces them with Ferrum's own drawn marks.
+
+Ferrum follows VS Code's default keybindings, command names and setting names so that habits and settings
+carry over. Its interface icons are drawn by Ferrum's own code; several follow the shapes of Microsoft's
+Codicons. The optional symbols font (Symbols Nerd Font) includes Codicons glyphs under CC BY 4.0.

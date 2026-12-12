@@ -1,0 +1,31 @@
+wait-for 120000 /remote/state == "connected"
+wait-for 30000 /workspace == "/tmp/ferrum-win-e2e/proj"
+wait-for 30000 /toasts contains "Restored unsaved changes to 'main.rs'"
+wait-for 20000 /active/loaded == true
+assert-state /active/remote true
+assert-state /active/dirty true
+dump-state OUT\remote-2b-restored.json
+cmd workbench.test.remote.kill
+wait-for 30000 /remote/state == "disconnected"
+advance 500
+type more
+advance 500
+key ctrl+s
+wait-for 5000 /toasts contains "Not connected to WSL: Ubuntu"
+assert-state /active/dirty true
+dump-state OUT\remote-2b-disconnected.json
+click-toast Reconnect
+wait-for 120000 /remote/state == "connected"
+settle
+advance 500
+key ctrl+s
+wait-for 30000 /active/dirty == false
+wait 3000
+dump-state OUT\remote-2b-idle0.json
+wait 4000
+dump-state OUT\remote-2b-idle1.json
+cmd workbench.action.closeAllEditors
+wait-for 5000 /tabs == []
+cmd remote-wsl.reopenInWindows
+wait-for 60000 /remote/host == "local"
+dump-state OUT\remote-2b-windows-folder.json

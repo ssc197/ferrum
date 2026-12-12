@@ -1,0 +1,25 @@
+[package]
+name = "ferrum-lsp"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/ssc197/ferrum"
+
+[dependencies]
+anyhow = "1"
+crossbeam-channel = "0.5"
+log = "0.4"
+lsp-types = "0.97"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+ferrum-platform = { path = "../ferrum-platform" }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+tempfile = "3"
+
+[[bin]]
+name = "fake-lsp-server"
+path = "src/bin/fake_lsp_server.rs"

@@ -1,0 +1,425 @@
+//! The component store: `<root>/<id>/<version>/<file>`, filled only through an owner-only
+//! partial file that is size- and SHA-256-checked before an atomic rename, and read back
+//! only through a size + SHA-256 check.
+
+use crate::hash::Sha256;
+use crate::manifest::Entry;
+use ferrum_platform::private::{create_new_private, ensure_private_dir, sync_dir};
+use std::fs::File;
+use std::io::{self, Read, Seek, Write};
+use std::path::{Path, PathBuf};
+
+const MISMATCH: &str = "The download did not match the expected checksum. Nothing was installed.";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StoreError {
+    Mismatch,
+    Size { found: u64, expected: u64 },
+    Io(String),
+}
+
+impl StoreError {
+    pub fn message(&self) -> String {
+        match self {
+            StoreError::Mismatch => MISMATCH.to_string(),
+            StoreError::Size { found, expected } => {
+                format!("The download has the wrong size ({found} bytes, expected {expected}). Nothing was installed.")
+            }
+            StoreError::Io(m) => format!("Could not store the download: {m}"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VerifyError {
+    Missing,
+    NotAFile,
+    Size { found: u64, expected: u64 },
+    Mismatch,
+    /// This user may not read the file (its permissions): it stays so until someone changes
+    /// them, unlike an [`Io`](VerifyError::Io) error, which may pass. A Windows sharing or lock
+    /// violation (another program holds the file) is `Io`.
+    Denied,
+    Io(String),
+}
+
+impl VerifyError {
+    pub fn message(&self) -> String {
+        match self {
+            VerifyError::Missing => "The file is missing.".to_string(),
+            VerifyError::NotAFile => "The path is not a regular file.".to_string(),
+            VerifyError::Size { found, expected } => {
+                format!("The file has the wrong size ({found} bytes, expected {expected}).")
+            }
+            VerifyError::Mismatch => MISMATCH.to_string(),
+            VerifyError::Denied => "The file cannot be read: permission denied.".to_string(),
+            VerifyError::Io(m) => format!("Could not read the file: {m}"),
+        }
+    }
+}
+
+pub struct Store {
+    root: PathBuf,
+}
+
+/// A download in progress: an owner-only file under `<root>/.partial`, hashed as it is
+/// written. Dropping it deletes the file unless it was committed.
+pub struct Partial {
+    path: PathBuf,
+    file: Option<File>,
+    hasher: Option<Sha256>,
+    written: u64,
+    committed: bool,
+}
+
+impl Partial {
+    pub fn write(&mut self, chunk: &[u8]) -> io::Result<()> {
+        let f = self.file.as_mut().ok_or_else(|| io::Error::other("partial file is closed"))?;
+        f.write_all(chunk)?;
+        if let Some(h) = self.hasher.as_mut() {
+            h.update(chunk);
+        }
+        self.written += chunk.len() as u64;
+        Ok(())
+    }
+
+    pub fn written(&self) -> u64 {
+        self.written
+    }
+}
+
+impl Drop for Partial {
+    fn drop(&mut self) {
+        if !self.committed {
+            self.file = None;
+            // A read-only partial (set before the rename) cannot be deleted on Windows.
+            #[cfg(windows)]
+            clear_file_read_only(&self.path);
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+fn io_err(e: io::Error) -> StoreError {
+    StoreError::Io(e.to_string())
+}
+
+fn plain_component(s: &str) -> io::Result<()> {
+    if s.is_empty() || s == "." || s == ".." || s.contains(['/', '\\', '\0']) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("bad path component {s:?}")));
+    }
+    Ok(())
+}
+
+impl Store {
+    pub fn new(root: PathBuf) -> Store {
+        Store { root }
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    pub fn path_of(&self, e: &Entry, version: &str) -> PathBuf {
+        self.root.join(&e.id).join(version).join(&e.file)
+    }
+
+    pub fn begin(&self) -> io::Result<Partial> {
+        ensure_private_dir(&self.root)?;
+        let dir = self.root.join(".partial");
+        ensure_private_dir(&dir)?;
+        let mut last = io::Error::other("no partial name");
+        for _ in 0..8 {
+            let mut r = [0u8; 8];
+            getrandom::fill(&mut r).map_err(|e| io::Error::other(e.to_string()))?;
+            let name: String = r.iter().map(|b| format!("{b:02x}")).collect();
+            let path = dir.join(name);
+            match create_new_private(&path) {
+                Ok(file) => {
+                    return Ok(Partial { path, file: Some(file), hasher: Some(Sha256::new()), written: 0, committed: false });
+                }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => last = e,
+                Err(e) => return Err(e),
+            }
+        }
+        Err(last)
+    }
+
+    /// Check size, then hash, then publish the partial at `path_of(e, version)` by rename.
+    /// A target that already verifies is kept and the partial is dropped.
+    pub fn commit(&self, mut p: Partial, e: &Entry, version: &str) -> Result<PathBuf, StoreError> {
+        if p.written != e.size {
+            return Err(StoreError::Size { found: p.written, expected: e.size });
+        }
+        let digest = p.hasher.take().map(Sha256::finish).unwrap_or([0; 32]);
+        if digest != e.sha256 {
+            return Err(StoreError::Mismatch);
+        }
+        plain_component(&e.id).and_then(|_| plain_component(version)).and_then(|_| plain_component(&e.file)).map_err(io_err)?;
+        let file = p.file.take().ok_or_else(|| StoreError::Io("partial file is closed".into()))?;
+        file.sync_all().map_err(io_err)?;
+        drop(file);
+        make_read_only(&p.path).map_err(io_err)?;
+
+        let target = self.path_of(e, version);
+        let dir = target.parent().map(Path::to_path_buf).unwrap_or_default();
+        ensure_private_dir(&self.root).map_err(io_err)?;
+        ensure_private_dir(&self.root.join(&e.id)).map_err(io_err)?;
+        ensure_private_dir(&dir).map_err(io_err)?;
+
+        if read_verified(&target, e).is_ok() {
+            return Ok(target);
+        }
+        replace_file(&p.path, &target).map_err(io_err)?;
+        p.committed = true;
+        sync_dir(&dir);
+        Ok(target)
+    }
+
+    /// The root is a plain directory (never a link): anything under a symlinked root could be
+    /// somebody else's data, so nothing is listed from it and nothing is removed.
+    fn root_is_plain(&self) -> bool {
+        std::fs::symlink_metadata(&self.root).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink())
+    }
+
+    pub fn remove(&self, id: &str, version: &str) -> io::Result<()> {
+        plain_component(id)?;
+        plain_component(version)?;
+        match std::fs::symlink_metadata(&self.root) {
+            Ok(m) if m.file_type().is_symlink() || !m.is_dir() => {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("{} is not a plain directory", self.root.display())));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e),
+        }
+        // `<root>/<id>` and the version directory are never followed when they are links: a
+        // link there could point anywhere, and `remove_dir_all` would delete what it points at.
+        let idir = self.root.join(id);
+        match std::fs::symlink_metadata(&idir) {
+            Ok(m) if m.is_dir() => {}
+            Ok(_) => return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("{} is not a plain directory", idir.display()))),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e),
+        }
+        let vdir = idir.join(version);
+        match std::fs::symlink_metadata(&vdir) {
+            Ok(m) if m.is_dir() => {
+                clear_read_only(&vdir);
+                std::fs::remove_dir_all(&vdir)?;
+            }
+            Ok(m) if m.file_type().is_symlink() => {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("{} is a link", vdir.display())));
+            }
+            Ok(_) => std::fs::remove_file(&vdir)?,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        let _ = std::fs::remove_dir(&idir);
+        Ok(())
+    }
+
+    /// `(id, version, bytes)` of every stored version other than `version`. Only what this store
+    /// could have written is listed: the first level must be a component id (`manifest::IDS`)
+    /// and a plain directory, the second a plain directory whose name has the shape of a version
+    /// (see [`is_version`]). Anything else under the root is somebody else's data and is never
+    /// listed, so it can never be removed.
+    pub fn other_versions(&self, version: &str) -> Vec<(String, String, u64)> {
+        let mut out = Vec::new();
+        if !self.root_is_plain() {
+            return out;
+        }
+        let Ok(ids) = std::fs::read_dir(&self.root) else { return out };
+        for id in ids.flatten() {
+            let idn = id.file_name().to_string_lossy().into_owned();
+            if !crate::manifest::IDS.contains(&idn.as_str()) || !id.file_type().is_ok_and(|t| t.is_dir()) {
+                continue;
+            }
+            let Ok(vs) = std::fs::read_dir(id.path()) else { continue };
+            for v in vs.flatten() {
+                let vn = v.file_name().to_string_lossy().into_owned();
+                if vn == version || !is_version(&vn) || plain_component(&vn).is_err() || !v.file_type().is_ok_and(|t| t.is_dir()) {
+                    continue;
+                }
+                out.push((idn.clone(), vn, dir_bytes(&v.path())));
+            }
+        }
+        out
+    }
+}
+
+/// The shape of a version directory name: dot-separated decimal numbers (`0.1.0`), optionally
+/// followed by `-` and a pre-release suffix of letters, digits, `.` and `-` (`0.2.0-rc.1`).
+pub fn is_version(s: &str) -> bool {
+    let (core, pre) = match s.split_once('-') {
+        Some((c, p)) => (c, Some(p)),
+        None => (s, None),
+    };
+    let numeric = !core.is_empty() && core.split('.').all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()));
+    let suffix = pre.is_none_or(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-'));
+    numeric && suffix
+}
+
+fn dir_bytes(dir: &Path) -> u64 {
+    let mut n = 0;
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        for f in rd.flatten() {
+            if let Ok(m) = f.metadata() {
+                n += if m.is_dir() { dir_bytes(&f.path()) } else { m.len() };
+            }
+        }
+    }
+    n
+}
+
+#[cfg(unix)]
+fn make_read_only(path: &Path) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o400))
+}
+
+#[cfg(windows)]
+fn make_read_only(path: &Path) -> io::Result<()> {
+    let mut p = std::fs::metadata(path)?.permissions();
+    p.set_readonly(true);
+    std::fs::set_permissions(path, p)
+}
+
+#[cfg(windows)]
+fn clear_file_read_only(path: &Path) {
+    if let Ok(m) = std::fs::metadata(path) {
+        let mut perm = m.permissions();
+        if perm.readonly() {
+            #[allow(clippy::permissions_set_readonly_false)]
+            perm.set_readonly(false);
+            let _ = std::fs::set_permissions(path, perm);
+        }
+    }
+}
+
+/// Windows cannot delete a read-only file (or a tree of them); clear the attribute first.
+#[cfg(windows)]
+fn clear_read_only(path: &Path) {
+    if let Ok(rd) = std::fs::read_dir(path) {
+        for f in rd.flatten() {
+            let p = f.path();
+            if f.file_type().is_ok_and(|t| t.is_dir()) {
+                clear_read_only(&p);
+            } else {
+                clear_file_read_only(&p);
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+fn clear_read_only(_path: &Path) {}
+
+/// Rename `from` over `to`. Unix replaces atomically. Windows cannot rename onto a read-only
+/// file, so the old file is removed first, only now that the new one is complete.
+fn replace_file(from: &Path, to: &Path) -> io::Result<()> {
+    // Windows: remove-then-rename, so not atomic; a failed rename leaves no file.
+    #[cfg(windows)]
+    if let Ok(m) = std::fs::symlink_metadata(to) {
+        if m.is_dir() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "target is a directory"));
+        }
+        let mut perm = m.permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        perm.set_readonly(false);
+        let _ = std::fs::set_permissions(to, perm);
+        std::fs::remove_file(to)?;
+    }
+    std::fs::rename(from, to)
+}
+
+fn verify_handle(mut f: File, e: &Entry, keep: Option<&mut Vec<u8>>) -> Result<File, VerifyError> {
+    let io = |e: io::Error| VerifyError::Io(e.to_string());
+    let len = f.metadata().map_err(io)?.len();
+    if len != e.size {
+        return Err(VerifyError::Size { found: len, expected: e.size });
+    }
+    let mut h = Sha256::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut total = 0u64;
+    let mut keep = keep;
+    // At most size + 1 bytes, so a file that grows while read is caught.
+    let mut r = (&mut f).take(e.size.saturating_add(1));
+    loop {
+        let n = r.read(&mut buf).map_err(io)?;
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+        if let Some(k) = keep.as_deref_mut() {
+            k.extend_from_slice(&buf[..n]);
+        }
+        total += n as u64;
+    }
+    if total != e.size {
+        return Err(VerifyError::Size { found: total, expected: e.size });
+    }
+    if h.finish() != e.sha256 {
+        return Err(VerifyError::Mismatch);
+    }
+    f.rewind().map_err(io)?;
+    Ok(f)
+}
+
+#[cfg(unix)]
+fn open_for_verify(path: &Path) -> io::Result<File> {
+    ferrum_platform::private::open_private_read(path)
+}
+
+#[cfg(windows)]
+fn open_for_verify(path: &Path) -> io::Result<File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_SHARE_READ: u32 = 1;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    // Shared for reading only: nobody can write, replace or delete the file while the handle
+    // lives. A reparse point is opened as itself and refused below, never followed.
+    let f = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    let m = f.metadata()?;
+    if m.file_type().is_symlink() || !m.is_file() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a regular file"));
+    }
+    Ok(f)
+}
+
+fn open_checked(path: &Path) -> Result<File, VerifyError> {
+    match std::fs::symlink_metadata(path) {
+        // A folder, a link (never followed) or any other non-regular file is a refusal, never an
+        // error that may pass.
+        Ok(m) if !m.is_file() => return Err(VerifyError::NotAFile),
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(VerifyError::Missing),
+        // The folder holding the file cannot be searched: the same refusal as for the file.
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied && !(cfg!(windows) && matches!(e.raw_os_error(), Some(32 | 33))) => return Err(VerifyError::Denied),
+        Err(e) => return Err(VerifyError::Io(e.to_string())),
+    }
+    open_for_verify(path).map_err(|e| match e.kind() {
+        io::ErrorKind::NotFound => VerifyError::Missing,
+        io::ErrorKind::InvalidInput => VerifyError::NotAFile,
+        // Windows: a sharing (32) or lock (33) violation passes when the other program lets go.
+        io::ErrorKind::PermissionDenied if !(cfg!(windows) && matches!(e.raw_os_error(), Some(32 | 33))) => VerifyError::Denied,
+        _ => VerifyError::Io(e.to_string()),
+    })
+}
+
+/// The whole file, only if its size and SHA-256 equal `e`'s.
+pub fn read_verified(path: &Path, e: &Entry) -> Result<Vec<u8>, VerifyError> {
+    let f = open_checked(path)?;
+    let mut bytes = Vec::with_capacity(e.size.min(1 << 30) as usize);
+    verify_handle(f, e, Some(&mut bytes))?;
+    Ok(bytes)
+}
+
+/// A handle at offset 0 to a file that was hashed through this same handle (on Windows it is
+/// also locked against writes and deletion for as long as it lives).
+pub fn open_verified(path: &Path, e: &Entry) -> Result<File, VerifyError> {
+    verify_handle(open_checked(path)?, e, None)
+}

@@ -1,0 +1,60 @@
+[package]
+name = "ferrum-gfx"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/ssc197/ferrum"
+description = "Ferrum window, CPU and GPU renderer, text shaping, input events, clipboard and UI primitives"
+
+[features]
+# The wgpu renderer. Without it the GPU backend falls back to the CPU renderer and wgpu is not linked.
+default = ["gpu", "bundled-symbols-font"]
+gpu = ["dep:wgpu", "dep:pollster", "dep:bytemuck"]
+# Symbols Nerd Font Mono (about 2.6 MB) inside the binary. Without it the font comes from
+# `fonts::set_symbols_loader` or `TextSystem::add_symbols_font`; with neither, icons fall back
+# like any missing glyph.
+bundled-symbols-font = []
+
+[dependencies]
+ferrum-platform = { path = "../ferrum-platform" }
+anyhow = "1"
+log = "0.4"
+bytemuck = { version = "1", features = ["derive"], optional = true }
+pollster = { version = "0.4", optional = true }
+raw-window-handle = "0.6"
+png = "0.18"
+# Wiping a text box (`TextInput::wipe`); already in the build through ferrum-vault.
+zeroize = "1"
+wgpu = { version = "30", default-features = false, features = ["std", "parking_lot", "vulkan", "gles", "wgsl"], optional = true }
+winit = { version = "0.30.13", default-features = false, features = ["rwh_06", "x11", "wayland", "wayland-dlopen", "wayland-csd-adwaita-notitle"] }
+cosmic-text = { version = "0.19", default-features = false, features = ["std", "swash", "fontconfig"] }
+# Same versions cosmic-text uses (no extra compile); needed to name their types.
+fontdb = { version = "0.23", default-features = false }
+swash = { version = "0.2", default-features = false }
+# Software presentation (Wayland shm / X11, libraries dlopen'ed: no -dev packages needed).
+softbuffer = { version = "0.4.8", default-features = false, features = ["wayland", "wayland-dlopen", "x11", "x11-dlopen"] }
+
+[target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
+smithay-clipboard = "0.7"
+arboard = { version = "3.7", default-features = false }
+
+[target.'cfg(not(all(unix, not(target_os = "macos"))))'.dependencies]
+arboard = { version = "3.7", default-features = false }
+
+# macOS has no Vulkan or GLES driver wgpu can use: the GPU renderer needs the Metal backend.
+# Same optional dependency as above, so `gpu` (`dep:wgpu`) turns this on too.
+[target.'cfg(target_os = "macos")'.dependencies]
+wgpu = { version = "30", default-features = false, features = ["metal"], optional = true }
+
+# Images on the clipboard (PNG / CF_DIB): the crate arboard already uses on Windows.
+[target.'cfg(windows)'.dependencies]
+clipboard-win = "5.4"
+
+[dev-dependencies]
+env_logger = { version = "0.11", default-features = false, features = ["auto-color", "humantime"] }
+
+# Runs on the main thread: Mesa's GL drivers (D3D12 on WSL) can crash at process exit
+# when a GL context was created on a since-exited test-harness thread.
+[[test]]
+name = "headless"
+harness = false

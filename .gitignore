@@ -1,0 +1,7 @@
+target/
+*.png
+!assets/**/*.png
+.work/
+ferrum-preview
+.claude/
+dist/

@@ -1,0 +1,69 @@
+wait-for 120000 /remote/state == "connected"
+wait-for 30000 /workspace == "/tmp/ferrum-win-e2e/proj"
+wait-for 10000 /modal/message contains "trust the authors"
+advance 500
+key escape
+cmd workbench.trust.set {"trusted": true}
+wait-for 5000 /trust/trusted == true
+cmd workbench.test.open {"path": "/tmp/ferrum-win-e2e/proj/notes.txt"}
+wait-for 20000 /active/loaded == true
+assert-state /active/remote true
+advance 500
+key ctrl+end
+type saved from windows
+advance 500
+key ctrl+s
+wait-for 20000 /active/dirty == false
+cmd workbench.action.terminal.toggleTerminal
+wait-for 30000 /panelViews/1/state/tabs/0/pid > 0
+type printf 'changed in the distro\n' > /tmp/ferrum-win-e2e/proj/notes.txt\n
+wait-for 20000 /active/text == "changed in the distro\n"
+assert-state /active/dirty false
+cmd workbench.action.focusActiveEditorGroup
+cmd workbench.test.open {"path": "/tmp/ferrum-win-e2e/proj/src/main.rs", "line": 4}
+wait-for 20000 /active/loaded == true
+wait-for 180000 /lsp/servers/0/status == "Ready"
+wait-for 300000 /lsp/servers/0/progress == []
+wait 5000
+wait-for 300000 /lsp/servers/0/progress == []
+wait 3000
+wait-for 300000 /lsp/servers/0/progress == []
+dump-state OUT\remote-2b-lsp-ready.json
+advance 500
+key end
+advance 500
+key left
+key left
+key left
+key left
+wait 3000
+advance 500
+key f12
+wait-for 60000 /active/path contains "lib2.rs"
+assert-state /active/remote true
+cmd workbench.test.open {"path": "/tmp/ferrum-win-e2e/proj/src/main.rs", "line": 3}
+wait-for 20000 /active/path contains "main.rs"
+advance 500
+key home
+key right
+key right
+key right
+key right
+key right
+key right
+key right
+key right
+key right
+advance 500
+key f12
+wait-for 60000 /active/path contains "string.rs"
+assert-state /active/remote true
+dump-state OUT\remote-2b-definition.json
+cmd workbench.test.open {"path": "/tmp/ferrum-win-e2e/proj/src/main.rs", "line": 1}
+wait-for 20000 /active/path contains "main.rs"
+advance 500
+key ctrl+end
+type // UNSAVED-BEFORE-CRASH
+cmd workbench.test.journalFlush
+dump-state OUT\remote-2b-before-crash.json
+crash

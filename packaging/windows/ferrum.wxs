@@ -1,0 +1,251 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Ferrum per-user MSI (WiX Toolset v4/v5 syntax: `wix build`, no UI extension needed).
+  * Per-user, no admin: %LOCALAPPDATA%\Programs\Ferrum, Scope="perUser". The UpgradeCode is
+    fixed, so a newer MSI upgrades in place (MajorUpgrade) and the old one is removed first.
+  * Start-menu shortcuts always: "Ferrum" and "Ferrum Agent" (ferrum.exe with the agent flag:
+    Agent Mode). Options (public properties, set on the msiexec
+    command line):
+      ADDTOPATH=0       do not put the install folder on the user's PATH   (default 1)
+      CONTEXTMENU=0     no "Open with Ferrum" in Explorer's context menu   (default 1)
+      DESKTOPSHORTCUT=1 also create the two desktop shortcuts              (default 0)
+    e.g. msiexec /i Ferrum-0.1.0-x64.msi DESKTOPSHORTCUT=1 CONTEXTMENU=0
+  * Features. There is no feature checklist in this installer
+    (ARPNOMODIFY=1, no UI extension): features are chosen in Ferrum's first-run step and in
+    Extensions > Built-in. The installer leaves empty marker files in <install dir>\features:
+    "installed" always, and one per feature chosen. On a genuine first start (no settings file,
+    no state file) Ferrum copies them into the user settings and never reads them again; an
+    upgrade changes no feature. Properties for administrators:
+      COLLABORATION=1   install the ferrum:// URL handler and the collaboration marker (default 0;
+                        a default install has neither)
+      AGENTS=0          no "agents" marker                                  (default 1)
+      TERMINALAGENTS=0  no "terminalAgents" marker (needs Agents)           (default 1; the
+                        the packager may change this default)
+      VAULT=0           no "vault" marker                                   (default 1)
+      REMOTE=0          no "remote" marker                                  (default 1)
+      LANGUAGESERVERS=0 no "languageServers" marker                         (default 1)
+    e.g. msiexec /i Ferrum-0.1.0-x64.msi COLLABORATION=1 AGENTS=0
+    These apply to a first install. On an upgrade pass the same marker properties again (a marker
+    left out earlier would otherwise come back); the previous Collaboration choice is kept, and
+    COLLABORATION=1 is ignored (add it later with msiexec /i ... ADDLOCAL=Collaboration).
+  * Ferrum itself writes HKCU\Software\Classes\ferrum when Collaboration is turned on and removes
+    it when turned off; an uninstall removes a key Ferrum wrote (RemoveRegistryKey below).
+  * The symbols font is a component of Ferrum (components\symbols-font\ in the install folder,
+    checked against the size and SHA-256 compiled into ferrum.exe), not part of the exe.
+  * Syntax highlighting (feature SyntaxHighlighting, four child features GrammarsWeb, GrammarsSystems,
+    GrammarsScripting and GrammarsData, all Level 1): the tree-sitter grammar libraries are components
+    too, components\grammars-<group>\ferrum-grammars-<group>-<version>-windows-x86_64.dll in the install
+    folder, each checked against the size and SHA-256 compiled into ferrum.exe. While build-windows.ps1
+    builds ferrum.exe with the grammars inside (its $GrammarsAsComponents switch is off) the app never
+    reads these files: they are installed so the layout is ready. The licence notices
+    (THIRD-PARTY-NOTICES.txt, ferrum-grammars-NOTICES.txt and, when the build passes -d LicenseFile=...,
+    LICENSE with LICENSE-MIT and LICENSE-APACHE) are installed beside ferrum.exe.
+  * No services, no auto-start, no telemetry; nothing is written outside HKCU and the
+    install folder. User settings (%APPDATA%\Ferrum or similar) are NOT touched by uninstall.
+  * Signing: done by build-windows.ps1 after `wix build` when FERRUM_SIGN is set.
+  Build: wix build packaging\windows\ferrum.wxs -arch x64 -d BinDir=target\release -d Version=0.1.0 -o dist\Ferrum-0.1.0-x64.msi
+-->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="Ferrum" Manufacturer="Ferrum" Version="$(var.Version)" Scope="perUser"
+           UpgradeCode="6b0f6f3e-3b0a-4c43-9d55-0d2a0b6a7e11" Compressed="yes" InstallerVersion="500">
+    <MajorUpgrade DowngradeErrorMessage="A newer version of Ferrum is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+    <Icon Id="FerrumIcon" SourceFile="crates\ferrum\windows\ferrum.ico" />
+    <Property Id="ARPPRODUCTICON" Value="FerrumIcon" />
+    <Property Id="ARPNOMODIFY" Value="1" />
+    <Property Id="ADDTOPATH" Value="1" />
+    <Property Id="CONTEXTMENU" Value="1" />
+    <Property Id="DESKTOPSHORTCUT" Value="0" />
+    <Property Id="COLLABORATION" Value="0" />
+    <Property Id="AGENTS" Value="1" />
+    <Property Id="TERMINALAGENTS" Value="1" />
+    <Property Id="VAULT" Value="1" />
+    <Property Id="REMOTE" Value="1" />
+    <Property Id="LANGUAGESERVERS" Value="1" />
+
+    <StandardDirectory Id="LocalAppDataFolder">
+      <Directory Id="ProgramsDir" Name="Programs">
+        <Directory Id="INSTALLFOLDER" Name="Ferrum">
+          <Directory Id="FeaturesDir" Name="features" />
+          <Directory Id="ComponentsDir" Name="components">
+            <Directory Id="SymbolsFontDir" Name="symbols-font" />
+            <Directory Id="GrammarsWebDir" Name="grammars-web" />
+            <Directory Id="GrammarsSystemsDir" Name="grammars-systems" />
+            <Directory Id="GrammarsScriptingDir" Name="grammars-scripting" />
+            <Directory Id="GrammarsDataDir" Name="grammars-data" />
+          </Directory>
+        </Directory>
+      </Directory>
+    </StandardDirectory>
+    <StandardDirectory Id="ProgramMenuFolder" />
+    <StandardDirectory Id="DesktopFolder" />
+
+    <Feature Id="Main" Title="Ferrum" Level="1" AllowAbsent="no">
+      <Component Id="FerrumExe" Guid="0f6d7f41-58a2-4b6e-9b0a-6c2f3c1e7a01" Directory="INSTALLFOLDER">
+        <File Id="ferrum.exe" Source="$(var.BinDir)\ferrum.exe" KeyPath="no" />
+        <!-- Licences of the fonts compiled into ferrum.exe (SIL OFL 1.1). -->
+        <File Id="OFL_Inter.txt" Source="$(var.BinDir)\OFL-Inter.txt" KeyPath="no" />
+        <File Id="OFL_JetBrainsMono.txt" Source="$(var.BinDir)\OFL-JetBrainsMono.txt" KeyPath="no" />
+        <!-- Symbols Nerd Font Mono (Nerd Fonts v3.5.1, MIT): its icon sets' licences and the
+             attribution NOTICE that credits each set (CC BY 4.0 among them). -->
+        <File Id="SymbolsNerdFont_LICENSE.txt" Source="$(var.BinDir)\SymbolsNerdFont-LICENSE.txt" KeyPath="no" />
+        <File Id="SymbolsNerdFont_NOTICE.txt" Source="$(var.BinDir)\SymbolsNerdFont-NOTICE.txt" KeyPath="no" />
+        <File Id="SymbolsNerdFont_Apache_2.0.txt" Source="$(var.BinDir)\SymbolsNerdFont-Apache-2.0.txt" KeyPath="no" />
+        <File Id="SymbolsNerdFont_CC_BY_4.0.txt" Source="$(var.BinDir)\SymbolsNerdFont-CC-BY-4.0.txt" KeyPath="no" />
+        <File Id="SymbolsNerdFont_OFL_1.1.txt" Source="$(var.BinDir)\SymbolsNerdFont-OFL-1.1.txt" KeyPath="no" />
+        <RegistryValue Root="HKCU" Key="Software\Ferrum" Name="InstallDir" Type="string" Value="[INSTALLFOLDER]" KeyPath="yes" />
+        <RemoveFolder Id="RemoveInstallFolder" On="uninstall" />
+        <RemoveFolder Id="RemoveProgramsDir" Directory="ProgramsDir" On="uninstall" />
+      </Component>
+      <!-- The feature markers (see the header). The per-user rule of every component here: its
+           KeyPath is a registry value under HKCU, never a file. -->
+      <Component Id="FeatureInstalled" Guid="0f6d7f41-58a2-4b6e-9b0a-6c2f3c1e7a07" Directory="FeaturesDir">
+        <File Id="marker_installed" Name="installed" Source="packaging\windows\feature-marker.txt" KeyPath="no" />
+        <RegistryValue Root="HKCU" Key="Software\Ferrum" Name="FeatureInstalled" Type="integer" Value="1" KeyPath="yes" />
+        <RemoveFolder Id="RemoveFeaturesDir" On="uninstall" />
+        <!-- Ferrum registers the ferrum:// handler itself when Collaboration is turned on: an uninstall
+             must not leave a key that names a deleted exe. -->
+        <RemoveRegistryKey Id="RemoveFerrumUrlKey" Root="HKCU" Key="Software\Classes\ferrum" Action="removeOnUninstall" />
+      </Component>
+      <Component Id="FeatureAgents" Guid="0f6d7f41-58a2-4b6e-9b0a-6c2f3c1e7a08" Directory="FeaturesDir" Condition="AGENTS &lt;&gt; 0 OR REMOVE~=&quot;ALL&quot;">
+        <File Id="marker_agents" Name="agents" Source="packaging\windows\feature-marker.txt" KeyPath="no" />
+        <RegistryValue Root="HKCU" Key="Software\Ferrum" Name="FeatureAgents" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+      <Component Id="FeatureTerminalAgents" Guid="2c00a7e1-f3ec-4b38-9c58-26c779179f27" Directory="FeaturesDir" Condition="TERMINALAGENTS &lt;&gt; 0 OR REMOVE~=&quot;ALL&quot;">
+        <File Id="marker_terminalAgents" Name="terminalAgents" Source="packaging\windows\feature-marker.txt" KeyPath="no" />
+        <RegistryValue Root="HKCU" Key="Software\Ferrum" Name="FeatureTerminalAgents" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+      <Component Id="FeatureVault" Guid="0f6d7f41-58a2-4b6e-9b0a-6c2f3c1e7a0a" Directory="FeaturesDir" Condition="VAULT &lt;&gt; 0 OR REMOVE~=&quot;ALL&quot;">
+        <File Id="marker_vault" Name="vault" Source="packaging\windows\feature-marker.txt" KeyPath="no" />
+        <RegistryValue Root="HKCU" Key="Software\Ferrum" Name="FeatureVault" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+      <Component Id="FeatureRemote" Guid="0f6d7f41-58a2-4b6e-9b0a-6c2f3c1e7a0b" Directory="FeaturesDir" Condition="REMOTE &lt;&gt; 0 OR REMOVE~=&quot;ALL&quot;">
+        <File Id="marker_remote" Name="remote" Source="packaging\windows\feature-marker.txt" KeyPath="no" />
+        <RegistryValue Root="HKCU" Key="Software\Ferrum" Name="FeatureRemote" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+      <Component Id="FeatureLanguageServers" Guid="0f6d7f41-58a2-4b6e-9b0a-6c2f3c1e7a0c" Directory="FeaturesDir" Condition="LANGUAGESERVERS &lt;&gt; 0 OR REMOVE~=&quot;ALL&quot;">
+        <File Id="marker_languageServers" Name="languageServers" Source="packaging\windows\feature-marker.txt" KeyPath="no" />
+        <RegistryValue Root="HKCU" Key="Software\Ferrum" Name="FeatureLanguageServers" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+      <!-- The symbols font (Nerd Fonts, MIT; its five licence files stay in FerrumExe above): a
+           component, found by Ferrum at components\<id>\<file> in the install folder. -->
+      <Component Id="SymbolsFont" Guid="0f6d7f41-58a2-4b6e-9b0a-6c2f3c1e7a0d" Directory="SymbolsFontDir">
+        <File Id="SymbolsNerdFontMono_Regular.ttf" Source="$(var.BinDir)\components\symbols-font\SymbolsNerdFontMono-Regular.ttf" KeyPath="no" />
+        <RegistryValue Root="HKCU" Key="Software\Ferrum" Name="SymbolsFont" Type="integer" Value="1" KeyPath="yes" />
+        <RemoveFolder Id="RemoveSymbolsFontDir" Directory="SymbolsFontDir" On="uninstall" />
+        <RemoveFolder Id="RemoveComponentsDir" Directory="ComponentsDir" On="uninstall" />
+      </Component>
+      <!-- The licence notices of the third-party software in Ferrum (scripts/third-party-notices.sh),
+           and the project's LICENSE when the build has one. -->
+      <Component Id="ThirdPartyNotices" Guid="0f6d7f41-58a2-4b6e-9b0a-6c2f3c1e7a12" Directory="INSTALLFOLDER">
+        <File Id="THIRD_PARTY_NOTICES.txt" Source="$(var.BinDir)\THIRD-PARTY-NOTICES.txt" KeyPath="no" />
+        <?ifdef LicenseFile?>
+        <File Id="LICENSE" Source="$(var.LicenseFile)" KeyPath="no" />
+        <File Id="LICENSE_MIT" Source="$(var.BinDir)\LICENSE-MIT" KeyPath="no" />
+        <File Id="LICENSE_APACHE" Source="$(var.BinDir)\LICENSE-APACHE" KeyPath="no" />
+        <?endif?>
+        <RegistryValue Root="HKCU" Key="Software\Ferrum" Name="ThirdPartyNotices" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+      <Component Id="StartMenu" Guid="0f6d7f41-58a2-4b6e-9b0a-6c2f3c1e7a02" Directory="ProgramMenuFolder">
+        <Shortcut Id="FerrumShortcut" Name="Ferrum" Target="[INSTALLFOLDER]ferrum.exe" WorkingDirectory="INSTALLFOLDER" Icon="FerrumIcon" />
+        <Shortcut Id="FerrumAgentShortcut" Name="Ferrum Agent" Description="Ferrum in Agent Mode" Target="[INSTALLFOLDER]ferrum.exe" Arguments="--agent" WorkingDirectory="INSTALLFOLDER" Icon="FerrumIcon" />
+        <RegistryValue Root="HKCU" Key="Software\Ferrum" Name="StartMenuShortcut" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+    </Feature>
+
+    <!-- Syntax highlighting: the grammar libraries, four groups. All Level 1: a
+         default install has them. The files are named for the version of this MSI (-d Version). -->
+    <Feature Id="SyntaxHighlighting" Title="Syntax highlighting" Level="1">
+      <Component Id="GrammarNotices" Guid="0f6d7f41-58a2-4b6e-9b0a-6c2f3c1e7a13" Directory="INSTALLFOLDER">
+        <File Id="ferrum_grammars_NOTICES.txt" Source="$(var.BinDir)\ferrum-grammars-NOTICES.txt" KeyPath="no" />
+        <RegistryValue Root="HKCU" Key="Software\Ferrum" Name="GrammarNotices" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+      <Feature Id="GrammarsWeb" Title="Web languages" Level="1">
+        <Component Id="GrammarsWebC" Guid="0f6d7f41-58a2-4b6e-9b0a-6c2f3c1e7a0e" Directory="GrammarsWebDir">
+          <File Id="ferrum_grammars_web.dll" Source="$(var.BinDir)\components\grammars-web\ferrum-grammars-web-$(var.Version)-windows-x86_64.dll" KeyPath="no" />
+          <RegistryValue Root="HKCU" Key="Software\Ferrum" Name="GrammarsWeb" Type="integer" Value="1" KeyPath="yes" />
+          <RemoveFolder Id="RemoveGrammarsWebDir" Directory="GrammarsWebDir" On="uninstall" />
+          <RemoveFolder Id="RemoveComponentsDirWeb" Directory="ComponentsDir" On="uninstall" />
+        </Component>
+      </Feature>
+      <Feature Id="GrammarsSystems" Title="Systems languages" Level="1">
+        <Component Id="GrammarsSystemsC" Guid="0f6d7f41-58a2-4b6e-9b0a-6c2f3c1e7a0f" Directory="GrammarsSystemsDir">
+          <File Id="ferrum_grammars_systems.dll" Source="$(var.BinDir)\components\grammars-systems\ferrum-grammars-systems-$(var.Version)-windows-x86_64.dll" KeyPath="no" />
+          <RegistryValue Root="HKCU" Key="Software\Ferrum" Name="GrammarsSystems" Type="integer" Value="1" KeyPath="yes" />
+          <RemoveFolder Id="RemoveGrammarsSystemsDir" Directory="GrammarsSystemsDir" On="uninstall" />
+          <RemoveFolder Id="RemoveComponentsDirSystems" Directory="ComponentsDir" On="uninstall" />
+        </Component>
+      </Feature>
+      <Feature Id="GrammarsScripting" Title="Scripting languages" Level="1">
+        <Component Id="GrammarsScriptingC" Guid="0f6d7f41-58a2-4b6e-9b0a-6c2f3c1e7a10" Directory="GrammarsScriptingDir">
+          <File Id="ferrum_grammars_scripting.dll" Source="$(var.BinDir)\components\grammars-scripting\ferrum-grammars-scripting-$(var.Version)-windows-x86_64.dll" KeyPath="no" />
+          <RegistryValue Root="HKCU" Key="Software\Ferrum" Name="GrammarsScripting" Type="integer" Value="1" KeyPath="yes" />
+          <RemoveFolder Id="RemoveGrammarsScriptingDir" Directory="GrammarsScriptingDir" On="uninstall" />
+          <RemoveFolder Id="RemoveComponentsDirScripting" Directory="ComponentsDir" On="uninstall" />
+        </Component>
+      </Feature>
+      <Feature Id="GrammarsData" Title="Data and markup formats" Level="1">
+        <Component Id="GrammarsDataC" Guid="0f6d7f41-58a2-4b6e-9b0a-6c2f3c1e7a11" Directory="GrammarsDataDir">
+          <File Id="ferrum_grammars_data.dll" Source="$(var.BinDir)\components\grammars-data\ferrum-grammars-data-$(var.Version)-windows-x86_64.dll" KeyPath="no" />
+          <RegistryValue Root="HKCU" Key="Software\Ferrum" Name="GrammarsData" Type="integer" Value="1" KeyPath="yes" />
+          <RemoveFolder Id="RemoveGrammarsDataDir" Directory="GrammarsDataDir" On="uninstall" />
+          <RemoveFolder Id="RemoveComponentsDirData" Directory="ComponentsDir" On="uninstall" />
+        </Component>
+      </Feature>
+    </Feature>
+
+    <!-- Collaboration: no UI, public property COLLABORATION (default 0). A fresh default install has no
+         ferrum:// handler and no marker; an upgrade (WIX_UPGRADE_DETECTED) keeps the handler, through feature-state migration (MigrateFeatureStates). Moving
+         UrlHandler here from Main did not change its component GUID. -->
+    <Feature Id="Collaboration" Title="Collaboration" Level="1">
+      <Level Value="0" Condition="COLLABORATION &lt;&gt; 1 AND NOT Installed AND NOT WIX_UPGRADE_DETECTED" />
+      <!-- The ferrum:// URL handler (collaboration invite links). Ferrum
+           validates the link strictly and only shows the join prompt: nothing joins by itself.
+           "%1" is the last argument after - -open-url; anything that breaks out of the quotes
+           adds arguments, and then Ferrum ignores the whole command line. -->
+      <Component Id="UrlHandler" Guid="0f6d7f41-58a2-4b6e-9b0a-6c2f3c1e7a06" Directory="INSTALLFOLDER">
+        <RegistryValue Root="HKCU" Key="Software\Classes\ferrum" Value="URL:Ferrum collaboration link" Type="string" KeyPath="yes" />
+        <RegistryValue Root="HKCU" Key="Software\Classes\ferrum" Name="URL Protocol" Value="" Type="string" />
+        <RegistryValue Root="HKCU" Key="Software\Classes\ferrum\DefaultIcon" Value="&quot;[INSTALLFOLDER]ferrum.exe&quot;,0" Type="string" />
+        <RegistryValue Root="HKCU" Key="Software\Classes\ferrum\shell\open\command" Value="&quot;[INSTALLFOLDER]ferrum.exe&quot; --open-url &quot;%1&quot;" Type="string" />
+      </Component>
+      <Component Id="FeatureCollaboration" Guid="0f6d7f41-58a2-4b6e-9b0a-6c2f3c1e7a09" Directory="FeaturesDir">
+        <File Id="marker_collaboration" Name="collaboration" Source="packaging\windows\feature-marker.txt" KeyPath="no" />
+        <RegistryValue Root="HKCU" Key="Software\Ferrum" Name="FeatureCollaboration" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+    </Feature>
+
+    <Feature Id="DesktopIcon" Title="Desktop shortcut" Level="1">
+      <Level Value="0" Condition="DESKTOPSHORTCUT = 0 AND NOT Installed AND NOT WIX_UPGRADE_DETECTED" />
+      <Component Id="DesktopShortcutC" Guid="0f6d7f41-58a2-4b6e-9b0a-6c2f3c1e7a05" Directory="DesktopFolder">
+        <Shortcut Id="FerrumDesktopShortcut" Name="Ferrum" Target="[INSTALLFOLDER]ferrum.exe" WorkingDirectory="INSTALLFOLDER" Icon="FerrumIcon" />
+        <Shortcut Id="FerrumAgentDesktopShortcut" Name="Ferrum Agent" Description="Ferrum in Agent Mode" Target="[INSTALLFOLDER]ferrum.exe" Arguments="--agent" WorkingDirectory="INSTALLFOLDER" Icon="FerrumIcon" />
+        <RegistryValue Root="HKCU" Key="Software\Ferrum" Name="DesktopShortcut" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+    </Feature>
+
+    <Feature Id="AddToPath" Title="Add Ferrum to PATH (current user)" Level="1">
+      <Level Value="0" Condition="ADDTOPATH = 0 AND NOT Installed" />
+      <Component Id="UserPath" Guid="0f6d7f41-58a2-4b6e-9b0a-6c2f3c1e7a03" Directory="INSTALLFOLDER">
+        <Environment Id="PATH" Name="PATH" Value="[INSTALLFOLDER]" Permanent="no" Part="last" Action="set" System="no" />
+        <RegistryValue Root="HKCU" Key="Software\Ferrum" Name="AddToPath" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+    </Feature>
+
+    <!-- "Open with Ferrum" on folders, folder backgrounds and files (on by default, CONTEXTMENU=0 turns it off). -->
+    <Feature Id="ContextMenu" Title="&quot;Open with Ferrum&quot; in Explorer" Level="1">
+      <Level Value="0" Condition="CONTEXTMENU = 0 AND NOT Installed" />
+      <Component Id="ContextMenuReg" Guid="0f6d7f41-58a2-4b6e-9b0a-6c2f3c1e7a04" Directory="INSTALLFOLDER">
+        <RegistryValue Root="HKCU" Key="Software\Classes\Directory\shell\Ferrum" Value="Open with Ferrum" Type="string" KeyPath="yes" />
+        <RegistryValue Root="HKCU" Key="Software\Classes\Directory\shell\Ferrum" Name="Icon" Value="[INSTALLFOLDER]ferrum.exe" Type="string" />
+        <RegistryValue Root="HKCU" Key="Software\Classes\Directory\shell\Ferrum\command" Value="&quot;[INSTALLFOLDER]ferrum.exe&quot; &quot;%V&quot;" Type="string" />
+        <RegistryValue Root="HKCU" Key="Software\Classes\Directory\Background\shell\Ferrum" Value="Open with Ferrum" Type="string" />
+        <RegistryValue Root="HKCU" Key="Software\Classes\Directory\Background\shell\Ferrum" Name="Icon" Value="[INSTALLFOLDER]ferrum.exe" Type="string" />
+        <RegistryValue Root="HKCU" Key="Software\Classes\Directory\Background\shell\Ferrum\command" Value="&quot;[INSTALLFOLDER]ferrum.exe&quot; &quot;%V&quot;" Type="string" />
+        <RegistryValue Root="HKCU" Key="Software\Classes\*\shell\Ferrum" Value="Open with Ferrum" Type="string" />
+        <RegistryValue Root="HKCU" Key="Software\Classes\*\shell\Ferrum" Name="Icon" Value="[INSTALLFOLDER]ferrum.exe" Type="string" />
+        <RegistryValue Root="HKCU" Key="Software\Classes\*\shell\Ferrum\command" Value="&quot;[INSTALLFOLDER]ferrum.exe&quot; &quot;%1&quot;" Type="string" />
+      </Component>
+    </Feature>
+  </Package>
+</Wix>
