@@ -15,9 +15,10 @@ Status: alpha. Expect bugs and missing pieces.
 - **No GPU needed.** Ferrum has its own CPU renderer. It is the default on Windows and inside WSL. On Linux with
   a native GPU driver the GPU renderer is used; `FERRUM_RENDERER=software` forces the CPU one.
 - **Its own GUI, in Rust.** No framework underneath. Ferrum uses no GUI toolkit and no web technology: no
-  Electron, Qt, GTK, egui or web view. Layout, widgets, text, menus and rendering are Ferrum's own Rust code,
-  on top of small libraries for the window (winit), fonts (cosmic-text) and the terminal
-  (alacritty_terminal). All of Ferrum's own code is Rust. Two dependencies bring C: the tree-sitter grammars
+  Electron, Qt, GTK, egui or web view. Layout, widgets, text, menus and rendering are Ferrum's own Rust code.
+  Rendering is in the `ferrum-gfx` crate: a CPU rasterizer that draws every pixel itself, and a GPU renderer
+  on wgpu (Vulkan, OpenGL or Metal). Ferrum uses small libraries for the window (winit), GPU access (wgpu),
+  font shaping (cosmic-text) and the terminal (alacritty_terminal). All of Ferrum's own code is Rust. Two dependencies bring C: the tree-sitter grammars
   and the TLS crypto.
 - **Native and small.** One program: no Node, no browser engine. The Linux release binary is 39.3 MB without
   its optional components.
