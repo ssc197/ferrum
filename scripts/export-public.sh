@@ -13,8 +13,9 @@
 # What it does:
 #   1. `git archive HEAD` into <dest-dir>: the tracked files of the current commit only. Uncommitted changes and
 #      untracked files are not in the copy (a warning says so when there are any).
-#   2. Removes docs/, Summary.md and .work/ from the copy: they stay in the development repository.
-#   3. Reports: (a) the three are gone; (b) no text file of the copy names a path into them (a broken reference);
+#   2. Removes docs/, Summary.md, .work/ and scripts/sync-public.sh from the copy: they stay in the development
+#      repository.
+#   3. Reports: (a) they are gone; (b) no text file of the copy names a path into them (a broken reference);
 #      (c) a leak scan: failures for the maintainer's own user name and home path, other people's Windows home
 #      paths, e-mail addresses, the words in FORBIDDEN_WORDS and commit-message trailers; warnings for `.claude/`.
 #   The exit status is non-zero when any failure was reported or a --check command failed.
@@ -80,6 +81,9 @@ esac
 case "$REPO" in "$DEST"/*) echo "export-public: the checkout is inside $DEST; refusing" >&2; exit 2;; esac
 if [ -z "$TARGET" ]; then TARGET="$(dirname "$DEST")/.export-target"; fi
 
+# The development-only paths (relative to the copy; no spaces).
+DEV_ONLY="docs Summary.md .work scripts/sync-public.sh"
+
 FAILS=0
 fail() { echo "FAIL: $*"; FAILS=$((FAILS+1)); }
 warn() { echo "warn: $*"; }
@@ -92,12 +96,12 @@ git -C "$REPO" archive HEAD | tar -x -C "$DEST"
 echo "exported $(git -C "$REPO" rev-parse --short HEAD) into $DEST"
 
 # ---- 2. the development-only paths -------------------------------------------------------------------
-for p in docs Summary.md .work; do rm -rf -- "${DEST:?}/$p"; done
+for p in $DEV_ONLY; do rm -rf -- "${DEST:?}/$p"; done
 
 # ---- 3. the report -----------------------------------------------------------------------------------
 echo
 echo "== (a) removed paths"
-for p in docs Summary.md .work; do
+for p in $DEV_ONLY; do
   if [ -e "$DEST/$p" ]; then fail "$p still exists in the copy"; else echo "ok: $p is not in the copy"; fi
 done
 

@@ -220,6 +220,7 @@ scripts/screenshots.sh                  -> none
 scripts/check-built-manifest.sh         -> none
 scripts/sync-to-windows.sh              -> none
 scripts/export-public.sh                -> none
+scripts/sync-public.sh                  -> none
 scripts/wsl-e2e/*                       -> none
 scripts/test-changed.sh                 -> none
 scripts/test-windows.sh                 -> none
