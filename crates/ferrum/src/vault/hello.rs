@@ -47,6 +47,9 @@ pub const SOFTWARE: &str = "Its key is not in a security chip (TPM): Windows kee
 
 const QUESTION_ON: &str = "Unlock the vault with Windows Hello?";
 const QUESTION_AGAIN: &str = "Set up Windows Hello again?";
+const IDLE_SET: &str = "The vault locks after 15 minutes without use; change it with Lock When Idle.";
+/// A locked passphrase vault: its Lock When Idle is inside the file, not known before the Unlock.
+const IDLE_UNKNOWN: &str = "The vault keeps its Lock When Idle time, or locks after 15 minutes without use if it is Never; change it with Lock When Idle.";
 const CONTINUE: &str = "Continue...";
 const SAVED: &str = "I Saved It";
 const COPY: &str = "Copy";
@@ -224,7 +227,7 @@ fn require(wb: &mut Workbench, _cx: &mut Cx) {
         None => return wb.notify(Level::Info, "Save a key first: the vault is made then."),
     };
     let passphrase = kind == Some(KeyKind::Passphrase);
-    let (question, detail) = if again { (QUESTION_AGAIN, again_detail()) } else { (QUESTION_ON, on_detail(passphrase)) };
+    let (question, detail) = if again { (QUESTION_AGAIN, again_detail()) } else { (QUESTION_ON, on_detail(passphrase, known_idle(wb, &state))) };
     let m = Modal::new(question, &detail, &[CONTINUE, "Cancel"], 1, move |wb, _, i| {
         if i != 0 {
             return;
@@ -238,11 +241,28 @@ fn require(wb: &mut Workbench, _cx: &mut Cx) {
     super::show_modal(wb, m);
 }
 
-/// What turning it on does and does not protect.
-pub fn on_detail(passphrase: bool) -> String {
+/// The open vault's Lock When Idle (`Some(None)`: Never); None when it is not known (locked).
+fn known_idle(wb: &Workbench, state: &VaultState) -> Option<Option<u32>> {
+    matches!(state, VaultState::Open).then(|| wb.agent.custom.vault.snap.as_deref().and_then(|s| s.auto_lock))
+}
+
+/// When the vault will lock once Windows Hello is on: 15 minutes where Lock When Idle is Never
+/// (always from Credential Manager, which does not use it), else the passphrase vault's time.
+/// `known`: the open vault's time (`Some(None)`: Never); None: not known (a locked vault).
+pub fn idle_sentence(passphrase: bool, known: Option<Option<u32>>) -> String {
+    match (passphrase, known) {
+        (true, None) => IDLE_UNKNOWN.to_string(),
+        (true, Some(Some(m))) => format!("The vault keeps locking after {m} minutes without use."),
+        _ => IDLE_SET.to_string(),
+    }
+}
+
+/// What turning it on does and does not protect, and when the vault will lock.
+pub fn on_detail(passphrase: bool, known: Option<Option<u32>>) -> String {
     let from = if passphrase { "The vault will stop asking for your passphrase." } else { "The vault's key is removed from Windows Credential Manager." };
+    let idle = idle_sentence(passphrase, known);
     format!(
-        "{from} Each Unlock asks for your Windows Hello PIN, face or fingerprint, and other programs running as you cannot open the vault while it is locked or Ferrum is closed. This does not protect the keys while the vault is unlocked: they are in Ferrum's memory. Next you get a recovery key: if Windows Hello stops working (a PIN reset, a new computer), it is the only way to open the vault. Your saved keys are kept."
+        "{from} Each Unlock asks for your Windows Hello PIN, face or fingerprint, and other programs running as you cannot open the vault while it is locked or Ferrum is closed. This does not protect the keys while the vault is unlocked: they are in Ferrum's memory. {idle} Next you get a recovery key: if Windows Hello stops working (a PIN reset, a new computer), it is the only way to open the vault. Your saved keys are kept."
     )
 }
 
@@ -453,6 +473,24 @@ mod tests {
         let cmds: Vec<String> = change_entries(true).iter().filter_map(|e| match e { MenuEntry::Item { command, .. } => Some(command.clone()), _ => None }).collect();
         assert_eq!(cmds, ["vault.stopWindowsHello", "vault.requireWindowsHello", "vault.lockWhenIdle"]);
         assert_eq!(COMMANDS[0].0, CHANGE_COMMAND);
+    }
+
+    /// The confirmation says when the vault will lock: 15 minutes where Lock When Idle is Never
+    /// (and from Credential Manager, which does not use it), else the time kept.
+    #[test]
+    fn the_confirmation_says_lock_when_idle() {
+        const SET: &str = "The vault locks after 15 minutes without use; change it with Lock When Idle.";
+        assert_eq!(idle_sentence(false, Some(None)), SET);
+        assert_eq!(idle_sentence(true, Some(None)), SET);
+        assert_eq!(idle_sentence(true, Some(Some(5))), "The vault keeps locking after 5 minutes without use.");
+        assert_eq!(idle_sentence(true, Some(Some(60))), "The vault keeps locking after 60 minutes without use.");
+        assert_eq!(idle_sentence(true, Some(Some(15))), "The vault keeps locking after 15 minutes without use.");
+        // a locked passphrase vault: its time is not known yet
+        assert_eq!(idle_sentence(true, None), IDLE_UNKNOWN);
+        assert!(on_detail(false, Some(None)).contains(SET));
+        assert!(on_detail(true, Some(Some(5))).contains("The vault keeps locking after 5 minutes without use."));
+        assert!(on_detail(true, Some(Some(5))).ends_with("Your saved keys are kept."));
+        assert!(!again_detail().contains("minutes"), "Set Up Again keeps the time");
     }
 
     #[test]

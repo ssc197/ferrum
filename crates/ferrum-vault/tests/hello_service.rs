@@ -283,6 +283,73 @@ fn lock_when_idle_is_offered_for_windows_hello() {
     assert!(s.idle_lock_at.is_some());
 }
 
+/// Turning Windows Hello on sets Lock When Idle to 15 minutes where it was Never (from the store,
+/// whose time is not used, always), in the switch's own write: no second write after it.
+#[test]
+fn windows_hello_starts_at_15_minutes_where_lock_when_idle_was_never() {
+    let mut f = Fx::new(true);
+    assert_eq!(f.snap().auto_lock, None);
+    f.hello_on();
+    let s = f.snap();
+    assert_eq!((s.kind, s.auto_lock), (Some(KeyKind::UserKey), Some(15)));
+    assert!(s.idle_lock_at.is_some());
+    assert!(!f.root().join("vault.bin.rekey").exists());
+    // A passphrase vault with Never: 15 too.
+    f.run(Command::StopRequiringUserKey { passphrase: Some(sv(PASS)), recovery: None }).unwrap();
+    f.run(Command::SetAutoLock { minutes: None }).unwrap();
+    assert_eq!(f.snap().auto_lock, None);
+    f.run(Command::RequireUserKey { recovery: RecoveryKey::generate().unwrap(), current: Some(sv(PASS)) }).unwrap();
+    assert_eq!(f.snap().auto_lock, Some(15));
+    // Another window reads it from the file.
+    let mut g = f.second(true);
+    g.run(Command::UnlockWithUserKey).unwrap();
+    assert_eq!(g.snap().auto_lock, Some(15));
+}
+
+/// A passphrase vault's own Lock When Idle is kept when it turns Windows Hello on.
+#[test]
+fn a_passphrase_vaults_lock_when_idle_is_kept() {
+    let mut f = Fx::new(true);
+    f.hello_on();
+    f.run(Command::StopRequiringUserKey { passphrase: Some(sv(PASS)), recovery: None }).unwrap();
+    for m in [5, 60] {
+        f.run(Command::SetAutoLock { minutes: Some(m) }).unwrap();
+        f.run(Command::RequireUserKey { recovery: RecoveryKey::generate().unwrap(), current: Some(sv(PASS)) }).unwrap();
+        let s = f.snap();
+        assert_eq!((s.kind, s.auto_lock), (Some(KeyKind::UserKey), Some(m)), "{m} minutes");
+        f.run(Command::StopRequiringUserKey { passphrase: Some(sv(PASS)), recovery: None }).unwrap();
+    }
+}
+
+/// Set Up Windows Hello Again keeps the time set, Never included.
+#[test]
+fn set_up_again_keeps_lock_when_idle() {
+    let mut f = Fx::new(true);
+    f.hello_on();
+    for m in [Some(60), None, Some(5)] {
+        f.run(Command::SetAutoLock { minutes: m }).unwrap();
+        f.hello_on();
+        assert_eq!(f.snap().auto_lock, m, "{m:?}");
+    }
+}
+
+/// Turning Windows Hello off keeps the time set: a passphrase vault uses it; the store ignores it.
+#[test]
+fn turning_it_off_keeps_lock_when_idle() {
+    let mut f = Fx::new(true);
+    f.hello_on();
+    f.run(Command::SetAutoLock { minutes: Some(60) }).unwrap();
+    f.run(Command::StopRequiringUserKey { passphrase: Some(sv(PASS)), recovery: None }).unwrap();
+    let s = f.snap();
+    assert_eq!((s.kind, s.auto_lock), (Some(KeyKind::Passphrase), Some(60)));
+    f.run(Command::RequireUserKey { recovery: RecoveryKey::generate().unwrap(), current: Some(sv(PASS)) }).unwrap();
+    f.run(Command::StopRequiringUserKey { passphrase: None, recovery: None }).unwrap();
+    let s = f.snap();
+    assert_eq!((s.kind, s.auto_lock), (Some(KeyKind::KeyStore), None), "the store does not use it");
+    f.run(Command::RequirePassphrase { new: sv(PASS) }).unwrap();
+    assert_eq!(f.snap().auto_lock, Some(60), "kept in the file");
+}
+
 #[test]
 fn a_key_store_vault_put_in_its_place_is_opened_by_nothing() {
     let mut f = Fx::new(true);

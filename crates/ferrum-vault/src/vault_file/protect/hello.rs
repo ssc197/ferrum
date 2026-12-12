@@ -13,7 +13,7 @@
 //!
 //! | Step | Done | Stops here: what opens `vault.bin` |
 //! |---|---|---|
-//! | 1 | reload; the old form checked (a passphrase vault: the passphrase typed now must open the file on disk); the next generation under F, wrapped under C's signature and under the recovery key; from the store, the old item's fingerprint added to the mark; written as `vault.bin.rekey` | the old means; its next open removes the pending file. C is left on Windows (a later Windows Hello vault never uses it) |
+//! | 1 | reload; the old form checked (a passphrase vault: the passphrase typed now must open the file on disk); the next generation (Lock When Idle 15 minutes where it was Never) under F, wrapped under C's signature and under the recovery key; from the store, the old item's fingerprint added to the mark; written as `vault.bin.rekey` | the old means; its next open removes the pending file. C is left on Windows (a later Windows Hello vault never uses it) |
 //! | 2 | verify: the pending file read from disk; its header the one written; F unwrapped by both wraps (the signature's wrap key and the recovery key) and equal; decrypted; compared | the old means, as 1 |
 //! | 3 | commit | Windows Hello (C) or the recovery key; from the store, the mark makes the next Unlock delete the old item |
 //! | 4 | read back, three tries | as 3 (`Reopen` when it could not be read: nothing deleted) |
@@ -42,6 +42,9 @@ use super::*;
 use crate::recovery::RecoveryKey;
 use crate::user_key::{Hardware, UserKey};
 use crate::vault_file::{drop_credential, key_from_recovery, key_from_user_key, new_user_header, unwrap_key, wrap_aad};
+
+/// Lock When Idle (minutes) a vault gets when it turns Windows Hello on with none set.
+pub const HELLO_AUTO_LOCK_MINUTES: u32 = 15;
 
 /// How the user shows they are there when Windows Hello is turned off.
 pub enum Presence<'a> {
@@ -121,6 +124,12 @@ impl VaultFile {
         next.generation += 1;
         if next.id.is_none() {
             next.id = Some(new_id()?);
+        }
+        // Lock When Idle starts at 15 minutes where it was Never (a key-store vault's time is not
+        // used: it counts as Never); a passphrase vault's time and Set Up Again keep theirs. In
+        // `next`, so it is in the one verified write of the new form.
+        if from == KeyKind::KeyStore || (from == KeyKind::Passphrase && next.auto_lock_minutes.is_none()) {
+            next.auto_lock_minutes = Some(HELLO_AUTO_LOCK_MINUTES);
         }
         if from == KeyKind::KeyStore {
             add_mark(&mut next.store_leftover, fingerprint(key_to_item(&self.key).as_bytes()))?;

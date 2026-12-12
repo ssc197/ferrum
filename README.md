@@ -119,7 +119,8 @@ Every line describes code that is in the tree today.
   - **Windows Hello**: your PIN, face or fingerprint. The file's key is stored nowhere: it is unlocked by a
     key in the TPM, and each unlock shows the Windows Hello prompt. You also get a recovery key, shown once,
     for when Windows Hello cannot be used (a PIN reset, a new computer). **Use Windows Hello** in the Vault
-    view switches to it; Lock When Idle locks it again after 5, 15 or 60 minutes without use.
+    view switches to it; Lock When Idle locks it again after 5, 15 or 60 minutes without use;
+    Windows Hello starts at 15 minutes when no time is set.
 - Agents never unlock the vault: while it is locked, an agent's request is refused and Ferrum offers you
   Unlock. No agent can bring up the Windows Hello prompt through Ferrum.
 - Add a key with a name, an address (or a pasted `curl` line) and the key.

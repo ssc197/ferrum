@@ -48,6 +48,8 @@ fn where_windows_hello_is_offered_the_protection_row_and_the_setting_offer_it() 
     assert!(visible.contains(&key), "{}", st["settingsEditor"]);
     assert_eq!(st["settingsEditor"]["values"][key], "credentialManager");
     assert_eq!(state(&e, "m.json")["modal"]["message"], "Unlock the vault with Windows Hello?");
+    let detail = state(&e, "m.json")["modal"]["detail"].as_str().unwrap_or_default().to_string();
+    assert!(detail.contains("The vault locks after 15 minutes without use; change it with Lock When Idle."), "{detail}");
     let file = std::fs::read_to_string(e.cfg.join("settings.json")).unwrap_or_default();
     assert!(!file.contains(key), "nothing written: {file}");
     assert_eq!(file_kind(&e), Some(KeyKind::KeyStore), "nothing switched without the user's answers");
