@@ -10,7 +10,8 @@
 //! * The vault opens on first need. A key-store vault opens (and, when there is none and
 //!   the store answers, is created) silently; a passphrase vault waits for
 //!   [`Command::Unlock`]. A vault that does not open is never written: its state is
-//!   [`VaultState::Failed`] until [`Command::StartOver`] moves it aside.
+//!   [`VaultState::Failed`] until [`Command::StartOver`] moves it aside; a vault of a newer
+//!   format ([`crate::vault_file::NEWER`]) is not moved aside: Start Over is refused.
 //! * No secret value reaches a snapshot, an event, an error message or a `Debug` output:
 //!   values travel as [`SecretValue`] only, inbound.
 //! * Tests run on the engine's workers (`Engine::submit`); each result comes back
@@ -101,7 +102,8 @@ pub enum VaultState {
     /// before its first need).
     Locked,
     Open,
-    /// The vault does not open (damaged, or its key is gone). It is never written.
+    /// The vault does not open (damaged, or its key is gone). It is never written. A vault
+    /// made by a newer Ferrum says [`crate::vault_file::NEWER`] and is never moved aside either.
     Failed(String),
 }
 
@@ -4019,6 +4021,11 @@ impl State {
         let root = self.dir()?.root().to_path_buf();
         if self.kind.is_none() && self.failed.is_none() {
             return Err(fail(FailureCode::NoVault, "the vault is not set up yet"));
+        }
+        // A newer Ferrum's vault is not damaged: never moved aside (read-only here).
+        if let Err(e @ VaultFileError::Newer(_)) = VaultFile::probe(&root) {
+            log::info!("vault: Start Over refused: {e:?}");
+            return Err(fail(FailureCode::VaultFailed, vault_file::NEWER));
         }
         self.close_vault();
         // A vault.bin already gone (removed while open) has nothing to move aside, unless a

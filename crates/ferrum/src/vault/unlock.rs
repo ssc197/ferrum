@@ -126,6 +126,7 @@ pub const LOCKED: &str = "The vault is locked.";
 pub const UNLOCK_LINK: &str = "Unlock...";
 pub const OPEN_FOLDER_LINK: &str = "Open Folder";
 pub const START_OVER_LINK: &str = "Start Over...";
+pub use ferrum_vault::vault_file::NEWER;
 const SET_QUESTION: &str = "Protect the vault with a passphrase?";
 const NEW_PROMPT: &str = "New vault passphrase (at least 8 characters)";
 const REPEAT_PROMPT: &str = "Type the passphrase again";
@@ -155,7 +156,13 @@ pub fn lock_note(kind: Option<KeyKind>, windows: bool) -> Option<&'static str> {
 }
 
 fn failed_text(why: &str) -> String {
-    format!("The vault could not be opened: {why}")
+    if newer(why) { NEWER.to_string() } else { format!("The vault could not be opened: {why}") }
+}
+
+/// A vault made by a newer Ferrum (the service's [`NEWER`]): read-only here. It is said as it
+/// is and never offered Start Over.
+pub(super) fn newer(why: &str) -> bool {
+    why == NEWER
 }
 
 /// The two failed states that have their own banner, from the snapshot.
@@ -177,7 +184,9 @@ pub(super) fn flags(wb: &Workbench) -> Flags {
 /// change's own sentences as the service wrote them, else "could not be opened" with the reason.
 pub(super) fn failed_sentence(wb: &Workbench, why: &str) -> String {
     let f = flags(wb);
-    if f.form_changed {
+    if newer(why) {
+        NEWER.to_string()
+    } else if f.form_changed {
         ferrum_vault::service::FORM_CHANGED.to_string()
     } else if f.recoverable {
         ferrum_vault::service::RECOVER.to_string()
@@ -510,6 +519,8 @@ fn start_over(wb: &mut Workbench, _cx: &mut Cx) {
     let (state, kind) = match vault(wb) {
         Some((VaultState::Open, _)) => return wb.notify(Level::Info, START_OVER_OPEN),
         Some((VaultState::None { .. }, _)) => return wb.notify(Level::Info, START_OVER_NONE),
+        // a newer Ferrum's vault is not damaged: nothing moves it aside
+        Some((VaultState::Failed(why), _)) if newer(&why) => return wb.notify(Level::Error, NEWER),
         Some(v) => v,
         None => return,
     };
@@ -662,6 +673,8 @@ fn banner_of(v: Option<(VaultState, Option<KeyKind>)>, elsewhere: bool, status: 
 fn state_rows(v: Option<(VaultState, Option<KeyKind>)>, elsewhere: bool, flags: Flags, drift: &[ferrum_vault::seal::Drift]) -> Vec<CRow> {
     use super::protect::{RECOVER_LINK, USE_LINK};
     match v {
+        // A vault made by a newer Ferrum: read-only; an update opens it. Never Start Over.
+        Some((VaultState::Failed(why), _)) if newer(&why) => vec![banner_row(NEWER.into()), link(OPEN_FOLDER_LINK, "vault.openFolder")],
         // A passphrase vault replaced by one that does not need it. Nothing
         // opens it but Use This Vault...'s confirmed dialog: no Unlock link
         Some((VaultState::Failed(_), _)) if flags.form_changed => vec![
@@ -814,6 +827,26 @@ mod tests {
         // another failure is as before
         let r = banner_of(failed("damaged", None), false, None, None, Flags::default(), &[]);
         assert_eq!(labels(&r), [failed_text("damaged").as_str(), OPEN_FOLDER_LINK, START_OVER_LINK]);
+    }
+
+    /// A vault made by a newer Ferrum: its own sentence and Open Folder only; never Start
+    /// Over (the file is fine, an update opens it), whatever the flags say. A damaged vault
+    /// still offers Start Over.
+    #[test]
+    fn a_vault_of_a_newer_format_never_offers_start_over() {
+        use ferrum_vault::vault_file::NEWER;
+        assert_eq!(NEWER, "This vault was made by a newer version of Ferrum. Update Ferrum to open it. Your keys are safe in the file.");
+        for kind in [None, Some(KeyKind::KeyStore), Some(KeyKind::Passphrase), Some(KeyKind::UserKey)] {
+            for flags in [Flags::default(), Flags { form_changed: true, recoverable: false }, Flags { form_changed: false, recoverable: true }] {
+                let r = banner_of(Some((VaultState::Failed(NEWER.into()), kind)), false, None, None, flags, &[]);
+                assert_eq!(labels(&r), [NEWER, OPEN_FOLDER_LINK], "{kind:?} {flags:?}");
+                assert!(!r.iter().any(|x| x.label == START_OVER_LINK || x.key.contains("startOver")));
+            }
+        }
+        assert_eq!(failed_text(NEWER), NEWER, "said as it is, never \"could not be opened\"");
+        assert!(!NEWER.contains("damaged"));
+        let r = banner_of(Some((VaultState::Failed("the vault file is damaged: x".into()), None)), false, None, None, Flags::default(), &[]);
+        assert_eq!(labels(&r), [failed_text("the vault file is damaged: x").as_str(), OPEN_FOLDER_LINK, START_OVER_LINK]);
     }
 
     #[test]

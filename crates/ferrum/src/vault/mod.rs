@@ -541,6 +541,7 @@ pub fn decorate_status(wb: &mut Workbench) {
         Some(VaultState::None { .. }) => ("Vault", "There is no vault yet. Click to open the Vault."),
         Some(VaultState::Locked) => ("Vault locked", "The vault is locked. Click to open the Vault."),
         Some(VaultState::Open) => ("Vault unlocked", "The vault is unlocked. Click to open the Vault."),
+        Some(VaultState::Failed(why)) if unlock::newer(why) => ("Vault needs attention", "This vault was made by a newer version of Ferrum. Update Ferrum to open it. Click to open the Vault."),
         Some(VaultState::Failed(_)) => ("Vault needs attention", "The vault could not be opened. Click to open the Vault."),
     };
     let mut tip = tip.to_string();

@@ -101,11 +101,16 @@ pub const LOCK_FILE: &str = "vault.lock";
 pub const PENDING_REKEY_FILE: &str = "vault.bin.rekey";
 
 const MAGIC: &[u8; 4] = b"FRVT";
+/// What a vault of a newer format says ([`VaultFileError::Newer`]): this build cannot open it,
+/// and nothing here changes it.
+pub const NEWER: &str = "This vault was made by a newer version of Ferrum. Update Ferrum to open it. Your keys are safe in the file.";
 const VERSION: u8 = 1;
 const KIND_KEYSTORE: u8 = 1;
 const KIND_PASSPHRASE: u8 = 2;
 const KIND_USER_KEY: u8 = 3;
 const KIND_KEYSTORE_ITEM: u8 = 4;
+/// The highest key kind this build knows; a higher one is a newer format.
+const KIND_MAX: u8 = KIND_KEYSTORE_ITEM;
 const ITEM_LEN: usize = 16;
 /// A wrapped 32-byte key: the key and its tag.
 const WRAP_LEN: usize = 32 + 16;
@@ -198,6 +203,10 @@ pub enum VaultFileError {
     ForeignItem { legacy: bool },
     /// The file is not a vault of this version, is cut short, or has impossible values.
     Damaged(String),
+    /// A vault header of a format this build does not know (a newer header version or key
+    /// kind): made by a newer Ferrum. Never read further, never written, never moved aside;
+    /// it says [`NEWER`]. The string is the detail, for the log only.
+    Newer(String),
     /// The file on disk has a lower generation than the one this handle holds: an older
     /// copy was put back. Nothing is read from it.
     Replaced,
@@ -218,6 +227,7 @@ impl fmt::Display for VaultFileError {
             VaultFileError::WrongKey => f.write_str("the key does not open the vault (a wrong passphrase or key, or a damaged file)"),
             VaultFileError::ForeignItem { .. } => f.write_str("the system keyring holds an entry that is not this vault's"),
             VaultFileError::Damaged(s) => write!(f, "the vault file is damaged: {s}"),
+            VaultFileError::Newer(_) => f.write_str(NEWER),
             VaultFileError::Replaced => f.write_str("vault.bin was replaced by an older copy"),
             VaultFileError::KeyStore(e) => write!(f, "{e}"),
             VaultFileError::UserKey(e) => write!(f, "{e}"),
@@ -448,6 +458,10 @@ impl Header {
         if b.len() < 6 || &b[..4] != MAGIC {
             return Err(VaultFileError::Damaged("not a Ferrum vault file".into()));
         }
+        // a version or a key kind above the known ones: a newer Ferrum's file, not a damaged one
+        if b[4] > VERSION {
+            return Err(VaultFileError::Newer(format!("vault file version {}", b[4])));
+        }
         if b[4] != VERSION {
             return Err(VaultFileError::Damaged(format!("vault file version {} is not supported", b[4])));
         }
@@ -508,6 +522,7 @@ impl Header {
                 p.check()?;
                 Ok((Header::passphrase(salt, p), o + 12))
             }
+            k if k > KIND_MAX => Err(VaultFileError::Newer(format!("key kind {k}"))),
             k => Err(VaultFileError::Damaged(format!("unknown key kind {k}"))),
         }
     }
@@ -1395,6 +1410,10 @@ impl VaultFile {
     /// of the first file moved when there was none.
     pub fn start_new(dir: &Path, today: &str) -> Result<PathBuf, VaultFileError> {
         let held = WriteLock::take(dir)?;
+        // a newer Ferrum's vault is not damaged: never moved aside
+        if let Err(e @ VaultFileError::Newer(_)) = Self::probe_header(dir) {
+            return Err(e);
+        }
         let present: Vec<&str> = [VAULT_FILE, PENDING_REKEY_FILE, protect::KEPT_PASSPHRASE_FILE].into_iter().filter(|f| std::fs::symlink_metadata(dir.join(f)).is_ok()).collect();
         if present.is_empty() {
             return Err(VaultFileError::Io(io::Error::new(io::ErrorKind::NotFound, "there is no vault file to move aside")));

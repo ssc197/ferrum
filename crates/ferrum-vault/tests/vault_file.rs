@@ -515,3 +515,39 @@ fn two_processes_write_through_the_lock() {
     }
     assert_eq!(v.len(), 45);
 }
+
+/// A header with a valid magic but a key kind or a format version this build does not know
+/// was made by a newer Ferrum: `Newer`, never `Damaged`, and nothing touches the file. Start
+/// Over refuses it. Bytes that are not a vault header stay `Damaged`.
+#[test]
+fn a_vault_of_a_newer_format_is_newer_not_damaged_and_is_left_as_it_is() {
+    let ks = MemoryKeyStore::new();
+    for (at, byte) in [(5usize, 99u8), (4, 9)] {
+        let d = tempfile::tempdir().unwrap();
+        let mut v = VaultFile::create(d.path(), NewKey::KeyStore(&ks)).unwrap();
+        v.apply(vec![set("mcp:github", CANARY)]).unwrap();
+        drop(v);
+        let p = d.path().join("vault.bin");
+        let mut b = std::fs::read(&p).unwrap();
+        b[at] = byte;
+        std::fs::write(&p, &b).unwrap();
+        let names = files(d.path());
+        let item = ks.raw();
+        assert!(matches!(VaultFile::probe(d.path()), Err(VaultFileError::Newer(_))), "byte {at} = {byte}");
+        assert!(matches!(VaultFile::open(d.path(), Unlock::KeyStore(&ks)), Err(VaultFileError::Newer(_))));
+        assert!(matches!(VaultFile::open(d.path(), Unlock::Passphrase(&sv("first passphrase"))), Err(VaultFileError::Newer(_))));
+        assert!(matches!(VaultFile::start_new(d.path(), "2026-12-12"), Err(VaultFileError::Newer(_))), "Start Over never moves it");
+        assert_eq!(VaultFile::open(d.path(), Unlock::KeyStore(&ks)).unwrap_err().to_string(), NEWER);
+        assert_eq!(std::fs::read(&p).unwrap(), b, "the file is unchanged");
+        assert_eq!(files(d.path()), names, "nothing added, moved or removed");
+        assert_eq!(ks.raw(), item, "the keyring item is unchanged");
+    }
+    assert_eq!(NEWER, "This vault was made by a newer version of Ferrum. Update Ferrum to open it. Your keys are safe in the file.");
+    // not a vault header, or one cut short: damaged as before
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path().join("vault.bin");
+    for bytes in [&b"XXXX\x01\x01rest of it"[..], &b"FRVT\x01"[..], &b"FRVT\x00\x01rest"[..], &b"FRVT\x01\x00rest"[..]] {
+        std::fs::write(&p, bytes).unwrap();
+        assert!(matches!(VaultFile::probe(d.path()), Err(VaultFileError::Damaged(_))), "{bytes:?}");
+    }
+}
