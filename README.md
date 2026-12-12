@@ -1,7 +1,7 @@
 <p align="center"><img src="assets/brand/png/ferrum-128.png" width="96" height="96" alt="The Ferrum icon: a white letter F on a rust-coloured rounded square"></p>
 <h1 align="center">Ferrum</h1>
 
-Ferrum: a fast, native code editor written in Rust. VS Code's feel, no Electron, no GPU needed, near-zero idle CPU. Runs on Windows, Linux and macOS, with Windows as the main target and WSL, Claude Code and Codex built in.
+Ferrum: an agent-first code editor written in Rust. Claude Code and Codex built in through its own Agent Client Protocol (ACP) client and bridges, written in Rust from scratch: no Node.js, no plugin, no adapter to install. Keys kept out of the agent's reach. VS Code's feel, no Electron, no GPU needed, near-zero idle CPU. Runs on Windows, Linux and macOS, with Windows as the main target and WSL built in.
 
 Status: alpha. Expect bugs and missing pieces.
 
@@ -9,6 +9,10 @@ Status: alpha. Expect bugs and missing pieces.
 
 ## Why Ferrum
 
+- **Agents built in, natively.** Ferrum speaks the Agent Client Protocol (ACP) through its own client, written
+  in Rust. Claude Code and Codex connect through built-in bridges that run inside Ferrum and talk to the `claude`
+  and `codex` programs you installed: no Node.js, no plugin, no adapter to download. Any other ACP agent can be
+  added in the settings.
 - **Idle means idle.** Ferrum redraws only when something changes. It has no render loop, and no timer runs
   while nothing is pending. Tests count wakeups and fail when an idle window is not at zero. The one exception
   is the caret blink, which stops after 10 seconds.
