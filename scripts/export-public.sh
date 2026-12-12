@@ -107,8 +107,9 @@ glob_match() { # glob_match <relative path> <glob> (the glob's * crosses /)
   case "$1" in $2) return 0;; esac; return 1
 }
 excepted() { # excepted <relative path> <exception-array-name>; prints nothing, returns 0 when excepted
-  local -n arr="$2"; local e
-  for e in "${arr[@]}"; do glob_match "$1" "${e%%|*}" && return 0; done
+  # (no `local -n`: macOS ships bash 3.2; the name is one of this script's own array names)
+  local e
+  eval 'for e in "${'"$2"'[@]}"; do glob_match "$1" "${e%%|*}" && return 0; done'
   return 1
 }
 # scan <description of the pattern> <grep options...> -- ...: prints "file:line:text" hits of the copy
@@ -152,8 +153,11 @@ case "$ME" in
   *) report_hits "the maintainer's user name" "$(scan -i -w -F -e "$ME")";;
 esac
 # (a path that ends at Users, or goes on with a quote or a separator, names nobody; the comparison ignores case)
-report_hits "/mnt/<drive>/Users/ followed by a name" "$(scan -E '/mnt/[a-z]/Users/[A-Za-z0-9_<%$]' | grep -Eiv "/mnt/[a-z]/Users/${PLACEHOLDER_USERS}([^A-Za-z0-9_-]|$)" || true)"
-report_hits 'C:\Users\ followed by a name' "$(scan -E '[A-Za-z]:\\{1,4}Users\\{1,4}[A-Za-z0-9_<%$]' | grep -Eiv "[A-Za-z]:\\\\{1,4}Users\\\\{1,4}${PLACEHOLDER_USERS}([^A-Za-z0-9_-]|$)" || true)"
+# (the patterns are built first: bash 3.2, macOS's, reads backslashes in quotes nested in "$(...)" differently)
+MNT_OK="/mnt/[a-z]/Users/${PLACEHOLDER_USERS}([^A-Za-z0-9_-]|\$)"
+WIN_OK='[A-Za-z]:\\{1,4}Users\\{1,4}'"${PLACEHOLDER_USERS}"'([^A-Za-z0-9_-]|$)'
+report_hits "/mnt/<drive>/Users/ followed by a name" "$(scan -E '/mnt/[a-z]/Users/[A-Za-z0-9_<%$]' | grep -Eiv "$MNT_OK" || true)"
+report_hits 'C:\Users\ followed by a name' "$(scan -E '[A-Za-z]:\\{1,4}Users\\{1,4}[A-Za-z0-9_<%$]' | grep -Eiv "$WIN_OK" || true)"
 
 # e-mail addresses
 # Every match is looked at on its own. The user and password part of a URL (https://user:pw@host) is not an
