@@ -1,8 +1,7 @@
 //! The user's key: a signing key that only the user can use (Windows Hello: a PIN, face or
 //! fingerprint each time), so the vault key of a `key_kind` 3 vault ([`crate::vault_file`])
 //! is never stored anywhere a program running as the user can read it. The vault key is
-//! wrapped under a key derived from the signature of a random challenge
-//! only a signature of the same credential over the same challenge unwraps
+//! wrapped under a key derived from the signature of a random challenge: only a signature of the same credential over the same challenge unwraps
 //! it, so the signature must be deterministic (an RSA PKCS#1 v1.5 signature is).
 //!
 //! [`WindowsHello`] (Windows only) is the real one, over `ferrum_platform::hello`.
