@@ -118,7 +118,7 @@ pub const UNLOCK_LINK: &str = "Unlock...";
 pub const OPEN_FOLDER_LINK: &str = "Open Folder";
 pub const START_OVER_LINK: &str = "Start Over...";
 const SET_QUESTION: &str = "Protect the vault with a passphrase?";
-const NEW_PROMPT: &str = "New vault passphrase (at least 12 characters)";
+const NEW_PROMPT: &str = "New vault passphrase (at least 8 characters)";
 const REPEAT_PROMPT: &str = "Type the passphrase again";
 const UNLOCK_PROMPT: &str = "Vault passphrase";
 const OLD_PROMPT: &str = "Current vault passphrase";
@@ -134,7 +134,7 @@ pub const GUEST: &str = "The vault is only available to the host.";
 const START_OVER_OPEN: &str = "The vault is open; lock it first or change its passphrase.";
 const START_OVER_NONE: &str = "The vault is not set up yet; there is nothing to replace.";
 /// Characters a new passphrase needs at least.
-const MIN_CHARS: usize = 12;
+const MIN_CHARS: usize = 8;
 
 /// What Lock does not protect on Windows with the vault's key in Credential Manager: said where the lock state is described, for that vault only. Its last
 /// sentence names where the passphrase is offered (the only hint of it).
@@ -336,7 +336,7 @@ pub(super) fn prompt(
     }
 }
 
-/// A new passphrase: at least 12 characters, and a value the vault can keep.
+/// A new passphrase: at least 8 characters, and a value the vault can keep.
 fn check_new(s: &str) -> Result<(), String> {
     if s.chars().count() < MIN_CHARS {
         return Err(format!("The passphrase needs at least {MIN_CHARS} characters."));

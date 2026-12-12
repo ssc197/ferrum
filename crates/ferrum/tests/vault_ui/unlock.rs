@@ -122,7 +122,7 @@ fn a_mismatch_starts_again_and_creates_nothing() {
     assert_eq!(code, 0, "{out}");
     let a = state(&e, "a.json");
     assert_eq!(a["notifications"], serde_json::json!(["The passphrases do not match."]));
-    assert_eq!(a["quickInput"]["message"], "New vault passphrase (at least 12 characters)", "the first prompt again");
+    assert_eq!(a["quickInput"]["message"], "New vault passphrase (at least 8 characters)", "the first prompt again");
     assert_eq!(a["quickInput"]["len"], 0);
     let b = state(&e, "b.json");
     assert!(b["quickInput"].is_null());
@@ -136,15 +136,15 @@ fn a_mismatch_starts_again_and_creates_nothing() {
 #[test]
 fn a_short_passphrase_is_refused_in_the_prompt() {
     let e = env();
-    let s = format!("{REFRESH}cmd vault.setPassphrase\n{SET_DIALOG_OK}{}text elevenchars\nkey enter\nwait 200\n{}", asking("set"), dump(&e, "a.json"));
+    let s = format!("{REFRESH}cmd vault.setPassphrase\n{SET_DIALOG_OK}{}text sevench\nkey enter\nwait 200\n{}", asking("set"), dump(&e, "a.json"));
     let (code, out) = run(&e, &s);
     assert_eq!(code, 0, "{out}");
     let a = state(&e, "a.json");
     let msg = a["quickInput"]["message"].as_str().unwrap_or_default();
-    assert!(msg.contains("at least 12 characters"), "{msg}");
-    assert_ne!(msg, "New vault passphrase (at least 12 characters)", "the reason replaced the message");
+    assert!(msg.contains("at least 8 characters"), "{msg}");
+    assert_ne!(msg, "New vault passphrase (at least 8 characters)", "the reason replaced the message");
     assert_eq!(a["quickInput"]["mode"], "secret", "the prompt stays");
-    assert_eq!(a["quickInput"]["len"], 11);
+    assert_eq!(a["quickInput"]["len"], 7);
     assert_eq!(a["vault"]["unlock"]["asking"], "set");
     assert!(!vault_dir(&e).join("vault.bin").exists());
 }
@@ -242,7 +242,7 @@ fn change_passphrase_needs_the_old_one_and_the_new_one_opens_the_next_run() {
     let (code, out) = run(&e, &s);
     assert_eq!(code, 0, "{out}");
     assert_eq!(state(&e, "o.json")["quickInput"]["message"], "Current vault passphrase");
-    assert_eq!(state(&e, "n.json")["quickInput"]["message"], "New vault passphrase (at least 12 characters)");
+    assert_eq!(state(&e, "n.json")["quickInput"]["message"], "New vault passphrase (at least 8 characters)");
     let w = state(&e, "w.json");
     assert_eq!(w["vault"]["file"]["state"], "locked", "a wrong old passphrase changes nothing");
     let b = state(&e, "b.json");

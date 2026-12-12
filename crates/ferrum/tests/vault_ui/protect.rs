@@ -112,7 +112,7 @@ const PASSPHRASE: &str = "zq7canary horse battery staple";
 /// A seeded key's secret (the canary in it).
 const SECRET: &str = "sk-zq7canary-1-0123456789";
 /// The first new-passphrase prompt's message.
-const NEW_PROMPT: &str = "New vault passphrase (at least 12 characters)";
+const NEW_PROMPT: &str = "New vault passphrase (at least 8 characters)";
 
 /// The store's name in this build's texts.
 fn store() -> &'static str {
@@ -530,18 +530,18 @@ fn mismatched_passphrases_ask_again_and_change_nothing() {
     unchanged(&e, &item, &bin);
 }
 
-/// A passphrase under 12 characters is refused in the prompt, which stays.
+/// A passphrase under 8 characters is refused in the prompt, which stays.
 #[test]
 fn a_short_passphrase_is_refused_in_the_prompt() {
     let e = env();
     seed_key_store_vault(&e);
     let (item, bin) = (store_item(&e), vault_bin(&e));
-    let s = format!("{REFRESH}cmd vault.requirePassphrase\n{DIALOG_OK}{}text elevenchars\nkey enter\nwait 200\n{}", asking("set"), dump(&e, "a.json"));
+    let s = format!("{REFRESH}cmd vault.requirePassphrase\n{DIALOG_OK}{}text sevench\nkey enter\nwait 200\n{}", asking("set"), dump(&e, "a.json"));
     let (code, out) = run_with_store(&e, &s);
     assert_eq!(code, 0, "{out}");
     let a = state(&e, "a.json");
     let msg = a["quickInput"]["message"].as_str().unwrap_or_default();
-    assert!(msg.contains("at least 12 characters") && msg != NEW_PROMPT, "the reason replaced the message: {msg}");
+    assert!(msg.contains("at least 8 characters") && msg != NEW_PROMPT, "the reason replaced the message: {msg}");
     assert_eq!(a["quickInput"]["mode"], "secret", "the prompt stays");
     assert_eq!(a["vault"]["unlock"]["asking"], "set");
     unchanged(&e, &item, &bin);
