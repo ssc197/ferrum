@@ -248,9 +248,11 @@ pub fn keystore_choice(test_mode: bool, headless: bool, debug: bool) -> KeyStore
 }
 
 /// The service's configuration for this window: the config directory, and its key store
-/// ([`keystore_choice`]). The OS item is service `Ferrum Vault`, account `vault-key-v1`, or a
-/// per-directory account when `FERRUM_CONFIG_DIR` overrides it, hashed from the variable's
-/// bytes as given so development builds never touch the real vault's key. The item the builds
+/// ([`keystore_choice`]). The OS items are service `Ferrum Vault`: each key-store vault's own
+/// item (account `vault-key-v2-<id>`, the id in its header), and the shared item of the vaults
+/// of before, account `vault-key-v1`, or a per-directory account when `FERRUM_CONFIG_DIR`
+/// overrides it, hashed from the variable's bytes as given so development builds never touch
+/// the real vault's key. The item the builds
 /// before the rename kept under `Ferrum Connections` is moved to it when it opens the vault.
 /// Also: no key store can answer in this run ([`VaultUi::no_store`]).
 fn config(test_mode: bool, headless: bool) -> (ServiceConfig, KeyStoreChoice, bool) {

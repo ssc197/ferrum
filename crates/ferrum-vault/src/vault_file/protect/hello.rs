@@ -125,6 +125,10 @@ impl VaultFile {
         if from == KeyKind::KeyStore {
             add_mark(&mut next.store_leftover, fingerprint(key_to_item(&self.key).as_bytes()))?;
         }
+        // The own item stays recorded: step 5 and every later settle read it.
+        if let Some(id) = self.header.item {
+            next.key_item = Some(crate::vault_file::hex(&id));
+        }
         let f: Key = Zeroizing::new(random()?);
         let (written, hk) = new_user_header(&f, uk, rk)?;
         let Some(new_cred) = written.user.map(|u| u.cred) else { return Err(VaultFileError::Refused("no credential".into())) };
@@ -308,10 +312,15 @@ impl VaultFile {
 
     /// "Off" to the OS store (the lock is held, presence checked): `protect`'s "off" without the kept file.
     fn user_key_to_store(&mut self, ks: &dyn KeyStore, both_names: bool, clock: &dyn Clock) -> Result<Switched, VaultFileError> {
+        // The item K2 goes to: the vault's own (the one it records, else a new empty one), or
+        // with both names (or a store of one item) the shared one.
+        let mut recorded = self.plain.clone();
+        let (written, target) = if both_names { (Header::KEY_STORE, ItemRef::Shared(ks)) } else { new_key_item(ks, &mut recorded)? };
+        let target_ks = target.get();
         // The items: absent, or one this vault marked.
-        let cur = ks.load().map_err(VaultFileError::KeyStore)?;
+        let cur = target_ks.load().map_err(VaultFileError::KeyStore)?;
         if cur.as_ref().is_some_and(|v| !marked(&self.plain.store_leftover, &fingerprint(v))) {
-            log::warn!("vault: the keyring item {} holds a key that is not this vault's; Windows Hello stays", ks.name());
+            log::warn!("vault: the keyring item {} holds a key that is not this vault's; Windows Hello stays", target_ks.name());
             return Err(VaultFileError::ForeignItem { legacy: false });
         }
         let mut held_now: Vec<String> = cur.as_ref().map(|v| fingerprint(v)).into_iter().collect();
@@ -325,12 +334,13 @@ impl VaultFile {
             }
             held_now.extend(old.as_ref().map(|v| fingerprint(v)));
         }
-        // K2's fingerprint marked, under F.
-        let every_name_read = both_names || ks.legacy().is_none();
+        // K2's fingerprint marked, under F, with the own item recorded.
+        let every_name_read = both_names || (ks.legacy().is_none() && !target.is_own());
         let k2: Key = Zeroizing::new(random()?);
         let item = key_to_item(&k2);
         let fp2 = fingerprint(item.as_bytes());
         let mut marked_plain = self.plain.clone();
+        marked_plain.key_item = recorded.key_item.clone();
         if every_name_read {
             marked_plain.store_leftover.retain(|m| held_now.iter().fold(false, |hit, h| hit | same(h.as_bytes(), m.as_bytes())));
         }
@@ -346,7 +356,6 @@ impl VaultFile {
         if every_name_read {
             next.store_leftover.clear();
         }
-        let written = Header::KEY_STORE;
         let bytes = seal(&k2, &written, &next)?;
         drop(k2);
         let pending = self.dir.join(PENDING_REKEY_FILE);
@@ -356,9 +365,9 @@ impl VaultFile {
         let both = both_names.then(|| BothItems::new(ks));
         let store: &dyn KeyStore = match &both {
             Some(b) => b,
-            None => ks,
+            None => target_ks,
         };
-        let undo = |back: Option<&[u8]>| undo_off(&self.dir, ks, both.as_ref(), item.as_bytes(), back);
+        let undo = |back: Option<&[u8]>| undo_off(&self.dir, target_ks, both.as_ref(), item.as_bytes(), back);
         if let Err(e) = store.store(item.as_bytes()) {
             undo(None);
             return Err(VaultFileError::KeyStore(e));
@@ -370,7 +379,7 @@ impl VaultFile {
                 if back.as_ref().is_some_and(|b| key_from_item(b).is_ok()) {
                     return Err(VaultFileError::ForeignItem { legacy: false });
                 }
-                return Err(VaultFileError::Refused(format!("the new key did not read back the same from the keyring item {}", ks.name())));
+                return Err(VaultFileError::Refused(format!("the new key did not read back the same from the keyring item {}", target_ks.name())));
             }
             Err(e) => {
                 undo(None);
@@ -389,7 +398,7 @@ impl VaultFile {
             },
             Ok(None) => {
                 undo(None);
-                return Err(VaultFileError::Refused(format!("the keyring item {} was gone before the new vault file was verified", ks.name())));
+                return Err(VaultFileError::Refused(format!("the keyring item {} was gone before the new vault file was verified", target_ks.name())));
             }
             Err(e) => {
                 undo(None);

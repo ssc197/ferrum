@@ -148,6 +148,19 @@
 //!   store item opens `vault.bin`, or `vault.bin` is absent.
 //! * `store_key_item_for` is wired into `store::secure_the_key`.
 //!
+//! # The vault's own store item
+//!
+//! With a store that has own items (the OS store), each key-store vault's key is in its own item,
+//! named by the id in its header and recorded in its plaintext (`key_item`) in every form. A
+//! switch to the store writes that item (a vault that never had one gets a new id, recorded in
+//! the mark's write of step 1, so a stop after the store write leaves an item the next settle
+//! finds); a switch away from the store, and every settle, reads that item, then the shared item
+//! `vault-key-v1` and the item of before the rename, and deletes only those holding a marked old
+//! key of this vault. An item holding any other value is another vault's and is never written or
+//! deleted. A store of one item (the tests' `MemoryKeyStore`, `BothItems` in the folder of before
+//! the rename) works as before: that item, and the header without an id. The move of a vault of
+//! before to its own item is in `own_item`.
+//!
 //! `vault.lock`: the functions that run under it take `&WriteLock` (proof the caller holds
 //! it); [`VaultFile::settle_leftover`] takes it itself, so it must not be called while it is
 //! held (debug builds panic, see `WriteLock`). For the conversions: the
@@ -162,7 +175,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use super::{
-    Entry, Header, Key, KeyKind, KdfParams, key_from_item, MAGIC, MAX_HEADER, PENDING_REKEY_FILE, Plain, SALT_LEN, Stamp, VAULT_FILE, VaultFile, VaultFileError, WriteLock, derive, key_to_item, new_id, random, read_file, seal, unseal,
+    Entry, Header, ItemRef, Key, KeyKind, KdfParams, item_id_from_hex, key_from_item, new_key_item, MAGIC, MAX_HEADER, PENDING_REKEY_FILE, Plain, SALT_LEN, Stamp, VAULT_FILE, VaultFile, VaultFileError, WriteLock, derive, key_to_item, new_id, random, read_file, seal, unseal,
     write_atomic,
 };
 use zeroize::Zeroizing;
@@ -337,15 +350,35 @@ macro_rules! stop_point {
 /// Both structs are taken apart whole (no `..`): a member added later does not compile here
 /// until it is compared.
 fn same_plain(a: &Plain, b: &Plain) -> bool {
-    let Plain { generation, id, created, store_leftover, auto_lock_minutes, sealed, other, secrets } = a;
-    let Plain { generation: generation_b, id: id_b, created: created_b, store_leftover: store_leftover_b, auto_lock_minutes: auto_lock_minutes_b, sealed: sealed_b, other: other_b, secrets: secrets_b } = b;
+    let Plain { generation, id, created, store_leftover, auto_lock_minutes, sealed, key_item, shared_key_left, other, secrets } = a;
+    let Plain {
+        generation: generation_b,
+        id: id_b,
+        created: created_b,
+        store_leftover: store_leftover_b,
+        auto_lock_minutes: auto_lock_minutes_b,
+        sealed: sealed_b,
+        key_item: key_item_b,
+        shared_key_left: shared_key_left_b,
+        other: other_b,
+        secrets: secrets_b,
+    } = b;
     let entries = secrets.len() == secrets_b.len()
         && secrets.iter().zip(secrets_b).all(|((ka, ea), (kb, eb))| {
             let Entry { v, prev, changed } = ea;
             let Entry { v: v_b, prev: prev_b, changed: changed_b } = eb;
             ka == kb && v.expose() == v_b.expose() && prev.as_ref().map(|p| p.expose()) == prev_b.as_ref().map(|p| p.expose()) && changed == changed_b
         });
-    entries && generation == generation_b && id == id_b && created == created_b && sealed == sealed_b && store_leftover == store_leftover_b && auto_lock_minutes == auto_lock_minutes_b && other == other_b
+    entries
+        && generation == generation_b
+        && id == id_b
+        && created == created_b
+        && sealed == sealed_b
+        && store_leftover == store_leftover_b
+        && auto_lock_minutes == auto_lock_minutes_b
+        && key_item == key_item_b
+        && shared_key_left == shared_key_left_b
+        && other == other_b
 }
 
 /// Step 2: read `pending` from disk; refuse unless its header is `written` (the one this
@@ -608,8 +641,10 @@ impl VaultFile {
             Ok(_) | Err(VaultFileError::Damaged(_)) => {}
             Err(e) => return Err(e),
         }
-        let items = [Some(ks.load()), ks.legacy().map(|l| l.load())];
-        for item in items.into_iter().flatten() {
+        // The own items `vault.bin` and a key-store pending file name, then the shared ones.
+        let own: Vec<_> = [VAULT_FILE, PENDING_REKEY_FILE].iter().filter_map(|f| header_at(&dir.join(f)).ok().flatten().and_then(|h| h.item)).filter_map(|id| ks.vault_item(&id)).collect();
+        let items = own.iter().map(|o| Some(o.load())).chain([Some(ks.load()), ks.legacy().map(|l| l.load())]);
+        for item in items.flatten() {
             match item {
                 Ok(Some(it)) => {
                     if !matches!(item_opens_here(dir, &it), Ok(false)) {
@@ -728,6 +763,10 @@ impl VaultFile {
         next.generation += 1;
         if next.id.is_none() {
             next.id = Some(new_id()?);
+        }
+        // The own item stays recorded: step 5 and every later settle read it.
+        if let Some(id) = self.header.item {
+            next.key_item = Some(super::hex(&id));
         }
         add_mark(&mut next.store_leftover, fingerprint(key_to_item(&self.key).as_bytes()))?;
         let salt: [u8; SALT_LEN] = random()?;
@@ -850,9 +889,14 @@ impl VaultFile {
         }
         // 0. The passphrase against the file on disk, before any store read; then the items.
         self.check_passphrase(current)?;
-        let cur = ks.load().map_err(VaultFileError::KeyStore)?;
+        // The item K2 goes to: the vault's own (the one it records, else a new empty one), or
+        // with both names (or a store of one item) the shared one, as before.
+        let mut recorded = self.plain.clone();
+        let (written, target) = if both_names { (Header::KEY_STORE, ItemRef::Shared(ks)) } else { new_key_item(ks, &mut recorded)? };
+        let target_ks = target.get();
+        let cur = target_ks.load().map_err(VaultFileError::KeyStore)?;
         if cur.as_ref().is_some_and(|v| !marked(&self.plain.store_leftover, &fingerprint(v))) {
-            log::warn!("vault: the keyring item {} holds a key that is not this vault's; the passphrase stays", ks.name());
+            log::warn!("vault: the keyring item {} holds a key that is not this vault's; the passphrase stays", target_ks.name());
             return Err(VaultFileError::ForeignItem { legacy: false });
         }
         let mut held_now: Vec<String> = cur.as_ref().map(|v| fingerprint(v)).into_iter().collect();
@@ -866,15 +910,16 @@ impl VaultFile {
             }
             held_now.extend(old.as_ref().map(|v| fingerprint(v)));
         }
-        // 1. K2's fingerprint added to the mark (an earlier one stays), still under P. When step
-        // 0 read every name that could hold a marked item (both names, or no legacy name), a
-        // fingerprint that no item read holds records an item that is gone (settle's rule): it
-        // is dropped in this same write.
-        let every_name_read = both_names || ks.legacy().is_none();
+        // 1. K2's fingerprint added to the mark (an earlier one stays), still under P, with the
+        // own item recorded. When step 0 read every name that could hold a marked item (both
+        // names, or one item and no legacy name), a fingerprint that no item read holds records
+        // an item that is gone (settle's rule): it is dropped in this same write.
+        let every_name_read = both_names || (ks.legacy().is_none() && !target.is_own());
         let k2: Key = Zeroizing::new(random()?);
         let item = key_to_item(&k2);
         let fp2 = fingerprint(item.as_bytes());
         let mut marked_plain = self.plain.clone();
+        marked_plain.key_item = recorded.key_item.clone();
         if every_name_read {
             marked_plain.store_leftover.retain(|m| held_now.iter().fold(false, |hit, h| hit | same(h.as_bytes(), m.as_bytes())));
         }
@@ -895,10 +940,9 @@ impl VaultFile {
         let mut next = self.plain.clone();
         next.generation += 1;
         next.store_leftover.retain(|m| !same(m.as_bytes(), fp2.as_bytes()));
-        if both_names || ks.legacy().is_none() {
+        if every_name_read {
             next.store_leftover.clear();
         }
-        let written = Header::KEY_STORE;
         let bytes = seal(&k2, &written, &next)?;
         #[cfg(feature = "test-hooks")]
         let bytes = match test_hooks::take_alter_pending() {
@@ -918,9 +962,9 @@ impl VaultFile {
         let both = both_names.then(|| BothItems::new(ks));
         let store: &dyn KeyStore = match &both {
             Some(b) => b,
-            None => ks,
+            None => target_ks,
         };
-        let undo = |back: Option<&[u8]>| undo_off(&self.dir, ks, both.as_ref(), item.as_bytes(), back);
+        let undo = |back: Option<&[u8]>| undo_off(&self.dir, target_ks, both.as_ref(), item.as_bytes(), back);
         if let Err(e) = store.store(item.as_bytes()) {
             undo(None);
             return Err(VaultFileError::KeyStore(e));
@@ -933,7 +977,7 @@ impl VaultFile {
                     // Another vault key, not a garbled copy of this switch's write: left alone.
                     return Err(VaultFileError::ForeignItem { legacy: false });
                 }
-                return Err(VaultFileError::Refused(format!("the new key did not read back the same from the keyring item {}", ks.name())));
+                return Err(VaultFileError::Refused(format!("the new key did not read back the same from the keyring item {}", target_ks.name())));
             }
             Err(e) => {
                 undo(None);
@@ -953,7 +997,7 @@ impl VaultFile {
             },
             Ok(None) => {
                 undo(None);
-                return Err(VaultFileError::Refused(format!("the keyring item {} was gone before the new vault file was verified", ks.name())));
+                return Err(VaultFileError::Refused(format!("the keyring item {} was gone before the new vault file was verified", target_ks.name())));
             }
             Err(e) => {
                 undo(None);
@@ -1053,7 +1097,10 @@ impl VaultFile {
         let mut why: Option<String> = None;
         let mut foreign = false;
         let mut ends = Vec::with_capacity(2);
-        let items: Vec<&dyn KeyStore> = std::iter::once(ks).chain(ks.legacy()).collect();
+        // The vault's own item (the header's, else the one recorded), then the shared ones.
+        let own_id = self.header.item.or_else(|| self.plain.key_item.as_deref().and_then(item_id_from_hex));
+        let own_item = own_id.and_then(|id| ks.vault_item(&id));
+        let items: Vec<&dyn KeyStore> = own_item.as_deref().into_iter().chain(std::iter::once(ks)).chain(ks.legacy()).collect();
         for item in items {
             let end = match item.load() {
                 Err(e) => {
@@ -1279,6 +1326,11 @@ pub mod test_hooks {
         OffStored,
         OffVerified,
         OffCommitted,
+        /// The move of a vault of before to its own item (`own_item`).
+        MoveOnPending,
+        MoveOnStored,
+        MoveOnVerified,
+        MoveOnCommitted,
     }
 
     type PathHook = Box<dyn FnOnce(&Path)>;
@@ -1504,3 +1556,5 @@ pub mod test_hooks {
 
 mod hello;
 pub use hello::{Leave, Presence};
+mod own_item;
+pub(crate) use own_item::opens_as_move;

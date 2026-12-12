@@ -76,9 +76,10 @@ pub struct ServiceConfig {
     pub user_key: Option<Arc<dyn UserKey>>,
 }
 
-/// The OS key item's account: `vault-key-v1`, or `vault-key-v1:<16 hex of FNV-1a 64 of the
-/// path's bytes>` for an overridden config directory (`FERRUM_CONFIG_DIR`), so a test or a
-/// development build never replaces the real vault's key. Hash the path as given (not
+/// The shared OS key item's account of the vaults of before (each vault now has its own item,
+/// `vault_file`'s key_kind 4, and moves there from this one): `vault-key-v1`, or
+/// `vault-key-v1:<16 hex of FNV-1a 64 of the path's bytes>` for an overridden config directory
+/// (`FERRUM_CONFIG_DIR`), so a test or a development build never replaces the real vault's key. Hash the path as given (not
 /// canonicalised): the app and the harness must agree on the bytes.
 pub fn key_account(overridden_config_dir: Option<&Path>) -> String {
     match overridden_config_dir {
@@ -2708,6 +2709,10 @@ impl State {
     /// the vault's first use.
     fn settle_legacy_key(&mut self) {
         if self.agent_call || self.kind != Some(KeyKind::KeyStore) || self.is_open() || self.failed.is_some() || self.keep_legacy() || self.settle_failed {
+            return;
+        }
+        // A vault with its own item never had its key under the legacy name: no read at all.
+        if self.dir.as_ref().is_some_and(|d| matches!(VaultFile::probe_item(d.root()), Ok(Some(_)))) {
             return;
         }
         let ks = self.cfg.keystore.clone();
