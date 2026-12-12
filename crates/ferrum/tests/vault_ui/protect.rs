@@ -238,12 +238,14 @@ fn the_status_row_always_says_how_the_vault_unlocks() {
     for (name, st, want, rest) in [
         ("ks-locked.json", "locked", kept(), vec![]),
         ("ks-open.json", "open", kept(), vec![]),
-        ("pp-open.json", "open", unlocks(), vec![]),
-        ("pp-locked.json", "locked", unlocks(), vec!["The vault is locked.".to_string(), "Unlock...".to_string()]),
+        // an open passphrase vault: Lock right on the row; locked: the row says so and offers Unlock
+        ("pp-open.json", "open", unlocks(), vec![p::LOCK_LINK.to_string()]),
+        ("pp-locked.json", "locked", unlocks(), vec!["Unlock...".to_string()]),
     ] {
         let d = state(&e, name);
         assert_eq!(d["vault"]["file"]["state"], st, "{name}");
-        let mut b = vec![want.clone()];
+        let first = if name == "pp-locked.json" { p::LOCKED_PASSPHRASE.to_string() } else { want.clone() };
+        let mut b = vec![first];
         b.extend(rest);
         assert_eq!(banner(&e, name), b, "{name}: the status row first");
         assert!(tooltip(&e, name).contains(&want), "{name}: {}", tooltip(&e, name));
@@ -583,13 +585,13 @@ fn a_failed_delete_is_said_plainly_and_try_again_finishes() {
     assert!(warned[0].1.ends_with("or choose Try Again."), "{}", warned[0].1);
     let n = a["notifications"].to_string();
     assert!(!n.contains("was removed"), "never said removed: {n}");
-    assert_eq!(banner(&e, "a.json"), [unlocks(), warned[0].1.clone(), p::TRY_AGAIN_LINK.to_string()]);
+    assert_eq!(banner(&e, "a.json"), [unlocks(), p::LOCK_LINK.to_string(), warned[0].1.clone(), p::TRY_AGAIN_LINK.to_string()]);
     let rows = state(&e, "go.json")["vault"]["tree"]["list"].clone();
     let link = rows.as_array().and_then(|r| r.iter().find(|x| x["label"] == p::TRY_AGAIN_LINK)).cloned().unwrap_or(Value::Null);
     assert_eq!(link["key"], "link:vault.removeLeftoverKey", "the row's link runs Try Again: {rows}");
     assert_eq!(a["vault"]["protect"]["leftover"], true, "the old key is still there");
     let b = state(&e, "b.json");
-    assert_eq!(banner(&e, "b.json"), [unlocks()], "the row went");
+    assert_eq!(banner(&e, "b.json"), [unlocks(), p::LOCK_LINK.to_string()], "the row went");
     assert!(toasts(&e, "b.json").contains(&("Info".to_string(), p::leftover_removed(store()))), "{:?}", toasts(&e, "b.json"));
     assert_eq!(b["vault"]["protect"]["leftover"], false);
     assert_eq!(store_item(&e), None, "Try Again removed it");
@@ -653,6 +655,62 @@ fn a_first_vault_can_start_with_a_passphrase() {
     assert_eq!(file_kind(&e), Some(KeyKind::Passphrase));
 }
 
+/// The Protection row shows the lock state and the action right there: an open passphrase vault
+/// has Lock on the row; a click on it locks the vault, and the row then says "Locked." with its
+/// form and offers Unlock... (no second locked banner). While locked a key's switch is drawn
+/// dimmed with its value kept and says why on hover; a click on it asks for the passphrase
+/// first and changes nothing when that is cancelled.
+#[test]
+fn the_protection_row_locks_and_shows_the_locked_state() {
+    let e = env();
+    seed_one_key(&e);
+    let at = ferrum::vault::unlock::banner_lines(p::LOCKED_PASSPHRASE) + 1;
+    let s = format!(
+        "{SHOWN}{}{PAINTED}{}click-at /vault/tree/list/1/link\nwait-for 15000 /vault/file/state == \"locked\"\nsettle\n{}wait 100\n{PAINTED}{}click-at /vault/tree/list/{at}/switch/rect\nwait 200\n{}key escape\nwait 200\nsettle\n{}",
+        turn_on(),
+        dump(&e, "open.json"),
+        cmd("vault.test.select", json!({"key": "t:catalogs"})),
+        dump(&e, "locked.json"),
+        dump(&e, "click.json"),
+        dump(&e, "after.json")
+    );
+    let (code, out) = run_with_store(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    // open: the row's sentence, then Lock right under it
+    let o = state(&e, "open.json");
+    assert_eq!(o["vault"]["file"]["state"], "open");
+    assert_eq!(banner(&e, "open.json"), [unlocks(), p::LOCK_LINK.to_string()]);
+    assert_eq!(o["vault"]["protect"]["rowLocked"], false);
+    let link = &o["vault"]["tree"]["list"][1];
+    assert_eq!((link["label"].as_str(), link["key"].as_str()), (Some(p::LOCK_LINK), Some("link:vault.lock")), "{link}");
+    assert!(link["link"].is_array(), "the link was painted: {link}");
+    // locked through the row: it says so, with the lock glyph, and offers Unlock...
+    let l = state(&e, "locked.json");
+    assert_eq!(l["vault"]["file"]["state"], "locked");
+    assert_eq!(banner(&e, "locked.json"), [p::LOCKED_PASSPHRASE.to_string(), ferrum::vault::unlock::UNLOCK_LINK.to_string()]);
+    assert_eq!(l["vault"]["protect"]["rowLocked"], true);
+    assert_eq!(l["vault"]["tree"]["list"][0]["state"], "locked", "the lock glyph: {}", l["vault"]["tree"]["list"][0]);
+    assert!(!banner(&e, "locked.json").iter().any(|b| b == ferrum::vault::unlock::LOCKED), "one place says it is locked");
+    assert!(tooltip(&e, "locked.json").contains(&unlocks()), "the status item's tooltip keeps the form: {}", tooltip(&e, "locked.json"));
+    // the key's switch: its value kept, drawn dimmed, still a working target, and it says why
+    let t = &l["vault"]["tree"]["list"][at];
+    assert_eq!(t["key"], "t:catalogs", "{}", l["vault"]["tree"]["list"]);
+    let sw = &t["switch"];
+    assert!(sw["rect"].is_array(), "the switch is painted: {t}");
+    assert_eq!(sw["on"], false);
+    assert_eq!(sw["dimmed"], true, "{sw}");
+    assert_eq!(sw["enabled"], true, "{sw}");
+    assert_eq!(sw["tooltip"], p::LOCKED_SWITCH_TIP);
+    // a click asks for the passphrase first; cancelled, nothing changed
+    let c = state(&e, "click.json");
+    assert_eq!(c["vault"]["unlock"]["asking"], "unlock", "{}", c["quickInput"]);
+    let a = state(&e, "after.json");
+    assert_eq!(a["vault"]["file"]["state"], "locked");
+    assert_eq!(a["modal"], Value::Null);
+    let t = a["vault"]["tree"]["list"].as_array().into_iter().flatten().find(|r| r["key"] == "t:catalogs").cloned().unwrap_or(Value::Null);
+    assert_eq!(t["on"], false, "the stored value is unchanged: {t}");
+}
+
 /// After a restart the vault asks for the passphrase at the first action that needs it, and opens
 /// with it.
 #[test]
@@ -672,7 +730,7 @@ fn after_a_restart_the_vault_asks_for_the_passphrase() {
     assert_eq!(code, 0, "{out}");
     let a = state(&e, "a.json");
     assert_eq!((a["vault"]["file"]["state"].as_str(), a["vault"]["file"]["kind"].as_str()), (Some("locked"), Some("passphrase")));
-    assert_eq!(banner(&e, "a.json"), [unlocks(), "The vault is locked.".to_string(), "Unlock...".to_string()]);
+    assert_eq!(banner(&e, "a.json"), [p::LOCKED_PASSPHRASE.to_string(), "Unlock...".to_string()]);
     assert_eq!(state(&e, "ask.json")["quickInput"]["message"], "Vault passphrase");
     let b = state(&e, "b.json");
     assert_eq!(b["vault"]["file"]["state"], "open");
@@ -1282,7 +1340,7 @@ fn a_lost_write_offers_unlock_with_passphrase_before_start_over() {
     let b = state(&e, "b.json");
     assert_eq!((b["vault"]["file"]["state"].as_str(), b["vault"]["file"]["kind"].as_str()), (Some("open"), Some("passphrase")));
     assert!(toasts(&e, "b.json").contains(&("Info".to_string(), p::RECOVERED.to_string())), "{:?}", toasts(&e, "b.json"));
-    assert_eq!(banner(&e, "b.json"), [unlocks()]);
+    assert_eq!(banner(&e, "b.json"), [unlocks(), p::LOCK_LINK.to_string()]);
     let c = state(&e, "c.json");
     let row = c["vault"]["tree"]["list"].as_array().into_iter().flatten().find(|r| r["key"] == "i:catalogs/catalog/stage").cloned().unwrap_or(Value::Null);
     assert_eq!(row["state"], "ok", "the key tests green: {row}");

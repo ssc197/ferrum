@@ -596,7 +596,9 @@ pub fn banner(wb: &Workbench) -> Vec<CRow> {
         // a banner is one sentence; rows are one line each, so it takes as many rows as its
         // words need at the side bar's default width (a narrower side bar still cuts a line)
         for (i, l) in super::form_view::wrap(&r.label, BANNER_CHARS).into_iter().enumerate() {
-            out.push(CRow { key: if i == 0 { r.key.clone() } else { format!("{}:{i}", r.key) }, label: l, ..r.clone() });
+            // (the lock glyph on the first line only)
+            let state = if i == 0 { r.state } else { CState::None };
+            out.push(CRow { key: if i == 0 { r.key.clone() } else { format!("{}:{i}", r.key) }, label: l, state, ..r.clone() });
         }
     }
     out
@@ -617,11 +619,20 @@ fn banner_whole(wb: &Workbench) -> Vec<CRow> {
     }
     let drift = wb.agent.custom.vault.snap.as_deref().map(|s| s.drift.as_slice()).unwrap_or_default();
     // how the vault unlocks, where a store is offered; the old key the store kept
-    let (status, leftover) = (super::protect::status(wb), super::protect::leftover(wb));
-    let mut rows = banner_of(vault(wb), wb.agent.custom.vault.elsewhere, status, leftover, flags(wb), drift);
-    // the Protection row's one action, right under it (where Windows Hello is offered)
-    if let Some((label, command)) = super::protect::action(wb).filter(|_| rows.first().is_some_and(|r| r.kind == CKind::Status)) {
-        rows.insert(1, link(label, command));
+    let (prow, leftover) = (super::protect::row(wb), super::protect::leftover(wb));
+    let locked = prow.as_ref().is_some_and(|r| r.locked);
+    // a row that says Locked offers the Unlock itself: no locked banner repeats it
+    let v = if locked { None } else { vault(wb) };
+    let (status, actions) = prow.map(|r| (r.text, r.actions)).unzip();
+    let mut rows = banner_of(v, wb.agent.custom.vault.elsewhere, status, leftover, flags(wb), drift);
+    // the Protection row's actions (Lock, Unlock, Change..., Use Windows Hello), right under it
+    if rows.first().is_some_and(|r| r.kind == CKind::Status) {
+        if locked {
+            rows[0].state = CState::Locked;
+        }
+        for (i, (label, command)) in actions.unwrap_or_default().into_iter().enumerate() {
+            rows.insert(1 + i, link(label, command));
+        }
     }
     // the call log is best effort (calls still go): said while its last write failed
     if let Some(why) = wb.agent.custom.vault.snap.as_deref().and_then(|s| s.log_error.as_deref()) {

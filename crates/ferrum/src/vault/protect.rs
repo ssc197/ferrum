@@ -13,7 +13,9 @@
 //!   ([`protection_action`]: Use Windows Hello, or Change... for a Windows Hello vault), and
 //!   Settings' "Protect the Vault with" fronts the same switches ([`setting_value`],
 //!   [`setting_command`]): it shows the file's form, is never saved, and a choice runs the
-//!   command the menu runs. Nothing else shows them.
+//!   command the menu runs. Nothing else shows them. Wherever the status row is shown it also
+//!   carries the lock state ([`row`]): Lock on an open passphrase or Windows Hello vault,
+//!   "Locked." with the Unlock actions on a locked one ([`locked_sentence`], [`lock_actions`]).
 //! * The choice needs the user's own answers: a dialog whose default is Cancel, then the new
 //!   passphrase typed twice into the secret prompt. No command argument answers either (the
 //!   command reads none), and the passphrase goes from the prompt straight into the command.
@@ -379,6 +381,79 @@ pub fn protection_action(state: &VaultState, kind: Option<KeyKind>, hello_offere
         KeyKind::UserKey if matches!(state, VaultState::Open) => Some((CHANGE_LINK, super::hello::CHANGE_COMMAND)),
         KeyKind::UserKey => None,
     }
+}
+
+/// The Protection row's Lock (`vault.lock`) on an open vault that a Lock closes.
+pub const LOCK_LINK: &str = "Lock";
+/// The Protection row of a locked passphrase vault.
+pub const LOCKED_PASSPHRASE: &str = "Locked. Unlocks with your passphrase.";
+/// The Protection row of a locked Windows Hello vault.
+pub const LOCKED_HELLO: &str = "Locked. Unlocks with Windows Hello.";
+/// The tooltip of a key's switch while the vault is locked.
+pub const LOCKED_SWITCH_TIP: &str = "The vault is locked. This setting is kept; nothing can use the key until you unlock.";
+
+/// The Protection row's sentence while the vault is locked: a passphrase or a Windows Hello
+/// vault (a key-store vault opens by itself: its row keeps its form's sentence). None otherwise.
+pub fn locked_sentence(state: &VaultState, kind: Option<KeyKind>, hardware: Option<ferrum_vault::user_key::Hardware>) -> Option<String> {
+    if !matches!(state, VaultState::Locked) {
+        return None;
+    }
+    match kind? {
+        KeyKind::Passphrase => Some(LOCKED_PASSPHRASE.into()),
+        KeyKind::UserKey if hardware == Some(ferrum_vault::user_key::Hardware::Software) => Some(format!("{LOCKED_HELLO} {}", super::hello::SOFTWARE)),
+        KeyKind::UserKey => Some(LOCKED_HELLO.into()),
+        KeyKind::KeyStore => None,
+    }
+}
+
+/// The Protection row's lock actions (label, command): Lock for an open passphrase or Windows
+/// Hello vault; Unlock... for a locked passphrase vault; Unlock with Windows Hello and Unlock
+/// with Recovery Key... for a locked Windows Hello vault. None for a key-store vault (it opens
+/// by itself: Lock stays in the "..." menu) and for a vault that does not open.
+pub fn lock_actions(state: &VaultState, kind: Option<KeyKind>) -> Vec<(&'static str, &'static str)> {
+    match (state, kind) {
+        (VaultState::Open, Some(KeyKind::Passphrase | KeyKind::UserKey)) => vec![(LOCK_LINK, "vault.lock")],
+        (VaultState::Locked, Some(KeyKind::Passphrase)) => vec![(unlock::UNLOCK_LINK, "vault.unlock")],
+        (VaultState::Locked, Some(KeyKind::UserKey)) => vec![(super::hello::UNLOCK_LINK, "vault.unlock"), (super::hello::RECOVERY_TITLE, "vault.unlockWithRecoveryKey")],
+        _ => Vec::new(),
+    }
+}
+
+/// The Protection row's actions, left to right: [`lock_actions`], then [`protection_action`].
+pub fn row_actions(state: &VaultState, kind: Option<KeyKind>, hello_offered: bool) -> Vec<(&'static str, &'static str)> {
+    let mut out = lock_actions(state, kind);
+    out.extend(protection_action(state, kind, hello_offered));
+    out
+}
+
+/// The Protection row of this window.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ProtectionRow {
+    pub text: String,
+    /// The text says the vault is locked (the row draws the lock glyph).
+    pub locked: bool,
+    pub actions: Vec<(&'static str, &'static str)>,
+}
+
+/// This window's Protection row: where [`status`] gives a sentence, that sentence, or
+/// [`locked_sentence`] while the vault is locked, with [`row_actions`] under it. While a switch
+/// or Windows Hello runs it is the status alone; a vault replaced in another window keeps its
+/// form's sentence (its banner says so and offers Unlock). None where there is no status row.
+pub fn row(wb: &Workbench) -> Option<ProtectionRow> {
+    let text = status(wb)?;
+    let c = &wb.agent.custom.vault;
+    let s = c.snap.as_deref()?;
+    if c.switching || c.hello_waiting {
+        return Some(ProtectionRow { text, locked: false, actions: Vec::new() });
+    }
+    if c.elsewhere {
+        return Some(ProtectionRow { text, locked: false, actions: protection_action(&s.vault, s.kind, super::hello::offered(wb)).into_iter().collect() });
+    }
+    let actions = row_actions(&s.vault, s.kind, super::hello::offered(wb));
+    Some(match locked_sentence(&s.vault, s.kind, s.user_key_hardware) {
+        Some(text) => ProtectionRow { text, locked: true, actions },
+        None => ProtectionRow { text, locked: false, actions },
+    })
 }
 
 /// This window's Protection row action (none in a guest window, or while a switch or Windows
@@ -879,7 +954,9 @@ pub fn dump(wb: &Workbench) -> Value {
         })
         .collect();
     let f = unlock::flags(wb);
-    json!({ "status": status(wb), "offered": offered, "leftover": leftover(wb).is_some(), "formChanged": f.form_changed, "recoverable": f.recoverable })
+    json!({ "status": status(wb), "offered": offered, "leftover": leftover(wb).is_some(), "formChanged": f.form_changed, "recoverable": f.recoverable,
+           // the Protection row says Locked (and draws the lock glyph)
+           "rowLocked": row(wb).is_some_and(|r| r.locked) })
 }
 
 #[cfg(test)]
@@ -955,6 +1032,66 @@ mod tests {
         assert_eq!(protection_action(&VaultState::None { setup: Setup::KeyStore }, None, true), None);
         assert_eq!(USE_HELLO_LINK, "Use Windows Hello");
         assert_eq!(CHANGE_LINK, "Change...");
+    }
+
+    /// While locked the row says so with the form (a passphrase or a Windows Hello vault); an
+    /// open vault, a key-store vault, no vault and one that does not open keep their sentence.
+    #[test]
+    fn the_locked_row_names_the_lock_and_the_form() {
+        use ferrum_vault::user_key::Hardware;
+        let locked = VaultState::Locked;
+        assert_eq!(locked_sentence(&locked, Some(KeyKind::Passphrase), None).as_deref(), Some("Locked. Unlocks with your passphrase."));
+        assert_eq!(locked_sentence(&locked, Some(KeyKind::UserKey), Some(Hardware::Tpm)).as_deref(), Some("Locked. Unlocks with Windows Hello."));
+        assert_eq!(locked_sentence(&locked, Some(KeyKind::UserKey), None).as_deref(), Some("Locked. Unlocks with Windows Hello."));
+        assert_eq!(locked_sentence(&locked, Some(KeyKind::UserKey), Some(Hardware::Software)), Some(format!("Locked. Unlocks with Windows Hello. {}", super::super::hello::SOFTWARE)));
+        assert_eq!(locked_sentence(&locked, Some(KeyKind::KeyStore), None), None, "a key-store vault opens by itself");
+        assert_eq!(locked_sentence(&locked, None, None), None);
+        for kind in [Some(KeyKind::KeyStore), Some(KeyKind::Passphrase), Some(KeyKind::UserKey), None] {
+            for state in [VaultState::Open, VaultState::Failed("x".into()), VaultState::None { setup: Setup::KeyStore }] {
+                assert_eq!(locked_sentence(&state, kind, None), None, "{state:?} {kind:?}");
+            }
+        }
+    }
+
+    /// The row's actions by (state, form, Windows Hello offered): Lock first on an open
+    /// passphrase or Windows Hello vault, then Change... / Use Windows Hello where offered; the
+    /// Unlock actions on a locked one; never Lock on a key-store vault.
+    #[test]
+    fn the_row_actions_by_state_form_and_offer() {
+        let lock = ("Lock", "vault.lock");
+        let unlock = ("Unlock...", "vault.unlock");
+        let hello = ("Unlock with Windows Hello", "vault.unlock");
+        let recovery = ("Unlock with Recovery Key...", "vault.unlockWithRecoveryKey");
+        let use_hello = (USE_HELLO_LINK, "vault.requireWindowsHello");
+        let change = (CHANGE_LINK, "vault.changeProtection");
+        let (open, locked) = (VaultState::Open, VaultState::Locked);
+        let pp = Some(KeyKind::Passphrase);
+        let uk = Some(KeyKind::UserKey);
+        let ks = Some(KeyKind::KeyStore);
+        let none: Vec<(&str, &str)> = Vec::new();
+        // open
+        assert_eq!(row_actions(&open, pp, true), [lock, use_hello]);
+        assert_eq!(row_actions(&open, pp, false), [lock]);
+        assert_eq!(row_actions(&open, uk, true), [lock, change]);
+        assert_eq!(row_actions(&open, uk, false), [lock]);
+        assert_eq!(row_actions(&open, ks, true), [use_hello]);
+        assert_eq!(row_actions(&open, ks, false), none);
+        // locked
+        assert_eq!(row_actions(&locked, pp, true), [unlock, use_hello]);
+        assert_eq!(row_actions(&locked, pp, false), [unlock]);
+        assert_eq!(row_actions(&locked, uk, true), [hello, recovery]);
+        assert_eq!(row_actions(&locked, uk, false), [hello, recovery]);
+        assert_eq!(row_actions(&locked, ks, true), [use_hello]);
+        assert_eq!(row_actions(&locked, ks, false), none);
+        // no vault, one that does not open
+        for offered in [true, false] {
+            assert_eq!(row_actions(&VaultState::None { setup: Setup::KeyStore }, None, offered), none);
+            for kind in [pp, uk, ks, None] {
+                assert_eq!(row_actions(&VaultState::Failed("x".into()), kind, offered), none, "{kind:?}");
+            }
+        }
+        assert_eq!(LOCK_LINK, "Lock");
+        assert_eq!(LOCKED_SWITCH_TIP, "The vault is locked. This setting is kept; nothing can use the key until you unlock.");
     }
 
     /// The Settings entry shows the vault's actual form, offers what this system offers, and a

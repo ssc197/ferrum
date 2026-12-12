@@ -121,6 +121,8 @@ Every line describes code that is in the tree today.
     for when Windows Hello cannot be used (a PIN reset, a new computer). **Use Windows Hello** in the Vault
     view switches to it; Lock When Idle locks it again after 5, 15 or 60 minutes without use;
     Windows Hello starts at 15 minutes when no time is set.
+- The Protection row says whether the vault is locked and has Lock or Unlock right there; while it is
+  locked the folder switches are dimmed.
 - Agents never unlock the vault: while it is locked, an agent's request is refused and Ferrum offers you
   Unlock. No agent can bring up the Windows Hello prompt through Ferrum.
 - Add a key with a name, an address (or a pasted `curl` line) and the key.
