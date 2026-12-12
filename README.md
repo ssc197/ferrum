@@ -178,9 +178,14 @@ macOS.
 
 ## Install
 
-Prebuilt installers are not published yet, so for now build from source.
+Download the installer for your system from the [latest release](https://github.com/ssc197/ferrum/releases/latest)
+(0.1.0 preview): an MSI or a portable zip for Windows, a DMG or a zip for macOS (Apple silicon), a `.deb` or a
+`tar.gz` for Linux. Check a download against the release's `SHA256SUMS.txt`. The builds are not code-signed:
+Windows SmartScreen may warn (**More info → Run anyway**), and on macOS the first start needs right-click →
+**Open**. You can also build from source (below).
 
-The packaging is in the tree: an MSI and a portable zip for Windows, a `.deb` and a `tar.gz` for Linux.
+The packaging is in the tree: an MSI and a portable zip for Windows, a DMG and a zip for macOS, a `.deb` and a
+`tar.gz` for Linux.
 `packaging/guides/INSTALL.md` describes them, including what a first start asks and how to install on an
 offline machine; the packages ship it as `INSTALL.md`.
 
