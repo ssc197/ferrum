@@ -319,11 +319,12 @@ impl SettingsEditor {
                 self.field = Some((def.key, t));
                 self.set_part(Part::Field, from_key);
             }
-            Kind::Enum(choices) => {
+            Kind::Enum(_) => {
                 let at = self.painted.rows.iter().find(|r| r.idx == i).and_then(|r| r.control).unwrap_or(Rect::new(self.painted.content.x, self.painted.content.y, 0.0, 0.0));
-                let entries = choices
-                    .iter()
-                    .map(|(val, _)| crate::menu::MenuEntry::Item {
+                // (a front entry: only the choices this window offers)
+                let entries = schema_view::choices_here(wb, def)
+                    .into_iter()
+                    .map(|val| crate::menu::MenuEntry::Item {
                         label: def.display_value(val).to_string(),
                         command: "settings.action.setValue".into(),
                         args: json!({ "key": def.key, "value": val, "scope": self.scope.name() }),
@@ -413,6 +414,10 @@ impl SettingsEditor {
         let l = self.listing(wb);
         let Some((_, def)) = l.rows.get(i).copied() else { return };
         self.focused = Some(i);
+        // a front entry is in no settings file: nothing to reset or copy
+        if def.front {
+            return;
+        }
         let a = json!({ "key": def.key, "scope": self.scope.name() });
         let item = |label: &str, cmd: &str| crate::menu::MenuEntry::Item { label: label.into(), command: cmd.into(), args: a.clone(), key: None };
         wb.open_context_menu(
@@ -753,6 +758,15 @@ impl EditorPane for SettingsEditor {
 /// Write (`Some`) or reset (`None`) `key` in `scope`'s file, then apply the settings as an
 /// edit of the file would be. A refused write is a toast with "Open settings.json".
 pub fn write_setting(wb: &mut Workbench, cx: &mut Cx, scope: Scope, key: &str, value: Option<Value>) {
+    // "Protect the Vault with" is a front for the vault's form: nothing is written; a choice
+    // starts the Vault's own guided switch (a reset does nothing).
+    if key == ferrum_workspace::settings_schema::VAULT_PROTECTION {
+        if let Some(Value::String(v)) = value {
+            crate::vault::protect::choose_from_setting(wb, cx, &v);
+        }
+        cx.request_redraw();
+        return;
+    }
     // Turning a built-in feature's switch off asks first when the feature is in use. Turning one on
     // (`true`, or a reset) goes through `features::set` too while it is off, which also clears the
     // older `ferrum.agent.enabled: false` that would keep Agents off; a reset then removes the key.

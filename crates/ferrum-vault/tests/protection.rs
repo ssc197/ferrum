@@ -2632,6 +2632,7 @@ fn restart(dir: &Path, ks: &dyn KeyStore) -> Result<VaultFile, VaultFileError> {
             Ok(v)
         }
         None => recover(dir, ks),
+        Some(KeyKind::UserKey) => panic!("no Windows Hello vault in these tests"),
     }
 }
 

@@ -111,8 +111,20 @@ Every line describes code that is in the tree today.
 **Vault**
 - API keys are kept in one encrypted file. An agent names a key; Ferrum makes the HTTP request, adds the key,
   asks you before every change and masks the key in the answer. Access is per folder, off until you allow it.
-- What unlocks the file: on Windows its key is kept in Windows Credential Manager (the API keys themselves
-  are only in the file), or a passphrase if you choose. On Linux a passphrase, typed once per run.
+- What unlocks the file, shown in the Vault view as **Protection** and in Settings under "Protect the Vault
+  with":
+  - **Windows Credential Manager** (Windows default): the file's key is kept there; the API keys themselves
+    are only in the file. Each vault has its own entry. On macOS the Keychain plays this part.
+  - **Passphrase**: typed once per run. The only choice on Linux.
+  - **Windows Hello**: your PIN, face or fingerprint. The file's key is stored nowhere: it is unlocked by a
+    key in the TPM, and each unlock shows the Windows Hello prompt. You also get a recovery key, shown once,
+    for when Windows Hello cannot be used (a PIN reset, a new computer). **Use Windows Hello** in the Vault
+    view switches to it; Lock When Idle locks it again after 5, 15 or 60 minutes without use;
+    Windows Hello starts at 15 minutes when no time is set.
+- The Protection row says whether the vault is locked and has Lock or Unlock right there; while it is
+  locked the folder switches are dimmed.
+- Agents never unlock the vault: while it is locked, an agent's request is refused and Ferrum offers you
+  Unlock. No agent can bring up the Windows Hello prompt through Ferrum.
 - Add a key with a name, an address (or a pasted `curl` line) and the key.
 - **Ask the agent to set up a key.** Tell Claude Code or Codex in chat what you need, for example "add a key
   for the staging API". The agent fills in the name, the address and how the key is sent. Ferrum shows this as
@@ -172,6 +184,8 @@ key. The agent names a stored key and Ferrum makes the HTTP request itself: it a
 the address stored with it, asks you before every change, and masks the key in the answer. Agent access is
 per folder: an agent can use a key only in a trusted folder where you switched that key on, no repository
 file can switch it on, and chats in Agent Mode get no Vault access unless you turn that on.
+On Windows you choose how the vault unlocks: its key in Windows Credential Manager (the default), a
+passphrase, or Windows Hello (your PIN, face or fingerprint, with a key in the TPM and a recovery key).
 
 Checked against the real Claude Code on Linux (WSL) only; not run against the real Codex, on Windows or on
 macOS.

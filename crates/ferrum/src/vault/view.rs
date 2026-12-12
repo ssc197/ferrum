@@ -449,6 +449,12 @@ fn tooltip_of(kind: Option<CKind>, h: &CHit) -> Option<&'static str> {
     }
 }
 
+/// The vault is locked: the folder switches are drawn dimmed (their values are kept; a click
+/// still works as before: off at once, on after the unlock).
+pub fn vault_locked(wb: &Workbench) -> bool {
+    wb.agent.custom.vault.snap.as_deref().is_some_and(|s| matches!(s.vault, ferrum_vault::service::VaultState::Locked))
+}
+
 /// The tooltip of a hit of the section (inline actions, the switch).
 pub fn tooltip(wb: &Workbench, h: &CHit) -> Option<String> {
     match h {
@@ -461,6 +467,9 @@ pub fn tooltip(wb: &Workbench, h: &CHit) -> Option<String> {
             let state = super::actions::switch_state(wb);
             if state != super::actions::SwitchState::Enabled {
                 return Some(state.reason().into());
+            }
+            if vault_locked(wb) {
+                return Some(super::protect::LOCKED_SWITCH_TIP.into());
             }
             Some(if on { "On for this folder" } else { "Off for this folder" }.into())
         }
@@ -568,7 +577,7 @@ pub fn key_of(wb: &Workbench, i: usize) -> Option<String> {
 }
 
 /// What the dump keeps of a painted row: its rect, its twistie's, its actions' (with their
-/// labels) and its switch's.
+/// labels), its switch's and a link row's link.
 pub fn painted(wb: &Workbench, i: usize, rr: Rect, hits: &[(Rect, CHit)]) -> PaintedRow {
     let kind = row(wb, i).map(|r| r.kind);
     let label = |h: &CHit| tooltip_of(kind, h).unwrap_or("");
@@ -584,7 +593,7 @@ pub fn painted(wb: &Workbench, i: usize, rr: Rect, hits: &[(Rect, CHit)]) -> Pai
         .collect();
     actions.sort_by(|a, b| a.2.x.total_cmp(&b.2.x));
     let find = |f: fn(&CHit) -> bool| hits.iter().find(|(_, h)| f(h)).map(|(r, _)| *r);
-    PaintedRow { i, rect: rr, twistie: find(|h| matches!(h, CHit::Twistie(_))), actions, switch: find(|h| matches!(h, CHit::Switch(_))) }
+    PaintedRow { i, rect: rr, twistie: find(|h| matches!(h, CHit::Twistie(_))), actions, switch: find(|h| matches!(h, CHit::Switch(_))), link: find(|h| matches!(h, CHit::Link(..))) }
 }
 
 /// A row's accessible name: its label and what its text and count say, e.g.
@@ -685,6 +694,7 @@ fn mark(scene: &mut Scene, cx: &mut Cx, wb: &Workbench, b: Rect, st: CState) {
             let l = cx.text().shape("!", crate::workbench::UI_SEMIBOLD, m.ui, th.state_warning);
             scene.draw_text_line(&l, Point::new(b.x + (b.w - l.width()) * 0.5, b.y), b.h);
         }
+        CState::Locked => icons::draw(scene, Icon::Lock, b, th.sidebar_fg),
     }
 }
 
@@ -758,6 +768,10 @@ pub fn paint_row(wb: &Workbench, scene: &mut Scene, cx: &mut Cx, i: usize, rr: R
             };
             let text = if r.label.is_empty() { r.text.clone() } else if r.text.is_empty() { r.label.clone() } else { format!("{} \u{00b7} {}", r.label, r.text) };
             let x = if r.kind == CKind::Detail { lx } else { rr.x + m.px(28.0) };
+            // the locked Protection row: the lock glyph in the gutter before its text
+            if r.state == CState::Locked {
+                mark(scene, cx, wb, Rect::new(x - isz - m.px(4.0), yy + (row_h - isz) * 0.5, isz, isz), r.state);
+            }
             let w = fit(scene, cx, &text, FontId::UI, m.ui_small, col, Point::new(x, yy), rr.right() - x - m.px(4.0), row_h);
             if let Some((cmd, args)) = &r.command {
                 let hit = CHit::Link(cmd, args.clone());
@@ -804,7 +818,8 @@ pub fn paint_row(wb: &Workbench, scene: &mut Scene, cx: &mut Cx, i: usize, rr: R
                         && let Some(on) = r.on
                     {
                         let sw = Rect::new(right - m.px(32.0), yy + (row_h - m.px(18.0)) * 0.5, m.px(32.0), m.px(18.0));
-                        view_kit::paint_switch_enabled(scene, th, &m, sw, on, enabled);
+                        // while the vault is locked the switch is drawn dimmed: its value is kept, nothing uses it
+                        view_kit::paint_switch_enabled(scene, th, &m, sw, on, enabled && !vault_locked(wb));
                         hits.push((sw.inset(-m.px(2.0)), CHit::Switch(key.clone())));
                         right = sw.x - m.px(4.0);
                     }
@@ -1105,7 +1120,7 @@ mod tests {
         folders.set_on("/w", "catalogs", true);
         folders.set_read_grant("/w", "catalogs/*/tst").unwrap();
         let covered = [("/w".to_string(), [("catalogs/*/tst".to_string(), ["catalogs/a/tst", "catalogs/b/tst"].iter().map(|s| s.to_string()).collect())].into())].into();
-        let snap = Snapshot { rev: 1, connections: c, folders, covered, vault: ferrum_vault::service::VaultState::Open, kind: None, elsewhere: false, form_changed: false, key_leftover: None, recoverable: false, idle_lock_at: None, auto_lock: None, previous: Default::default(), drift: Vec::new(), agent_mode: None, log_error: None, dir: None, notices: Vec::new() }; // (the new Snapshot members form_changed and key_leftover) (recoverable) (idle_lock_at and auto_lock)
+        let snap = Snapshot { rev: 1, connections: c, folders, covered, vault: ferrum_vault::service::VaultState::Open, kind: None, elsewhere: false, form_changed: false, key_leftover: None, recoverable: false, idle_lock_at: None, auto_lock: None, user_key_offered: false, user_key_hardware: None, previous: Default::default(), drift: Vec::new(), agent_mode: None, log_error: None, dir: None, notices: Vec::new() }; // (the new Snapshot members form_changed and key_leftover) (recoverable) (idle_lock_at and auto_lock)
         assert_eq!(reads_lines(&snap, Some("/w"), "catalogs"), ["Reads of stage allowed without asking by the environment's own rule: every instance, added later too", "Reads of tst allowed without asking: 2 of 4 instances (2 added later ask first)"]);
         // all covered: no "added later"; another folder, or none: nothing
         let mut all = snap.clone();

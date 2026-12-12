@@ -33,6 +33,8 @@ pub enum CState {
     Failed,
     Protected,
     NoKeys,
+    /// The Protection row of a locked vault: the lock glyph before its text.
+    Locked,
 }
 
 /// One row of the section.
@@ -111,6 +113,8 @@ pub struct PaintedRow {
     pub twistie: Option<Rect>,
     pub actions: Vec<(&'static str, &'static str, Rect)>,
     pub switch: Option<Rect>,
+    /// A link row's link (its text).
+    pub link: Option<Rect>,
 }
 
 #[derive(Default)]
@@ -578,11 +582,13 @@ pub fn dump(wb: &Workbench) -> Value {
             let selectable = matches!(r.kind, CKind::Template | CKind::Key | CKind::Project | CKind::Environment);
             json!({"i": i, "key": r.key, "kind": format!("{:?}", r.kind), "indent": r.indent, "label": r.label, "text": r.text,
                    "state": format!("{:?}", r.state).to_lowercase(), "count": r.count.map(|(a, b)| json!([a, b])),
-                   "expanded": r.expanded, "on": r.on, "rect": p.map(|p| rj(p.rect)), "twistie": p.and_then(|p| p.twistie).map(rj),
+                   "expanded": r.expanded, "on": r.on, "rect": p.map(|p| rj(p.rect)), "twistie": p.and_then(|p| p.twistie).map(rj), "link": p.and_then(|p| p.link).map(rj),
                    "name": p.filter(|_| selectable).map(|_| super::view::accessible_name(r, filtered)),
                    "actions": p.map(|p| p.actions.iter().map(|(id, label, r)| json!({"id": id, "label": label, "rect": rj(*r)})).collect::<Vec<_>>()),
                    "switch": p.and_then(|p| p.switch).map(|sw| json!({"rect": rj(sw), "on": r.on == Some(true),
-                       "enabled": switch == super::actions::SwitchState::Enabled, "reason": switch.reason()}))})
+                       "enabled": switch == super::actions::SwitchState::Enabled, "reason": switch.reason(),
+                       "dimmed": switch != super::actions::SwitchState::Enabled || super::view::vault_locked(wb),
+                       "tooltip": super::view::tooltip(wb, &super::view::CHit::Switch(r.key.clone()))}))})
         })
         .collect();
     json!({"rows": rows.len(), "painted": t.painted.len(), "builds": t.builds, "selected": t.selected,
@@ -629,7 +635,7 @@ mod tests {
             folders.set_on("/w", t, true);
         }
         let c = ferrum_vault::model::Connections { templates, instances, ..Default::default() };
-        Snapshot { rev, connections: c, folders, covered: Default::default(), vault: VaultState::Locked, kind: None, elsewhere: false, form_changed: false, key_leftover: None, recoverable: false, idle_lock_at: None, auto_lock: None, previous: Default::default(), drift: Vec::new(), agent_mode: None, log_error: None, dir: None, notices: Vec::new() } // the new Snapshot field (the new Snapshot field agent_mode) // (the new Snapshot member covered) // (the new Snapshot members form_changed and key_leftover) (recoverable) (idle_lock_at and auto_lock)
+        Snapshot { rev, connections: c, folders, covered: Default::default(), vault: VaultState::Locked, kind: None, elsewhere: false, form_changed: false, key_leftover: None, recoverable: false, idle_lock_at: None, auto_lock: None, user_key_offered: false, user_key_hardware: None, previous: Default::default(), drift: Vec::new(), agent_mode: None, log_error: None, dir: None, notices: Vec::new() } // the new Snapshot field (the new Snapshot field agent_mode) // (the new Snapshot member covered) // (the new Snapshot members form_changed and key_leftover) (recoverable) (idle_lock_at and auto_lock)
     }
 
     fn input<'a>(s: &'a Snapshot, f: &'a Filter, folder: Option<&'a str>, now: u64, x: &'a Extra) -> TreeInput<'a> {

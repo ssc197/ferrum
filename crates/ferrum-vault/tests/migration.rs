@@ -121,7 +121,7 @@ fn old_build_saves_a_key(cfg: &Path, old: &dyn KeyStore) {
                 v.apply(vec![change]).unwrap();
             }
         }
-        Some(KeyKind::Passphrase) => {}
+        Some(KeyKind::Passphrase | KeyKind::UserKey) => {}
     }
 }
 
@@ -1159,6 +1159,7 @@ mod through_the_service {
                 protection_switch: false, // (the new ServiceConfig member; no switch here)
                 os_roots: false,
                 version: "test".into(),
+                user_key: None,
             };
             let (s, rx) = Service::start(c, Arc::new(|| {}));
             Run { s, rx, last: None, early: Vec::new() }

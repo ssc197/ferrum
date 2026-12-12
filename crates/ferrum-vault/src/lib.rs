@@ -33,10 +33,12 @@ pub mod log;
 pub mod model;
 pub mod openapi;
 pub mod propose;
+pub mod recovery;
 pub mod seal;
 pub mod secret;
 pub mod service;
 pub mod store;
+pub mod user_key;
 pub mod vault_file;
 
 /// Today's date in UTC as `YYYY-MM-DD` (the "changed" dates of fields and secrets).

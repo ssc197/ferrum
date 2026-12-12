@@ -118,7 +118,7 @@ impl Fx {
         let cfg = d.path().join("config");
         std::fs::create_dir_all(&cfg).unwrap();
         let ks = Arc::new(MemoryKeyStore::unavailable("no keyring"));
-        let cfgc = ServiceConfig { config_dir: cfg.clone(), keystore: ks, clock: Arc::new(SystemClock::new()), wall: Arc::new(std::time::SystemTime::now), kdf: KDF, protection_switch: false, os_roots: false, version: "test".into() }; // (the new ServiceConfig member; no switch here) (the new ServiceConfig member wall)
+        let cfgc = ServiceConfig { config_dir: cfg.clone(), keystore: ks, clock: Arc::new(SystemClock::new()), wall: Arc::new(std::time::SystemTime::now), kdf: KDF, protection_switch: false, os_roots: false, version: "test".into(), user_key: None }; // (the new ServiceConfig member; no switch here) (the new ServiceConfig member wall)
         let (s, rx) = Service::start(cfgc, Arc::new(|| {}));
         let mut f = Fx { _g: g, d, cfg, server, s, rx, last: None, said: Vec::new() };
         f.run(Command::Load).unwrap();
@@ -134,7 +134,7 @@ impl Fx {
         let d = tempfile::tempdir().unwrap();
         let cfg = d.path().join("config");
         std::fs::create_dir_all(&cfg).unwrap();
-        let cfgc = ServiceConfig { config_dir: cfg.clone(), keystore: ks, clock: Arc::new(SystemClock::new()), wall: Arc::new(std::time::SystemTime::now), kdf: KDF, protection_switch: false, os_roots: false, version: "test".into() }; // (the new ServiceConfig member; no switch here) (the new ServiceConfig member wall)
+        let cfgc = ServiceConfig { config_dir: cfg.clone(), keystore: ks, clock: Arc::new(SystemClock::new()), wall: Arc::new(std::time::SystemTime::now), kdf: KDF, protection_switch: false, os_roots: false, version: "test".into(), user_key: None }; // (the new ServiceConfig member; no switch here) (the new ServiceConfig member wall)
         let (s, rx) = Service::start(cfgc, Arc::new(|| {}));
         let mut f = Fx { _g: g, d, cfg, server, s, rx, last: None, said: Vec::new() };
         f.run(Command::Load).unwrap();

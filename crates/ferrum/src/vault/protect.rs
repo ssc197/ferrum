@@ -8,7 +8,14 @@
 //!
 //! * Optional, never forced: nothing here runs unless the user picks the command (the palette, or
 //!   the Vault view's "..." menu). A key-store vault gets no banner, notice or toast about the
-//!   feature; the status row is a status, not a suggestion.
+//!   feature; the status row is a status, not a suggestion. Where Windows Hello is offered
+//!   it is the Protection row ([`protection_sentence`]) with one action under it
+//!   ([`protection_action`]: Use Windows Hello, or Change... for a Windows Hello vault), and
+//!   Settings' "Protect the Vault with" fronts the same switches ([`setting_value`],
+//!   [`setting_command`]): it shows the file's form, is never saved, and a choice runs the
+//!   command the menu runs. Nothing else shows them. Wherever the status row is shown it also
+//!   carries the lock state ([`row`]): Lock on an open passphrase or Windows Hello vault,
+//!   "Locked." with the Unlock actions on a locked one ([`locked_sentence`], [`lock_actions`]).
 //! * The choice needs the user's own answers: a dialog whose default is Cancel, then the new
 //!   passphrase typed twice into the secret prompt. No command argument answers either (the
 //!   command reads none), and the passphrase goes from the prompt straight into the command.
@@ -100,10 +107,10 @@ pub const UNFINISHED_KEPT: &str = "An unfinished change of protection is beside 
 /// Start Over's sentence for the replaced vault: the file there may be another window's vault.
 pub const REPLACED_MOVED: &str = "The file there now is not the vault this window had: if another Ferrum window made it or turned its passphrase off, its keys are moved aside with it. Use This Vault... keeps it instead.";
 
-/// Start Over's sentence for the replaced vault when the next vault's key goes to the store: the
-/// other vault's store item is replaced by the next key saved here.
+/// Start Over's sentence for the replaced vault when the next vault's key may go to the store:
+/// the other vault's store item is kept (the next vault gets an item of its own).
 pub fn replaced_lost(store: &str) -> String {
-    format!("The file there now is not the vault this window had: if another Ferrum window made it or turned its passphrase off, it is moved aside with its keys, and the next key saved here replaces its key in {store}, so it can then never be opened. Use This Vault... keeps it instead.")
+    format!("The file there now is not the vault this window had: if another Ferrum window made it or turned its passphrase off, it is moved aside with its keys, and its key stays in {store}, so it can still be opened. Use This Vault... keeps it instead.")
 }
 
 /// `s` with its first letter in upper case (a store's name at the start of a sentence).
@@ -198,8 +205,8 @@ pub fn next_form(state: &VaultState, kind: Option<KeyKind>, form_changed: bool, 
 pub fn start_over_notes(form_changed: bool, recoverable: bool, next: NextForm) -> Vec<String> {
     let mut out = Vec::new();
     if form_changed {
-        // a passphrase vault next keeps the store's items: the other vault stays openable; any
-        // other next vault's first key replaces the other vault's item
+        // the other vault stays openable either way: a passphrase vault next leaves the store's
+        // items, and a key-store vault next gets an item of its own
         out.push(if next == NextForm::Passphrase { REPLACED_MOVED.to_string() } else { replaced_lost(store()) });
     }
     if recoverable {
@@ -311,16 +318,249 @@ pub(super) fn offered(wb: &Workbench) -> bool {
     c.svc.is_some() && c.store_offered && wb.features.on(crate::features::Feature::Vault)
 }
 
-/// The status row's sentence for this window (None in a guest window).
+/// The status row's sentence for this window (None in a guest window). Where Windows Hello is
+/// offered it is the Protection row ([`protection_sentence`]).
 pub fn status(wb: &Workbench) -> Option<String> {
     if guest(wb) {
         return None;
     }
     let s = wb.agent.custom.vault.snap.as_deref()?;
+    if super::hello::offered(wb) {
+        // the wait for Windows Hello, then a switch that runs, then how the vault is protected
+        if wb.agent.custom.vault.hello_waiting {
+            return Some(super::hello::WAITING.into());
+        }
+        if wb.agent.custom.vault.switching {
+            return Some(SWITCHING.into());
+        }
+        if let Some(t) = protection_sentence(s.kind, s.user_key_hardware, store()) {
+            return Some(t);
+        }
+    }
+    // Windows Hello: its own sentence (also where no store is offered), the wait for it first
+    if let Some(t) = super::hello::status(wb) {
+        return Some(t);
+    }
     if wb.agent.custom.vault.switching && offered(wb) {
         return Some(SWITCHING.into());
     }
     form_status(&s.vault, s.kind, offered(wb), store())
+}
+
+// --- the Protection row and the Settings entry (where Windows Hello is offered) -----------
+
+/// The Protection row's action on a key-store or passphrase vault (`vault.requireWindowsHello`).
+pub const USE_HELLO_LINK: &str = "Use Windows Hello";
+/// The Protection row's action on an open Windows Hello vault (`vault.changeProtection`).
+pub const CHANGE_LINK: &str = "Change...";
+
+/// The Protection row's sentence where Windows Hello is offered: how the vault's key is
+/// protected, by form. None when the form is not known (no vault yet keeps [`form_status`]).
+pub fn protection_sentence(kind: Option<KeyKind>, hardware: Option<ferrum_vault::user_key::Hardware>, store: &str) -> Option<String> {
+    use ferrum_vault::user_key::Hardware;
+    Some(match kind? {
+        KeyKind::KeyStore => format!("Protection: {store}. Any program running as you can read the key."),
+        KeyKind::Passphrase => "Protection: passphrase.".into(),
+        KeyKind::UserKey => match hardware {
+            Some(Hardware::Tpm) => "Protection: Windows Hello (TPM).".into(),
+            Some(Hardware::Software) => format!("Protection: Windows Hello. {}", super::hello::SOFTWARE),
+            _ => "Protection: Windows Hello.".into(),
+        },
+    })
+}
+
+/// The Protection row's one action (label, command): Use Windows Hello for a key-store or a
+/// passphrase vault, Change... for an open Windows Hello vault; none where Windows Hello is not
+/// offered (`hello_offered`), for a vault that does not open, and otherwise.
+pub fn protection_action(state: &VaultState, kind: Option<KeyKind>, hello_offered: bool) -> Option<(&'static str, &'static str)> {
+    if !hello_offered || matches!(state, VaultState::Failed(_)) {
+        return None;
+    }
+    match kind? {
+        KeyKind::KeyStore | KeyKind::Passphrase => Some((USE_HELLO_LINK, "vault.requireWindowsHello")),
+        KeyKind::UserKey if matches!(state, VaultState::Open) => Some((CHANGE_LINK, super::hello::CHANGE_COMMAND)),
+        KeyKind::UserKey => None,
+    }
+}
+
+/// The Protection row's Lock (`vault.lock`) on an open vault that a Lock closes.
+pub const LOCK_LINK: &str = "Lock";
+/// The Protection row of a locked passphrase vault.
+pub const LOCKED_PASSPHRASE: &str = "Locked. Unlocks with your passphrase.";
+/// The Protection row of a locked Windows Hello vault.
+pub const LOCKED_HELLO: &str = "Locked. Unlocks with Windows Hello.";
+/// The tooltip of a key's switch while the vault is locked.
+pub const LOCKED_SWITCH_TIP: &str = "The vault is locked. This setting is kept; nothing can use the key until you unlock.";
+
+/// The Protection row's sentence while the vault is locked: a passphrase or a Windows Hello
+/// vault (a key-store vault opens by itself: its row keeps its form's sentence). None otherwise.
+pub fn locked_sentence(state: &VaultState, kind: Option<KeyKind>, hardware: Option<ferrum_vault::user_key::Hardware>) -> Option<String> {
+    if !matches!(state, VaultState::Locked) {
+        return None;
+    }
+    match kind? {
+        KeyKind::Passphrase => Some(LOCKED_PASSPHRASE.into()),
+        KeyKind::UserKey if hardware == Some(ferrum_vault::user_key::Hardware::Software) => Some(format!("{LOCKED_HELLO} {}", super::hello::SOFTWARE)),
+        KeyKind::UserKey => Some(LOCKED_HELLO.into()),
+        KeyKind::KeyStore => None,
+    }
+}
+
+/// The Protection row's lock actions (label, command): Lock for an open passphrase or Windows
+/// Hello vault; Unlock... for a locked passphrase vault; Unlock with Windows Hello and Unlock
+/// with Recovery Key... for a locked Windows Hello vault. None for a key-store vault (it opens
+/// by itself: Lock stays in the "..." menu) and for a vault that does not open.
+pub fn lock_actions(state: &VaultState, kind: Option<KeyKind>) -> Vec<(&'static str, &'static str)> {
+    match (state, kind) {
+        (VaultState::Open, Some(KeyKind::Passphrase | KeyKind::UserKey)) => vec![(LOCK_LINK, "vault.lock")],
+        (VaultState::Locked, Some(KeyKind::Passphrase)) => vec![(unlock::UNLOCK_LINK, "vault.unlock")],
+        (VaultState::Locked, Some(KeyKind::UserKey)) => vec![(super::hello::UNLOCK_LINK, "vault.unlock"), (super::hello::RECOVERY_TITLE, "vault.unlockWithRecoveryKey")],
+        _ => Vec::new(),
+    }
+}
+
+/// The Protection row's actions, left to right: [`lock_actions`], then [`protection_action`].
+pub fn row_actions(state: &VaultState, kind: Option<KeyKind>, hello_offered: bool) -> Vec<(&'static str, &'static str)> {
+    let mut out = lock_actions(state, kind);
+    out.extend(protection_action(state, kind, hello_offered));
+    out
+}
+
+/// The Protection row of this window.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ProtectionRow {
+    pub text: String,
+    /// The text says the vault is locked (the row draws the lock glyph).
+    pub locked: bool,
+    pub actions: Vec<(&'static str, &'static str)>,
+}
+
+/// This window's Protection row: where [`status`] gives a sentence, that sentence, or
+/// [`locked_sentence`] while the vault is locked, with [`row_actions`] under it. While a switch
+/// or Windows Hello runs it is the status alone; a vault replaced in another window keeps its
+/// form's sentence (its banner says so and offers Unlock). None where there is no status row.
+pub fn row(wb: &Workbench) -> Option<ProtectionRow> {
+    let text = status(wb)?;
+    let c = &wb.agent.custom.vault;
+    let s = c.snap.as_deref()?;
+    if c.switching || c.hello_waiting {
+        return Some(ProtectionRow { text, locked: false, actions: Vec::new() });
+    }
+    if c.elsewhere {
+        return Some(ProtectionRow { text, locked: false, actions: protection_action(&s.vault, s.kind, super::hello::offered(wb)).into_iter().collect() });
+    }
+    let actions = row_actions(&s.vault, s.kind, super::hello::offered(wb));
+    Some(match locked_sentence(&s.vault, s.kind, s.user_key_hardware) {
+        Some(text) => ProtectionRow { text, locked: true, actions },
+        None => ProtectionRow { text, locked: false, actions },
+    })
+}
+
+/// This window's Protection row action (none in a guest window, or while a switch or Windows
+/// Hello runs).
+pub fn action(wb: &Workbench) -> Option<(&'static str, &'static str)> {
+    let c = &wb.agent.custom.vault;
+    if guest(wb) || c.switching || c.hello_waiting {
+        return None;
+    }
+    let s = c.snap.as_deref()?;
+    protection_action(&s.vault, s.kind, super::hello::offered(wb))
+}
+
+/// The Settings entry "Protect the Vault with" (`ferrum.vault.protection`): its values.
+pub const SETTING_STORE: &str = "credentialManager";
+pub const SETTING_PASSPHRASE: &str = "passphrase";
+pub const SETTING_HELLO: &str = "windowsHello";
+
+/// The value the Settings entry shows: the vault's actual form (never a stored preference). None
+/// when it is not known (no snapshot, a vault that does not open).
+pub fn setting_value(state: &VaultState, kind: Option<KeyKind>) -> Option<&'static str> {
+    match (state, kind) {
+        (VaultState::Failed(_), _) => None,
+        (_, Some(KeyKind::KeyStore)) | (VaultState::None { setup: Setup::KeyStore }, None) => Some(SETTING_STORE),
+        (_, Some(KeyKind::Passphrase)) | (VaultState::None { setup: Setup::Passphrase { .. } }, None) => Some(SETTING_PASSPHRASE),
+        (_, Some(KeyKind::UserKey)) => Some(SETTING_HELLO),
+        _ => None,
+    }
+}
+
+/// The Settings entry's choices: the store and a passphrase where a store is offered, a
+/// passphrase and Windows Hello where Windows Hello is.
+pub fn setting_choices(store_offered: bool, hello_offered: bool) -> Vec<&'static str> {
+    let mut out = Vec::new();
+    if store_offered {
+        out.push(SETTING_STORE);
+    }
+    if store_offered || hello_offered {
+        out.push(SETTING_PASSPHRASE);
+    }
+    if hello_offered {
+        out.push(SETTING_HELLO);
+    }
+    out
+}
+
+/// The command a choice of the Settings entry runs: the same guided switch as the Vault view's
+/// (its confirmation, prompts and recovery key). None for the vault's own form, and for a vault
+/// that does not open.
+pub fn setting_command(state: &VaultState, kind: Option<KeyKind>, chosen: &str) -> Option<&'static str> {
+    if matches!(state, VaultState::Failed(_)) || setting_value(state, kind) == Some(chosen) {
+        return None;
+    }
+    match (chosen, kind) {
+        (SETTING_HELLO, _) => Some("vault.requireWindowsHello"),
+        (SETTING_STORE | SETTING_PASSPHRASE, Some(KeyKind::UserKey)) => Some("vault.stopWindowsHello"),
+        (SETTING_PASSPHRASE, Some(KeyKind::KeyStore) | None) => Some("vault.requirePassphrase"),
+        (SETTING_STORE, Some(KeyKind::Passphrase)) => Some("vault.stopRequiringPassphrase"),
+        _ => None,
+    }
+}
+
+/// What this window offers: the running service's offers; before it runs, what a Windows build
+/// offers (the store and Windows Hello), checked again once a choice starts it.
+fn offers(wb: &Workbench) -> (bool, bool) {
+    if wb.agent.custom.vault.svc.is_some() { (offered(wb), super::hello::offered(wb)) } else { (cfg!(windows), cfg!(windows)) }
+}
+
+/// The Settings entry is listed: the Vault is on, not a guest window, and there is a choice.
+pub fn setting_listed(wb: &Workbench) -> bool {
+    let (store, hello) = offers(wb);
+    !guest(wb) && wb.features.on(crate::features::Feature::Vault) && setting_choices(store, hello).len() > 1
+}
+
+/// The Settings entry's choices in this window.
+pub fn setting_choices_here(wb: &Workbench) -> Vec<&'static str> {
+    let (store, hello) = offers(wb);
+    setting_choices(store, hello)
+}
+
+/// The Settings entry's value in this window (`null` until the vault's form is known).
+pub fn setting_value_here(wb: &Workbench) -> Value {
+    let s = wb.agent.custom.vault.snap.as_deref();
+    s.and_then(|s| setting_value(&s.vault, s.kind)).map_or(Value::Null, |v| Value::String(v.into()))
+}
+
+/// A choice in the Settings entry: never written to a settings file; it starts the switch the
+/// Vault view's menu starts (the vault loaded first), or does nothing for the vault's own form.
+pub fn choose_from_setting(wb: &mut Workbench, cx: &mut Cx, chosen: &str) {
+    if guest(wb) {
+        return wb.notify(Level::Info, unlock::GUEST);
+    }
+    let Some(chosen) = [SETTING_STORE, SETTING_PASSPHRASE, SETTING_HELLO].into_iter().find(|c| *c == chosen) else { return };
+    unlock::after_load(wb, cx, move |wb, cx| {
+        let Some((state, kind)) = vault(wb) else { return };
+        if let VaultState::Failed(why) = &state {
+            let t = unlock::failed_sentence(wb, why);
+            return wb.notify(Level::Error, &t);
+        }
+        let (store, hello) = (offered(wb), super::hello::offered(wb));
+        if !setting_choices(store, hello).contains(&chosen) {
+            return wb.notify(Level::Info, if chosen == SETTING_HELLO { super::hello::NOT_OFFERED } else { NOT_OFFERED });
+        }
+        if let Some(cmd) = setting_command(&state, kind, chosen) {
+            wb.run_command(cx, cmd, &Value::Null);
+        }
+    });
 }
 
 /// The old key's banner sentence while the open vault's last settle kept it.
@@ -335,7 +575,14 @@ pub fn entries(wb: &Workbench) -> Vec<MenuEntry> {
     match wb.agent.custom.vault.snap.as_deref() {
         // (nothing while the switch runs: the form is about to change)
         Some(_) if wb.agent.custom.vault.switching => Vec::new(),
-        Some(s) if !guest(wb) => menu_entries(&s.vault, s.kind, offered(wb)),
+        Some(s) if !guest(wb) => {
+            let mut v = menu_entries(&s.vault, s.kind, offered(wb));
+            // Windows Hello's entries before Lock (Lock stays last)
+            let at = v.iter().position(|e| matches!(e, MenuEntry::Item { command, .. } if command == "vault.lock")).unwrap_or(v.len());
+            let hello = super::hello::entries(wb);
+            v.splice(at..at, hello);
+            v
+        }
         _ => Vec::new(),
     }
 }
@@ -436,7 +683,7 @@ fn lock_when_idle(wb: &mut Workbench, cx: &mut Cx, a: &Value) {
                 let t = unlock::failed_sentence(wb, why);
                 wb.notify(Level::Error, &t)
             }
-            (_, Some(KeyKind::Passphrase)) => unlock::with_vault_or(wb, cx, |wb, _| open_idle_menu(wb), |_| {}),
+            (_, Some(KeyKind::Passphrase | KeyKind::UserKey)) => unlock::with_vault_or(wb, cx, |wb, _| open_idle_menu(wb), |_| {}),
             _ => wb.notify(Level::Info, ferrum_vault::service::AUTO_LOCK_NEEDS_PASSPHRASE),
         }
     });
@@ -445,7 +692,7 @@ fn lock_when_idle(wb: &mut Workbench, cx: &mut Cx, a: &Value) {
 /// The Lock When Idle menu at the view's "..." button (or where the pointer is), the current
 /// choice checked; each entry carries this menu's fresh token.
 fn open_idle_menu(wb: &mut Workbench) {
-    let Some(current) = wb.agent.custom.vault.snap.as_deref().filter(|s| matches!(s.vault, VaultState::Open) && s.kind == Some(KeyKind::Passphrase)).map(|s| s.auto_lock) else { return };
+    let Some(current) = wb.agent.custom.vault.snap.as_deref().filter(|s| matches!(s.vault, VaultState::Open) && matches!(s.kind, Some(KeyKind::Passphrase | KeyKind::UserKey))).map(|s| s.auto_lock) else { return };
     let token = {
         use std::hash::{BuildHasher, Hasher};
         let mut h = std::collections::hash_map::RandomState::new().build_hasher();
@@ -707,7 +954,9 @@ pub fn dump(wb: &Workbench) -> Value {
         })
         .collect();
     let f = unlock::flags(wb);
-    json!({ "status": status(wb), "offered": offered, "leftover": leftover(wb).is_some(), "formChanged": f.form_changed, "recoverable": f.recoverable })
+    json!({ "status": status(wb), "offered": offered, "leftover": leftover(wb).is_some(), "formChanged": f.form_changed, "recoverable": f.recoverable,
+           // the Protection row says Locked (and draws the lock glyph)
+           "rowLocked": row(wb).is_some_and(|r| r.locked) })
 }
 
 #[cfg(test)]
@@ -740,6 +989,144 @@ mod tests {
         assert_eq!(form_status(&VaultState::Failed("x".into()), None, true, s), None);
         assert_eq!(store_name(true), "Windows Credential Manager");
         assert_eq!(store_name(false), "the system keyring");
+    }
+
+    /// Where Windows Hello is offered, the Protection row says how the key is protected, by form.
+    #[test]
+    fn the_protection_row_says_how_the_key_is_protected() {
+        use ferrum_vault::user_key::Hardware;
+        let s = "Windows Credential Manager";
+        assert_eq!(protection_sentence(Some(KeyKind::KeyStore), None, s).as_deref(), Some("Protection: Windows Credential Manager. Any program running as you can read the key."));
+        assert_eq!(protection_sentence(Some(KeyKind::Passphrase), None, s).as_deref(), Some("Protection: passphrase."));
+        assert_eq!(protection_sentence(Some(KeyKind::UserKey), Some(Hardware::Tpm), s).as_deref(), Some("Protection: Windows Hello (TPM)."));
+        assert_eq!(protection_sentence(Some(KeyKind::UserKey), Some(Hardware::Unknown), s).as_deref(), Some("Protection: Windows Hello."));
+        assert_eq!(protection_sentence(Some(KeyKind::UserKey), None, s).as_deref(), Some("Protection: Windows Hello."));
+        let soft = protection_sentence(Some(KeyKind::UserKey), Some(Hardware::Software), s).unwrap();
+        assert!(soft.starts_with("Protection: Windows Hello. ") && soft.ends_with(super::super::hello::SOFTWARE), "{soft}");
+        assert_eq!(protection_sentence(None, None, s), None, "no vault yet: the form's sentence stays");
+    }
+
+    /// Lock When Idle's refusal names both forms it is for.
+    #[test]
+    fn lock_when_idle_refusal_names_passphrase_and_windows_hello() {
+        assert_eq!(ferrum_vault::service::AUTO_LOCK_NEEDS_PASSPHRASE, "Lock When Idle needs a passphrase or Windows Hello vault.");
+    }
+
+    /// The Protection row's one action, by state and form; none where Windows Hello is not
+    /// offered (no dead buttons), for a vault that does not open, or a locked Windows Hello vault
+    /// (its banner offers Unlock).
+    #[test]
+    fn the_protection_row_action_by_state_and_form() {
+        let use_hello = Some((USE_HELLO_LINK, "vault.requireWindowsHello"));
+        let change = Some((CHANGE_LINK, "vault.changeProtection"));
+        for state in [VaultState::Locked, VaultState::Open] {
+            assert_eq!(protection_action(&state, Some(KeyKind::KeyStore), true), use_hello, "{state:?}");
+            assert_eq!(protection_action(&state, Some(KeyKind::Passphrase), true), use_hello, "{state:?}");
+            for kind in [Some(KeyKind::KeyStore), Some(KeyKind::Passphrase), Some(KeyKind::UserKey), None] {
+                assert_eq!(protection_action(&state, kind, false), None, "not offered: {state:?} {kind:?}");
+            }
+        }
+        assert_eq!(protection_action(&VaultState::Open, Some(KeyKind::UserKey), true), change);
+        assert_eq!(protection_action(&VaultState::Locked, Some(KeyKind::UserKey), true), None);
+        assert_eq!(protection_action(&VaultState::Failed("x".into()), Some(KeyKind::KeyStore), true), None);
+        assert_eq!(protection_action(&VaultState::None { setup: Setup::KeyStore }, None, true), None);
+        assert_eq!(USE_HELLO_LINK, "Use Windows Hello");
+        assert_eq!(CHANGE_LINK, "Change...");
+    }
+
+    /// While locked the row says so with the form (a passphrase or a Windows Hello vault); an
+    /// open vault, a key-store vault, no vault and one that does not open keep their sentence.
+    #[test]
+    fn the_locked_row_names_the_lock_and_the_form() {
+        use ferrum_vault::user_key::Hardware;
+        let locked = VaultState::Locked;
+        assert_eq!(locked_sentence(&locked, Some(KeyKind::Passphrase), None).as_deref(), Some("Locked. Unlocks with your passphrase."));
+        assert_eq!(locked_sentence(&locked, Some(KeyKind::UserKey), Some(Hardware::Tpm)).as_deref(), Some("Locked. Unlocks with Windows Hello."));
+        assert_eq!(locked_sentence(&locked, Some(KeyKind::UserKey), None).as_deref(), Some("Locked. Unlocks with Windows Hello."));
+        assert_eq!(locked_sentence(&locked, Some(KeyKind::UserKey), Some(Hardware::Software)), Some(format!("Locked. Unlocks with Windows Hello. {}", super::super::hello::SOFTWARE)));
+        assert_eq!(locked_sentence(&locked, Some(KeyKind::KeyStore), None), None, "a key-store vault opens by itself");
+        assert_eq!(locked_sentence(&locked, None, None), None);
+        for kind in [Some(KeyKind::KeyStore), Some(KeyKind::Passphrase), Some(KeyKind::UserKey), None] {
+            for state in [VaultState::Open, VaultState::Failed("x".into()), VaultState::None { setup: Setup::KeyStore }] {
+                assert_eq!(locked_sentence(&state, kind, None), None, "{state:?} {kind:?}");
+            }
+        }
+    }
+
+    /// The row's actions by (state, form, Windows Hello offered): Lock first on an open
+    /// passphrase or Windows Hello vault, then Change... / Use Windows Hello where offered; the
+    /// Unlock actions on a locked one; never Lock on a key-store vault.
+    #[test]
+    fn the_row_actions_by_state_form_and_offer() {
+        let lock = ("Lock", "vault.lock");
+        let unlock = ("Unlock...", "vault.unlock");
+        let hello = ("Unlock with Windows Hello", "vault.unlock");
+        let recovery = ("Unlock with Recovery Key...", "vault.unlockWithRecoveryKey");
+        let use_hello = (USE_HELLO_LINK, "vault.requireWindowsHello");
+        let change = (CHANGE_LINK, "vault.changeProtection");
+        let (open, locked) = (VaultState::Open, VaultState::Locked);
+        let pp = Some(KeyKind::Passphrase);
+        let uk = Some(KeyKind::UserKey);
+        let ks = Some(KeyKind::KeyStore);
+        let none: Vec<(&str, &str)> = Vec::new();
+        // open
+        assert_eq!(row_actions(&open, pp, true), [lock, use_hello]);
+        assert_eq!(row_actions(&open, pp, false), [lock]);
+        assert_eq!(row_actions(&open, uk, true), [lock, change]);
+        assert_eq!(row_actions(&open, uk, false), [lock]);
+        assert_eq!(row_actions(&open, ks, true), [use_hello]);
+        assert_eq!(row_actions(&open, ks, false), none);
+        // locked
+        assert_eq!(row_actions(&locked, pp, true), [unlock, use_hello]);
+        assert_eq!(row_actions(&locked, pp, false), [unlock]);
+        assert_eq!(row_actions(&locked, uk, true), [hello, recovery]);
+        assert_eq!(row_actions(&locked, uk, false), [hello, recovery]);
+        assert_eq!(row_actions(&locked, ks, true), [use_hello]);
+        assert_eq!(row_actions(&locked, ks, false), none);
+        // no vault, one that does not open
+        for offered in [true, false] {
+            assert_eq!(row_actions(&VaultState::None { setup: Setup::KeyStore }, None, offered), none);
+            for kind in [pp, uk, ks, None] {
+                assert_eq!(row_actions(&VaultState::Failed("x".into()), kind, offered), none, "{kind:?}");
+            }
+        }
+        assert_eq!(LOCK_LINK, "Lock");
+        assert_eq!(LOCKED_SWITCH_TIP, "The vault is locked. This setting is kept; nothing can use the key until you unlock.");
+    }
+
+    /// The Settings entry shows the vault's actual form, offers what this system offers, and a
+    /// choice runs the Vault's own guided switch (nothing for the current form).
+    #[test]
+    fn the_settings_entry_fronts_the_vault_form() {
+        let none = VaultState::None { setup: Setup::KeyStore };
+        let no_keyring = VaultState::None { setup: Setup::Passphrase { why: "no keyring".into() } };
+        assert_eq!(setting_value(&VaultState::Open, Some(KeyKind::KeyStore)), Some(SETTING_STORE));
+        assert_eq!(setting_value(&VaultState::Locked, Some(KeyKind::Passphrase)), Some(SETTING_PASSPHRASE));
+        assert_eq!(setting_value(&VaultState::Locked, Some(KeyKind::UserKey)), Some(SETTING_HELLO));
+        assert_eq!(setting_value(&none, None), Some(SETTING_STORE));
+        assert_eq!(setting_value(&no_keyring, None), Some(SETTING_PASSPHRASE));
+        assert_eq!(setting_value(&VaultState::Failed("x".into()), Some(KeyKind::KeyStore)), None);
+        assert_eq!(setting_value(&VaultState::Locked, None), None);
+        // the choices: Windows Hello only where offered; nothing to choose where nothing is
+        assert_eq!(setting_choices(true, true), [SETTING_STORE, SETTING_PASSPHRASE, SETTING_HELLO]);
+        assert_eq!(setting_choices(true, false), [SETTING_STORE, SETTING_PASSPHRASE]);
+        assert_eq!(setting_choices(false, true), [SETTING_PASSPHRASE, SETTING_HELLO]);
+        assert!(setting_choices(false, false).is_empty());
+        // a choice runs the same command as the menu
+        let open = VaultState::Open;
+        assert_eq!(setting_command(&open, Some(KeyKind::KeyStore), SETTING_STORE), None, "already");
+        assert_eq!(setting_command(&open, Some(KeyKind::KeyStore), SETTING_PASSPHRASE), Some("vault.requirePassphrase"));
+        assert_eq!(setting_command(&open, Some(KeyKind::KeyStore), SETTING_HELLO), Some("vault.requireWindowsHello"));
+        assert_eq!(setting_command(&open, Some(KeyKind::Passphrase), SETTING_STORE), Some("vault.stopRequiringPassphrase"));
+        assert_eq!(setting_command(&open, Some(KeyKind::Passphrase), SETTING_PASSPHRASE), None, "already");
+        assert_eq!(setting_command(&open, Some(KeyKind::Passphrase), SETTING_HELLO), Some("vault.requireWindowsHello"));
+        assert_eq!(setting_command(&open, Some(KeyKind::UserKey), SETTING_STORE), Some("vault.stopWindowsHello"));
+        assert_eq!(setting_command(&open, Some(KeyKind::UserKey), SETTING_PASSPHRASE), Some("vault.stopWindowsHello"));
+        assert_eq!(setting_command(&VaultState::Locked, Some(KeyKind::UserKey), SETTING_HELLO), None, "already");
+        assert_eq!(setting_command(&none, None, SETTING_PASSPHRASE), Some("vault.requirePassphrase"));
+        assert_eq!(setting_command(&none, None, SETTING_STORE), None, "already");
+        assert_eq!(setting_command(&VaultState::Failed("x".into()), Some(KeyKind::KeyStore), SETTING_PASSPHRASE), None);
+        assert_eq!(setting_command(&open, Some(KeyKind::KeyStore), "other"), None);
     }
 
     /// 5.6's entries by state: Require for a key-store vault or none where offered, Change
@@ -776,9 +1163,9 @@ mod tests {
         }
     }
 
-    /// Start Over in a replaced vault: where the next vault is a passphrase vault, the other
-    /// window's vault is moved aside and stays openable; where its key goes to the store, saving
-    /// the next key makes the other one unreadable, and the dialog says so.
+    /// Start Over in a replaced vault: the other window's vault is moved aside and stays
+    /// openable; where the next vault's key goes to the store, it gets an entry of its own and
+    /// the other vault's entry is kept, and the dialog says so (never that it is replaced).
     #[test]
     fn start_over_notes_say_what_becomes_of_a_replaced_vault() {
         let n = start_over_notes(true, false, NextForm::Passphrase);
@@ -788,7 +1175,7 @@ mod tests {
             let n = start_over_notes(true, false, next);
             assert_eq!(n[0], replaced_lost(store()), "{next:?}");
             assert!(!n.contains(&REPLACED_MOVED.to_string()), "{next:?}");
-            assert!(n[0].contains("can then never be opened"), "{next:?}");
+            assert!(n[0].contains("can still be opened") && !n[0].contains("never be opened") && !n[0].contains("replaces"), "{next:?}");
         }
         assert!(start_over_notes(false, false, NextForm::Unchanged).is_empty());
         // (m3) the unfinished change's sentence says Start Over ends that way out

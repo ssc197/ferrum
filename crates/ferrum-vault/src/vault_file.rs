@@ -3,15 +3,27 @@
 //!
 //! ```text
 //! vault.bin = "FRVT" | version u8 = 1 | key_kind u8 | kdf params (key_kind 2 only: salt[16],
-//!             m_kib u32, t u32, p u32; little endian) | nonce[24] | XChaCha20-Poly1305
-//!             ciphertext + tag
+//!             m_kib u32, t u32, p u32; little endian) | user key fields (key_kind 3 only, below)
+//!             | item_id[16] (key_kind 4 only) | nonce[24] | XChaCha20-Poly1305 ciphertext + tag
+//!
+//! key_kind 3 fields: cred_id[16] | hardware u8 | challenge[32] | hello_salt[16] | hello_nonce[24]
+//!             | hello_wrap[48] | rec_salt[16] | rec_nonce[24] | rec_wrap[48]
 //! ```
 //!
 //! * Everything before the nonce is the associated data; a new random nonce on every write.
-//! * `key_kind` 1: the 32-byte key is the one OS store item ([`crate::keystore`]), kept as
-//!   base64. `key_kind` 2: the key is `Argon2id(passphrase, salt, m, t, p)`; the parameters
+//! * `key_kind` 4: the 32-byte key is the vault's own OS store item ([`crate::keystore`],
+//!   account `vault-key-v2-<item_id hex>`), kept as base64; `item_id` is random, made with the
+//!   item. `key_kind` 1 (the vaults of before): the key is the shared item `vault-key-v1`; the
+//!   first open from a store with own items moves it to one ([`protect`]'s `own_item`). Both
+//!   are [`KeyKind::KeyStore`]. `key_kind` 2: the key is `Argon2id(passphrase, salt, m, t, p)`; the parameters
 //!   are bounded before any derivation, so a tampered header cannot make Ferrum allocate
 //!   gigabytes.
+//! * `key_kind` 3 (5.7, Windows Hello): the 32-byte key F is random and stored nowhere. The
+//!   header carries it twice, each XChaCha20-Poly1305-wrapped: under HKDF-SHA256 of the user
+//!   key's signature of `challenge` with the credential `cred_id` ([`crate::user_key`]), and
+//!   under HKDF-SHA256 of the recovery key ([`crate::recovery`]). The header is the associated
+//!   data of the content, so a changed field fails to decrypt. `hardware` is where the user key
+//!   lives as Windows reported it when it was made (0 unknown, 1 TPM, 2 software).
 //! * Plaintext: JSON `{"generation": n, "sealed": {...}?, "secrets": {"<id>": {"v": "<value>", "prev":
 //!   "<value>"?, "changed": "<date>"}}}`. `sealed` is the copy of the security model
 //!   ([`crate::seal`]); a vault written before the sealed copy existed has none (and opens unchanged). It lives only in wiped-on-drop buffers: the
@@ -45,6 +57,10 @@
 //!   kept byte for byte (a later build keeps such values in strings). Stale temporary files of a write are removed
 //!   only by name (`.vault.bin*.tmp-<pid>-<hex>`, `~RF<hex>.TMP`) and content (the vault
 //!   file's magic), regular files only.
+//! * The plaintext also records `key_item`, the hex id of the vault's own item, kept in every
+//!   form (a switch back to the store reuses it; a settle finds an old key left there), and,
+//!   after a move from the shared item until that item is deleted, `shared_key_left` (the
+//!   fingerprint of the shared value it moved from).
 //! * The key's item of before the rename to Vault ([`crate::keystore::MigratingKeyStore`]):
 //!   [`VaultFile::open`] tries it when the current item is missing or does not open the
 //!   vault, and moves it to the current item once it opened the vault.
@@ -57,6 +73,7 @@ use std::fmt;
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::SystemTime;
 
 use base64::Engine as _;
@@ -65,13 +82,15 @@ use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::keystore::{KeyStore, KeyStoreError};
+use crate::keystore::{ItemId, KeyStore, KeyStoreError};
+use crate::recovery::RecoveryKey;
+use crate::user_key::{Challenge, CredId, Hardware, UserKey, UserKeyError};
 use crate::seal::Sealed;
 use crate::secret::{Bound, SecretId, SecretSource, SecretValue, check_secret_value};
 
 mod protect;
 
-pub use protect::{KEPT_PASSPHRASE_FILE, Leftover, Recovered, RecoveredFrom, RecoveryFloor, Switched, Unfinished};
+pub use protect::{KEPT_PASSPHRASE_FILE, Leave, Leftover, Presence, Recovered, RecoveredFrom, RecoveryFloor, Switched, Unfinished};
 pub(crate) use protect::store_key_item_for;
 #[cfg(feature = "test-hooks")]
 pub use protect::test_hooks;
@@ -82,9 +101,23 @@ pub const LOCK_FILE: &str = "vault.lock";
 pub const PENDING_REKEY_FILE: &str = "vault.bin.rekey";
 
 const MAGIC: &[u8; 4] = b"FRVT";
+/// What a vault of a newer format says ([`VaultFileError::Newer`]): this build cannot open it,
+/// and nothing here changes it.
+pub const NEWER: &str = "This vault was made by a newer version of Ferrum. Update Ferrum to open it. Your keys are safe in the file.";
 const VERSION: u8 = 1;
 const KIND_KEYSTORE: u8 = 1;
 const KIND_PASSPHRASE: u8 = 2;
+const KIND_USER_KEY: u8 = 3;
+const KIND_KEYSTORE_ITEM: u8 = 4;
+/// The highest key kind this build knows; a higher one is a newer format.
+const KIND_MAX: u8 = KIND_KEYSTORE_ITEM;
+const ITEM_LEN: usize = 16;
+/// A wrapped 32-byte key: the key and its tag.
+const WRAP_LEN: usize = 32 + 16;
+/// key_kind 3's fields after the kind byte.
+const USER_FIELDS_LEN: usize = 16 + 1 + 32 + SALT_LEN + NONCE_LEN + WRAP_LEN + SALT_LEN + NONCE_LEN + WRAP_LEN;
+/// The longest header of any kind (key_kind 3's); a probe reads this much.
+const MAX_HEADER: usize = 6 + USER_FIELDS_LEN;
 const SALT_LEN: usize = 16;
 const NONCE_LEN: usize = 24;
 const TAG_LEN: usize = 16;
@@ -94,10 +127,13 @@ const MAX_FILE: u64 = 64 * 1024 * 1024;
 /// How the vault key is kept.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KeyKind {
-    /// The key is the one OS credential-store item.
+    /// The key is in the OS credential store: the vault's own item, or (a vault of before)
+    /// the shared one.
     KeyStore,
     /// The key is derived from a passphrase typed once per run.
     Passphrase,
+    /// The key is wrapped under the user's key (Windows Hello) and a recovery key (5.7).
+    UserKey,
 }
 
 /// Argon2id cost (salt not included: a new one is drawn for every passphrase).
@@ -124,6 +160,10 @@ impl KdfParams {
 pub enum Unlock<'a> {
     KeyStore(&'a dyn KeyStore),
     Passphrase(&'a SecretValue),
+    /// A Windows Hello vault: asks the user (a signature of the vault's credential).
+    UserKey(&'a dyn UserKey),
+    /// A Windows Hello vault, opened with its recovery key.
+    Recovery(&'a RecoveryKey),
 }
 
 /// The key of a new vault, or the new key of [`VaultFile::rekey`].
@@ -163,10 +203,16 @@ pub enum VaultFileError {
     ForeignItem { legacy: bool },
     /// The file is not a vault of this version, is cut short, or has impossible values.
     Damaged(String),
+    /// A vault header of a format this build does not know (a newer header version or key
+    /// kind): made by a newer Ferrum. Never read further, never written, never moved aside;
+    /// it says [`NEWER`]. The string is the detail, for the log only.
+    Newer(String),
     /// The file on disk has a lower generation than the one this handle holds: an older
     /// copy was put back. Nothing is read from it.
     Replaced,
     KeyStore(KeyStoreError),
+    /// Windows Hello did not sign (cancelled, not available, the credential is gone, failed).
+    UserKey(UserKeyError),
     Io(io::Error),
     /// A change or an operation that is not allowed (a bad value, no previous value, a
     /// vault that exists already).
@@ -181,8 +227,10 @@ impl fmt::Display for VaultFileError {
             VaultFileError::WrongKey => f.write_str("the key does not open the vault (a wrong passphrase or key, or a damaged file)"),
             VaultFileError::ForeignItem { .. } => f.write_str("the system keyring holds an entry that is not this vault's"),
             VaultFileError::Damaged(s) => write!(f, "the vault file is damaged: {s}"),
+            VaultFileError::Newer(_) => f.write_str(NEWER),
             VaultFileError::Replaced => f.write_str("vault.bin was replaced by an older copy"),
             VaultFileError::KeyStore(e) => write!(f, "{e}"),
+            VaultFileError::UserKey(e) => write!(f, "{e}"),
             VaultFileError::Io(e) => write!(f, "{e}"),
             VaultFileError::Refused(s) => f.write_str(s),
         }
@@ -265,6 +313,16 @@ struct Plain {
     /// The copy of the security model; None: written before the sealed copy existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     sealed: Option<Sealed>,
+    /// The hex id of this vault's own store item, once it has one: the header's id while the
+    /// key is in it, kept in every other form (a switch back to the store reuses the item; a
+    /// settle finds an old key left there). Absent when None.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    key_item: Option<String>,
+    /// After a move from the shared item `vault-key-v1`: the hex SHA-256 fingerprint of the
+    /// value that opened the vault there, until that item (and the one of before the rename) is
+    /// deleted or holds another value. Absent when None.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    shared_key_left: Option<String>,
     /// Members this build does not know (a later build's), written back unchanged by every
     /// write, rekey and conversion and never interpreted. Absent when empty.
     #[serde(flatten)]
@@ -274,7 +332,7 @@ struct Plain {
 
 /// `Plain`'s own member names: never a key of `Plain::other` (a name twice in the file makes
 /// it open by no means).
-const KNOWN_MEMBERS: [&str; 7] = ["generation", "id", "created", "store_leftover", "auto_lock_minutes", "sealed", "secrets"];
+const KNOWN_MEMBERS: [&str; 9] = ["generation", "id", "created", "store_leftover", "auto_lock_minutes", "sealed", "key_item", "shared_key_left", "secrets"];
 
 /// A byte buffer that is wiped on drop and wipes its old allocation whenever it grows.
 struct ZBuf(Vec<u8>);
@@ -320,6 +378,42 @@ type Key = Zeroizing<[u8; 32]>;
 struct Header {
     kind: KeyKind,
     kdf: Option<([u8; SALT_LEN], KdfParams)>,
+    /// key_kind 3 only.
+    user: Option<UserFields>,
+    /// key_kind 4 only: the id of the vault's own store item.
+    item: Option<ItemId>,
+}
+
+/// key_kind 3's header fields (see the module docs).
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct UserFields {
+    cred: CredId,
+    hardware: u8,
+    challenge: Challenge,
+    hello_salt: [u8; SALT_LEN],
+    hello_nonce: [u8; NONCE_LEN],
+    hello_wrap: [u8; WRAP_LEN],
+    rec_salt: [u8; SALT_LEN],
+    rec_nonce: [u8; NONCE_LEN],
+    rec_wrap: [u8; WRAP_LEN],
+}
+
+impl Header {
+    /// key_kind 1: the shared item (a vault of before, or a store of one item).
+    const KEY_STORE: Header = Header { kind: KeyKind::KeyStore, kdf: None, user: None, item: None };
+
+    /// key_kind 4: the vault's own item `id`.
+    fn key_store_item(id: ItemId) -> Header {
+        Header { kind: KeyKind::KeyStore, kdf: None, user: None, item: Some(id) }
+    }
+
+    fn passphrase(salt: [u8; SALT_LEN], p: KdfParams) -> Header {
+        Header { kind: KeyKind::Passphrase, kdf: Some((salt, p)), user: None, item: None }
+    }
+
+    fn user_key(u: UserFields) -> Header {
+        Header { kind: KeyKind::UserKey, kdf: None, user: Some(u), item: None }
+    }
 }
 
 impl Header {
@@ -327,8 +421,27 @@ impl Header {
         let mut h = Vec::with_capacity(34);
         h.extend_from_slice(MAGIC);
         h.push(VERSION);
+        if let Some(u) = &self.user {
+            h.push(KIND_USER_KEY);
+            h.extend_from_slice(&u.cred);
+            h.push(u.hardware);
+            h.extend_from_slice(&u.challenge);
+            h.extend_from_slice(&u.hello_salt);
+            h.extend_from_slice(&u.hello_nonce);
+            h.extend_from_slice(&u.hello_wrap);
+            h.extend_from_slice(&u.rec_salt);
+            h.extend_from_slice(&u.rec_nonce);
+            h.extend_from_slice(&u.rec_wrap);
+            return h;
+        }
         match self.kdf {
-            None => h.push(KIND_KEYSTORE),
+            None => match &self.item {
+                None => h.push(KIND_KEYSTORE),
+                Some(id) => {
+                    h.push(KIND_KEYSTORE_ITEM);
+                    h.extend_from_slice(id);
+                }
+            },
             Some((salt, p)) => {
                 h.push(KIND_PASSPHRASE);
                 h.extend_from_slice(&salt);
@@ -345,11 +458,58 @@ impl Header {
         if b.len() < 6 || &b[..4] != MAGIC {
             return Err(VaultFileError::Damaged("not a Ferrum vault file".into()));
         }
+        // a version or a key kind above the known ones: a newer Ferrum's file, not a damaged one
+        if b[4] > VERSION {
+            return Err(VaultFileError::Newer(format!("vault file version {}", b[4])));
+        }
         if b[4] != VERSION {
             return Err(VaultFileError::Damaged(format!("vault file version {} is not supported", b[4])));
         }
         match b[5] {
-            KIND_KEYSTORE => Ok((Header { kind: KeyKind::KeyStore, kdf: None }, 6)),
+            KIND_KEYSTORE => Ok((Header::KEY_STORE, 6)),
+            KIND_KEYSTORE_ITEM => {
+                if b.len() < 6 + ITEM_LEN {
+                    return Err(VaultFileError::Damaged("the header is cut short".into()));
+                }
+                let mut id: ItemId = [0; ITEM_LEN];
+                id.copy_from_slice(&b[6..6 + ITEM_LEN]);
+                Ok((Header::key_store_item(id), 6 + ITEM_LEN))
+            }
+            KIND_USER_KEY => {
+                if b.len() < MAX_HEADER {
+                    return Err(VaultFileError::Damaged("the header is cut short".into()));
+                }
+                let mut o = 6;
+                let mut take = |n: usize| {
+                    let s = &b[o..o + n];
+                    o += n;
+                    s
+                };
+                let mut u = UserFields {
+                    cred: [0; 16],
+                    hardware: 0,
+                    challenge: [0; 32],
+                    hello_salt: [0; SALT_LEN],
+                    hello_nonce: [0; NONCE_LEN],
+                    hello_wrap: [0; WRAP_LEN],
+                    rec_salt: [0; SALT_LEN],
+                    rec_nonce: [0; NONCE_LEN],
+                    rec_wrap: [0; WRAP_LEN],
+                };
+                u.cred.copy_from_slice(take(16));
+                u.hardware = take(1)[0];
+                u.challenge.copy_from_slice(take(32));
+                u.hello_salt.copy_from_slice(take(SALT_LEN));
+                u.hello_nonce.copy_from_slice(take(NONCE_LEN));
+                u.hello_wrap.copy_from_slice(take(WRAP_LEN));
+                u.rec_salt.copy_from_slice(take(SALT_LEN));
+                u.rec_nonce.copy_from_slice(take(NONCE_LEN));
+                u.rec_wrap.copy_from_slice(take(WRAP_LEN));
+                if Hardware::from_byte(u.hardware).is_none() {
+                    return Err(VaultFileError::Damaged(format!("unknown hardware value {}", u.hardware)));
+                }
+                Ok((Header::user_key(u), o))
+            }
             KIND_PASSPHRASE => {
                 if b.len() < 6 + SALT_LEN + 12 {
                     return Err(VaultFileError::Damaged("the header is cut short".into()));
@@ -360,8 +520,9 @@ impl Header {
                 let o = 6 + SALT_LEN;
                 let p = KdfParams { m_kib: u(o), t: u(o + 4), p: u(o + 8) };
                 p.check()?;
-                Ok((Header { kind: KeyKind::Passphrase, kdf: Some((salt, p)) }, o + 12))
+                Ok((Header::passphrase(salt, p), o + 12))
             }
+            k if k > KIND_MAX => Err(VaultFileError::Newer(format!("key kind {k}"))),
             k => Err(VaultFileError::Damaged(format!("unknown key kind {k}"))),
         }
     }
@@ -400,6 +561,196 @@ fn key_from_item(item: &[u8]) -> Result<Key, VaultFileError> {
     let mut key: Key = Zeroizing::new([0u8; 32]);
     key.copy_from_slice(&out[..32]);
     Ok(key)
+}
+
+/// The store item a key-store vault's key is in: the vault's own item, or the store's one
+/// item (a vault of before, or a store without own items).
+enum ItemRef<'a> {
+    Shared(&'a dyn KeyStore),
+    Own(Arc<dyn KeyStore>),
+}
+
+impl ItemRef<'_> {
+    fn get(&self) -> &dyn KeyStore {
+        match self {
+            ItemRef::Shared(k) => *k,
+            ItemRef::Own(k) => &**k,
+        }
+    }
+
+    fn is_own(&self) -> bool {
+        matches!(self, ItemRef::Own(_))
+    }
+}
+
+/// The item of a key-store vault whose header carries `id` (None: the shared item).
+fn item_of<'a>(ks: &'a dyn KeyStore, id: Option<&ItemId>) -> ItemRef<'a> {
+    match id.and_then(|i| ks.vault_item(i)) {
+        Some(it) => ItemRef::Own(it),
+        None => ItemRef::Shared(ks),
+    }
+}
+
+/// Lowercase hex.
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+/// An item id from [`hex`]; None when it is not 32 hex digits.
+fn item_id_from_hex(s: &str) -> Option<ItemId> {
+    if s.len() != 2 * ITEM_LEN || !s.bytes().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    let mut id: ItemId = [0; ITEM_LEN];
+    for (i, b) in id.iter_mut().enumerate() {
+        *b = u8::from_str_radix(&s[2 * i..2 * i + 2], 16).ok()?;
+    }
+    Some(id)
+}
+
+/// New ids drawn before giving up: an id whose item is there already is never used.
+const NEW_ITEM_TRIES: usize = 4;
+
+/// Where a new store key of the vault whose plaintext is `plain` goes, with the header it is
+/// written under. A store with own items: the vault's own item, the id `plain` records (an
+/// item that may hold an old key of this vault: the caller checks it against the mark), else
+/// a new id whose item is absent, then recorded in `plain`. A store of one item: that item and
+/// the header without an id, as before. Never an item that holds a value under a new id.
+fn new_key_item<'a>(ks: &'a dyn KeyStore, plain: &mut Plain) -> Result<(Header, ItemRef<'a>), VaultFileError> {
+    if !ks.has_vault_items() {
+        return Ok((Header::KEY_STORE, ItemRef::Shared(ks)));
+    }
+    if let Some(id) = plain.key_item.as_deref().and_then(item_id_from_hex)
+        && let Some(it) = ks.vault_item(&id)
+    {
+        return Ok((Header::key_store_item(id), ItemRef::Own(it)));
+    }
+    for _ in 0..NEW_ITEM_TRIES {
+        let id: ItemId = random()?;
+        let Some(it) = ks.vault_item(&id) else { return Ok((Header::KEY_STORE, ItemRef::Shared(ks))) };
+        match it.load().map_err(VaultFileError::KeyStore)? {
+            None => {
+                plain.key_item = Some(hex(&id));
+                return Ok((Header::key_store_item(id), ItemRef::Own(it)));
+            }
+            Some(_) => log::warn!("vault: the keyring item {} is there already; it is left as it is and another name is drawn", it.name()),
+        }
+    }
+    Err(VaultFileError::Refused("the system keyring holds an entry under every name drawn for the vault's key; nothing was written".into()))
+}
+
+/// HKDF-SHA256 of `ikm` with `salt` and `info`: a 32-byte key.
+fn hkdf32(ikm: &[u8], salt: &[u8; SALT_LEN], info: &[u8]) -> Result<Key, VaultFileError> {
+    struct Len32;
+    impl ring::hkdf::KeyType for Len32 {
+        fn len(&self) -> usize {
+            32
+        }
+    }
+    let prk = ring::hkdf::Salt::new(ring::hkdf::HKDF_SHA256, salt).extract(ikm);
+    let mut out: Key = Zeroizing::new([0u8; 32]);
+    prk.expand(&[info], Len32).and_then(|okm| okm.fill(&mut out[..])).map_err(|_| VaultFileError::Refused("key derivation failed".into()))?;
+    Ok(out)
+}
+
+const HELLO_INFO: &[u8] = b"ferrum-vault hello v1";
+const RECOVERY_INFO: &[u8] = b"ferrum-vault recovery v1";
+
+/// The associated data of a wrap: what it is for and the credential.
+fn wrap_aad(what: &[u8], cred: &CredId) -> Vec<u8> {
+    let mut a = Vec::with_capacity(32 + what.len());
+    a.extend_from_slice(b"ferrum-vault wrap: ");
+    a.extend_from_slice(what);
+    a.extend_from_slice(cred);
+    a
+}
+
+/// Wrap `f` under `kek`: a new nonce and the 48 wrapped bytes.
+fn wrap_key(kek: &Key, f: &Key, aad: &[u8]) -> Result<([u8; NONCE_LEN], [u8; WRAP_LEN]), VaultFileError> {
+    let nonce: [u8; NONCE_LEN] = random()?;
+    let mut buf = Zeroizing::new(Vec::with_capacity(WRAP_LEN));
+    buf.extend_from_slice(&f[..]);
+    XChaCha20Poly1305::new(chacha20poly1305::Key::from_slice(&kek[..]))
+        .encrypt_in_place(XNonce::from_slice(&nonce), aad, &mut *buf)
+        .map_err(|_| VaultFileError::Refused("encryption failed".into()))?;
+    let mut out = [0u8; WRAP_LEN];
+    out.copy_from_slice(&buf);
+    Ok((nonce, out))
+}
+
+/// Unwrap a key wrapped by [`wrap_key`]; `WrongKey` when `kek` is not the one.
+fn unwrap_key(kek: &Key, nonce: &[u8; NONCE_LEN], wrapped: &[u8; WRAP_LEN], aad: &[u8]) -> Result<Key, VaultFileError> {
+    let mut buf = Zeroizing::new(wrapped.to_vec());
+    XChaCha20Poly1305::new(chacha20poly1305::Key::from_slice(&kek[..]))
+        .decrypt_in_place(XNonce::from_slice(nonce), aad, &mut *buf)
+        .map_err(|_| VaultFileError::WrongKey)?;
+    let mut f: Key = Zeroizing::new([0u8; 32]);
+    f.copy_from_slice(&buf[..32]);
+    Ok(f)
+}
+
+/// The Windows Hello wrap key: from the user key's signature of the header's challenge.
+fn hello_kek(signature: &[u8], u: &UserFields) -> Result<Key, VaultFileError> {
+    hkdf32(signature, &u.hello_salt, HELLO_INFO)
+}
+
+/// The recovery wrap key.
+fn recovery_kek(rk: &RecoveryKey, u: &UserFields) -> Result<Key, VaultFileError> {
+    hkdf32(rk.bytes(), &u.rec_salt, RECOVERY_INFO)
+}
+
+/// F of a key_kind 3 header from the user key (asks the user).
+fn key_from_user_key(u: &UserFields, uk: &dyn UserKey) -> Result<Key, VaultFileError> {
+    let sig = uk.sign(&u.cred, &u.challenge).map_err(VaultFileError::UserKey)?;
+    let kek = hello_kek(&sig, u)?;
+    unwrap_key(&kek, &u.hello_nonce, &u.hello_wrap, &wrap_aad(b"hello", &u.cred))
+}
+
+/// F of a key_kind 3 header from the recovery key.
+fn key_from_recovery(u: &UserFields, rk: &RecoveryKey) -> Result<Key, VaultFileError> {
+    let kek = recovery_kek(rk, u)?;
+    unwrap_key(&kek, &u.rec_nonce, &u.rec_wrap, &wrap_aad(b"recovery", &u.cred))
+}
+
+/// A new key_kind 3 header for the key `f`: a new credential `cred` made with `uk` (asks the
+/// user), its signature of a new challenge (asks again), and both wraps. The credential is
+/// deleted again when anything after its making fails. Returns the header and the signature's
+/// wrap key (for the verify step, so it needs no third prompt).
+fn new_user_header(f: &Key, uk: &dyn UserKey, rk: &RecoveryKey) -> Result<(Header, Key), VaultFileError> {
+    let cred: CredId = random()?;
+    let hardware = uk.create(&cred).map_err(VaultFileError::UserKey)?;
+    let built = (|| {
+        let challenge: Challenge = random()?;
+        let sig = uk.sign(&cred, &challenge).map_err(VaultFileError::UserKey)?;
+        let mut u = UserFields {
+            cred,
+            hardware: hardware.to_byte(),
+            challenge,
+            hello_salt: random()?,
+            hello_nonce: [0; NONCE_LEN],
+            hello_wrap: [0; WRAP_LEN],
+            rec_salt: random()?,
+            rec_nonce: [0; NONCE_LEN],
+            rec_wrap: [0; WRAP_LEN],
+        };
+        let hk = hello_kek(&sig, &u)?;
+        (u.hello_nonce, u.hello_wrap) = wrap_key(&hk, f, &wrap_aad(b"hello", &cred))?;
+        let rkek = recovery_kek(rk, &u)?;
+        (u.rec_nonce, u.rec_wrap) = wrap_key(&rkek, f, &wrap_aad(b"recovery", &cred))?;
+        Ok((Header::user_key(u), hk))
+    })();
+    if built.is_err() {
+        drop_credential(uk, &cred);
+    }
+    built
+}
+
+/// Delete the credential `cred`, best effort (logged).
+fn drop_credential(uk: &dyn UserKey, cred: &CredId) {
+    match uk.delete(cred) {
+        Ok(_) => {}
+        Err(e) => log::warn!("vault: the Windows Hello key {} could not be removed ({e})", uk.name(cred)),
+    }
 }
 
 /// Encrypt `plain` under `key` with `header`: the whole file's bytes.
@@ -576,6 +927,26 @@ fn abandon_if_absent(dir: &Path, ks: &dyn KeyStore) {
     }
 }
 
+/// After a failed write of a new vault: when no vault file is there, put back what storing its
+/// key changed: the shared item as [`abandon_if_absent`]; the vault's own item (new, empty
+/// before) deleted while it still holds `value`. A file that is there keeps the item.
+fn abandon_new_key(dir: &Path, item: &ItemRef, value: &[u8]) {
+    match item {
+        ItemRef::Shared(ks) => abandon_if_absent(dir, *ks),
+        ItemRef::Own(it) => match std::fs::symlink_metadata(dir.join(VAULT_FILE)) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => match it.load() {
+                Ok(Some(now)) if now[..] == value[..] => {
+                    if let Err(e) = it.delete() {
+                        log::warn!("vault: the keyring item {} of a vault that was not written could not be deleted ({e})", it.name());
+                    }
+                }
+                _ => log::warn!("vault: the keyring item {} changed since the new vault's key was written; it is left as it is", it.name()),
+            },
+            _ => log::warn!("vault: a new vault's file write failed but a vault file is there; the keyring item is kept"),
+        },
+    }
+}
+
 /// Does `path` (not followed) still name the open file `f`? Unix: device and inode. Elsewhere
 /// true: on Windows a file held without delete sharing is not removed, and the clearing of
 /// `vault/` drops its own handle before removing the lock file (see `store`).
@@ -648,11 +1019,15 @@ enum OnDisk {
 }
 
 /// A vault file as read by [`VaultFile::open`]: its bytes, parsed header and stamp.
+#[derive(Clone, Copy)]
 struct Loaded<'a> {
     bytes: &'a [u8],
     header: Header,
     hlen: usize,
     stamp: Stamp,
+    /// The open moves a vault of before to its own item: an interrupted move's pending file
+    /// is kept for it.
+    keep_move: bool,
 }
 
 /// An unlocked vault file: its key and its secrets in wiped-on-drop memory. Dropping it
@@ -680,6 +1055,16 @@ impl VaultFile {
     /// How the vault in `dir` is protected, or `None` when there is none. Reads only the
     /// header.
     pub fn probe(dir: &Path) -> Result<Option<KeyKind>, VaultFileError> {
+        Self::probe_header(dir).map(|h| h.map(|h| h.kind))
+    }
+
+    /// The account of the own store item of the key-store vault in `dir` (header only), or
+    /// `None`: no vault, another form, or a vault of before (the shared item).
+    pub fn probe_item(dir: &Path) -> Result<Option<String>, VaultFileError> {
+        Self::probe_header(dir).map(|h| h.and_then(|h| h.item).map(|id| crate::keystore::item_account(&id)))
+    }
+
+    fn probe_header(dir: &Path) -> Result<Option<Header>, VaultFileError> {
         let path = dir.join(VAULT_FILE);
         let mut f = match ferrum_platform::private::open_private_read(&path) {
             Ok(f) => f,
@@ -687,13 +1072,14 @@ impl VaultFile {
             Err(e) => return Err(e.into()),
         };
         let mut b = Vec::with_capacity(64);
-        (&mut f).take(6 + SALT_LEN as u64 + 12).read_to_end(&mut b)?;
-        Header::parse(&b).map(|(h, _)| Some(h.kind))
+        (&mut f).take(MAX_HEADER as u64).read_to_end(&mut b)?;
+        Header::parse(&b).map(|(h, _)| Some(h))
     }
 
     /// Create a new, empty vault in `dir` (which [`crate::store`] made private; it must
     /// exist). Refused when one exists. With the OS store the key goes into the store
-    /// first; if that fails nothing is written.
+    /// first, under a new item of the vault's own (never one that is there already); if that
+    /// fails nothing is written.
     pub fn create(dir: &Path, key: NewKey) -> Result<VaultFile, VaultFileError> {
         Self::create_sealed(dir, key, Sealed::default())
     }
@@ -718,26 +1104,27 @@ impl VaultFile {
         if u.pending_passphrase || u.kept {
             return Err(VaultFileError::Refused(protect::UNFINISHED.into()));
         }
-        let mut stored: Option<&dyn KeyStore> = None;
+        let mut plain = Plain { id: Some(new_id()?), created: Some(now_nanos()), sealed: Some(sealed), ..Plain::default() };
+        let mut stored: Option<ItemRef> = None;
         let (k, header) = match key {
             NewKey::KeyStore(ks) => {
                 let k: Key = Zeroizing::new(random()?);
-                ks.store(key_to_item(&k).as_bytes()).map_err(VaultFileError::KeyStore)?;
-                stored = Some(ks);
-                (k, Header { kind: KeyKind::KeyStore, kdf: None })
+                let (header, item) = new_key_item(ks, &mut plain)?;
+                item.get().store(key_to_item(&k).as_bytes()).map_err(VaultFileError::KeyStore)?;
+                stored = Some(item);
+                (k, header)
             }
             NewKey::Passphrase(pass, p) => {
                 let salt: [u8; SALT_LEN] = random()?;
-                (derive(pass, &salt, p)?, Header { kind: KeyKind::Passphrase, kdf: Some((salt, p)) })
+                (derive(pass, &salt, p)?, Header::passphrase(salt, p))
             }
         };
-        let plain = Plain { id: Some(new_id()?), created: Some(now_nanos()), sealed: Some(sealed), ..Plain::default() };
         let written = seal(&k, &header, &plain).and_then(|bytes| Ok(write_atomic(dir, VAULT_FILE, &bytes)?));
         if let Err(e) = written {
-            // The key was stored for a file that does not exist: let the store put back what
-            // it replaced, where it can (`keystore::BothItems`).
-            if let Some(ks) = stored {
-                abandon_if_absent(dir, ks);
+            // The key was stored for a file that does not exist: put back what storing it
+            // changed, where it can (`keystore::BothItems`; the vault's own item is deleted).
+            if let Some(item) = &stored {
+                abandon_new_key(dir, item, key_to_item(&k).as_bytes());
             }
             return Err(e);
         }
@@ -774,16 +1161,50 @@ impl VaultFile {
                 log::warn!("vault: the pending file beside the passphrase vault was left for a later load ({e})");
             }
         }
-        let file = Loaded { bytes: &bytes, header, hlen, stamp };
-        match (&unlock, header.kdf) {
-            (Unlock::KeyStore(ks), None) => Self::open_keystore(dir, *ks, &file, keep_legacy),
-            (Unlock::Passphrase(pass), Some((salt, p))) => Self::open_with(dir, derive(pass, &salt, p)?, &file),
+        let file = Loaded { bytes: &bytes, header, hlen, stamp, keep_move: false };
+        if header.kind == KeyKind::UserKey && std::fs::symlink_metadata(dir.join(PENDING_REKEY_FILE)).is_ok() {
+            // The same load rule beside a Windows Hello vault.
+            if let Err(e) = Self::clear_pending_beside_passphrase(dir) {
+                log::warn!("vault: the pending file beside the Windows Hello vault was left for a later load ({e})");
+            }
+        }
+        match (&unlock, header.kind, header.kdf, header.user) {
+            (Unlock::KeyStore(ks), KeyKind::KeyStore, None, None) => match Self::open_keystore(dir, *ks, &file, keep_legacy) {
+                // A vault of before that another window moved to its own item after this open
+                // read the file (and whose shared item it then deleted): the moved file is
+                // opened, once (its header has an id, so this arm is not taken again).
+                Err(VaultFileError::NoKey | VaultFileError::WrongKey)
+                    if header.item.is_none() && ks.has_vault_items() && matches!(Self::probe_header(dir), Ok(Some(h)) if h.kind == KeyKind::KeyStore && h.item.is_some()) =>
+                {
+                    log::info!("vault: the vault was moved to its own keyring item by another window meanwhile; it is opened from there");
+                    Self::open_with_legacy(dir, unlock, keep_legacy)
+                }
+                r => r,
+            },
+            (Unlock::Passphrase(pass), KeyKind::Passphrase, Some((salt, p)), None) => Self::open_with(dir, derive(pass, &salt, p)?, &file),
+            (Unlock::UserKey(uk), KeyKind::UserKey, None, Some(u)) => Self::open_with(dir, key_from_user_key(&u, *uk)?, &file),
+            (Unlock::Recovery(rk), KeyKind::UserKey, None, Some(u)) => Self::open_with(dir, key_from_recovery(&u, rk)?, &file),
             _ => Err(VaultFileError::WrongKind),
         }
     }
 
-    /// [`VaultFile::open`] of a key-store vault (see there).
+    /// [`VaultFile::open`] of a key-store vault (see there). A vault with its own item opens
+    /// from that item only; a vault of before from the shared item (or the item of before the
+    /// rename), and is then moved to an item of its own unless `keep_legacy` (the folder of
+    /// before the rename: an older build opens it there) or the store has no own items.
     fn open_keystore(dir: &Path, ks: &dyn KeyStore, file: &Loaded, keep_legacy: bool) -> Result<VaultFile, VaultFileError> {
+        if let Some(id) = file.header.item {
+            return Self::open_own_item(dir, ks, &id, file, keep_legacy);
+        }
+        let moving = !keep_legacy && ks.has_vault_items();
+        let file = &Loaded { keep_move: moving, ..*file };
+        // A vault opened with the shared item's `value`: moved to its own item now.
+        let moved = |mut v: VaultFile, value: &[u8]| {
+            if moving && let Err(e) = v.move_to_own_item(ks, value) {
+                log::warn!("vault: the vault's key could not be moved to a keyring item of its own ({e}); it stays in {} and the next open tries again", ks.name());
+            }
+            v
+        };
         let current = ks.load().map_err(VaultFileError::KeyStore)?;
         let mut first = None;
         if let Some(item) = &current {
@@ -794,7 +1215,7 @@ impl VaultFile {
                     {
                         crate::keystore::drop_legacy_copy(legacy, item);
                     }
-                    return Ok(v);
+                    return Ok(moved(v, &item[..]));
                 }
                 Err(e @ VaultFileError::Io(_)) => return Err(e),
                 Err(e) => first = Some(e),
@@ -813,7 +1234,7 @@ impl VaultFile {
                         if !keep_legacy {
                             crate::keystore::drop_legacy_copy(legacy, &item);
                         }
-                        Ok(v)
+                        Ok(moved(v, &item[..]))
                     }
                     None => Err(VaultFileError::NoKey),
                 };
@@ -837,7 +1258,7 @@ impl VaultFile {
                 // deleted the old items) since it was read: fail closed. Another write that
                 // left it a key-store vault, or an item now under the current name (the folder
                 // move writes it without this lock): open, copy nothing; a later open moves it.
-                let _lock = WriteLock::take(dir)?;
+                let lock = WriteLock::take(dir)?;
                 match v.on_disk_now() {
                     OnDisk::Same => {}
                     OnDisk::Written => {
@@ -860,10 +1281,32 @@ impl VaultFile {
                 } else {
                     LegacyKey::NotCopied
                 });
-                Ok(v)
+                drop(lock);
+                // Under the shared name now: on to an item of its own.
+                Ok(if v.legacy == Some(LegacyKey::Moved) { moved(v, &old[..]) } else { v })
             }
             Err(e) => Err(first.unwrap_or(e)),
         }
+    }
+
+    /// [`VaultFile::open`] of a vault with its own item `id`: that item's key, nothing else.
+    /// Then, outside the folder of before the rename, a shared copy its move left is deleted
+    /// ([`VaultFile::drop_shared_copy_locked`]).
+    fn open_own_item(dir: &Path, ks: &dyn KeyStore, id: &ItemId, file: &Loaded, keep_legacy: bool) -> Result<VaultFile, VaultFileError> {
+        let item = item_of(ks, Some(id));
+        let value = item.get().load().map_err(VaultFileError::KeyStore)?.ok_or(VaultFileError::NoKey)?;
+        let mut v = key_from_item(&value).and_then(|key| Self::open_with(dir, key, file))?;
+        if !keep_legacy && item.is_own() && v.plain.shared_key_left.is_some() {
+            match WriteLock::take(dir) {
+                Ok(held) => {
+                    if let Err(e) = v.reload_if_changed().and_then(|_| v.drop_shared_copy_locked(ks, &held)) {
+                        log::warn!("vault: the shared keyring item was left for a later open ({e})");
+                    }
+                }
+                Err(e) => log::warn!("vault: the shared keyring item was left for a later open; vault.lock could not be taken ({e})"),
+            }
+        }
+        Ok(v)
     }
 
     /// `vault.bin` now, against what this key-store handle loaded. Any doubt (gone,
@@ -872,7 +1315,7 @@ impl VaultFile {
         let Ok(mut f) = ferrum_platform::private::open_private_read(&self.dir.join(VAULT_FILE)) else { return OnDisk::Other };
         let Ok(stamp) = stamp_of(&f) else { return OnDisk::Other };
         let mut b = Vec::with_capacity(64);
-        if (&mut f).take(6 + SALT_LEN as u64 + 12).read_to_end(&mut b).is_err() {
+        if (&mut f).take(MAX_HEADER as u64).read_to_end(&mut b).is_err() {
             return OnDisk::Other;
         }
         match Header::parse(&b) {
@@ -915,7 +1358,10 @@ impl VaultFile {
         let pending = dir.join(PENDING_REKEY_FILE);
         match unseal(&key, file.bytes, file.hlen) {
             Ok(plain) => {
-                if pending.exists() {
+                if pending.exists() && file.keep_move && header.kind == KeyKind::KeyStore && header.item.is_none() && protect::opens_as_move(&pending, &key) {
+                    // An interrupted move to the vault's own item: kept for the move, which
+                    // reuses its item.
+                } else if pending.exists() {
                     // A rotation that stopped before its key reached the store. Optional at
                     // open: a lock that cannot be taken leaves it for a later open.
                     match WriteLock::take(dir) {
@@ -939,7 +1385,9 @@ impl VaultFile {
                 let _lock = WriteLock::take(dir)?;
                 let (pb, _) = read_file(&pending)?;
                 let (ph, plen) = Header::parse(&pb)?;
-                if ph.kind != KeyKind::KeyStore {
+                // Only a rotation under the same item: the key came from the item `vault.bin`
+                // names, and must stay there.
+                if ph.kind != KeyKind::KeyStore || ph.item != header.item {
                     return Err(VaultFileError::WrongKey);
                 }
                 let plain = unseal(&key, &pb, plen).map_err(|_| VaultFileError::WrongKey)?;
@@ -962,6 +1410,10 @@ impl VaultFile {
     /// of the first file moved when there was none.
     pub fn start_new(dir: &Path, today: &str) -> Result<PathBuf, VaultFileError> {
         let held = WriteLock::take(dir)?;
+        // a newer Ferrum's vault is not damaged: never moved aside
+        if let Err(e @ VaultFileError::Newer(_)) = Self::probe_header(dir) {
+            return Err(e);
+        }
         let present: Vec<&str> = [VAULT_FILE, PENDING_REKEY_FILE, protect::KEPT_PASSPHRASE_FILE].into_iter().filter(|f| std::fs::symlink_metadata(dir.join(f)).is_ok()).collect();
         if present.is_empty() {
             return Err(VaultFileError::Io(io::Error::new(io::ErrorKind::NotFound, "there is no vault file to move aside")));
@@ -973,6 +1425,12 @@ impl VaultFile {
     /// Whether, and how, this vault was opened with the key of before the rename.
     pub fn legacy_key(&self) -> Option<LegacyKey> {
         self.legacy
+    }
+
+    /// The account of this key-store vault's own store item (service `Ferrum Vault`); None for
+    /// another form or a vault of before (the shared item). A name, never a value.
+    pub fn key_item(&self) -> Option<String> {
+        self.header.item.map(|id| crate::keystore::item_account(&id))
     }
 
     pub fn kind(&self) -> KeyKind {
@@ -1028,7 +1486,10 @@ impl VaultFile {
         drop(f);
         let (bytes, stamp) = read_file(&path)?;
         let (header, hlen) = Header::parse(&bytes)?;
-        if header.kind != self.header.kind || (header.kind == KeyKind::Passphrase && header.kdf != self.header.kdf) {
+        // The one header change taken under the same key: a vault of before moved to its own
+        // item. A header that drops or changes the item id is never taken.
+        let moved = header.kind == KeyKind::KeyStore && self.header.item.is_none() && header.item.is_some();
+        if header.kind != self.header.kind || (header != self.header && !moved) {
             // Rotated or re-protected by another process: this handle's key is stale.
             return Err(VaultFileError::WrongKey);
         }
@@ -1037,6 +1498,9 @@ impl VaultFile {
             // An older vault.bin put back: never read, never written over by this handle.
             return Err(VaultFileError::Replaced);
         }
+        // A key-store vault moved to its own item by another process (same key, its header
+        // now names the item): this handle writes that header from now on.
+        self.header = header;
         self.plain = plain;
         self.stamp = stamp;
         Ok(true)
@@ -1189,7 +1653,7 @@ impl VaultFile {
             NewKey::Passphrase(pass, p) => {
                 let salt: [u8; SALT_LEN] = random()?;
                 let key = derive(pass, &salt, p)?;
-                let header = Header { kind: KeyKind::Passphrase, kdf: Some((salt, p)) };
+                let header = Header::passphrase(salt, p);
                 let bytes = seal(&key, &header, &next)?;
                 write_atomic(&self.dir, VAULT_FILE, &bytes)?;
                 self.key = key;
@@ -1197,18 +1661,28 @@ impl VaultFile {
             }
             NewKey::KeyStore(ks) => {
                 let key: Key = Zeroizing::new(random()?);
-                let header = Header { kind: KeyKind::KeyStore, kdf: None };
+                // The vault's own item (the one it has, else a new one), or a store's one item.
+                let (header, item) = new_key_item(ks, &mut next)?;
+                let item = item.get();
                 let bytes = seal(&key, &header, &next)?;
                 write_atomic(&self.dir, PENDING_REKEY_FILE, &bytes)?;
                 let pending = self.dir.join(PENDING_REKEY_FILE);
-                if let Err(e) = ks.store(key_to_item(&key).as_bytes()) {
+                if let Err(e) = item.store(key_to_item(&key).as_bytes()) {
                     let _ = std::fs::remove_file(&pending);
                     return Err(VaultFileError::KeyStore(e));
                 }
                 if let Err(e) = ferrum_platform::fsx::replace(&pending, &self.dir.join(VAULT_FILE)) {
-                    // Put the old key back so the old file stays readable.
-                    if self.header.kind == KeyKind::KeyStore && ks.store(key_to_item(&self.key).as_bytes()).is_ok() {
+                    if self.header.kind == KeyKind::KeyStore && self.header.item == header.item {
+                        // Put the old key back so the old file stays readable.
+                        if item.store(key_to_item(&self.key).as_bytes()).is_ok() {
+                            let _ = std::fs::remove_file(&pending);
+                        }
+                    } else {
+                        // Another item than the old file's: that one is unchanged; the new one goes.
                         let _ = std::fs::remove_file(&pending);
+                        if matches!(item.load(), Ok(Some(v)) if v[..] == key_to_item(&key).as_bytes()[..]) {
+                            let _ = item.delete();
+                        }
                     }
                     return Err(VaultFileError::Io(e.into_io()));
                 }
@@ -1344,6 +1818,26 @@ mod abandon_tests {
         std::fs::write(d.path().join(VAULT_FILE), b"x").unwrap();
         abandon_if_absent(d.path(), &ks);
         assert!(!ks.0.load(Ordering::SeqCst), "there: kept");
+    }
+
+    /// A handle on a vault with its own item never takes a header without that id (or with
+    /// another id) at a reload, even under the same key: its writes would then name an item
+    /// that is not the vault's. Only a vault of before takes the moved header.
+    #[test]
+    fn a_reload_never_takes_a_header_that_drops_or_changes_the_item_id() {
+        let ring = crate::keystore::MemoryKeyRing::new();
+        let ks = ring.store(crate::keystore::ACCOUNT);
+        for other in [Header::KEY_STORE, Header::key_store_item([7; ITEM_LEN])] {
+            let d = tempfile::tempdir().unwrap();
+            let mut v = VaultFile::create(d.path(), NewKey::KeyStore(&ks)).unwrap();
+            assert!(v.header.item.is_some());
+            let mut next = v.plain.clone();
+            next.generation += 1;
+            let bytes = seal(&v.key, &other, &next).unwrap();
+            write_atomic(d.path(), VAULT_FILE, &bytes).unwrap();
+            assert!(matches!(v.reload_if_changed(), Err(VaultFileError::WrongKey)), "{:?}", other.item);
+            assert!(v.header.item.is_some() && v.header != other);
+        }
     }
 
     /// Taking `vault.lock` a second time on one thread (which would block for

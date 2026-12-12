@@ -123,7 +123,7 @@ impl Fx {
             VaultDir::open(&cfg, &MemoryKeyStore::new()).unwrap().save_connections(c).unwrap();
         }
         let ks = Arc::new(ks);
-        let cfgs = ServiceConfig { config_dir: cfg.clone(), keystore: ks.clone(), clock: Arc::new(SystemClock::new()), wall: Arc::new(std::time::SystemTime::now), kdf: KDF, protection_switch: false, os_roots: false, version: "test".into() }; // (the new ServiceConfig member; no switch here) (the new ServiceConfig member wall)
+        let cfgs = ServiceConfig { config_dir: cfg.clone(), keystore: ks.clone(), clock: Arc::new(SystemClock::new()), wall: Arc::new(std::time::SystemTime::now), kdf: KDF, protection_switch: false, os_roots: false, version: "test".into(), user_key: None }; // (the new ServiceConfig member; no switch here) (the new ServiceConfig member wall)
         let (s, rx) = Service::start(cfgs, Arc::new(|| {}));
         let mut f = Fx { d: Arc::new(d), cfg, ks, s, rx, last: None };
         f.run(Command::Load).unwrap();
@@ -146,7 +146,7 @@ impl Fx {
 
     /// Another window: a second service on the same directory and key store, after `Load`.
     fn other(&self) -> Fx {
-        let cfgs = ServiceConfig { config_dir: self.cfg.clone(), keystore: self.ks.clone(), clock: Arc::new(SystemClock::new()), wall: Arc::new(std::time::SystemTime::now), kdf: KDF, protection_switch: false, os_roots: false, version: "test".into() }; // (the new ServiceConfig member; no switch here) (the new ServiceConfig member wall)
+        let cfgs = ServiceConfig { config_dir: self.cfg.clone(), keystore: self.ks.clone(), clock: Arc::new(SystemClock::new()), wall: Arc::new(std::time::SystemTime::now), kdf: KDF, protection_switch: false, os_roots: false, version: "test".into(), user_key: None }; // (the new ServiceConfig member; no switch here) (the new ServiceConfig member wall)
         let (s, rx) = Service::start(cfgs, Arc::new(|| {}));
         let mut f = Fx { d: self.d.clone(), cfg: self.cfg.clone(), ks: self.ks.clone(), s, rx, last: None };
         f.run(Command::Load).unwrap();
@@ -164,7 +164,7 @@ impl Fx {
 
     /// A new run of the app on the same directory and key store (the vault locked again).
     fn restart(&mut self) {
-        let cfgs = ServiceConfig { config_dir: self.cfg.clone(), keystore: self.ks.clone(), clock: Arc::new(SystemClock::new()), wall: Arc::new(std::time::SystemTime::now), kdf: KDF, protection_switch: false, os_roots: false, version: "test".into() }; // (the new ServiceConfig member; no switch here) (the new ServiceConfig member wall)
+        let cfgs = ServiceConfig { config_dir: self.cfg.clone(), keystore: self.ks.clone(), clock: Arc::new(SystemClock::new()), wall: Arc::new(std::time::SystemTime::now), kdf: KDF, protection_switch: false, os_roots: false, version: "test".into(), user_key: None }; // (the new ServiceConfig member; no switch here) (the new ServiceConfig member wall)
         let (s, rx) = Service::start(cfgs, Arc::new(|| {}));
         (self.s, self.rx, self.last) = (s, rx, None);
         self.run(Command::Load).unwrap();
@@ -191,7 +191,7 @@ impl Fx {
         match VaultFile::probe(&self.root()).unwrap() {
             Some(KeyKind::Passphrase) => VaultFile::open(&self.root(), Unlock::Passphrase(&sv(PASS))).unwrap(),
             Some(KeyKind::KeyStore) => VaultFile::open(&self.root(), Unlock::KeyStore(&*self.ks)).unwrap(),
-            None => panic!("no vault"),
+            Some(KeyKind::UserKey) | None => panic!("no vault this test opens"),
         }
     }
 

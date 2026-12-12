@@ -764,6 +764,7 @@ fn seed_agent_mode_on(e: &agent_env::Env) {
         protection_switch: false, // (the new ServiceConfig member; no switch here)
         os_roots: false,
         version: "test".into(),
+        user_key: None,
     };
     let (s, rx) = Service::start(config, std::sync::Arc::new(|| {}));
     for c in [Vc::Load, Vc::Unlock { passphrase: ferrum_vault::secret::SecretValue::from_str_copy(PASS) }, Vc::SetAgentMode { on: true }] {

@@ -36,6 +36,7 @@ fn config(dir: &Path, ks: Arc<MemoryKeyStore>) -> ServiceConfig {
         protection_switch: false, // (the new ServiceConfig member; no switch here)
         os_roots: false,
         version: "test".into(),
+        user_key: None,
     }
 }
 
@@ -504,4 +505,48 @@ fn the_key_account_is_per_overridden_directory() {
     assert_eq!(a, key_account(Some(Path::new("/home/u/.config/ferrum-test-a"))), "stable");
     // FNV-1a 64 of the empty input is its offset basis.
     assert_eq!(key_account(Some(Path::new(""))), "vault-key-v1:cbf29ce484222325");
+}
+
+/// A vault.bin of a newer format (an unknown key kind or header version): the state says
+/// [`NEWER`], never "damaged"; nothing opens, writes, moves or removes it, Start Over (either
+/// kind) included, and the keyring item stays as it is.
+#[test]
+fn a_vault_of_a_newer_format_is_left_as_it_is() {
+    use ferrum_vault::vault_file::NEWER;
+    for (at, byte) in [(5usize, 99u8), (4, 9)] {
+        let mut f = Fixture::new(MemoryKeyStore::new());
+        f.run(save("catalogs/catalog/stage", &PAIR)).unwrap();
+        let path = f.root().join(VAULT_FILE);
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes[at] = byte;
+        std::fs::write(&path, &bytes).unwrap();
+        let mut names = Vec::new();
+        all_files(&f.cfg, &mut names);
+        names.sort();
+        let item = f.ks.raw();
+        let (s, rx, _) = start(&f.cfg, f.ks.clone());
+        let mut last = None;
+        let run = |c: Command, last: &mut Option<Arc<Snapshot>>| wait(&rx, s.send(c), last);
+        run(Command::Load, &mut last).unwrap();
+        let e = run(save("catalogs/catalog/tst", &PAIR), &mut last).unwrap_err();
+        assert_eq!((e.code, e.message.as_str()), (FailureCode::VaultFailed, NEWER), "byte {at} = {byte}");
+        assert_eq!(last.as_ref().unwrap().vault, VaultState::Failed(NEWER.into()));
+        assert!(run(Command::Unlock { passphrase: sv("any passphrase here") }, &mut last).is_err());
+        assert!(run(Command::RemoveKeys { reference: reference("catalogs/catalog/stage") }, &mut last).is_err());
+        let e = run(Command::StartOver, &mut last).unwrap_err();
+        assert_eq!(e.message, NEWER, "Start Over is refused");
+        let e = run(Command::StartOverWithPassphrase { new: sv("a new passphrase") }, &mut last).unwrap_err();
+        assert_eq!(e.message, NEWER, "Start Over with a passphrase is refused");
+        assert!(run(Command::RecoverWithPassphrase { passphrase: sv("any passphrase here") }, &mut last).is_err());
+        assert!(run(Command::AcceptKeyStoreVault, &mut last).is_err());
+        assert_eq!(last.as_ref().unwrap().vault, VaultState::Failed(NEWER.into()));
+        assert!(!last.as_ref().unwrap().recoverable && !last.as_ref().unwrap().form_changed);
+        assert_eq!(std::fs::read(&path).unwrap(), bytes, "the file is unchanged");
+        let mut now = Vec::new();
+        all_files(&f.cfg, &mut now);
+        now.sort();
+        let vault_files = |v: &[PathBuf]| v.iter().filter(|p| p.file_name().unwrap().to_string_lossy().starts_with(VAULT_FILE)).cloned().collect::<Vec<_>>();
+        assert_eq!(vault_files(&now), vault_files(&names), "nothing moved aside or added");
+        assert_eq!(f.ks.raw(), item, "the keyring item is unchanged");
+    }
 }

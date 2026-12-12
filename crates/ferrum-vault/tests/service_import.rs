@@ -32,6 +32,7 @@ fn config(dir: &Path, ks: Arc<MemoryKeyStore>) -> ServiceConfig {
         protection_switch: false, // (the new ServiceConfig member; no switch here)
         os_roots: false,
         version: "test".into(),
+        user_key: None,
     }
 }
 

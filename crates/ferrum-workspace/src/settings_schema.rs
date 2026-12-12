@@ -1,6 +1,9 @@
 //! The settings schema: names, descriptions, types and categories for the Settings editor.
 //! `settings::default_settings` stays the source of the default
-//! values; a test checks that every default has a definition here and the reverse.
+//! values; a test checks that every default has a definition here and the reverse. A *front*
+//! entry ([`SettingDef::front`]) is the exception: it has no default and no value in any
+//! settings file; the Settings editor shows the state it fronts and a change runs that state's
+//! own steps.
 
 use serde_json::Value;
 
@@ -96,10 +99,17 @@ pub struct SettingDef {
     /// What an enum value is called in the Settings editor, where it differs from the value
     /// (the value is what is stored: old settings keep working).
     pub labels: &'static [(&'static str, &'static str)],
+    /// A front for something that is not a setting (the vault's protection): never read from
+    /// or written to a settings file, no default; the Settings editor asks the app for its value,
+    /// its choices and what a change does.
+    pub front: bool,
 }
 
+/// "Protect the Vault with": a front for the vault's actual protection (its file's form).
+pub const VAULT_PROTECTION: &str = "ferrum.vault.protection";
+
 const fn d(key: &'static str, category: Category, description: &'static str, kind: Kind) -> SettingDef {
-    SettingDef { key, category, title: "", description, kind, scope: Scope::Both, common: false, labels: &[] }
+    SettingDef { key, category, title: "", description, kind, scope: Scope::Both, common: false, labels: &[], front: false }
 }
 
 impl SettingDef {
@@ -113,6 +123,10 @@ impl SettingDef {
     }
     const fn user_only(mut self) -> SettingDef {
         self.scope = Scope::UserOnly;
+        self
+    }
+    const fn front(mut self) -> SettingDef {
+        self.front = true;
         self
     }
     const fn labeled(mut self, labels: &'static [(&'static str, &'static str)]) -> SettingDef {
@@ -318,6 +332,20 @@ pub static SCHEMA: &[SettingDef] = &[
     d("ferrum.features.vault", Agents, "Vault. Also in the Extensions view, Built-in section.", Bool).user_only(),
     // (the user's switch for an agent's key proposals; user layer only, so a
     // workspace file an agent can write never turns it on or off)
+    d(
+        VAULT_PROTECTION,
+        Agents,
+        "How the vault's key is protected. This shows the vault as it is and is not saved in settings.json; choosing another starts the same steps as the Vault view (a confirmation, your answers, a recovery key for Windows Hello).",
+        Enum(&[
+            ("credentialManager", "Kept in Windows Credential Manager: any program running as you can read it."),
+            ("passphrase", "A passphrase you type the first time the vault is needed each time Ferrum runs."),
+            ("windowsHello", "Windows Hello (PIN, face or fingerprint), with a recovery key."),
+        ]),
+    )
+    .titled("Protect the Vault with")
+    .labeled(&[("credentialManager", "Credential Manager"), ("passphrase", "Passphrase"), ("windowsHello", "Windows Hello")])
+    .user_only()
+    .front(),
     d("ferrum.vault.agentsProposeKeys", Agents, "An agent can propose a key setup in the chat. You check it and type the key yourself; the agent never sees it.", Bool).titled("Agents may propose keys").user_only(),
     d("ferrum.features.collaboration", Collaboration, "Collaboration. Also in the Extensions view, Built-in section.", Bool).user_only(),
     d("ferrum.features.remote", Remote, "Remote development. Also in the Extensions view, Built-in section.", Bool).user_only(),
@@ -440,9 +468,23 @@ mod tests {
         for k in map.keys() {
             assert!(find(k).is_some(), "{k} has a default but no SettingDef");
         }
-        for def in SCHEMA {
+        for def in SCHEMA.iter().filter(|d| !d.front) {
             assert!(map.contains_key(def.key), "{} has a SettingDef but no default", def.key);
         }
+    }
+
+    /// A front entry is the vault's protection only, and it has no default: nothing can store a
+    /// value that disagrees with the vault file.
+    #[test]
+    fn the_only_front_entry_is_the_vault_protection_and_it_has_no_default() {
+        let fronts: Vec<&str> = SCHEMA.iter().filter(|d| d.front).map(|d| d.key).collect();
+        assert_eq!(fronts, [VAULT_PROTECTION]);
+        assert!(default_settings().get(VAULT_PROTECTION).is_none());
+        let d = find(VAULT_PROTECTION).unwrap();
+        assert_eq!(d.scope, Scope::UserOnly);
+        assert_eq!(d.display_title(), "Protect the Vault with");
+        let Kind::Enum(c) = d.kind else { panic!("an enum") };
+        assert_eq!(c.iter().map(|c| d.display_value(c.0)).collect::<Vec<_>>(), ["Credential Manager", "Passphrase", "Windows Hello"]);
     }
 
     /// `ferrum.window.renderer`: a dropdown of exactly auto / cpu / gpu, default auto, one plain
@@ -473,7 +515,8 @@ mod tests {
         let d = default_settings();
         for (i, a) in SCHEMA.iter().enumerate() {
             assert!(SCHEMA[i + 1..].iter().all(|b| b.key != a.key), "{} twice", a.key);
-            assert!(value_fits(a, &d[a.key]), "default of {} does not fit {:?}", a.key, a.kind);
+            // (a front entry has no default: the_only_front_entry_is_the_vault_protection_and_it_has_no_default)
+            assert!(a.front || value_fits(a, &d[a.key]), "default of {} does not fit {:?}", a.key, a.kind);
             assert!(!a.description.is_empty(), "{}", a.key);
         }
     }

@@ -1,5 +1,8 @@
 //! The OS credential store behind a trait: the vault asks it for
-//! the ONE item, the vault key, and never knows which store answers. [`OsKeyStore`] is the
+//! its key's item and never knows which store answers. Each key-store vault has its own item,
+//! named by a random id in the vault's header ([`KeyStore::vault_item`], account
+//! `vault-key-v2-<id>`); vaults of before carry no id and use the shared item `vault-key-v1`,
+//! which their first open moves to an item of their own. [`OsKeyStore`] is the
 //! real one (`ferrum_platform::keystore`: Windows Credential Manager, macOS Keychain; Linux
 //! builds have no Secret Service client, see that module); [`MemoryKeyStore`] is the fake
 //! the tests use.
@@ -12,12 +15,25 @@ pub use ferrum_platform::keystore::Error as KeyStoreError;
 /// This build has an OS store at all (Windows, macOS; Linux only with `keystore-secret-service`).
 pub use ferrum_platform::keystore::HAS_BACKEND;
 
-/// The OS item: service `Ferrum Vault`, account `vault-key-v1`.
+/// The OS items: service `Ferrum Vault`; account `vault-key-v2-<32 hex>` for a vault with its own
+/// item ([`item_account`]), `vault-key-v1` for the shared item of the vaults of before.
 pub const SERVICE: &str = "Ferrum Vault";
 /// The service of the builds before the rename to Vault, same account. Its item is only
 /// read, and deleted once a verified copy is under [`SERVICE`] ([`MigratingKeyStore`]).
 pub const LEGACY_SERVICE: &str = "Ferrum Connections";
 pub const ACCOUNT: &str = "vault-key-v1";
+
+/// The id of a vault's own item: 16 random bytes, in the vault file's header.
+pub type ItemId = [u8; 16];
+
+/// The account of the vault's own item `id`: `vault-key-v2-<32 lowercase hex>`.
+pub fn item_account(id: &ItemId) -> String {
+    let mut s = String::from("vault-key-v2-");
+    for b in id {
+        s.push_str(&format!("{b:02x}"));
+    }
+    s
+}
 
 /// One item in a credential store. Every call may block (a D-Bus call, a Keychain prompt):
 /// call it on the vault service thread.
@@ -41,6 +57,19 @@ pub trait KeyStore: Send + Sync {
     /// The vault this key was stored for could not be written after `store`: put back what
     /// the store replaced, where it can ([`BothItems`]). Nothing by default.
     fn abandon(&self) {}
+
+    /// The own item of the vault whose header carries `id`: service [`SERVICE`], account
+    /// [`item_account`]. None: this store is one item only (a test's store, or [`BothItems`],
+    /// which writes the names an older build reads): every vault uses that item, and a vault
+    /// made with it carries no id.
+    fn vault_item(&self, _id: &ItemId) -> Option<Arc<dyn KeyStore>> {
+        None
+    }
+
+    /// Does [`KeyStore::vault_item`] answer (a store with own items)?
+    fn has_vault_items(&self) -> bool {
+        false
+    }
 }
 
 /// The system's store (see the module docs).
@@ -103,18 +132,32 @@ pub fn os_calls() -> usize {
 pub struct MigratingKeyStore {
     current: Arc<dyn KeyStore>,
     legacy: Arc<dyn KeyStore>,
+    /// The vaults' own items, by account ([`KeyStore::vault_item`]); None: no own items.
+    own: Option<OwnItems>,
 }
 
+/// Makes the item of an account under [`SERVICE`].
+pub type OwnItems = Arc<dyn Fn(&str) -> Arc<dyn KeyStore> + Send + Sync>;
+
 impl MigratingKeyStore {
+    /// The shared item `current` with `legacy` behind it; no own items (every vault uses
+    /// `current`).
     pub fn new(current: Arc<dyn KeyStore>, legacy: Arc<dyn KeyStore>) -> Self {
-        MigratingKeyStore { current, legacy }
+        MigratingKeyStore { current, legacy, own: None }
     }
 
-    /// The OS items of `account`: [`SERVICE`], with [`LEGACY_SERVICE`] behind it.
+    /// [`MigratingKeyStore::new`], and each vault's own item made by `own` from its account.
+    pub fn with_own_items(current: Arc<dyn KeyStore>, legacy: Arc<dyn KeyStore>, own: OwnItems) -> Self {
+        MigratingKeyStore { current, legacy, own: Some(own) }
+    }
+
+    /// The OS items: the shared `account` under [`SERVICE`], with [`LEGACY_SERVICE`] behind it,
+    /// and each vault's own item under [`SERVICE`].
     pub fn os(account: &str) -> Self {
-        MigratingKeyStore::new(
+        MigratingKeyStore::with_own_items(
             Arc::new(OsKeyStore { service: SERVICE.into(), account: account.into() }),
             Arc::new(OsKeyStore { service: LEGACY_SERVICE.into(), account: account.into() }),
+            Arc::new(|account: &str| Arc::new(OsKeyStore { service: SERVICE.into(), account: account.into() }) as Arc<dyn KeyStore>),
         )
     }
 }
@@ -143,6 +186,12 @@ impl KeyStore for MigratingKeyStore {
     }
     fn name(&self) -> String {
         self.current.name()
+    }
+    fn vault_item(&self, id: &ItemId) -> Option<Arc<dyn KeyStore>> {
+        self.own.as_ref().map(|f| f(&item_account(id)))
+    }
+    fn has_vault_items(&self) -> bool {
+        self.own.is_some()
     }
 }
 
@@ -388,6 +437,45 @@ impl KeyStore for MemoryKeyStore {
         }
         *g = None;
         Ok(had)
+    }
+}
+
+/// An in-memory credential store of many items for tests, named by service and account and
+/// shared by every store made from it: two profiles of one user on one machine.
+#[derive(Clone, Default)]
+pub struct MemoryKeyRing {
+    items: Arc<Mutex<RingItems>>,
+}
+
+/// [`MemoryKeyRing`]'s items by (service, account).
+type RingItems = std::collections::BTreeMap<(String, String), Arc<MemoryKeyStore>>;
+
+impl MemoryKeyRing {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The item `service`/`account` (made empty on first use).
+    pub fn item(&self, service: &str, account: &str) -> Arc<MemoryKeyStore> {
+        let mut g = self.items.lock().unwrap_or_else(|e| e.into_inner());
+        g.entry((service.to_string(), account.to_string())).or_default().clone()
+    }
+
+    /// The store of a profile whose shared account is `account`, made as
+    /// [`MigratingKeyStore::os`] makes the OS one.
+    pub fn store(&self, account: &str) -> MigratingKeyStore {
+        let ring = self.clone();
+        MigratingKeyStore::with_own_items(
+            self.item(SERVICE, account),
+            self.item(LEGACY_SERVICE, account),
+            Arc::new(move |acc: &str| ring.item(SERVICE, acc) as Arc<dyn KeyStore>),
+        )
+    }
+
+    /// The (service, account) of every item that holds a value, sorted. Names only.
+    pub fn names(&self) -> Vec<(String, String)> {
+        let g = self.items.lock().unwrap_or_else(|e| e.into_inner());
+        g.iter().filter(|(_, v)| v.raw().is_some()).map(|(k, _)| k.clone()).collect()
     }
 }
 
