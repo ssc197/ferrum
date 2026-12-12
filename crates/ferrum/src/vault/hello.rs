@@ -3,6 +3,8 @@
 //! a new recovery key), Stop Using Windows Hello... (to a passphrase, or back to Credential
 //! Manager), Unlock with Recovery Key..., and the Unlock of a locked Windows Hello vault.
 //!
+//! * Also offered by the Protection row (Use Windows Hello; Change... on an open Windows Hello
+//!   vault: [`change_entries`]) and Settings' "Protect the Vault with" (see `protect`).
 //! * Offered where the service has a user key (`Snapshot::user_key_offered`: Windows) and the
 //!   Vault feature is on. A Windows Hello vault met elsewhere still offers its recovery key.
 //! * Never forced, never silent: each switch is a dialog whose default is Cancel. Turning it on
@@ -61,7 +63,7 @@ pub const ON_DONE: &str = "The vault now unlocks with Windows Hello. Keep the re
 const ON_REOPEN: &str = "The vault now unlocks with Windows Hello. Unlock it to finish.";
 const OFF_PASSPHRASE_DONE: &str = "The vault no longer uses Windows Hello; it needs your passphrase.";
 const OFF_STORE_DONE: &str = "The vault no longer uses Windows Hello; its key is kept in Windows Credential Manager.";
-const NOT_OFFERED: &str = "Windows Hello is available on Windows only.";
+pub(super) const NOT_OFFERED: &str = "Windows Hello is available on Windows only.";
 const UNLOCK_FIRST: &str = "Unlock the vault first.";
 const NOT_HELLO: &str = "The vault does not use Windows Hello.";
 const ALREADY: &str = "The vault already unlocks with Windows Hello. Unlock it to set it up again.";
@@ -111,6 +113,36 @@ pub fn menu_entries(state: &VaultState, kind: Option<KeyKind>, offered: bool) ->
     out
 }
 
+/// The Protection row's Change... (`vault.changeProtection`): a menu of an open Windows Hello
+/// vault's choices.
+pub const CHANGE_COMMAND: &str = "vault.changeProtection";
+/// Its palette title.
+pub const CHANGE_TITLE: &str = "Change Vault Protection...";
+
+/// Change...'s menu: Stop Using Windows Hello..., Set Up Windows Hello Again... (where offered),
+/// Lock When Idle....
+pub fn change_entries(offered: bool) -> Vec<MenuEntry> {
+    let mut out = vec![MenuEntry::item(OFF_TITLE, "vault.stopWindowsHello")];
+    if offered {
+        out.push(MenuEntry::item(AGAIN_TITLE, "vault.requireWindowsHello"));
+    }
+    out.push(MenuEntry::item(super::protect::LOCK_IDLE_TITLE, "vault.lockWhenIdle"));
+    out
+}
+
+/// Change...: the menu where the pointer is (the link just clicked), for an open Windows Hello
+/// vault; otherwise it says why not.
+fn change(wb: &mut Workbench, _cx: &mut Cx) {
+    match vault(wb) {
+        Some((VaultState::Open, Some(KeyKind::UserKey))) => {}
+        Some((_, Some(KeyKind::UserKey))) => return wb.notify(Level::Info, UNLOCK_FIRST),
+        _ => return wb.notify(Level::Info, NOT_HELLO),
+    }
+    let at = wb.pointer.unwrap_or(ferrum_gfx::Point::new(wb.m.px(40.0), wb.m.px(40.0)));
+    let entries = change_entries(offered(wb));
+    wb.open_context_menu(at, entries);
+}
+
 /// This window's entries (none in a guest window or while a switch runs).
 pub fn entries(wb: &Workbench) -> Vec<MenuEntry> {
     match wb.agent.custom.vault.snap.as_deref() {
@@ -133,7 +165,8 @@ pub(super) type Abort = Box<dyn FnOnce(&mut Workbench)>;
 type WithKey = Box<dyn FnOnce(&mut Workbench, RecoveryKey)>;
 
 #[allow(clippy::type_complexity)]
-const COMMANDS: [(&str, &str, Action, fn(&Workbench) -> bool); 3] = [
+const COMMANDS: [(&str, &str, Action, fn(&Workbench) -> bool); 4] = [
+    (CHANGE_COMMAND, CHANGE_TITLE, |wb, cx| unlock::after_load(wb, cx, change), |wb| super::protect::action(wb).is_some_and(|a| a.1 == CHANGE_COMMAND)),
     ("vault.requireWindowsHello", ON_TITLE, |wb, cx| unlock::after_load(wb, cx, require), |wb| listed(wb, "vault.requireWindowsHello")),
     ("vault.stopWindowsHello", OFF_TITLE, |wb, cx| unlock::after_load(wb, cx, stop), |wb| listed(wb, "vault.stopWindowsHello")),
     ("vault.unlockWithRecoveryKey", RECOVERY_TITLE, |wb, cx| unlock::after_load(wb, cx, |wb, _| ask_recovery(wb, RECOVERY_PROMPT, None)), |wb| listed(wb, "vault.unlockWithRecoveryKey")),
@@ -410,6 +443,16 @@ mod tests {
         assert_eq!(labels(&menu_entries(&VaultState::Open, Some(KeyKind::UserKey), false)), [OFF_TITLE, super::super::protect::LOCK_IDLE_TITLE]);
         assert_eq!(labels(&menu_entries(&VaultState::Locked, Some(KeyKind::UserKey), true)), [RECOVERY_TITLE]);
         assert!(labels(&menu_entries(&VaultState::Failed("x".into()), Some(KeyKind::UserKey), true)).is_empty());
+    }
+
+    /// The Protection row's Change...: Stop Using, Set Up Again (where offered), Lock When Idle.
+    #[test]
+    fn change_offers_stop_again_and_lock_when_idle() {
+        assert_eq!(labels(&change_entries(true)), [OFF_TITLE, AGAIN_TITLE, super::super::protect::LOCK_IDLE_TITLE]);
+        assert_eq!(labels(&change_entries(false)), [OFF_TITLE, super::super::protect::LOCK_IDLE_TITLE]);
+        let cmds: Vec<String> = change_entries(true).iter().filter_map(|e| match e { MenuEntry::Item { command, .. } => Some(command.clone()), _ => None }).collect();
+        assert_eq!(cmds, ["vault.stopWindowsHello", "vault.requireWindowsHello", "vault.lockWhenIdle"]);
+        assert_eq!(COMMANDS[0].0, CHANGE_COMMAND);
     }
 
     #[test]

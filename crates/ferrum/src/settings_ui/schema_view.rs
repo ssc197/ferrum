@@ -109,9 +109,10 @@ pub fn layer(wb: &Workbench, scope: Scope) -> &Map<String, Value> {
     }
 }
 
-/// VS Code's rule: the key is present in the scope's file, even with the default's value.
+/// VS Code's rule: the key is present in the scope's file, even with the default's value. A
+/// front entry is never modified (no file holds it).
 pub fn is_modified(wb: &Workbench, scope: Scope, key: &str) -> bool {
-    lookup(layer(wb, scope), key).is_some()
+    !schema::find(key).is_some_and(|d| d.front) && lookup(layer(wb, scope), key).is_some()
 }
 
 /// Modified in the workspace file while the User scope is shown.
@@ -123,10 +124,48 @@ pub fn also_in_workspace(wb: &Workbench, def: &SettingDef) -> bool {
 /// the layers below (defaults for User; defaults + User for Workspace). A value of the
 /// wrong type shows the default.
 pub fn value(wb: &Workbench, scope: Scope, def: &SettingDef) -> Value {
+    // a front entry shows the state it fronts, never a file's value
+    if def.front {
+        return front_value(wb, def);
+    }
     let user = lookup(wb.settings.user_layer(), def.key);
     let ws = (scope == Scope::Workspace).then(|| lookup(wb.settings.workspace_layer_raw(), def.key)).flatten();
     let d = defaults().get(def.key).cloned().unwrap_or(Value::Null);
     ws.or(user).filter(|v| schema::value_fits(def, v)).unwrap_or(d)
+}
+
+/// A front entry's value, from the app (`null` while it is not known).
+fn front_value(wb: &Workbench, def: &SettingDef) -> Value {
+    match def.key {
+        schema::VAULT_PROTECTION => crate::vault::protect::setting_value_here(wb),
+        _ => Value::Null,
+    }
+}
+
+/// Is the front entry `def` listed in this window? (A non-front entry always is.)
+pub fn front_listed(wb: &Workbench, def: &SettingDef) -> bool {
+    match def.key {
+        _ if !def.front => true,
+        schema::VAULT_PROTECTION => crate::vault::protect::setting_listed(wb),
+        _ => false,
+    }
+}
+
+/// The values a menu of `def` offers in this window: all of its choices, a front entry's only
+/// those the app offers.
+pub fn choices_here(wb: &Workbench, def: &SettingDef) -> Vec<&'static str> {
+    let all: Vec<&'static str> = match def.kind {
+        Kind::Enum(c) | Kind::Segmented(c) => c.iter().map(|c| c.0).collect(),
+        _ => Vec::new(),
+    };
+    match def.key {
+        _ if !def.front => all,
+        schema::VAULT_PROTECTION => {
+            let here = crate::vault::protect::setting_choices_here(wb);
+            all.into_iter().filter(|v| here.contains(v)).collect()
+        }
+        _ => Vec::new(),
+    }
 }
 
 /// The note under a setting: in the Workspace scope of an untrusted folder, the settings
@@ -137,7 +176,7 @@ pub fn note(wb: &Workbench, scope: Scope, def: &SettingDef) -> Option<&'static s
 
 /// The list for `scope` and `query`.
 pub fn listing(wb: &Workbench, scope: Scope, query: &str) -> Listing {
-    let defs = defs_in(scope);
+    let defs: Vec<&'static SettingDef> = defs_in(scope).into_iter().filter(|d| front_listed(wb, d)).collect();
     match search::parse(query) {
         Query::All => {
             let mut rows = Vec::new();

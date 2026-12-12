@@ -619,6 +619,10 @@ fn banner_whole(wb: &Workbench) -> Vec<CRow> {
     // how the vault unlocks, where a store is offered; the old key the store kept
     let (status, leftover) = (super::protect::status(wb), super::protect::leftover(wb));
     let mut rows = banner_of(vault(wb), wb.agent.custom.vault.elsewhere, status, leftover, flags(wb), drift);
+    // the Protection row's one action, right under it (where Windows Hello is offered)
+    if let Some((label, command)) = super::protect::action(wb).filter(|_| rows.first().is_some_and(|r| r.kind == CKind::Status)) {
+        rows.insert(1, link(label, command));
+    }
     // the call log is best effort (calls still go): said while its last write failed
     if let Some(why) = wb.agent.custom.vault.snap.as_deref().and_then(|s| s.log_error.as_deref()) {
         rows.push(row(CKind::Banner, "logerror".into(), log_error_text(why), None));

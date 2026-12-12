@@ -5838,8 +5838,8 @@ pub const RECOVERED_FROM_KEPT: &str = "The vault was restored as it was when the
 /// It names both innocent causes, Start Over in another window first (the only one in a build
 /// without the switch).
 pub const FORM_CHANGED: &str = "vault.bin was replaced by a vault that does not need your passphrase or Windows Hello. If you used Start Over or turned the passphrase or Windows Hello off in another Ferrum window, this is that vault; if you did neither, do not use it.";
-/// `SetAutoLock` on a key-store vault (Lock When Idle is the passphrase vault's).
-pub const AUTO_LOCK_NEEDS_PASSPHRASE: &str = "Lock When Idle needs a passphrase vault.";
+/// `SetAutoLock` on a key-store vault (Lock When Idle is for passphrase and Windows Hello vaults).
+pub const AUTO_LOCK_NEEDS_PASSPHRASE: &str = "Lock When Idle needs a passphrase or Windows Hello vault.";
 /// `SetAutoLock` with a value it does not offer.
 const AUTO_LOCK_VALUES: &str = "Lock When Idle is never, 5, 15 or 60 minutes.";
 /// The switch's commands where it is not offered (`ServiceConfig::protection_switch`).

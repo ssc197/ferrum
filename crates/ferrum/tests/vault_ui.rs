@@ -8,6 +8,8 @@ mod vault_env;
 mod entry;
 #[path = "vault_ui/forms.rs"]
 mod forms;
+#[path = "vault_ui/hello.rs"]
+mod hello;
 #[path = "vault_ui/import.rs"]
 mod import;
 #[path = "vault_ui/instances.rs"]

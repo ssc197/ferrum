@@ -111,6 +111,8 @@ fn layout_key(ed: &SettingsEditor, wb: &Workbench, cw: f32) -> u64 {
     schema_view::workspace_available(wb).hash(&mut h);
     ed.error.as_ref().map(|e| e.0).hash(&mut h);
     ed.themes.len().hash(&mut h);
+    // a front entry comes and goes with what the app offers
+    ferrum_workspace::settings_schema::SCHEMA.iter().filter(|d| d.front).for_each(|d| schema_view::front_listed(wb, d).hash(&mut h));
     // `@modified` depends on the files.
     if ed.search.text().trim() == "@modified" {
         schema_view::layer(wb, ed.scope).len().hash(&mut h);
@@ -262,7 +264,8 @@ pub fn paint(ed: &mut SettingsEditor, wb: &mut Workbench, scene: &mut Scene, cx:
             continue;
         }
         let pr = paint_row(ed, wb, scene, cx, &th, &m, i, row, Rect::new(x0, sy, cw, row.h), focused);
-        if gear_row == Some(i) {
+        // (a front entry has no gear: it is in no settings file, so nothing to reset or copy)
+        if gear_row == Some(i) && !row.def.front {
             let g = Rect::new(x0 - m.px(26.0), sy + pad - 1.0, m.px(22.0), m.px(22.0));
             icons::draw(scene, Icon::Gear, g.inset(m.px(3.0)), th.desc_fg);
             p.gear = Some((i, g));
