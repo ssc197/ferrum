@@ -1684,7 +1684,7 @@ fn vault_on_registers_its_commands() {
     assert!(registered >= 49, "the 49 vault commands (and the test-only ones): {registered}");
     assert_eq!(st["features"]["vault"]["commands"], registered);
     let pinned = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/commands.txt")).unwrap();
-    assert_eq!(pinned.lines().filter(|l| l.starts_with("vault.") && l.ends_with(" vault")).count(), 58);
+    assert_eq!(pinned.lines().filter(|l| l.starts_with("vault.") && l.ends_with(" vault")).count(), 62);
     assert!(!pinned.lines().any(|l| l.starts_with("vault.") && !l.ends_with(" vault")), "every vault command is tagged vault");
 }
 
@@ -2023,7 +2023,7 @@ fn no_socket_at_startup() {
     const { assert!(ferrum::features::VAULT_SWITCH_BUILT, "five switches are proved, not four") };
     use ferrum_components::fake_release::FakeRelease;
     use ferrum_components::hash::{Sha256, to_hex};
-    let (file, path) = ("SymbolsNerdFontMono-Regular.ttf", "/v0.1.0/SymbolsNerdFontMono-Regular.ttf");
+    let (file, path) = ("SymbolsNerdFontMono-Regular.ttf", concat!("/v", env!("CARGO_PKG_VERSION"), "/SymbolsNerdFontMono-Regular.ttf"));
     let data = b"x".repeat(1000);
     let mut h = Sha256::new();
     h.update(&data);

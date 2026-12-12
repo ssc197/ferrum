@@ -13,9 +13,11 @@ use std::process::Command;
 
 // The download machinery is the same for every component: the two servers are offered by every build
 // (the symbols font and the grammar groups are not offered by a build that carries them inside).
-const FILE: &str = "ferrum-server-0.1.0-x86_64";
-const FILE2: &str = "ferrum-server-0.1.0-aarch64";
-const URL_PATH: &str = "/v0.1.0/ferrum-server-0.1.0-x86_64";
+const FILE: &str = concat!("ferrum-server-", env!("CARGO_PKG_VERSION"), "-x86_64");
+const FILE2: &str = concat!("ferrum-server-", env!("CARGO_PKG_VERSION"), "-aarch64");
+const URL_PATH: &str = concat!("/v", env!("CARGO_PKG_VERSION"), "/ferrum-server-", env!("CARGO_PKG_VERSION"), "-x86_64");
+/// This build's version (the release tag and the store's version folder).
+const VER: &str = env!("CARGO_PKG_VERSION");
 
 fn bytes() -> Vec<u8> {
     b"x".repeat(300_000)
@@ -50,7 +52,7 @@ fn env() -> Env {
         format!("server-x86_64\t{FILE}\t{}\t{}\nserver-aarch64\t{FILE2}\t{}\t{}\n", data.len(), to_hex(&h.finish()), data2.len(), to_hex(&h2.finish())),
     )
     .unwrap();
-    let server = FakeRelease::start(vec![(URL_PATH.to_string(), data), (format!("/v0.1.0/{FILE2}"), data2)]).unwrap();
+    let server = FakeRelease::start(vec![(URL_PATH.to_string(), data), (format!("/v{VER}/{FILE2}"), data2)]).unwrap();
     std::fs::write(cfg.join("settings.json"), format!("{{\"ferrum.components.source\": \"{}\"}}", server.origin())).unwrap();
     Env { _dir: dir, root, cfg, comps, install, manifest, server }
 }
@@ -106,7 +108,7 @@ fn run(e: &Env, script: &str) -> Value {
 }
 
 fn stored(e: &Env) -> PathBuf {
-    e.comps.join("server-x86_64").join("0.1.0").join(FILE)
+    e.comps.join("server-x86_64").join(VER).join(FILE)
 }
 
 /// A toast's expiry is the one timer a finished or failed download may leave armed.
@@ -223,7 +225,7 @@ fn no_manifest_means_no_download() {
 fn two_jobs_show_the_first_and_a_count() {
     let e = env();
     e.server.set_fault(URL_PATH, Some(Fault::Stall));
-    e.server.set_fault(&format!("/v0.1.0/{FILE2}"), Some(Fault::Stall));
+    e.server.set_fault(&format!("/v{VER}/{FILE2}"), Some(Fault::Stall));
     let st = run(
         &e,
         "settle\ncmd ferrum.components.install {\"id\": \"server-x86_64\"}\ncmd ferrum.components.install {\"id\": \"server-aarch64\"}\nwait-for 5000 /components/jobs/server-aarch64/done > 0\nwait-for 5000 /components/jobs/server-x86_64/done > 0\nwait-for 5000 /statusById/status.components contains \"(+1 more)\"\nsettle",

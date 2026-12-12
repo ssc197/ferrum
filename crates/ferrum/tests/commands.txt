@@ -419,6 +419,7 @@ vault.addTemplate vault
 vault.cancelTests vault
 vault.changeKey vault
 vault.changePassphrase vault
+vault.changeProtection vault
 vault.clearLog vault
 vault.confirmSettings vault
 vault.copyReference vault
@@ -453,6 +454,7 @@ vault.removeLeftoverKey vault
 vault.rename vault
 vault.replaceKeys vault
 vault.requirePassphrase vault
+vault.requireWindowsHello vault
 vault.restorePrevious vault
 vault.restoreSettings vault
 vault.setAgentMode vault
@@ -460,6 +462,7 @@ vault.setPassphrase vault
 vault.showLog vault
 vault.startOver vault
 vault.stopRequiringPassphrase vault
+vault.stopWindowsHello vault
 vault.test vault
 vault.test.confirmSettings vault
 vault.test.confirmed vault
@@ -470,6 +473,7 @@ vault.test.select vault
 vault.test.toggle vault
 vault.turnOnForFolder vault
 vault.unlock vault
+vault.unlockWithRecoveryKey vault
 vault.useKeyStoreVault vault
 workbench.action.chat.addAgent agents
 workbench.action.chat.addTerminalAgent terminalAgents
