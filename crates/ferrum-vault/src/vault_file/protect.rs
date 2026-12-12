@@ -768,6 +768,8 @@ impl VaultFile {
         if let Some(id) = self.header.item {
             next.key_item = Some(super::hex(&id));
         }
+        // An interrupted move's item may hold this key too.
+        self.record_interrupted_move(&mut next);
         add_mark(&mut next.store_leftover, fingerprint(key_to_item(&self.key).as_bytes()))?;
         let salt: [u8; SALT_LEN] = random()?;
         let key = derive(new, &salt, kdf)?;

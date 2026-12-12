@@ -1154,7 +1154,18 @@ impl VaultFile {
             }
         }
         match (&unlock, header.kind, header.kdf, header.user) {
-            (Unlock::KeyStore(ks), KeyKind::KeyStore, None, None) => Self::open_keystore(dir, *ks, &file, keep_legacy),
+            (Unlock::KeyStore(ks), KeyKind::KeyStore, None, None) => match Self::open_keystore(dir, *ks, &file, keep_legacy) {
+                // A vault of before that another window moved to its own item after this open
+                // read the file (and whose shared item it then deleted): the moved file is
+                // opened, once (its header has an id, so this arm is not taken again).
+                Err(VaultFileError::NoKey | VaultFileError::WrongKey)
+                    if header.item.is_none() && ks.has_vault_items() && matches!(Self::probe_header(dir), Ok(Some(h)) if h.kind == KeyKind::KeyStore && h.item.is_some()) =>
+                {
+                    log::info!("vault: the vault was moved to its own keyring item by another window meanwhile; it is opened from there");
+                    Self::open_with_legacy(dir, unlock, keep_legacy)
+                }
+                r => r,
+            },
             (Unlock::Passphrase(pass), KeyKind::Passphrase, Some((salt, p)), None) => Self::open_with(dir, derive(pass, &salt, p)?, &file),
             (Unlock::UserKey(uk), KeyKind::UserKey, None, Some(u)) => Self::open_with(dir, key_from_user_key(&u, *uk)?, &file),
             (Unlock::Recovery(rk), KeyKind::UserKey, None, Some(u)) => Self::open_with(dir, key_from_recovery(&u, rk)?, &file),
@@ -1456,7 +1467,10 @@ impl VaultFile {
         drop(f);
         let (bytes, stamp) = read_file(&path)?;
         let (header, hlen) = Header::parse(&bytes)?;
-        if header.kind != self.header.kind || (header.kind != KeyKind::KeyStore && header != self.header) {
+        // The one header change taken under the same key: a vault of before moved to its own
+        // item. A header that drops or changes the item id is never taken.
+        let moved = header.kind == KeyKind::KeyStore && self.header.item.is_none() && header.item.is_some();
+        if header.kind != self.header.kind || (header != self.header && !moved) {
             // Rotated or re-protected by another process: this handle's key is stale.
             return Err(VaultFileError::WrongKey);
         }
@@ -1785,6 +1799,26 @@ mod abandon_tests {
         std::fs::write(d.path().join(VAULT_FILE), b"x").unwrap();
         abandon_if_absent(d.path(), &ks);
         assert!(!ks.0.load(Ordering::SeqCst), "there: kept");
+    }
+
+    /// A handle on a vault with its own item never takes a header without that id (or with
+    /// another id) at a reload, even under the same key: its writes would then name an item
+    /// that is not the vault's. Only a vault of before takes the moved header.
+    #[test]
+    fn a_reload_never_takes_a_header_that_drops_or_changes_the_item_id() {
+        let ring = crate::keystore::MemoryKeyRing::new();
+        let ks = ring.store(crate::keystore::ACCOUNT);
+        for other in [Header::KEY_STORE, Header::key_store_item([7; ITEM_LEN])] {
+            let d = tempfile::tempdir().unwrap();
+            let mut v = VaultFile::create(d.path(), NewKey::KeyStore(&ks)).unwrap();
+            assert!(v.header.item.is_some());
+            let mut next = v.plain.clone();
+            next.generation += 1;
+            let bytes = seal(&v.key, &other, &next).unwrap();
+            write_atomic(d.path(), VAULT_FILE, &bytes).unwrap();
+            assert!(matches!(v.reload_if_changed(), Err(VaultFileError::WrongKey)), "{:?}", other.item);
+            assert!(v.header.item.is_some() && v.header != other);
+        }
     }
 
     /// Taking `vault.lock` a second time on one thread (which would block for

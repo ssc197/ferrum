@@ -19,10 +19,12 @@
 //! | 5 | read back, three tries; the handle takes the new header | as 4 |
 //! | 6 | the shared item (and the item of before the rename) deleted and read back, only while it holds the recorded value and opens no other vault's file in the folder; the record cleared with one write | the own item; a stop before the record is cleared: every later open of the vault finishes 6 |
 //!
-//! A failure (not a crash) in 1 to 3, or of the commit, removes the pending file and deletes the
-//! own item only while it holds K (the shared item still opens `vault.bin`); the vault stays open
-//! as it was and the next open tries again. Before 4 the shared item opens the vault, from 4 the
-//! own item: never neither. An item that holds another value is never written or deleted.
+//! A failure (not a crash) in 1 to 3, or of the commit, deletes the own item only while it holds
+//! K (the shared item still opens `vault.bin`) and then removes the pending file; while the item
+//! may still hold K (it does not answer, or its delete failed) the pending file is kept, so the
+//! next open reuses that item. An interrupted move's item that does not answer makes the move
+//! wait: no other id is drawn. The vault stays open as it was and the next open tries again.
+//! Before 4 the shared item opens the vault, from 4 the own item: never neither. An item that holds another value is never written or deleted.
 
 use super::*;
 use crate::keystore::ItemId;
@@ -69,44 +71,56 @@ impl VaultFile {
             next.id = Some(new_id()?);
         }
         // An interrupted move's id is reused while its item is empty or holds this key: no item
-        // is left behind by a stop between the store and the commit.
-        let reusable = |id: &ItemId| {
-            ks.vault_item(id).is_some_and(|it| match it.load() {
-                Ok(None) => true,
-                Ok(Some(v)) => same(&v, mine.as_bytes()),
-                Err(_) => false,
-            })
+        // is left behind by a stop between the store and the commit. An item that cannot be
+        // read may hold this key: the move waits (its pending file is kept for the next open)
+        // and never draws another id, which would leave a copy of the key behind.
+        let reusable = |id: &ItemId| -> Result<bool, VaultFileError> {
+            let Some(it) = ks.vault_item(id) else { return Ok(false) };
+            match it.load() {
+                Ok(None) => Ok(true),
+                Ok(Some(v)) => Ok(same(&v, mine.as_bytes())),
+                Err(e) => {
+                    log::warn!("vault: the keyring item {} of an unfinished move could not be read ({e}); the move waits for a later open", it.name());
+                    Err(VaultFileError::KeyStore(e))
+                }
+            }
         };
         // So is an id the plaintext records (a vault that had its own item before, then the
         // shared form in the folder of before the rename).
-        next.key_item = interrupted_move(&pending, &self.key)
-            .filter(|id| reusable(id))
-            .or_else(|| next.key_item.as_deref().and_then(item_id_from_hex).filter(|id| reusable(id)))
-            .map(|id| hex(&id));
+        let mut reuse = None;
+        for id in [interrupted_move(&pending, &self.key), next.key_item.as_deref().and_then(item_id_from_hex)].into_iter().flatten() {
+            if reusable(&id)? {
+                reuse = Some(id);
+                break;
+            }
+        }
+        next.key_item = reuse.map(|id| hex(&id));
         let (written, item) = new_key_item(ks, &mut next)?;
         let ItemRef::Own(item) = item else { return Ok(()) };
         next.shared_key_left = Some(fingerprint(value));
         let bytes = seal(&self.key, &written, &next)?;
         write_atomic(&self.dir, PENDING_REKEY_FILE, &bytes)?;
         stop_point!(MoveOnPending);
-        let undo = || {
-            remove_pending(&pending);
-            match item.load() {
-                Ok(Some(now)) if same(&now, mine.as_bytes()) => match item.delete() {
-                    Ok(_) => log::info!("vault: the keyring item {} written by the refused move was deleted", item.name()),
-                    Err(e) => log::warn!("vault: the keyring item {} written by the refused move could not be deleted ({e})", item.name()),
-                },
-                _ => {}
-            }
+        // The pending file goes only once the own item is known not to hold K (deleted, or
+        // another value, or empty): while it may hold K, the pending file names it for the next
+        // open, which reuses it, so no copy of the key is left in an item nothing records.
+        let undo = || match item.load() {
+            Ok(Some(now)) if same(&now, mine.as_bytes()) => match item.delete() {
+                Ok(_) => {
+                    log::info!("vault: the keyring item {} written by the refused move was deleted", item.name());
+                    remove_pending(&pending);
+                }
+                Err(e) => log::warn!("vault: the keyring item {} written by the refused move could not be deleted ({e}); the next open reuses it", item.name()),
+            },
+            Ok(_) => remove_pending(&pending),
+            Err(e) => log::warn!("vault: the keyring item {} written by the refused move could not be read ({e}); the next open reuses it", item.name()),
         };
         // 2. K in the own item: written only while it is empty (a new id's item was read empty,
-        // an interrupted move's holds K already), read back, compared.
+        // an interrupted move's holds K already), read back, compared. An item that does not
+        // answer may hold K: the pending file stays for the next open.
         let before = match item.load() {
             Ok(v) => v,
-            Err(e) => {
-                remove_pending(&pending);
-                return Err(VaultFileError::KeyStore(e));
-            }
+            Err(e) => return Err(VaultFileError::KeyStore(e)),
         };
         match before {
             Some(v) if same(&v, mine.as_bytes()) => {}
@@ -183,6 +197,19 @@ impl VaultFile {
         }
         // 6.
         self.drop_shared_copy_locked(ks, &held)
+    }
+
+    /// A switch away from the store of a vault of before (a passphrase or Windows Hello turned on), into `next`: the
+    /// id of an interrupted move's item (its pending file opens with this vault's key) when the
+    /// vault records none, so that item is read and its copy of the key deleted with the
+    /// marked ones. The switch writes over the pending file, the only other record of it.
+    pub(in crate::vault_file) fn record_interrupted_move(&self, next: &mut Plain) {
+        if self.header.kind != KeyKind::KeyStore || self.header.item.is_some() || next.key_item.is_some() {
+            return;
+        }
+        if let Some(id) = interrupted_move(&self.dir.join(PENDING_REKEY_FILE), &self.key) {
+            next.key_item = Some(hex(&id));
+        }
     }
 
     /// Is `vault.bin`'s header on disk `h`? (False when it cannot be read.)

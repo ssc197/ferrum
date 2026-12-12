@@ -129,6 +129,8 @@ impl VaultFile {
         if let Some(id) = self.header.item {
             next.key_item = Some(crate::vault_file::hex(&id));
         }
+        // An interrupted move's item may hold this key too.
+        self.record_interrupted_move(&mut next);
         let f: Key = Zeroizing::new(random()?);
         let (written, hk) = new_user_header(&f, uk, rk)?;
         let Some(new_cred) = written.user.map(|u| u.cred) else { return Err(VaultFileError::Refused("no credential".into())) };

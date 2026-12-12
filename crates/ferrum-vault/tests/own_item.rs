@@ -476,3 +476,100 @@ fn a_rotation_stays_in_the_vaults_own_item() {
     assert!(open(a.path(), &ks).is_ok_and(|v| holds(&v, SECRET)));
     assert_eq!(own_accounts(&ring).len(), 2);
 }
+
+/// A store through which another window moves the vault (and deletes the shared item) right
+/// after this open read the file and before it reads the shared item.
+struct MovedMeanwhile {
+    inner: ferrum_vault::keystore::MigratingKeyStore,
+    ring: MemoryKeyRing,
+    dir: std::path::PathBuf,
+    moved: std::sync::atomic::AtomicBool,
+}
+
+impl KeyStore for MovedMeanwhile {
+    fn load(&self) -> Result<Option<zeroize::Zeroizing<Vec<u8>>>, ferrum_vault::keystore::KeyStoreError> {
+        if !self.moved.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            let other = open(&self.dir, &self.ring.store(ACCOUNT)).expect("the other window opens and moves it");
+            assert!(other.key_item().is_some());
+        }
+        self.inner.load()
+    }
+    fn store(&self, value: &[u8]) -> Result<(), ferrum_vault::keystore::KeyStoreError> {
+        self.inner.store(value)
+    }
+    fn delete(&self) -> Result<bool, ferrum_vault::keystore::KeyStoreError> {
+        self.inner.delete()
+    }
+    fn legacy(&self) -> Option<&dyn KeyStore> {
+        self.inner.legacy()
+    }
+    fn has_vault_items(&self) -> bool {
+        self.inner.has_vault_items()
+    }
+    fn vault_item(&self, id: &ferrum_vault::keystore::ItemId) -> Option<Arc<dyn KeyStore>> {
+        self.inner.vault_item(id)
+    }
+}
+
+/// Two windows open a vault of before at once: the one that read the file before the other
+/// moved it (and deleted the shared item) still opens it, from the vault's own item.
+#[test]
+fn an_open_that_meets_a_move_by_another_window_still_opens() {
+    let ring = MemoryKeyRing::new();
+    let d = tempfile::tempdir().unwrap();
+    vault_of_before(&ring, d.path(), SECRET);
+    let ks = MovedMeanwhile { inner: ring.store(ACCOUNT), ring: ring.clone(), dir: d.path().to_path_buf(), moved: false.into() };
+    let v = open(d.path(), &ks).expect("opens although the shared item went meanwhile");
+    assert!(holds(&v, SECRET));
+    assert!(v.key_item().is_some(), "the handle has the moved header");
+    drop(v);
+    moved_and_opens(&ring, d.path(), SECRET);
+}
+
+/// An interrupted move whose item cannot be read at the next open: the move waits (the
+/// item may hold the key) and never draws a second item, so no copy of the key is left behind.
+#[test]
+fn an_interrupted_move_whose_item_cannot_be_read_leaves_no_second_item() {
+    let ring = MemoryKeyRing::new();
+    let d = tempfile::tempdir().unwrap();
+    vault_of_before(&ring, d.path(), SECRET);
+    test_hooks::stop_at(Some(test_hooks::Stop::MoveOnStored));
+    drop(open(d.path(), &ring.store(ACCOUNT)).unwrap());
+    test_hooks::stop_at(None);
+    let first = own_accounts(&ring);
+    assert_eq!(first.len(), 1, "the interrupted move's item holds the key");
+    ring.item(SERVICE, &first[0]).fail_load(true);
+    let v = open(d.path(), &ring.store(ACCOUNT)).expect("opens from the shared item");
+    assert!(holds(&v, SECRET));
+    drop(v);
+    ring.item(SERVICE, &first[0]).fail_load(false);
+    assert_eq!(own_accounts(&ring), first, "no second item drawn while the first could not be read");
+    moved_and_opens(&ring, d.path(), SECRET);
+    assert_eq!(own_accounts(&ring), first, "the interrupted move's item is the one used");
+}
+
+/// The passphrase turned on while an interrupted move's item still holds the key: that item
+/// is recorded and its key deleted with the others, so no item keeps the old key.
+#[test]
+fn on_after_an_interrupted_move_deletes_the_key_from_the_moves_item() {
+    let ring = MemoryKeyRing::new();
+    let d = tempfile::tempdir().unwrap();
+    let clock = FakeClock::new();
+    let pass = sv("zq7canary horse battery staple");
+    vault_of_before(&ring, d.path(), SECRET);
+    test_hooks::stop_at(Some(test_hooks::Stop::MoveOnStored));
+    drop(open(d.path(), &ring.store(ACCOUNT)).unwrap());
+    test_hooks::stop_at(None);
+    let first = own_accounts(&ring);
+    assert_eq!(first.len(), 1);
+    // the next open cannot finish the move (its item does not answer): the vault stays as it was
+    ring.item(SERVICE, &first[0]).fail_load(true);
+    let mut v = open(d.path(), &ring.store(ACCOUNT)).unwrap();
+    ring.item(SERVICE, &first[0]).fail_load(false);
+    assert!(v.key_item().is_none(), "not moved");
+    let r = v.require_passphrase(&pass, fast(), &ring.store(ACCOUNT), &clock).unwrap();
+    assert_eq!(r, Switched::Done(Leftover::Removed));
+    drop(v);
+    assert!(accounts(&ring).is_empty(), "no item keeps the old key: {:?}", accounts(&ring));
+    assert!(VaultFile::open(d.path(), Unlock::Passphrase(&pass)).is_ok_and(|v| holds(&v, SECRET)));
+}
