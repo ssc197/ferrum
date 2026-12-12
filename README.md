@@ -52,7 +52,7 @@ development on one machine, not since, so this README gives no figure for it.
 
 ## Features
 
-Every line describes code that is in the tree today. The limits are in "What is not there yet".
+Every line describes code that is in the tree today.
 
 **Editor**
 - VS Code-style layout, default keybindings, command palette and `settings.json` names. VS Code themes load.
@@ -152,49 +152,6 @@ Every line describes code that is in the tree today. The limits are in "What is 
 **Collaboration** (experimental, off by default)
 - Share a window's folder over a LAN, a Tailscale network or SSH with one invite link; the host approves
   each person. Guests browse, search, edit the same files together and follow each other's cursors.
-
-## What works today
-
-The list is under "Features". How far each feature was tested differs. Most testing is automated and ran on
-Linux under WSL; what was checked against the real agents or on Windows is said where it applies.
-
-## What is not there yet
-
-- **Extensions**: there is no extension system. Extensions from the VS Code Marketplace do not run. A
-  sandboxed extension system is on the roadmap and not started.
-- **Debugging**: no debugger.
-- **Notebooks**: none.
-- **macOS**: tested on macOS on an Apple Silicon Mac (M1, macOS 27.2.1): quick tests of the main features
-  passed, including the Vault with its key in the macOS Keychain. Longer use and remote windows (SSH and WSL)
-  have not been tried. The `.app`,
-  zip and DMG from `scripts/package-macos.sh` are signed ad-hoc only (no Developer ID, not notarized), and
-  there is no Intel (x86_64) build. Known gaps are listed under "macOS" below.
-- **Windows**: the Windows zip and MSI are built and used by the author on Windows 11; the automated tests
-  have not all been run there. In the one recorded run (the Vault group, 35 test programs) 24 passed, 3 had failing tests, 3 did not compile and 5 are Unix-only. Not verified on Windows yet: the loader for downloaded grammar libraries, crash recovery, and the
-  Vault's optional passphrase.
-- **Linux**: developed and tested on Linux under WSL. The `.deb` and `tar.gz` packages were built and checked
-  on one machine. A desktop session outside WSL (X11 or Wayland, with and without a GPU driver) has not been
-  tested. No AppImage or `.rpm`.
-- **SSH and containers**: tested against local stand-ins, not against real servers or Windows OpenSSH.
-  Remote hosts must run Linux (x86_64 or aarch64).
-- **Collaboration** (shared editing sessions on a LAN or over SSH): the code is in the tree, off by default,
-  and has no relay server. Treat it as experimental. Agents inside a shared session are designed, not built.
-- **Vault**: storing MCP server tokens and multi-step plans are designed, not built. On Linux the vault is
-  unlocked with a passphrase only (no Secret Service support). On macOS the Vault's key is kept in the macOS
-  Keychain (tested on one Mac: the key is stored as a "Ferrum Vault" item and agent requests went through it).
-  Codex support was tested against a stand-in program only, and does not work in remote windows.
-- **Terminal in chat**: a terminal chat's screen is kept in memory only. After Ferrum restarts, the chat is
-  listed in History without its screen. In a remote window an ended terminal chat keeps its last screen only.
-- **Memory**: the figures under "Why Ferrum" are one machine's. There is no figure for Windows, and none
-  for several windows open at once (each window is its own process).
-- **Handoff**: whether a handoff uses fewer tokens than compaction was worked out on a model only, not
-  measured on real sessions.
-- **Agent Customizations**: tested against stand-in programs; Codex items have fewer actions than Claude
-  Code's.
-- **Diff**: inline only, no side-by-side view.
-- **Text**: no fallback font for CJK or emoji.
-- **Releases**: builds are not code-signed, there is no auto-update, and prebuilt installers are not
-  published yet.
 
 ## Built-in AI agents
 
