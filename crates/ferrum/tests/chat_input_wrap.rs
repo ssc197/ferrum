@@ -15,7 +15,7 @@ const FAKE_CLAUDE: &str = env!("CARGO_BIN_EXE_ferrum-fake-claude");
 const OPEN_CLAUDE: &str = "cmd workbench.action.chat.open\nwait-for 15000 /agent/availKind/claude-code == \"ready\"\nsettle\n";
 
 const SENTENCE: &str = "I checked the website test folder again. It still has the old build in it, so the page shows the previous header and the broken link at the bottom of the page.";
-const PATH: &str = "C:\\Work\\Documents\\Projects\\Clients\\Example-Company\\Website-Test\\src\\components\\layout\\header\\Header.module.css";
+const PATH: &str = "C:\\Work\\Documents\\Projects\\Clients\\Example-Company\\my-app\\src\\components\\layout\\header\\Header.module.css";
 
 fn claude_env() -> Env {
     let e = env_with(true, "generic", json!([]), json!({"ferrum.agent.defaultAgent": "claude-code"}));

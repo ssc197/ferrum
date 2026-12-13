@@ -1069,7 +1069,7 @@ mod wrap_tests {
 
     #[test]
     fn a_long_path_without_spaces_breaks_inside() {
-        let t = "C:\\Work\\Documents\\Website-Test\\index.html";
+        let t = "C:\\Work\\Documents\\Projects\\my-app\\index.html";
         let rows = wrap_rows(t, 100.0, tens);
         assert!(rows.len() >= 5, "{rows:?}");
         assert_eq!(pieces(t, &rows).concat(), t, "no char is lost or added");
@@ -1184,7 +1184,7 @@ mod wrap_tests {
     fn a_click_places_the_caret_on_the_visual_row_under_it() {
         let mut h = Headless::new(TextConfig::default()).expect("headless");
         let cx = h.cx();
-        let t = "C:\\Work\\Documents\\Projects\\Website-Test\\src\\components\\header.tsx";
+        let t = "C:\\Work\\Documents\\Projects\\my-app\\src\\components\\header.tsx";
         let mut a = area(cx, t, 120.0);
         let rows = a.rows().to_vec();
         assert!(rows.len() >= 3, "a path without spaces wraps: {rows:?}");
