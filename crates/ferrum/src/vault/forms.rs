@@ -279,6 +279,18 @@ fn flag(v: &Value) -> Result<bool, String> {
     }
 }
 
+/// The budget field's hint: what happens past it.
+pub const BUDGET_HINT: &str = "Agents' calls with this key in any 24 hours. Past it, each call waits for you: Stop, or Allow More. Empty: no limit.";
+
+/// A whole number, or empty for none.
+fn optional_number(v: &Value) -> Result<Option<u32>, String> {
+    match v {
+        Value::Null => Ok(None),
+        Value::String(s) if s.trim().is_empty() => Ok(None),
+        _ => number(v).map(Some),
+    }
+}
+
 fn number(v: &Value) -> Result<u32, String> {
     let n = match v {
         Value::Number(n) => n.as_u64(),
@@ -524,6 +536,7 @@ impl TemplateForm {
         v.push(row("limits.per_second", "Requests per second", FieldKind::Number, l.per_second.to_string(), "1-100", 0));
         v.push(row("limits.concurrent", "Requests at once", FieldKind::Number, l.concurrent.to_string(), "1-8", 0));
         v.push(row("limits.timeout_secs", "Timeout (seconds)", FieldKind::Number, l.timeout_secs.to_string(), "1-120", 0));
+        v.push(row("limits.per_day", "Calls per 24 hours", FieldKind::Number, l.per_day.map_or(String::new(), |n| n.to_string()), BUDGET_HINT, 0));
         v.push(row("notes", "Notes for the agent", FieldKind::MultiLine, &t.notes, "At most 32 KiB", 0));
         // the template's OpenAPI document: only a saved template has one
         if self.original.is_some() {
@@ -690,6 +703,7 @@ impl TemplateForm {
             "limits.per_second" => t.limits.per_second = number(value)?,
             "limits.concurrent" => t.limits.concurrent = number(value)?,
             "limits.timeout_secs" => t.limits.timeout_secs = number(value)?,
+            "limits.per_day" => t.limits.per_day = optional_number(value)?,
             "notes" => {
                 let s = text(value)?;
                 if s.len() > MAX_NOTES {
@@ -857,6 +871,7 @@ impl TemplateForm {
         alone(|p| p.limits.per_second = l.per_second).or_else(|e| refuse("limits.per_second", e.0))?;
         alone(|p| p.limits.concurrent = l.concurrent).or_else(|e| refuse("limits.concurrent", e.0))?;
         alone(|p| p.limits.timeout_secs = l.timeout_secs).or_else(|e| refuse("limits.timeout_secs", e.0))?;
+        alone(|p| p.limits.per_day = l.per_day).or_else(|e| refuse("limits.per_day", e.0))?;
         alone(|p| p.notes = t.notes.clone()).or_else(|e| refuse("notes", e.0))?;
         alone(|p| p.fixed_headers = t.fixed_headers.clone()).or_else(|e| refuse("fixed_headers.add", e.0))?;
         alone(|p| p.agent_headers = t.agent_headers.clone()).or_else(|e| refuse("agent_headers", e.0))?;
@@ -1654,7 +1669,7 @@ mod tests {
         for r in refs {
             connections.upsert_instance(Instance::new(&Reference::parse(r).unwrap())).unwrap();
         }
-        Snapshot { rev: 1, connections, folders: Folders::default(), covered: Default::default(), vault: VaultState::Locked, kind: None, elsewhere: false, form_changed: false, key_leftover: None, recoverable: false, idle_lock_at: None, auto_lock: None, user_key_offered: false, user_key_hardware: None, previous: Default::default(), drift: Vec::new(), agent_mode: None, log_error: None, dir: None, notices: Vec::new() } // the new Snapshot field (the new Snapshot field agent_mode) // (the new Snapshot member covered) // (the new Snapshot members form_changed and key_leftover) (recoverable) (idle_lock_at and auto_lock)
+        Snapshot { rev: 1, connections, folders: Folders::default(), covered: Default::default(), vault: VaultState::Locked, kind: None, elsewhere: false, form_changed: false, key_leftover: None, recoverable: false, idle_lock_at: None, auto_lock: None, user_key_offered: false, user_key_hardware: None, budget_used: Default::default(), previous: Default::default(), drift: Vec::new(), agent_mode: None, log_error: None, dir: None, notices: Vec::new() } // the new Snapshot field (the new Snapshot field agent_mode) // (the new Snapshot member covered) // (the new Snapshot members form_changed and key_leftover) (recoverable) (idle_lock_at and auto_lock)
     }
 
     fn empty() -> Snapshot {
@@ -1679,7 +1694,7 @@ mod tests {
         let f = TemplateForm::new();
         let want = [
             "name", "description", "base_url", "has_projects", "env.add", "auth.scheme", "auth.token", "methods.GET", "methods.HEAD", "methods.POST", "methods.PUT", "methods.PATCH",
-            "methods.DELETE", "test.method", "limits.per_second", "limits.concurrent", "limits.timeout_secs", "notes", "more",
+            "methods.DELETE", "test.method", "limits.per_second", "limits.concurrent", "limits.timeout_secs", "limits.per_day", "notes", "more",
         ];
         assert_eq!(ids(&f), want);
         // the test request's path and statuses only with a method
@@ -1785,6 +1800,14 @@ mod tests {
         f.set("test.path", &json!("no-slash")).unwrap();
         assert_eq!(field(&f).0, "test.path");
         assert!(f.set("limits.per_second", &json!("many")).is_err(), "a number field takes numbers");
+        // the budget: empty is no limit; over the largest is refused at its field
+        let mut f = filled();
+        f.set("limits.per_day", &json!("500")).unwrap();
+        assert_eq!(f.draft.limits.per_day, Some(500));
+        f.set("limits.per_day", &json!("")).unwrap();
+        assert_eq!(f.draft.limits.per_day, None);
+        f.set("limits.per_day", &json!(0)).unwrap();
+        assert_eq!(field(&f).0, "limits.per_day");
     }
 
     #[test]

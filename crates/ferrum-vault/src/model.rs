@@ -496,7 +496,15 @@ pub struct Limits {
     pub concurrent: u32,
     #[serde(default = "d_timeout")]
     pub timeout_secs: u32,
+    /// Agents' calls allowed in any 24 hours (None: no budget). Past it, each call waits on a
+    /// card (Stop, the default, or Allow More). Counted in `usage.json` (`crate::usage`); the
+    /// user's own Save and Test calls do not count.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub per_day: Option<u32>,
 }
+
+/// The largest budget a key can have (calls in 24 hours).
+pub const MAX_PER_DAY: u32 = 1_000_000;
 
 fn d_rate() -> u32 {
     5
@@ -510,7 +518,7 @@ fn d_timeout() -> u32 {
 
 impl Default for Limits {
     fn default() -> Self {
-        Limits { per_second: 5, concurrent: 4, timeout_secs: 30 }
+        Limits { per_second: 5, concurrent: 4, timeout_secs: 30, per_day: None }
     }
 }
 
@@ -857,6 +865,9 @@ impl Template {
         }
         if !(1..=120).contains(&l.timeout_secs) {
             return err("the timeout must be 1 to 120 seconds");
+        }
+        if l.per_day.is_some_and(|n| !(1..=MAX_PER_DAY).contains(&n)) {
+            return err("calls per 24 hours must be 1 to 1 000 000, or empty for no limit");
         }
         if self.notes.len() > MAX_NOTES {
             return err("the notes are longer than 32 KiB");

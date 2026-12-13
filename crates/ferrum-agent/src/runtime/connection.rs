@@ -92,6 +92,9 @@ pub struct ConnectionCard {
     pub rpc_id: String,
     /// The 201st-call card: "This turn made 200 requests. Continue?"
     pub limit: bool,
+    /// A request card of a key whose budget (calls in 24 hours) is spent: its answers are Stop
+    /// (the default) and "Allow `n` More", and it offers no reads grant.
+    pub budget_more: Option<u32>,
 }
 
 /// The source of every [`McpReqId`]: one per process, so an answer meant for a call of a
@@ -396,12 +399,15 @@ impl AgentRuntime {
         let title = if card.limit { "Continue sending requests?".to_string() } else { format!("Send a request to {}?", card.reference) };
         let mut options = if card.limit {
             vec![PromptOption { label: "Stop".into(), choice: Choice::Deny }, PromptOption { label: "Allow 200 More".into(), choice: Choice::AllowOnce }]
+        } else if let Some(n) = card.budget_more {
+            vec![PromptOption { label: "Stop".into(), choice: Choice::Deny }, PromptOption { label: format!("Allow {n} More"), choice: Choice::AllowOnce }]
         } else {
             vec![PromptOption { label: "Deny".into(), choice: Choice::Deny }, PromptOption { label: "Allow Once".into(), choice: Choice::AllowOnce }]
         };
         // the reads grant: reads of an unprotected environment only
         if let Some(label) = &card.reads_grant_label
             && !card.limit
+            && card.budget_more.is_none()
             && !card.protected
             && !card.write
             && !card.deletes

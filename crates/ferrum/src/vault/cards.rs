@@ -150,6 +150,10 @@ pub fn card_of(facts: &CardFacts, agent_name: &str, rpc_id: &str) -> ConnectionC
         None => (Vec::new(), None),
     };
     let mut shown = Vec::new();
+    // a spent budget first: it is why this card asks
+    if let Some(b) = &facts.budget {
+        shown.push(budget_fact(&facts.template, b));
+    }
     if facts.deletes {
         shown.push("Deletes".to_string());
     }
@@ -219,7 +223,14 @@ pub fn card_of(facts: &CardFacts, agent_name: &str, rpc_id: &str) -> ConnectionC
         reads_grant_label,
         rpc_id: one_line(rpc_id),
         limit: false,
+        budget_more: facts.budget.map(|b| b.more),
     }
+}
+
+/// The fact of a spent budget: "stripe made 500 calls in the last 24 hours. Its limit is 500."
+pub fn budget_fact(template: &str, b: &ferrum_vault::service::Budget) -> String {
+    let calls = |n: u32| if n == 1 { "1 call".to_string() } else { format!("{} calls", thousands(n as usize)) };
+    format!("{} made {} in the last 24 hours. Its limit is {}.", one_line(template), calls(b.used), calls(b.per_day))
 }
 
 /// The 201st-call card: "This turn made `made` requests.
@@ -244,6 +255,7 @@ pub fn limit_card(made: u32, rpc_id: &str) -> ConnectionCard {
         reads_grant_label: None,
         rpc_id: one_line(rpc_id),
         limit: true,
+        budget_more: None,
     }
 }
 
@@ -1058,7 +1070,19 @@ mod tests {
             reason: Some("make\u{202e} it".into()),
             added_after_grant: false, // (the new CardFacts member added_after_grant, before offer_reads_grant)
             offer_reads_grant: false,
+            budget: None,
         }
+    }
+
+    /// A spent budget says so first, and its answers are Stop and Allow More (the runtime's).
+    #[test]
+    fn a_spent_budget_says_why_it_asks() {
+        let mut f = facts();
+        f.budget = Some(ferrum_vault::service::Budget { used: 1200, per_day: 1200, more: 100 });
+        let c = card_of(&f, "Claude Code", "7");
+        assert_eq!(c.facts[0], "catalogs made 1 200 calls in the last 24 hours. Its limit is 1 200 calls.");
+        assert_eq!(c.budget_more, Some(100));
+        assert_eq!(card_of(&facts(), "Claude Code", "7").budget_more, None);
     }
 
     /// A read that asks only because its instance was added after the

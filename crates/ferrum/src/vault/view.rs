@@ -264,6 +264,27 @@ fn auth_line(t: &Template) -> String {
     format!("Auth: {scheme} ({})", t.auth_fields().join(", "))
 }
 
+#[cfg(test)]
+mod budget_tests {
+    #[test]
+    fn the_limits_line_shows_the_budget_and_its_count() {
+        let mut l = ferrum_vault::model::Limits::default();
+        assert_eq!(super::limits_line(&l, None), "Limits: 5 per second \u{b7} 4 at a time \u{b7} 30 s timeout");
+        l.per_day = Some(500);
+        assert!(super::limits_line(&l, Some(312)).ends_with("\u{b7} 312 of 500 calls in the last 24 hours"));
+        assert!(super::limits_line(&l, None).ends_with("0 of 500 calls in the last 24 hours"));
+    }
+}
+
+/// "Limits: 5 per second · 4 at a time · 30 s timeout · 312 of 500 calls in the last 24 hours".
+pub fn limits_line(l: &ferrum_vault::model::Limits, used: Option<u32>) -> String {
+    let mut s = format!("Limits: {} per second \u{b7} {} at a time \u{b7} {} s timeout", l.per_second, l.concurrent, l.timeout_secs);
+    if let Some(n) = l.per_day {
+        s.push_str(&format!(" \u{b7} {} of {n} calls in the last 24 hours", used.unwrap_or(0)));
+    }
+    s
+}
+
 fn template_details(snap: &Snapshot, name: &str) -> Vec<String> {
     let Some(t) = snap.connections.template(name) else { return Vec::new() };
     let envs: Vec<String> = t.environments.iter().map(|e| if e.protected { format!("{} (protected)", e.name) } else { e.name.clone() }).collect();
@@ -272,7 +293,7 @@ fn template_details(snap: &Snapshot, name: &str) -> Vec<String> {
         format!("Base URL: {}", t.base_url),
         auth_line(t),
         format!("Environments: {}", envs.join(", ")),
-        format!("Limits: {} per second \u{b7} {} at a time \u{b7} {} s timeout", l.per_second, l.concurrent, l.timeout_secs),
+        limits_line(l, snap.budget_used.get(name).copied()),
         match &t.test {
             Some(r) => format!("Test request: {} {} (expects {})", r.method, r.path, r.expect),
             None => "No test request".into(),
@@ -1120,7 +1141,7 @@ mod tests {
         folders.set_on("/w", "catalogs", true);
         folders.set_read_grant("/w", "catalogs/*/tst").unwrap();
         let covered = [("/w".to_string(), [("catalogs/*/tst".to_string(), ["catalogs/a/tst", "catalogs/b/tst"].iter().map(|s| s.to_string()).collect())].into())].into();
-        let snap = Snapshot { rev: 1, connections: c, folders, covered, vault: ferrum_vault::service::VaultState::Open, kind: None, elsewhere: false, form_changed: false, key_leftover: None, recoverable: false, idle_lock_at: None, auto_lock: None, user_key_offered: false, user_key_hardware: None, previous: Default::default(), drift: Vec::new(), agent_mode: None, log_error: None, dir: None, notices: Vec::new() }; // (the new Snapshot members form_changed and key_leftover) (recoverable) (idle_lock_at and auto_lock)
+        let snap = Snapshot { rev: 1, connections: c, folders, covered, vault: ferrum_vault::service::VaultState::Open, kind: None, elsewhere: false, form_changed: false, key_leftover: None, recoverable: false, idle_lock_at: None, auto_lock: None, user_key_offered: false, user_key_hardware: None, budget_used: Default::default(), previous: Default::default(), drift: Vec::new(), agent_mode: None, log_error: None, dir: None, notices: Vec::new() }; // (the new Snapshot members form_changed and key_leftover) (recoverable) (idle_lock_at and auto_lock)
         assert_eq!(reads_lines(&snap, Some("/w"), "catalogs"), ["Reads of stage allowed without asking by the environment's own rule: every instance, added later too", "Reads of tst allowed without asking: 2 of 4 instances (2 added later ask first)"]);
         // all covered: no "added later"; another folder, or none: nothing
         let mut all = snap.clone();

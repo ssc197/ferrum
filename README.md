@@ -186,6 +186,8 @@ per folder: an agent can use a key only in a trusted folder where you switched t
 file can switch it on, and chats in Agent Mode get no Vault access unless you turn that on.
 On Windows you choose how the vault unlocks: its key in Windows Credential Manager (the default), a
 passphrase, or Windows Hello (your PIN, face or fingerprint, with a key in the TPM and a recovery key).
+Each key can have a budget, "Calls per 24 hours": past it, every agent call with that key waits for you
+(Stop, or Allow More), so a runaway agent cannot use up an API's quota while you are away.
 
 Checked against the real Claude Code on Linux (WSL) only; not run against the real Codex, on Windows or on
 macOS.

@@ -38,6 +38,7 @@ pub mod seal;
 pub mod secret;
 pub mod service;
 pub mod store;
+pub mod usage;
 pub mod user_key;
 pub mod vault_file;
 

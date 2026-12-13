@@ -147,7 +147,7 @@ fn template_defaults() {
     assert_eq!(t.methods, vec!["GET", "HEAD", "POST", "PUT", "PATCH"]);
     assert!(!t.has_projects);
     assert_eq!(t.secret_fields(), vec!["token"]);
-    assert_eq!(t.limits, Limits { per_second: 5, concurrent: 4, timeout_secs: 30 });
+    assert_eq!(t.limits, Limits::default());
 }
 
 #[test]
