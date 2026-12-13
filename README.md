@@ -381,7 +381,8 @@ a public issue. See [SECURITY.md](SECURITY.md).
 
 ## Contributing
 
-Issues and pull requests are welcome. Ferrum is alpha, so expect things to move.
+Issues and pull requests are welcome: open a [bug report or feature request](https://github.com/ssc197/ferrum/issues/new/choose),
+and see [CONTRIBUTING.md](CONTRIBUTING.md) for how to send a change. Ferrum is alpha, so expect things to move.
 
 Before you send a change, run the tests for what you touched: `scripts/test-changed.sh`. Running every test takes hours; the script picks the ones that cover
 your change.
