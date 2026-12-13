@@ -1069,7 +1069,7 @@ mod wrap_tests {
 
     #[test]
     fn a_long_path_without_spaces_breaks_inside() {
-        let t = "C:\\Work\\Documents\\my-app\\index.html";
+        let t = "C:\\Work\\Documents\\Projects\\my-app\\index.html";
         let rows = wrap_rows(t, 100.0, tens);
         assert!(rows.len() >= 5, "{rows:?}");
         assert_eq!(pieces(t, &rows).concat(), t, "no char is lost or added");
