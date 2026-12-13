@@ -278,6 +278,32 @@ impl ShapedLine {
             .fold(self.width, f32::min)
     }
 
+    /// `x_for_index` of every byte offset `0..=len()` in one pass (a long line costs one walk
+    /// over its glyphs, not one per offset). Offsets inside a char hold the x of its start.
+    pub fn byte_xs(&self) -> Vec<f32> {
+        let len = self.text.len();
+        let mut xs = vec![f32::NAN; len + 1];
+        for g in &self.glyphs {
+            let Some(cluster) = self.text.get(g.start as usize..g.end as usize) else { continue };
+            let total = cluster.chars().count().max(1) as f32;
+            for (k, (off, _)) in cluster.char_indices().enumerate() {
+                let i = g.start as usize + off;
+                if xs[i].is_nan() {
+                    xs[i] = if off == 0 { g.x } else { g.x + g.w * (k as f32 / total) };
+                }
+            }
+        }
+        xs[len] = self.width;
+        let mut last = 0.0;
+        for (i, x) in xs.iter_mut().enumerate().take(len) {
+            if x.is_nan() {
+                *x = if self.text.is_char_boundary(i) { self.x_for_index(i) } else { last };
+            }
+            last = *x;
+        }
+        xs
+    }
+
     /// Largest char boundary `<= idx`, with `idx` clamped to the text length.
     fn floor_boundary(&self, idx: usize) -> usize {
         let mut i = idx.min(self.text.len());
@@ -1352,6 +1378,19 @@ mod tests {
                 assert!(idx <= text.len() && text.is_char_boundary(idx));
             }
             assert_eq!(line.x_for_index(usize::MAX), line.width());
+        }
+    }
+
+    #[test]
+    fn byte_xs_agrees_with_x_for_index() {
+        let mut t = ts();
+        for (text, font) in [("hello brave world", FontId::UI), ("h\u{e9}llo a\u{4e16}\u{754c}b", FontId::UI), ("x\u{1F600}y e\u{301}x", FontId::MONO), ("", FontId::UI)] {
+            let line = t.shape_line(text, font, 13.0, &[]);
+            let xs = line.byte_xs();
+            assert_eq!(xs.len(), text.len() + 1);
+            for i in (0..=text.len()).filter(|&i| text.is_char_boundary(i)) {
+                assert!((xs[i] - line.x_for_index(i)).abs() < 0.01, "{text:?} {i}: {} vs {}", xs[i], line.x_for_index(i));
+            }
         }
     }
 

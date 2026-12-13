@@ -416,7 +416,53 @@ pub fn paint_theme_card(scene: &mut Scene, cx: &mut Cx, th: &UiTheme, m: &Metric
     scene.draw_text_line(&name, Point::new(r.x, pr.bottom() + m.px(8.0)), m.px(16.0));
 }
 
-/// Multi-line text area that grows with its content (commit message box).
+/// The visual rows of `text` in a box `width` wide, as byte ranges. A row ends at a newline
+/// (which belongs to no row: the next row starts after it) or, where a line is wider than the
+/// box, after the last space that fits (spaces may run past the edge and stay at the end of
+/// their row) or, with no space on the row, before the first char that does not fit (a long
+/// word or path breaks inside). A row holds at least one char, so a soft-wrapped row ends where
+/// the next one starts. `xs(line)` gives the x of every byte offset `0..=len` of a line
+/// (`ShapedLine::byte_xs`); it is not called for an infinite width, which gives the lines.
+pub fn wrap_rows(text: &str, width: f32, mut xs: impl FnMut(&str) -> Vec<f32>) -> Vec<Range<usize>> {
+    let mut rows = Vec::new();
+    let mut base = 0;
+    for line in text.split('\n') {
+        if !width.is_finite() || line.is_empty() {
+            rows.push(base..base + line.len());
+        } else {
+            let x = xs(line);
+            let mut start = 0;
+            while start < line.len() {
+                let mut end = line.len();
+                let mut after_space = None;
+                for (o, ch) in line[start..].char_indices() {
+                    let o = start + o;
+                    if ch == ' ' || ch == '\t' {
+                        after_space = Some(o + ch.len_utf8());
+                        continue;
+                    }
+                    if o > start && x[o + ch.len_utf8()] - x[start] > width {
+                        end = after_space.unwrap_or(o);
+                        break;
+                    }
+                }
+                rows.push(base + start..base + end);
+                start = end;
+            }
+        }
+        base += line.len() + 1;
+    }
+    rows
+}
+
+/// The row of `rows` (from `wrap_rows`) that shows the caret before byte `i`: at a soft break
+/// the caret is at the start of the next row.
+pub fn row_at(rows: &[Range<usize>], i: usize) -> usize {
+    rows.partition_point(|r| r.start <= i).saturating_sub(1)
+}
+
+/// Multi-line text area that grows with its content (commit message box). With `wrap` on, a
+/// line wider than the box soft-wraps (`wrap_rows`); the text itself is not changed.
 #[derive(Clone, Debug)]
 pub struct TextArea {
     text: String,
@@ -436,7 +482,16 @@ pub struct TextArea {
     caret: Rect,
     line_h: f32,
     pub max_lines: usize,
+    /// The first row shown (a row is a line, or with `wrap` a visual row).
     scroll_lines: usize,
+    /// Soft-wrap long lines at the box's width.
+    pub wrap: bool,
+    /// The width rows wrap at (the text's width inside the box at the last layout).
+    wrap_w: f32,
+    /// The rows of the text, and the text, wrap width, font and size they were laid out for
+    /// (laid out again only when one of these changes).
+    rows: Vec<Range<usize>>,
+    rows_for: Option<(String, f32, FontId, f32)>,
 }
 
 impl Default for TextArea {
@@ -462,6 +517,10 @@ impl TextArea {
             line_h: 18.0,
             max_lines: 8,
             scroll_lines: 0,
+            wrap: false,
+            wrap_w: f32::INFINITY,
+            rows: vec![Range { start: 0, end: 0 }],
+            rows_for: None,
         }
     }
     pub fn text(&self) -> &str {
@@ -527,9 +586,79 @@ impl TextArea {
     pub fn line_count(&self) -> usize {
         self.text.split('\n').count()
     }
-    /// Height for the current content at line height `lh`.
+    /// Height for the current content at line height `lh` (with `wrap`: for the rows of the
+    /// last `wrap_to`).
     pub fn height(&self, lh: f32, pad: f32) -> f32 {
-        self.line_count().clamp(1, self.max_lines) as f32 * lh + pad * 2.0
+        let n = if self.wrap { self.rows.len() } else { self.line_count() };
+        n.clamp(1, self.max_lines) as f32 * lh + pad * 2.0
+    }
+    /// Lay the text out in rows `w` wide (the text's width inside the box; with `wrap`), before
+    /// `height`. Nothing is laid out again while the text, the width and the font stay.
+    pub fn wrap_to(&mut self, cx: &mut Cx, w: f32) {
+        self.wrap_w = w.max(1.0);
+        self.ensure_rows(cx);
+    }
+    /// The visual rows of the last layout (byte ranges of the text).
+    pub fn rows(&self) -> &[Range<usize>] {
+        &self.rows
+    }
+    /// The caret is on the first visual row.
+    pub fn caret_on_first_row(&mut self, cx: &mut Cx) -> bool {
+        self.ensure_rows(cx);
+        row_at(&self.rows, self.cursor) == 0
+    }
+    /// The caret is on the last visual row.
+    pub fn caret_on_last_row(&mut self, cx: &mut Cx) -> bool {
+        self.ensure_rows(cx);
+        row_at(&self.rows, self.cursor) + 1 >= self.rows.len()
+    }
+    fn ensure_rows(&mut self, cx: &mut Cx) {
+        let w = if self.wrap { self.wrap_w } else { f32::INFINITY };
+        let st = self.style;
+        if let Some((t, kw, f, sz)) = &self.rows_for
+            && *t == self.text
+            && *kw == w
+            && *f == st.font
+            && *sz == st.font_size
+        {
+            return;
+        }
+        let ts = cx.text();
+        self.rows = wrap_rows(&self.text, w, |l| ts.shape(l, st.font, st.font_size, st.text).byte_xs());
+        self.rows_for = Some((self.text.clone(), w, st.font, st.font_size));
+    }
+    /// A soft-wrapped row: it ends where the next row starts (no newline between them).
+    fn soft_end(&self, n: usize) -> bool {
+        self.rows.get(n + 1).is_some_and(|r| r.start == self.rows[n].end)
+    }
+    /// The last caret position on row `n` (on a soft-wrapped row the one before its end, which
+    /// shows at the start of the next row).
+    fn row_last(&self, n: usize) -> usize {
+        let r = &self.rows[n];
+        if self.soft_end(n) { self.prev(r.end) } else { r.end }
+    }
+    /// The caret position on row `n` nearest to `x` (from the row's left edge).
+    fn row_index(&self, cx: &mut Cx, n: usize, x: f32) -> usize {
+        let r = self.rows[n].clone();
+        let l = cx.text().shape(&self.text[r.clone()], self.style.font, self.style.font_size, self.style.text);
+        (r.start + l.index_for_x(x.max(0.0))).min(self.row_last(n))
+    }
+    /// Up / Down by visual rows, keeping the caret's x.
+    fn vertical_rows(&mut self, cx: &mut Cx, down: bool, select: bool) {
+        self.ensure_rows(cx);
+        let n = row_at(&self.rows, self.cursor);
+        if !down && n == 0 {
+            self.move_to(0, select);
+            return;
+        }
+        if down && n + 1 >= self.rows.len() {
+            self.move_to(self.text.len(), select);
+            return;
+        }
+        let r = self.rows[n].clone();
+        let x = cx.text().shape(&self.text[r.clone()], self.style.font, self.style.font_size, self.style.text).x_for_index(self.cursor - r.start);
+        let i = self.row_index(cx, if down { n + 1 } else { n - 1 }, x);
+        self.move_to(i, select);
     }
 
     fn sel(&self) -> Range<usize> {
@@ -620,23 +749,14 @@ impl TextArea {
         self.move_to(idx.min(te), select);
     }
 
-    fn index_at(&self, cx: &mut Cx, pos: Point) -> usize {
-        // (a pointer above the area reaches the lines scrolled out above it)
+    fn index_at(&mut self, cx: &mut Cx, pos: Point) -> usize {
+        self.ensure_rows(cx);
+        // (a pointer above the area reaches the rows scrolled out above it)
         let row = ((((pos.y - self.rect.y - 3.0) / self.line_h).floor() as isize) + self.scroll_lines as isize).max(0) as usize;
-        let mut start = 0usize;
-        for (n, line) in self.text.split('\n').enumerate() {
-            if n == row {
-                let l = cx.text().shape(line, self.style.font, self.style.font_size, self.style.text);
-                let x = pos.x - self.rect.x - self.style.padding;
-                let mut i = l.index_for_x(x.max(0.0)).min(line.len());
-                while !line.is_char_boundary(i) {
-                    i -= 1;
-                }
-                return start + i;
-            }
-            start += line.len() + 1;
+        if row >= self.rows.len() {
+            return self.text.len();
         }
-        self.text.len()
+        self.row_index(cx, row, pos.x - self.rect.x - self.style.padding)
     }
 
     /// Handle an event. `submitted` is set for ctrl+enter.
@@ -720,16 +840,31 @@ impl TextArea {
                         if !mods.shift && !self.sel().is_empty() {
                             self.move_to(self.sel().start, false);
                         }
-                        self.vertical(false, mods.shift);
+                        if self.wrap {
+                            self.vertical_rows(cx, false, mods.shift);
+                        } else {
+                            self.vertical(false, mods.shift);
+                        }
                     }
                     Key::Down => {
                         if !mods.shift && !self.sel().is_empty() {
                             self.move_to(self.sel().end, false);
                         }
-                        self.vertical(true, mods.shift);
+                        if self.wrap {
+                            self.vertical_rows(cx, true, mods.shift);
+                        } else {
+                            self.vertical(true, mods.shift);
+                        }
                     }
                     Key::Home if cmd => self.move_to(0, mods.shift),
                     Key::End if cmd => self.move_to(self.text.len(), mods.shift),
+                    // with `wrap`: the visual row's start and end
+                    Key::Home | Key::End if self.wrap => {
+                        self.ensure_rows(cx);
+                        let n = row_at(&self.rows, self.cursor);
+                        let i = if *key == Key::Home { self.rows[n].start } else { self.row_last(n) };
+                        self.move_to(i, mods.shift);
+                    }
                     Key::Home => self.move_to(self.line_start(self.cursor), mods.shift),
                     Key::End => self.move_to(self.line_end(self.cursor), mods.shift),
                     Key::Backspace => {
@@ -811,9 +946,12 @@ impl TextArea {
         );
         let inner = Rect::new(rect.x + st.padding, rect.y + 3.0, rect.w - st.padding * 2.0, rect.h - 6.0);
         scene.push_clip(inner);
-        let lines: Vec<&str> = self.text.split('\n').collect();
-        // Keep the caret line visible.
-        let caret_row = self.text[..self.cursor].matches('\n').count();
+        if self.wrap {
+            self.wrap_w = inner.w.max(1.0);
+        }
+        self.ensure_rows(cx);
+        // Keep the caret row visible.
+        let caret_row = row_at(&self.rows, self.cursor);
         let vis = ((inner.h / lh).floor() as usize).max(1);
         if caret_row < self.scroll_lines {
             self.scroll_lines = caret_row;
@@ -824,23 +962,28 @@ impl TextArea {
             let l = cx.text().shape(&self.placeholder, st.font, st.font_size, st.placeholder);
             scene.draw_text_line(&l, Point::new(inner.x, inner.y), lh);
         }
-        let mut offset = 0usize;
         let sel = self.sel();
-        for (n, line) in lines.iter().enumerate() {
-            let ls = offset;
-            offset += line.len() + 1;
-            if n < self.scroll_lines || n >= self.scroll_lines + vis {
-                continue;
-            }
+        for n in self.scroll_lines..self.rows.len().min(self.scroll_lines + vis) {
+            let ls = self.rows[n].start;
+            let soft = self.soft_end(n);
+            let line = &self.text[self.rows[n].clone()];
             let y = inner.y + (n - self.scroll_lines) as f32 * lh;
             let l = cx.text().shape(line, st.font, st.font_size, st.text);
-            if self.focused && !sel.is_empty() && sel.start <= ls + line.len() && sel.end >= ls {
+            // (a selection that starts at a soft break starts on the next row)
+            if self.focused && !sel.is_empty() && sel.start <= ls + line.len() && sel.end >= ls && !(soft && sel.start == ls + line.len()) {
                 let a = sel.start.max(ls) - ls;
                 let b = sel.end.min(ls + line.len()) - ls;
                 let (xa, xb) = (l.x_for_index(a), l.x_for_index(b));
                 scene.fill_rect(Rect::new(inner.x + xa, y, (xb - xa).max(3.0), lh), st.selection);
             }
-            scene.draw_text_line(&l, Point::new(inner.x, y), lh);
+            // the spaces a soft-wrapped row ends with are not drawn (they may pass the edge)
+            let trimmed = line.trim_end_matches([' ', '\t']);
+            if soft && trimmed.len() < line.len() {
+                let t = cx.text().shape(trimmed, st.font, st.font_size, st.text);
+                scene.draw_text_line(&t, Point::new(inner.x, y), lh);
+            } else {
+                scene.draw_text_line(&l, Point::new(inner.x, y), lh);
+            }
             if self.focused && caret_row == n {
                 let ci = self.cursor - ls;
                 let x = l.x_for_index(ci.min(line.len())).round();
@@ -886,5 +1029,198 @@ mod copy_glyph_tests {
             // OpenFile has three text lines inside one page: no four edges around a front sheet
             assert_eq!(open.iter().filter(|p| matches!(p, Painted::Line { .. })).count(), 3);
         }
+    }
+}
+
+#[cfg(test)]
+mod wrap_tests {
+    use super::*;
+    use ferrum_gfx::{Headless, Modifiers, Size, TextConfig};
+
+    /// Every char 10 px wide.
+    fn tens(l: &str) -> Vec<f32> {
+        let mut v = vec![0.0; l.len() + 1];
+        let mut x = 0.0;
+        for (o, c) in l.char_indices() {
+            for b in 0..c.len_utf8() {
+                v[o + b] = x;
+            }
+            x += 10.0;
+        }
+        v[l.len()] = x;
+        v
+    }
+
+    fn pieces<'a>(text: &'a str, rows: &[Range<usize>]) -> Vec<&'a str> {
+        rows.iter().map(|r| &text[r.clone()]).collect()
+    }
+
+    #[test]
+    fn a_long_line_breaks_after_the_last_space_that_fits() {
+        let t = "hello brave world";
+        let rows = wrap_rows(t, 80.0, tens);
+        assert_eq!(rows, vec![0..6, 6..12, 12..17]);
+        assert_eq!(pieces(t, &rows), ["hello ", "brave ", "world"]);
+        // wide enough: one row
+        assert_eq!(wrap_rows(t, 170.0, tens), vec![0..17]);
+        // spaces past the edge stay on their row
+        assert_eq!(pieces("ab    cd", &wrap_rows("ab    cd", 30.0, tens)), ["ab    ", "cd"]);
+    }
+
+    #[test]
+    fn a_long_path_without_spaces_breaks_inside() {
+        let t = "C:\\Work\\Documents\\Website-Test\\index.html";
+        let rows = wrap_rows(t, 100.0, tens);
+        assert!(rows.len() >= 5, "{rows:?}");
+        assert_eq!(pieces(t, &rows).concat(), t, "no char is lost or added");
+        for r in &rows {
+            assert!(r.len() <= 10, "a row fits the width: {:?}", &t[r.clone()]);
+            assert!(!r.is_empty());
+        }
+        // a word, then a path: the word stays whole on the first row, the path breaks after
+        let t = "see C:\\very\\long\\path\\here ok";
+        let p = pieces(t, &wrap_rows(t, 60.0, tens));
+        assert_eq!(p[0], "see ");
+        assert_eq!(p.concat(), t);
+        assert!(p.iter().all(|s| s.trim_end().len() <= 6), "{p:?}");
+    }
+
+    #[test]
+    fn newlines_end_rows_and_belong_to_none() {
+        assert_eq!(wrap_rows("ab\ncd", 1000.0, tens), vec![0..2, 3..5]);
+        assert_eq!(wrap_rows("a\n\nb", 1000.0, tens), vec![0..1, 2..2, 3..4]);
+        assert_eq!(wrap_rows("", 50.0, tens), vec![0..0]);
+        assert_eq!(wrap_rows("abcdef\nxy", 30.0, tens), vec![0..3, 3..6, 7..9]);
+        // an infinite width gives the lines without measuring anything
+        assert_eq!(wrap_rows("one two\nthree", f32::INFINITY, |_| panic!("measured")), vec![0..7, 8..13]);
+    }
+
+    #[test]
+    fn a_char_wider_than_the_box_gets_a_row_of_its_own() {
+        let t = "abc";
+        assert_eq!(wrap_rows(t, 5.0, tens), vec![0..1, 1..2, 2..3]);
+        let t = "\u{e9}\u{4e16}x";
+        assert_eq!(pieces(t, &wrap_rows(t, 15.0, tens)), ["\u{e9}", "\u{4e16}", "x"]);
+    }
+
+    #[test]
+    fn the_caret_at_a_soft_break_is_on_the_next_row_and_at_a_line_end_on_its_own() {
+        let rows = wrap_rows("hello brave world\nend", 80.0, tens);
+        assert_eq!(rows, vec![0..6, 6..12, 12..17, 18..21]);
+        assert_eq!(row_at(&rows, 0), 0);
+        assert_eq!(row_at(&rows, 5), 0);
+        assert_eq!(row_at(&rows, 6), 1, "the soft break: the next row's start");
+        assert_eq!(row_at(&rows, 17), 2, "the end of the line before the newline");
+        assert_eq!(row_at(&rows, 18), 3);
+        assert_eq!(row_at(&rows, 21), 3);
+    }
+
+    fn key(k: Key) -> Event {
+        Event::KeyDown { key: k, mods: Modifiers::default(), text: None, repeat: false }
+    }
+
+    /// A focused wrapping area `w` wide holding `t`, laid out and painted once.
+    fn area(cx: &mut Cx, t: &str, w: f32) -> TextArea {
+        let mut a = TextArea::new();
+        a.wrap = true;
+        a.max_lines = 50;
+        a.style.padding = 0.0;
+        a.set_text(t);
+        a.set_focused(true);
+        a.wrap_to(cx, w);
+        let mut scene = Scene::new(Size::new(800.0, 800.0), 1.0);
+        let h = a.height(18.0, 0.0);
+        a.paint(&mut scene, cx, Rect::new(0.0, 0.0, w, h + 6.0), 18.0);
+        a
+    }
+
+    fn caret_x(cx: &mut Cx, a: &TextArea) -> f32 {
+        let n = row_at(a.rows(), a.cursor());
+        let r = a.rows()[n].clone();
+        cx.text().shape(&a.text()[r.clone()], a.style.font, a.style.font_size, a.style.text).x_for_index(a.cursor() - r.start)
+    }
+
+    #[test]
+    fn the_area_wraps_grows_and_moves_by_visual_rows() {
+        let mut h = Headless::new(TextConfig::default()).expect("headless");
+        let cx = h.cx();
+        let t = "I checked the website test folder again. It still has the old build, so the page shows the previous header and the broken link.";
+        let mut a = area(cx, t, 160.0);
+        let rows = a.rows().to_vec();
+        assert!(rows.len() >= 4, "{rows:?}");
+        assert_eq!(pieces(t, &rows).concat(), t, "the text is not changed");
+        assert_eq!(a.text(), t);
+        assert_eq!(a.height(18.0, 0.0), rows.len() as f32 * 18.0, "the box grows with the rows");
+        // every row fits the width (its trailing spaces aside)
+        for r in &rows {
+            let s = t[r.clone()].trim_end();
+            let w = cx.text().shape(s, a.style.font, a.style.font_size, a.style.text).width();
+            assert!(w <= 160.5, "{s:?} is {w} wide");
+        }
+        // the caret at the end: on the last row; Up goes row by row, keeping its x
+        assert!(a.caret_on_last_row(cx) && !a.caret_on_first_row(cx));
+        let n = rows.len() - 1;
+        a.event(&key(Key::Home), cx);
+        assert_eq!(a.cursor(), rows[n].start, "Home: the visual row's start");
+        a.event(&key(Key::Right), cx);
+        a.event(&key(Key::Right), cx);
+        let x = caret_x(cx, &a);
+        a.event(&key(Key::Up), cx);
+        assert_eq!(row_at(a.rows(), a.cursor()), n - 1, "Up: the row above, not the line's start");
+        assert!((caret_x(cx, &a) - x).abs() < 8.0, "the same x: {} vs {x}", caret_x(cx, &a));
+        a.event(&key(Key::End), cx);
+        assert_eq!(a.cursor(), rows[n - 1].end - 1, "End: before the row's last space, still on the row");
+        assert_eq!(row_at(a.rows(), a.cursor()), n - 1);
+        a.event(&key(Key::Down), cx);
+        assert_eq!(row_at(a.rows(), a.cursor()), n);
+        for _ in 0..rows.len() {
+            a.event(&key(Key::Up), cx);
+        }
+        assert_eq!(a.cursor(), 0);
+        assert!(a.caret_on_first_row(cx));
+    }
+
+    #[test]
+    fn a_click_places_the_caret_on_the_visual_row_under_it() {
+        let mut h = Headless::new(TextConfig::default()).expect("headless");
+        let cx = h.cx();
+        let t = "C:\\Work\\Documents\\Projects\\Website-Test\\src\\components\\header.tsx";
+        let mut a = area(cx, t, 120.0);
+        let rows = a.rows().to_vec();
+        assert!(rows.len() >= 3, "a path without spaces wraps: {rows:?}");
+        assert_eq!(pieces(t, &rows).concat(), t);
+        // a click at the left of the second row, then right of its text
+        let lh = a.line_h();
+        let y = a.rect().y + 3.0 + lh * 1.5;
+        let down = |x: f32| Event::MouseDown { button: MouseButton::Left, pos: Point::new(x, y), mods: Modifiers::default(), click_count: 1 };
+        a.event(&down(0.5), cx);
+        a.event(&Event::MouseUp { button: MouseButton::Left, pos: Point::new(0.5, y), mods: Modifiers::default() }, cx);
+        assert_eq!(a.cursor(), rows[1].start);
+        a.event(&down(119.0), cx);
+        assert_eq!(row_at(a.rows(), a.cursor()), 1, "the right end of a soft-wrapped row stays on it");
+        assert!(a.cursor() > rows[1].start && a.cursor() < rows[1].end);
+    }
+
+    #[test]
+    fn rows_are_laid_out_again_only_when_text_or_width_change() {
+        let mut h = Headless::new(TextConfig::default()).expect("headless");
+        let cx = h.cx();
+        let mut a = area(cx, "one two three four five six seven eight nine ten", 80.0);
+        let before = a.rows().to_vec();
+        let key_before = a.rows_for.clone();
+        a.wrap_to(cx, 80.0);
+        assert_eq!(a.rows_for, key_before);
+        assert_eq!(a.rows(), &before[..]);
+        a.wrap_to(cx, 400.0);
+        assert!(a.rows().len() < before.len(), "a wider box: fewer rows");
+        a.set_text("short");
+        a.wrap_to(cx, 400.0);
+        assert_eq!(a.rows(), &[Range { start: 0, end: 5 }]);
+        // without wrap: the lines
+        let mut b = TextArea::new();
+        b.set_text("a long line that would wrap\nsecond");
+        b.wrap_to(cx, 20.0);
+        assert_eq!(b.rows(), &[0..27, 28..34]);
+        assert_eq!(b.height(18.0, 0.0), 36.0);
     }
 }

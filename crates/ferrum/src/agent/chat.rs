@@ -528,6 +528,8 @@ impl ChatView {
     pub fn new() -> ChatView {
         let mut input = TextArea::new();
         input.max_lines = 10;
+        // a long line wraps at the box's width (the box grows, up to its 10 rows)
+        input.wrap = true;
         ChatView {
             meter: None,
             gauge_pop: false,
@@ -1457,6 +1459,14 @@ impl SidebarView for ChatView {
         }
         let rows = chip_pos.last().map(|c| c.1 + 1.0).unwrap_or(0.0);
         let att_h = if self.attachments.is_empty() { 0.0 } else { rows * chip_h + (rows - 1.0).max(0.0) * m.px(6.0) + row_gap };
+        let mut style = view_kit::input_style(&th, &m);
+        style.background = Color::TRANSPARENT;
+        style.border = Color::TRANSPARENT;
+        style.focus_border = Color::TRANSPARENT;
+        style.padding = 0.0;
+        self.input.style = style;
+        // (the text area spans the box less its padding: see `ta` below)
+        self.input.wrap_to(cx, box_w - bpad * 2.0);
         let ta_h = self.input.height(lh, 0.0);
         let tool_h = m.px(28.0);
         let box_h = bpad + att_h + ta_h + row_gap + tool_h + bpad;
@@ -1520,12 +1530,6 @@ impl SidebarView for ChatView {
             format!("Message {name} \u{2014} @ to add context, / for commands")
         };
         self.painted.placeholder = self.input.placeholder.clone();
-        let mut style = view_kit::input_style(&th, &m);
-        style.background = Color::TRANSPARENT;
-        style.border = Color::TRANSPARENT;
-        style.focus_border = Color::TRANSPARENT;
-        style.padding = 0.0;
-        self.input.style = style;
         self.input.paint(scene, cx, ta, lh);
         if self.focus.is_none() {
             // (painted after the conversation, see the end of this paint)
@@ -2392,7 +2396,7 @@ impl SidebarView for ChatView {
                         self.at_edited(wb, cx);
                         true
                     }
-                    Key::Up if !mods.shift && self.input.selection().is_empty() && !self.input.text()[..self.input.cursor()].contains('\n') && !self.history.is_empty() => {
+                    Key::Up if !mods.shift && self.input.selection().is_empty() && !self.history.is_empty() && self.input.caret_on_first_row(cx) => {
                         let i = match self.hist_pos {
                             None => self.history.len() - 1,
                             Some(0) => 0,
@@ -2404,7 +2408,7 @@ impl SidebarView for ChatView {
                         cx.request_redraw();
                         true
                     }
-                    Key::Down if !mods.shift && self.input.selection().is_empty() && self.hist_pos.is_some() && !self.input.text()[self.input.cursor()..].contains('\n') => {
+                    Key::Down if !mods.shift && self.input.selection().is_empty() && self.hist_pos.is_some() && self.input.caret_on_last_row(cx) => {
                         let p = self.hist_pos.unwrap_or(0) + 1;
                         if p >= self.history.len() {
                             self.hist_pos = None;
@@ -3147,6 +3151,7 @@ impl ChatView {
                 "inputFocused": self.input.is_focused(),
                 "textRect": rj(self.input.rect()),
                 "lineHeight": self.input.line_h(),
+                "rows": self.input.rows().iter().map(|r| json!([r.start, r.end])).collect::<Vec<_>>(),
                 "selection": self.input_selection(),
                 "chips": p.chips.iter().map(|(a, r)| json!({"act": a, "rect": rj(*r)})).collect::<Vec<_>>(),
                 "send": p.send.map(|(r, en)| json!({"rect": rj(r), "enabled": en})),
