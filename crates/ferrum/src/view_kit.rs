@@ -519,7 +519,7 @@ impl TextArea {
             scroll_lines: 0,
             wrap: false,
             wrap_w: f32::INFINITY,
-            rows: vec![0..0],
+            rows: vec![Range { start: 0, end: 0 }],
             rows_for: None,
         }
     }
@@ -1215,7 +1215,7 @@ mod wrap_tests {
         assert!(a.rows().len() < before.len(), "a wider box: fewer rows");
         a.set_text("short");
         a.wrap_to(cx, 400.0);
-        assert_eq!(a.rows(), &[0..5]);
+        assert_eq!(a.rows(), &[Range { start: 0, end: 5 }]);
         // without wrap: the lines
         let mut b = TextArea::new();
         b.set_text("a long line that would wrap\nsecond");

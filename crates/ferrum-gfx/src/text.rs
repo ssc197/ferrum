@@ -295,11 +295,11 @@ impl ShapedLine {
         }
         xs[len] = self.width;
         let mut last = 0.0;
-        for i in 0..len {
-            if xs[i].is_nan() {
-                xs[i] = if self.text.is_char_boundary(i) { self.x_for_index(i) } else { last };
+        for (i, x) in xs.iter_mut().enumerate().take(len) {
+            if x.is_nan() {
+                *x = if self.text.is_char_boundary(i) { self.x_for_index(i) } else { last };
             }
-            last = xs[i];
+            last = *x;
         }
         xs
     }
