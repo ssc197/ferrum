@@ -1,0 +1,30 @@
+name: Feature request
+description: An idea for Ferrum, or something it should handle better.
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: The problem
+      description: What are you trying to do, and what gets in the way today?
+    validations:
+      required: true
+  - type: textarea
+    id: idea
+    attributes:
+      label: Your idea
+      description: How you would like it to work. A rough sketch is fine.
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - Vault
+        - Agents (Claude Code, Codex, terminal agents)
+        - Editor
+        - Terminal
+        - Source control
+        - Remote (WSL, SSH, containers)
+        - Collaboration
+        - Performance
+        - Other
