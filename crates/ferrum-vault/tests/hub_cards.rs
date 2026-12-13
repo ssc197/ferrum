@@ -2219,3 +2219,53 @@ fn a_mark_that_could_not_be_written_is_written_by_the_next_answered_request() {
     settle(&mut f);
     assert_eq!(marks(&f), (Some(true), Some(true)), "written by the next answered request");
 }
+
+/// `catalogs` with a budget of two agents' calls in 24 hours.
+fn catalogs_budget(origin: &str) -> Value {
+    let mut v = catalogs(origin);
+    v["limits"]["per_day"] = json!(2);
+    v
+}
+
+#[test]
+fn a_spent_budget_asks_for_every_request_and_allow_more_lets_calls_go() {
+    let mut f = Fx::with(false, catalogs_budget);
+    // under the budget: reads the rule allows run, and count
+    ok(f.fetch(get(STAGE, "/prompts")));
+    ok(f.fetch(get(STAGE, "/prompts")));
+    assert_eq!(f.server.requests().len(), 2);
+    assert!(f.file(ferrum_vault::usage::USAGE_FILE).exists());
+    // spent: even a read the rule allows waits for the user, and no reads grant is offered
+    let c = card(f.fetch(get(STAGE, "/prompts")));
+    assert_eq!(c.budget, Some(Budget { used: 2, per_day: 2, more: 2 }));
+    assert!(!c.offer_reads_grant);
+    assert_eq!(f.server.requests().len(), 2, "nothing was sent");
+    // Stop sends nothing and adds nothing
+    assert_eq!(err(f.decide(c.call, CardDecision::Deny)).1, DENIED);
+    let c = card(f.fetch(get(STAGE, "/prompts")));
+    assert_eq!(c.budget.map(|b| b.used), Some(2));
+    // Allow More: this call goes, and the budget has room for one more after it
+    ok(f.decide(c.call, CardDecision::AllowOnce));
+    assert_eq!(f.server.requests().len(), 3);
+    ok(f.fetch(get(STAGE, "/prompts")));
+    assert_eq!(f.server.requests().len(), 4);
+    let c = card(f.fetch(get(STAGE, "/prompts")));
+    assert_eq!(c.budget, Some(Budget { used: 4, per_day: 2, more: 2 }));
+}
+
+#[test]
+fn a_budget_is_shared_by_windows_and_survives_a_restart() {
+    let mut f = Fx::with(false, catalogs_budget);
+    ok(f.fetch(get(STAGE, "/prompts")));
+    ok(f.fetch(get(STAGE, "/prompts")));
+    f.restart();
+    f.run(Command::Unlock { passphrase: sv(PASS) }).unwrap();
+    assert!(card(f.fetch(get(STAGE, "/prompts"))).budget.is_some(), "the count is on disk, not in memory");
+}
+
+#[test]
+fn a_key_without_a_budget_counts_nothing() {
+    let mut f = Fx::with(false, catalogs);
+    ok(f.fetch(get(STAGE, "/prompts")));
+    assert!(!f.file(ferrum_vault::usage::USAGE_FILE).exists(), "no file for keys without a budget");
+}

@@ -253,6 +253,7 @@ fn card(rpc_id: &str) -> ConnectionCard {
         reads_grant_label: None,
         rpc_id: rpc_id.into(),
         limit: false,
+        budget_more: None,
     }
 }
 

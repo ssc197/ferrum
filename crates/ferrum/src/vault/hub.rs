@@ -2379,6 +2379,7 @@ mod tests {
             proposed: None, // (the new CardFacts member proposed, before reason)
             reason: Some("zz-card-reason".into()),
             added_after_grant: false, // (the new CardFacts member added_after_grant, before offer_reads_grant)
+            budget: None,
             offer_reads_grant: false,
         }
     }

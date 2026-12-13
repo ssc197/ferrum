@@ -144,6 +144,9 @@ pub struct Snapshot {
     /// A Windows Hello vault: where its key lives, as Windows reported it when it was made (the
     /// header only, open or locked). None for another kind.
     pub user_key_hardware: Option<Hardware>,
+    /// Agents' calls in the last 24 hours, by template, for each template with a budget
+    /// (`Limits::per_day`; `usage.json`, read when the snapshot is made).
+    pub budget_used: BTreeMap<String, u32>,
     /// References (as text) that have a previous value to restore. Empty while the vault is not open.
     pub previous: BTreeSet<String>,
     /// Every difference between the files and the sealed copy (`seal::drift`), for the
@@ -818,6 +821,17 @@ pub struct CardFacts {
     pub added_after_grant: bool,
     /// "Always Allow Reads" is offered: a read in an environment that is not protected.
     pub offer_reads_grant: bool,
+    /// The key's budget is spent: the card asks for that (Stop, or Allow More), whatever the request.
+    pub budget: Option<Budget>,
+}
+
+/// A spent budget, as its card says it: "`template` made `used` calls in the last 24 hours (its
+/// limit is `per_day`)", and what "Allow More" adds. The agent is never told these numbers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Budget {
+    pub used: u32,
+    pub per_day: u32,
+    pub more: u32,
 }
 
 impl HubReply {
@@ -1148,6 +1162,7 @@ fn card_facts(call: u64, p: &Prepared, r: &Reference, t: &Template, a: &FetchArg
         reason: a.reason.as_deref().map(mask),
         added_after_grant: added_after_grant && read && !p.protected,
         offer_reads_grant: read && !p.protected,
+        budget: None,
     }
 }
 
@@ -1574,6 +1589,8 @@ struct Waiting {
     /// How Ferrum adds the credentials (scheme, header or parameter names, the extra secret
     /// headers, the CA file and its sealed digest): approved with the card, compared again.
     credentials: Credentials,
+    /// The card was for a spent budget: an allow adds this many calls first.
+    more: Option<u32>,
 }
 
 /// What of a target says how the credentials go out and is not in [`Prepared`].
@@ -2623,6 +2640,7 @@ impl State {
             auto_lock: self.auto_lock(),
             user_key_offered: self.cfg.user_key.is_some(),
             user_key_hardware: if self.kind == Some(KeyKind::UserKey) { self.hardware } else { None },
+            budget_used: self.budget_used(),
             previous,
             drift,
             agent_mode,
@@ -5476,18 +5494,73 @@ impl State {
         // every request of a key set up from an agent's proposal until one of it was sent
         // (the first card is the second look, whatever the rule says).
         let first_of_proposed = t.proposed.as_ref().is_some_and(|m| !m.used);
-        if first_of_proposed || !read_by_rule(&prepared, folders, folder, &r) {
+        // A spent budget (the sealed copy's): every request of the key waits for the user, a read the rule allows included
+        let budget = self.spent_budget(&t.name, t.limits.per_day);
+        if budget.is_some() || first_of_proposed || !read_by_rule(&prepared, folders, folder, &r) {
             if self.cards.len() >= MAX_CARDS {
                 return err(ToolCode::RateLimited, TOO_MANY_WAITING.to_string());
             }
-            let facts = card_facts(id, &prepared, &r, t, a, &engine, seal::added_after_grant(copy, &self.folders, folder, &r));
+            let mut facts = card_facts(id, &prepared, &r, t, a, &engine, seal::added_after_grant(copy, &self.folders, folder, &r));
+            if budget.is_some() {
+                // a grant would not lift the budget: not offered on its card
+                facts.offer_reads_grant = false;
+                facts.budget = budget;
+            }
             let credentials = credentials(&target);
-            let waiting = Waiting { chat: call.chat.clone(), who: call.who.clone(), window: call.window, folder: folder.to_string(), reference: r, request: a.request.clone(), target, approved: prepared, credentials };
+            let waiting = Waiting { chat: call.chat.clone(), who: call.who.clone(), window: call.window, folder: folder.to_string(), reference: r, request: a.request.clone(), target, approved: prepared, credentials, more: budget.map(|b| b.more) };
             self.cards.insert(id, waiting);
             return Some(HubReply::NeedsCard(Box::new(facts)));
         }
         // 5. A read the sealed rule allows runs now.
-        self.submit_fetch(id, id, (call.chat.clone(), call.window), &engine, target, a.request.clone(), why(READ_BY_RULE), prepared)
+        let (name, per_day) = (t.name.clone(), t.limits.per_day);
+        let sent = self.submit_fetch(id, id, (call.chat.clone(), call.window), &engine, target, a.request.clone(), why(READ_BY_RULE), prepared);
+        if sent.is_none() {
+            self.count_call(&name, per_day, None);
+        }
+        sent
+    }
+
+    /// The vault folder's `usage.json` and the hour now (None: no folder open).
+    fn usage_now(&self) -> Option<(PathBuf, crate::usage::Usage, u64)> {
+        let root = self.dir.as_ref()?.root().to_path_buf();
+        let u = crate::usage::load(&root);
+        Some((root, u, crate::usage::hour_of((self.cfg.wall)())))
+    }
+
+    /// `template`'s budget when it is set and spent (read from `usage.json` now: other windows count too).
+    fn spent_budget(&self, template: &str, per_day: Option<u32>) -> Option<Budget> {
+        let n = per_day?;
+        let (_, u, now) = self.usage_now()?;
+        let s = u.spent(template, n, now);
+        (!s.fits()).then(|| Budget { used: s.used, per_day: n, more: crate::usage::more_for(n) })
+    }
+
+    /// One agent's call of `template` was sent: counted when the key has a budget (after `more`
+    /// calls the user allowed on its card). A failed write is logged; the call was sent anyway.
+    fn count_call(&mut self, template: &str, per_day: Option<u32>, more: Option<u32>) {
+        if per_day.is_none() {
+            return;
+        }
+        let Some((root, mut u, now)) = self.usage_now() else { return };
+        if let Some(m) = more {
+            u.allow_more(template, m, now);
+        }
+        u.count(template, now);
+        if let Err(e) = crate::usage::save(&root, &u, now) {
+            log::warn!("vault: {} could not be written: {e}", crate::usage::USAGE_FILE);
+        }
+        // the Vault view shows the count
+        self.dirty = true;
+    }
+
+    /// [`Snapshot::budget_used`].
+    fn budget_used(&self) -> BTreeMap<String, u32> {
+        let with: Vec<&str> = self.conns.templates.iter().filter(|t| t.limits.per_day.is_some()).map(|t| t.name.as_str()).collect();
+        if with.is_empty() {
+            return BTreeMap::new();
+        }
+        let Some((_, u, now)) = self.usage_now() else { return BTreeMap::new() };
+        with.into_iter().map(|n| (n.to_string(), u.used(n, now))).collect()
     }
 
     /// Run `request` on a worker through an [`ExactGate`] of `approved`; `id` (the command it
@@ -5645,9 +5718,13 @@ impl State {
         drop(prepared);
         // the mark of a proposed key not used yet becomes used once this request was sent
         let mark = t.proposed.as_ref().is_some_and(|m| !m.used).then(|| w.reference.template.clone());
+        let (name, per_day) = (t.name.clone(), t.limits.per_day);
         let r = self.submit_fetch(id, call, (w.chat, w.window), &engine, target, w.request, approved_ctx, w.approved);
         if let Some(running) = self.fetches.get_mut(&id) {
             running.mark_used = mark;
+        }
+        if r.is_none() {
+            self.count_call(&name, per_day, w.more);
         }
         r
     }
