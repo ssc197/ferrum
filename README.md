@@ -125,6 +125,9 @@ Every line describes code that is in the tree today.
   locked the folder switches are dimmed.
 - Agents never unlock the vault: while it is locked, an agent's request is refused and Ferrum offers you
   Unlock. No agent can bring up the Windows Hello prompt through Ferrum.
+- **A daily budget per key** ("Calls per 24 hours", empty for no limit). Past it, every agent call with that
+  key waits on a card with Stop or Allow More, so a runaway agent cannot use up an API's quota. The agent is
+  never told the numbers; the key's row shows how many calls it made in the last 24 hours.
 - Add a key with a name, an address (or a pasted `curl` line) and the key.
 - **Ask the agent to set up a key.** Tell Claude Code or Codex in chat what you need, for example "add a key
   for the staging API". The agent fills in the name, the address and how the key is sent. Ferrum shows this as
@@ -195,7 +198,7 @@ macOS.
 ## Install
 
 Download the installer for your system from the [latest release](https://github.com/ssc197/ferrum/releases/latest)
-(0.1.0 preview): an MSI or a portable zip for Windows, a DMG or a zip for macOS (Apple silicon), a `.deb` or a
+(preview): an MSI or a portable zip for Windows, a DMG or a zip for macOS (Apple silicon), a `.deb` or a
 `tar.gz` for Linux. Check a download against the release's `SHA256SUMS.txt`. The builds are not code-signed:
 Windows SmartScreen may warn (**More info → Run anyway**), and on macOS the first start needs right-click →
 **Open**. You can also build from source (below).
