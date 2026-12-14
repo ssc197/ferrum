@@ -26,6 +26,10 @@ Status: alpha. Expect bugs and missing pieces.
   on wgpu (Vulkan, OpenGL or Metal). Ferrum uses small libraries for the window (winit), GPU access (wgpu),
   font shaping (cosmic-text) and the terminal (alacritty_terminal). All of Ferrum's own code is Rust. Two dependencies bring C: the tree-sitter grammars
   and the TLS crypto.
+- **Only what you use.** Don't need a feature? Switch it off, with no restart: Agents, Terminal in chat,
+  Collaboration, Vault, Remote development or Language servers (Extensions → Built-in). A switched-off
+  feature has no commands, threads or network use, so Ferrum does less work and stays lighter. Optional
+  parts (more syntax grammars, the symbols font, the remote server) are downloaded only when you ask.
 - **Native and small.** One program: no Node, no browser engine. The Linux release binary is 39.3 MB without
   its optional components.
 - **If you use VS Code, you already know Ferrum.** Ferrum rebuilds the VS Code experience natively, in Rust:
