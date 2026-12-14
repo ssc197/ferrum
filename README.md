@@ -38,6 +38,10 @@ Status: alpha. Expect bugs and missing pieces.
   and VS Code colour themes. It is not a fork of VS Code and does not run VS Code extensions.
 - **Fast, not only small.** The first frame is on screen about 20 to 26 ms after the process starts, and a
   full redraw of the window takes about 4 ms on the CPU; typing redraws only the parts of the window that changed.
+- **You stay in control of the agent.** Follow the agent: an editor at the side (or a peek in the chat) shows
+  the file it is reading or writing, live. Permission cards ask before what it wants to do. Review shows every
+  file a turn changed with a diff per hunk: keep it, or revert a hunk, a file or the whole turn. A message you
+  send while it works is queued, or put into the running turn with Send Now.
 - **Keys stay out of the agent's reach.** The agent asks for a key by name; Ferrum makes the request and adds
   the key. The key is never in the agent's chat, files, environment or command output.
 - **WSL-first on Windows.** The editor runs on Windows. A small server runs inside your WSL distribution and
