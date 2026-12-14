@@ -16,8 +16,10 @@ Status: alpha. Expect bugs and missing pieces.
 - **Idle means idle.** Ferrum redraws only when something changes. It has no render loop, and no timer runs
   while nothing is pending. Tests count wakeups and fail when an idle window is not at zero. The one exception
   is the caret blink, which stops after 10 seconds.
-- **No GPU needed.** Ferrum has its own CPU renderer. It is the default on Windows and inside WSL. On Linux with
-  a native GPU driver the GPU renderer is used; `FERRUM_RENDERER=software` forces the CPU one.
+- **No GPU needed, GPU when you want it.** Ferrum has its own CPU renderer. It is the default on Windows and
+  inside WSL. On Linux with a native GPU driver the GPU renderer is used. Switch any time in Settings →
+  Appearance → Renderer (`ferrum.window.renderer`: auto, cpu or gpu, applied at the next start); if the GPU
+  renderer cannot start, Ferrum falls back to the CPU one. Help → About shows which one is in use.
 - **Its own GUI, in Rust.** No framework underneath. Ferrum uses no GUI toolkit and no web technology: no
   Electron, Qt, GTK, egui or web view. Layout, widgets, text, menus and rendering are Ferrum's own Rust code.
   Rendering is in the `ferrum-gfx` crate: a CPU rasterizer that draws every pixel itself, and a GPU renderer
@@ -97,9 +99,14 @@ Every line describes code that is in the tree today.
   puts it into the running turn (Claude Code and Codex).
 - Follow the agent: an editor group at the side, or a peek in the chat, shows the file the agent is reading
   or writing. Off until you turn it on.
-- Handoff: a meter shows how full the agent's context is. "Start Fresh with Handoff" asks the agent for short
-  notes, adds Ferrum's own record of the chat, lets you edit the document and starts a new chat with it,
-  instead of letting the old chat be compacted. The old chat stays in History, read-only.
+- Handoff instead of compaction, to save tokens: a meter shows how full the agent's context is. "Start Fresh
+  with Handoff" asks the agent for short notes when the turn ends, adds Ferrum's own
+  record of the chat (files changed, commands run and failed), lets you review and edit the document, and
+  starts a new chat from it, with the same agent or another one ("Continue the handoff with..."), so a long
+  chat is never compacted. Automatic handoff: set `ferrum.agent.handoff.auto` to a percentage (for example 80)
+  and Ferrum offers the handoff when the context gets that full, or starts it by itself when
+  `ferrum.agent.handoff.confirm` is off. The old chat stays in History, read-only; "Save Handoff to Project..."
+  keeps the document in the folder.
 - History: the past chats of a folder are listed and can be resumed. The open chat returns after a restart.
 - Agent Customizations: one view of the MCP servers, skills, plugins, commands, subagents, hooks and
   instruction files that Claude Code and Codex load. It shows them and changes them: add and test an MCP
