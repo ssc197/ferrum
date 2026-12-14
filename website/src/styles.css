@@ -790,3 +790,9 @@ details li::marker {
 .releases h2 {
   font-size: 1.3rem;
 }
+
+.btn-gh { display: inline-flex; align-items: center; gap: 0.5em; }
+.gh-mark { flex: none; }
+.header-gh { margin-left: auto; margin-right: 0.5rem; }
+.header-gh + .header-cta { margin-left: 0; }
+@media (max-width: 560px) { .header-gh span { display: none; } }
