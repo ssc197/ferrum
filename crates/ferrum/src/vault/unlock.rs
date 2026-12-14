@@ -586,7 +586,9 @@ fn row(kind: CKind, key: String, label: String, command: Option<(&'static str, V
 
 /// The rows above the tree for the vault's state: no keyring and no vault, a locked
 /// passphrase vault, a vault that does not open. None otherwise (and none in a guest window).
-pub fn banner(wb: &Workbench) -> Vec<CRow> {
+/// `room`: the text room of a banner row, in unzoomed pixels ([`banner_chars`]).
+pub fn banner(wb: &Workbench, room: f32) -> Vec<CRow> {
+    let chars = banner_chars(room);
     let mut out = Vec::new();
     for r in banner_whole(wb) {
         if !matches!(r.kind, CKind::Banner | CKind::Status) {
@@ -594,8 +596,8 @@ pub fn banner(wb: &Workbench) -> Vec<CRow> {
             continue;
         }
         // a banner is one sentence; rows are one line each, so it takes as many rows as its
-        // words need at the side bar's default width (a narrower side bar still cuts a line)
-        for (i, l) in super::form_view::wrap(&r.label, BANNER_CHARS).into_iter().enumerate() {
+        // words need at the view's width (a side bar narrower than the default still cuts a line)
+        for (i, l) in super::form_view::wrap(&r.label, chars).into_iter().enumerate() {
             // (the lock glyph on the first line only)
             let state = if i == 0 { r.state } else { CState::None };
             out.push(CRow { key: if i == 0 { r.key.clone() } else { format!("{}:{i}", r.key) }, label: l, state, ..r.clone() });
@@ -604,12 +606,28 @@ pub fn banner(wb: &Workbench) -> Vec<CRow> {
     out
 }
 
-/// Characters of a banner line: the default side bar's text width at the small size.
+/// Characters of a banner line at the default side bar's text room ([`BANNER_ROOM`]) at the
+/// small size.
 const BANNER_CHARS: usize = 32;
+/// A banner row's text room in the default side bar, in unzoomed pixels: the row's width less
+/// the text's start (28) and end (4).
+pub const BANNER_ROOM: f32 = 206.0;
 
-/// How many rows the banner sentence `text` takes in the view (tests count the status row's).
+/// Characters of a banner line in `room` unzoomed pixels: the default's characters in
+/// proportion to the room, never fewer than the default's.
+pub fn banner_chars(room: f32) -> usize {
+    if room.is_finite() && room > BANNER_ROOM { (BANNER_CHARS as f32 * room / BANNER_ROOM).floor() as usize } else { BANNER_CHARS }
+}
+
+/// How many rows the banner sentence `text` takes in the default side bar (tests count the
+/// status row's).
 pub fn banner_lines(text: &str) -> usize {
-    super::form_view::wrap(text, BANNER_CHARS).len()
+    banner_lines_at(text, BANNER_ROOM)
+}
+
+/// How many rows the banner sentence `text` takes with `room` unzoomed pixels of text room.
+pub fn banner_lines_at(text: &str, room: f32) -> usize {
+    super::form_view::wrap(text, banner_chars(room)).len()
 }
 
 /// The banners as sentences, one row each, and the links under them.
@@ -754,6 +772,21 @@ pub fn dump(wb: &Workbench) -> Value {
 mod tests {
     use super::*;
     use ferrum_vault::seal::Drift;
+
+    /// A banner line wraps at the room the view has: the default side bar wraps the locked
+    /// Windows Hello row in two, a side bar widened to 640 (the README picture) keeps it on one
+    /// line, and a side bar narrower than the default still wraps at the default's characters.
+    #[test]
+    fn banner_lines_wrap_at_the_room_the_view_has() {
+        let t = super::super::protect::LOCKED_HELLO;
+        assert_eq!(banner_lines(t), 2, "the default side bar");
+        assert_eq!(banner_lines_at(t, BANNER_ROOM), 2, "the default side bar's room");
+        // a 640 side bar: its rows are 630 wide, their text starts 28 in and stops 4 short
+        assert_eq!(banner_lines_at(t, 630.0 - 32.0), 1, "a wide side bar");
+        assert_eq!(banner_lines_at(t, 120.0), 2, "a narrow side bar still wraps");
+        assert_eq!(banner_chars(120.0), BANNER_CHARS);
+        assert_eq!(banner_chars(BANNER_ROOM * 2.0), BANNER_CHARS * 2);
+    }
 
     fn d(what: &str, changed: bool) -> Drift {
         Drift { what: what.into(), was: String::new(), now: String::new(), hash: String::new(), changed, grants_access: false, has_keys: false, removes_keys: false }

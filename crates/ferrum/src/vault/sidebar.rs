@@ -294,7 +294,10 @@ impl SidebarView for VaultView {
         if let Some(k) = view::take_select_request(wb) {
             self.selected = Some(k);
         }
-        let n = view::prepare(wb, self.selected.as_deref());
+        // a banner row's text room (`paint_row`: the row is 10 narrower than the list; its text
+        // starts 28 in and stops 4 short), unzoomed
+        let room = (body.w - m.px(10.0) - m.px(32.0)) / m.zoom.max(0.01);
+        let n = view::prepare(wb, self.selected.as_deref(), room);
         self.rows_len = n;
         // `vault.open`: the keys on the list, its first row selected (kept until the first snapshot
         // has made the rows)

@@ -170,7 +170,9 @@ Every line describes code that is in the tree today.
   Ferrum adds the key to the request. On by default; turn it off with "Agents may propose keys"
   (`ferrum.vault.agentsProposeKeys`). A turn shows at most 3 proposals.
 
-<p align="center"><img src="assets/screenshots/vault.png" width="100%" alt="The Vault view with four keys named staging-api, payments-test, maps and search-index; the first is expanded and shows its address, how the key is sent, the allowed methods and the switch for agents in this folder. No key value is shown anywhere"></p>
+<p align="center"><img src="assets/screenshots/vault.png" width="100%" alt="The Vault view protected by Windows Hello: the Protection row reads &quot;Protection: Windows Hello (TPM).&quot; with Lock and Change... under it, then four keys named staging-api, payments-test, maps and search-index; the first is expanded and shows its address, how the key is sent, the allowed methods and the switch for agents in this folder. No key value is shown anywhere"></p>
+
+<p align="center"><img src="assets/screenshots/vault-locked.png" width="100%" alt="The same vault locked: a lock icon with &quot;Locked. Unlocks with Windows Hello.&quot;, the links Unlock with Windows Hello and Unlock with Recovery Key..., and the key switches dimmed"></p>
 
 **Terminal in chat**
 - "Terminal" in the chat's agent menu runs your own shell in the chat area. Each terminal chat is listed in

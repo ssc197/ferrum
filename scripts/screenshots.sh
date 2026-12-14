@@ -13,8 +13,11 @@
 #   - the agents are the stand-in programs of the test suite (`ferrum-fake-claude`,
 #     `ferrum-fake-codex`), put on PATH as `claude` and `codex`; they play the conversation written
 #     below. The real `claude` and `codex` are never started, and nothing uses the network;
-#   - the Vault keys are typed into a new vault that is protected by a passphrase and lives in the
-#     temporary home. No system key store is used (FERRUM_TEST_KEYSTORE=none).
+#   - the Vault keys are typed into a new vault in the temporary home, which is then switched to
+#     Windows Hello. Its key store is the test file store in the temporary home and Windows Hello
+#     is the stand-in of the test suite (FERRUM_VAULT_FAKE_HELLO=1, no prompt, every system); the
+#     other pictures have no key store at all (FERRUM_TEST_KEYSTORE=none). No system key store and
+#     no real Windows Hello are ever used.
 #
 # Nothing of the machine it runs on may get into a picture, so the run happens in a private mount
 # namespace (`unshare --user --mount`) where /home holds only the temporary home, as /home/dev.
@@ -35,7 +38,7 @@ set -euo pipefail
 REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 SIZE=1280x800
 SCALE=2
-ALL="editor editor-light welcome chat chat-review agent-mode vault terminal-chat"
+ALL="editor editor-light welcome chat chat-review agent-mode vault vault-locked terminal-chat"
 
 # ------------------------------------------------------------------ inside the namespace
 
@@ -138,12 +141,14 @@ inside() {
 EOF
     }
 
+    # The key store and Windows Hello of the next `ferrum` runs (the Vault pictures change them).
+    keystore=none hello=0
     ferrum() { # ferrum <steps file> [arguments...]
         local file=$1
         shift
-        env -i HOME=$home USER=dev LOGNAME=dev SHELL=/bin/bash LANG=C.UTF-8 TZ=UTC PATH="$home/bin:/usr/bin:/bin" \
+        env -i FERRUM_VAULT_FAKE_HELLO=$hello HOME=$home USER=dev LOGNAME=dev SHELL=/bin/bash LANG=C.UTF-8 TZ=UTC PATH="$home/bin:/usr/bin:/bin" \
             GIT_CONFIG_NOSYSTEM=1 FERRUM_CONFIG_DIR="$cfg" FERRUM_STATE_DIR="$state" FERRUM_LOG=warn \
-            FERRUM_RENDERER=software FERRUM_RASTER_THREADS=1 FERRUM_TEST_KEYSTORE=none \
+            FERRUM_RENDERER=software FERRUM_RASTER_THREADS=1 FERRUM_TEST_KEYSTORE=$keystore \
             "$work/tools/ferrum" --size "$SIZE" --scale "$SCALE" --script "$file" "$@"
     }
 
@@ -277,9 +282,14 @@ EOF
         (cd "$proj" && HOME=$home GIT_CONFIG_NOSYSTEM=1 git checkout -q -- src/table.rs)
     fi
 
-    # ---- vault.png: a new vault under a passphrase, four keys added with "Add key".
-    if wanted vault; then
+    # ---- vault.png, vault-locked.png: four keys added with "Add key" to a new vault (its key in
+    # the test key store), then switched to Windows Hello with "Unlock with Windows Hello...": the
+    # recovery key is copied, its last group cut out in a scratch editor and pasted back. One run,
+    # since the stand-in Windows Hello keeps its key in memory: the open vault with its first key
+    # expanded, then the same vault locked.
+    if wanted vault || wanted vault-locked; then
         fresh
+        keystore=$home/.ferrum-pictures/keystore hello=1
         add_key() { # add_key <name> <address> <key> <keys afterwards>
             cat <<EOF
 cmd vault.addKey
@@ -302,19 +312,6 @@ EOF
 settle
 cmd workbench.view.vault
 wait-for 30000 /vault/loaded == true
-cmd vault.setPassphrase
-wait-for 10000 /modal != null
-advance 500
-key tab
-key enter
-wait-for 10000 /quickInput/mode == "secret"
-text a passphrase for the pictures
-key enter
-wait 500
-wait-for 10000 /quickInput/mode == "secret"
-text a passphrase for the pictures
-key enter
-wait-for 30000 /vault/file/state == "open"
 settle
 EOF
             add_key staging-api https://staging.example.test/v1 made-up-key-0000000000000000000001 1
@@ -322,19 +319,65 @@ EOF
             add_key maps https://maps.example.test/v2 made-up-key-0000000000000000000003 3
             add_key search-index https://search.example.test made-up-key-0000000000000000000004 4
             cat <<EOF
+wait-for 30000 /vault/file/state == "open"
+cmd vault.requireWindowsHello
+wait-for 10000 /modal/message == "Unlock the vault with Windows Hello?"
+advance 500
+settle
+click-at /modal/rects/0
+wait-for 10000 /modal/message == "Save your recovery key"
+advance 500
+settle
+click-at /modal/rects/1
+wait-for 10000 /modal/message == "Save your recovery key"
+cmd workbench.action.files.newUntitledFile
+cmd editor.action.clipboardPasteAction
+cmd cursorLeft
+cmd cursorLeft
+cmd cursorLeft
+cmd cursorLeft
+cmd cursorHomeSelect
+cmd deleteLeft
+cmd editor.action.selectAll
+cmd editor.action.clipboardCopyAction
+cmd deleteLeft
+cmd workbench.action.closeActiveEditor
+settle
+wait-for 10000 /modal/message == "Save your recovery key"
+advance 500
+settle
+click-at /modal/rects/0
+wait-for 10000 /quickInput/mode == "secret"
+key ctrl+v
+key enter
+wait-for 30000 /vault/file/kind == "windowsHello"
+wait-for 30000 /vault/file/state == "open"
+settle
+cmd notifications.clearAll
 drag 312 400 640 400
 settle
-click-at /vault/tree/list/0/rect
+click-at /vault/tree/list/3/rect
 settle
 key right
 settle
 move 900 500
 wait 500
 settle
-shot $out/vault.png
 EOF
+            if wanted vault; then printf 'shot %s\n' "$out/vault.png"; fi
+            cat <<EOF
+cmd vault.lock
+wait-for 30000 /vault/file/state == "locked"
+settle
+cmd notifications.clearAll
+move 900 500
+wait 500
+settle
+EOF
+            if wanted vault-locked; then printf 'shot %s\n' "$out/vault-locked.png"; fi
         } > "$steps/vault.txt"
         ferrum "$steps/vault.txt" "$proj" "$proj/src/main.rs"
+        keystore=none hello=0
     fi
 
     # ---- terminal-chat.png: the Terminal entry of the chat's agent menu, running the shell.

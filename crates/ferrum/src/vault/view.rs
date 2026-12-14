@@ -90,7 +90,8 @@ pub fn is_row_key(k: &str) -> bool {
 
 /// Once per paint, before the view builds its rows: starts the service on first sight,
 /// mirrors the view's selection, builds or reuses the tree. Returns the row count.
-pub fn prepare(wb: &mut Workbench, selected: Option<&str>) -> usize {
+/// `room`: a banner row's text room, in unzoomed pixels.
+pub fn prepare(wb: &mut Workbench, selected: Option<&str>, room: f32) -> usize {
     // A guest window has no Vault of its own, and a window with Vault off (or Agents off, which
     // Vault needs) shows no section: nothing starts, nothing is listed.
     if super::unlock::guest(wb) || !wb.features.on(crate::features::Feature::Vault) {
@@ -107,7 +108,7 @@ pub fn prepare(wb: &mut Workbench, selected: Option<&str>) -> usize {
     }
     super::st(wb).tree.painted.clear();
     let Some(snap) = super::st(wb).snap.clone() else { return 0 };
-    let extra = Extra { banner: super::unlock::banner(wb), progress: super::testing::progress_row(wb), details: key.as_deref().map(|k| details(wb, k)).unwrap_or_default() };
+    let extra = Extra { banner: super::unlock::banner(wb, room), progress: super::testing::progress_row(wb), details: key.as_deref().map(|k| details(wb, k)).unwrap_or_default() };
     let filter = Filter::parse(&wb.agent.custom.vault.filter);
     let folder = super::folder_key(wb);
     let now_secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
