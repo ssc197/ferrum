@@ -3,6 +3,8 @@
 
 Ferrum: an agent-first code editor written in Rust. Claude Code and Codex built in through its own Agent Client Protocol (ACP) client and bridges, written in Rust from scratch: no Node.js, no plugin, no adapter to install. Keys kept out of the agent's reach. VS Code's feel, no Electron, no GPU needed, near-zero idle CPU. Runs on Windows, Linux and macOS, with Windows as the main target and WSL built in.
 
+Website: https://ssc197.github.io/ferrum/
+
 <p align="center"><img src="assets/screenshots/editor.png" width="100%" alt="The Ferrum editor in the default Ferrum Forge theme with a small Rust project open: the Explorer, two tabs, a highlighted Rust file with the minimap, a terminal with git output and the status bar showing the branch main"></p>
 
 ## Why Ferrum
