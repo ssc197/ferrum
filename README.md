@@ -3,8 +3,6 @@
 
 Ferrum: an agent-first code editor written in Rust. Claude Code and Codex built in through its own Agent Client Protocol (ACP) client and bridges, written in Rust from scratch: no Node.js, no plugin, no adapter to install. Keys kept out of the agent's reach. VS Code's feel, no Electron, no GPU needed, near-zero idle CPU. Runs on Windows, Linux and macOS, with Windows as the main target and WSL built in.
 
-Status: alpha. Expect bugs and missing pieces.
-
 <p align="center"><img src="assets/screenshots/editor.png" width="100%" alt="The Ferrum editor in the default Ferrum Forge theme with a small Rust project open: the Explorer, two tabs, a highlighted Rust file with the minimap, a terminal with git output and the status bar showing the branch main"></p>
 
 ## Why Ferrum
@@ -75,7 +73,7 @@ in the editor, 17 to 21 ms in Agent Mode. Not measured on Windows or macOS.
 - **Your machine has no GPU, or you care about battery**: no GPU needed, and an idle window uses no CPU.
 
 Not there yet: no debugger, no VS Code extensions, and syntax colours for fewer languages than VS Code
-(PHP, Vue, Java, C# and Ruby are not coloured yet). Ferrum is alpha.
+(PHP, Vue, Java, C# and Ruby are not coloured yet).
 
 ## Features
 
@@ -233,7 +231,7 @@ macOS.
 ## Install
 
 Download the installer for your system from the [latest release](https://github.com/ssc197/ferrum/releases/latest)
-(preview): an MSI or a portable zip for Windows, a DMG or a zip for macOS (Apple silicon), a `.deb` or a
+an MSI or a portable zip for Windows, a DMG or a zip for macOS (Apple silicon), a `.deb` or a
 `tar.gz` for Linux. Check a download against the release's `SHA256SUMS.txt`. The builds are not code-signed:
 Windows SmartScreen may warn (**More info → Run anyway**), and on macOS the first start needs right-click →
 **Open**. You can also build from source (below).
@@ -417,7 +415,7 @@ a public issue. See [SECURITY.md](SECURITY.md).
 ## Contributing
 
 Issues and pull requests are welcome: open a [bug report or feature request](https://github.com/ssc197/ferrum/issues/new/choose),
-and see [CONTRIBUTING.md](CONTRIBUTING.md) for how to send a change. Ferrum is alpha, so expect things to move.
+and see [CONTRIBUTING.md](CONTRIBUTING.md) for how to send a change.
 
 Before you send a change, run the tests for what you touched: `scripts/test-changed.sh`. Running every test takes hours; the script picks the ones that cover
 your change.
