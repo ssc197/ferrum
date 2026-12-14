@@ -26,8 +26,12 @@ Status: alpha. Expect bugs and missing pieces.
   and the TLS crypto.
 - **Native and small.** One program: no Node, no browser engine. The Linux release binary is 39.3 MB without
   its optional components.
-- **Familiar to VS Code users.** VS Code-style layout, the same default keybindings, command palette and
-  `settings.json` names for the commands Ferrum has. VS Code colour theme files load.
+- **If you use VS Code, you already know Ferrum.** Ferrum rebuilds the VS Code experience natively, in Rust:
+  the same layout (activity bar, side bar, editor groups, panel, status bar), the same default keybindings,
+  the command palette, Quick Open, `settings.json` with VS Code's setting names for the commands Ferrum has,
+  and VS Code colour themes. It is not a fork of VS Code and does not run VS Code extensions.
+- **Fast, not only small.** The first frame is on screen about 20 to 26 ms after the process starts, and a
+  full redraw of the window takes about 4 ms on the CPU; typing redraws only the parts of the window that changed.
 - **Keys stay out of the agent's reach.** The agent asks for a key by name; Ferrum makes the request and adds
   the key. The key is never in the agent's chat, files, environment or command output.
 - **WSL-first on Windows.** The editor runs on Windows. A small server runs inside your WSL distribution and
@@ -47,8 +51,21 @@ no agent ran), three runs each, lowest to highest:
 | Editor, this repository open, one 6,228-line Rust file shown | 57.5 to 59.7 MB | 50.9 to 52.8 MB | 20.8 to 21.2 MB |
 
 About 24 to 29 MB of each resident figure is file-backed pages, mostly the program file itself, and about
-9 MB is the window's shared buffers. Memory was not measured on Windows. Start-up time was measured early in
-development on one machine, not since, so this README gives no figure for it.
+9 MB is the window's shared buffers. Memory was not measured on Windows. Start-up, measured on 2026-12-14 the same way (release build, Ubuntu 24.04 under WSL2, CPU renderer, a fresh
+profile, five runs each, from process start to the first painted frame): 21 to 26 ms with this repository open
+in the editor, 17 to 21 ms in Agent Mode. Not measured on Windows or macOS.
+
+## Who it's for
+
+- **You work with Claude Code or Codex every day** and want them inside the editor, with permission cards,
+  review of every change, handoff instead of compaction, and API keys the agent never sees.
+- **You like VS Code but not its weight**: Ferrum keeps the layout and keybindings, starts in a few tens of
+  milliseconds and stays around 40 MB.
+- **You are on Windows with WSL**: Ferrum runs on Windows and does the work inside WSL.
+- **Your machine has no GPU, or you care about battery**: no GPU needed, and an idle window uses no CPU.
+
+Not there yet: no debugger, no VS Code extensions, and syntax colours for fewer languages than VS Code
+(PHP, Vue, Java, C# and Ruby are not coloured yet). Ferrum is alpha.
 
 ## Features
 
@@ -62,7 +79,10 @@ Every line describes code that is in the tree today.
 - Explorer, Quick Open, search and replace across a folder, Settings, four built-in themes, a terminal.
 - Source Control for git: status, staging, inline diff.
 - Language servers (LSP): diagnostics, completion, hover, signature help, go to definition, rename,
-  formatting, code actions. You install the servers yourself.
+  formatting, code actions. Any language with a language server works (for example rust-analyzer, pyright,
+  typescript-language-server, gopls, clangd, intelephense for PHP); you install the servers yourself.
+  Highlighting covers the languages listed above; other languages get the language server's features without
+  colours for now.
 - Crash recovery: unsaved changes are journaled and offered again after a crash. On by default.
 - Workspace trust: an untrusted folder starts no language server and no agent.
 
