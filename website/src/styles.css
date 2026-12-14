@@ -207,39 +207,66 @@ section {
   color: var(--text);
   background: var(--surface);
 }
+.header-row {
+  position: relative;
+}
 .nav-menu {
   display: none;
-  margin-left: auto;
-  position: relative;
   background: none;
   border: 0;
 }
 .nav-menu > summary {
-  padding: 0.4rem 0.8rem;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 44px;
+  height: 44px;
+  padding: 0;
   border: 1px solid var(--line);
-  border-radius: 8px;
+  border-radius: 10px;
   color: var(--text);
-  font-weight: 600;
+  cursor: pointer;
+  list-style: none;
 }
+.nav-menu > summary::-webkit-details-marker,
 .nav-menu > summary::before {
   display: none;
 }
+.burger {
+  flex: none;
+}
+.burger path {
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2;
+  stroke-linecap: round;
+}
+.burger-close,
+.nav-menu[open] .burger-open {
+  display: none;
+}
+.nav-menu[open] .burger-close {
+  display: inline;
+}
 .nav-menu nav {
   position: absolute;
+  left: 0;
   right: 0;
   top: calc(100% + 0.4rem);
   background: var(--surface);
   border: 1px solid var(--line);
   border-radius: 12px;
   padding: 0.4rem;
-  min-width: 220px;
   box-shadow: 0 20px 40px -20px #000;
+  max-height: calc(100vh - 80px);
+  overflow-y: auto;
 }
 .nav-menu nav ul {
   flex-direction: column;
 }
 .nav-menu nav a {
-  padding: 0.6rem 0.8rem;
+  padding: 0.75rem 0.9rem;
+  font-size: 1rem;
 }
 @media (max-width: 1060px) {
   .nav-wide {
@@ -247,6 +274,21 @@ section {
   }
   .nav-menu {
     display: block;
+  }
+}
+@media (max-width: 560px) {
+  .header-row {
+    gap: 0.5rem;
+  }
+  .header-gh {
+    margin-right: 0;
+    width: 44px;
+    padding: 0;
+  }
+}
+@media (max-width: 380px) {
+  .header-row .header-cta {
+    display: none;
   }
 }
 
@@ -799,6 +841,7 @@ details li::marker {
 
 .dl { display: flex; flex-direction: column; align-items: center; gap: 0.6rem; }
 .dl.left { align-items: flex-start; }
-.dl-kind { font-weight: 400; opacity: 0.8; font-size: 0.9em; }
+.dl-kind { margin-left: 0.35em; font-weight: 400; opacity: 0.8; font-size: 0.9em; }
+.dl .btn { flex-wrap: wrap; text-align: center; }
 .dl-more { display: flex; flex-wrap: wrap; gap: 0.4rem 1rem; justify-content: center; margin: 0; font-size: 0.9rem; }
 .dl.left .dl-more { justify-content: flex-start; }
