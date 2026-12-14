@@ -796,3 +796,9 @@ details li::marker {
 .header-gh { margin-left: auto; margin-right: 0.5rem; }
 .header-gh + .header-cta { margin-left: 0; }
 @media (max-width: 560px) { .header-gh span { display: none; } }
+
+.dl { display: flex; flex-direction: column; align-items: center; gap: 0.6rem; }
+.dl.left { align-items: flex-start; }
+.dl-kind { font-weight: 400; opacity: 0.8; font-size: 0.9em; }
+.dl-more { display: flex; flex-wrap: wrap; gap: 0.4rem 1rem; justify-content: center; margin: 0; font-size: 0.9rem; }
+.dl.left .dl-more { justify-content: flex-start; }

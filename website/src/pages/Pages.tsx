@@ -1,3 +1,4 @@
+import { DownloadButtons, fileUrl } from '../Download';
 import { PageHead } from '../Layout';
 import { rich } from '../rich';
 import { href } from '../routes';
@@ -401,26 +402,22 @@ export function DownloadPage() {
     <>
       <PageHead
         id="download"
-        lead={`Ferrum ${v} for Windows, macOS and Linux. All files are on the latest release page on GitHub. The builds are not code-signed yet.`}
+        lead={`Ferrum ${v} for Windows, macOS and Linux. Click a file to download it. The builds are not code-signed yet.`}
       >
         Download Ferrum
       </PageHead>
       <div className="wrap">
-        <p className="hero-actions left">
-          <a className="btn btn-primary" href={LINKS.latest}>
-            Go to the latest release
-          </a>
-        </p>
+        <DownloadButtons left />
         <div className="os-grid">
           <article className="os">
             <h2>Windows 10/11 (x64)</h2>
             <ul>
               <li>
-                <code>ferrum-{v}-windows-x86_64.msi</code>: installer, per user, no administrator rights. Adds Start
+                <a href={fileUrl(`ferrum-${v}-windows-x86_64.msi`)} download><code>ferrum-{v}-windows-x86_64.msi</code></a>: installer, per user, no administrator rights. Adds Start
                 menu entries Ferrum and Ferrum Agent, <code>ferrum</code> on your PATH and “Open with Ferrum”.
               </li>
               <li>
-                <code>ferrum-{v}-windows-x86_64.zip</code>: portable. Unzip anywhere, run <code>ferrum.exe</code>.
+                <a href={fileUrl(`ferrum-${v}-windows-x86_64.zip`)} download><code>ferrum-{v}-windows-x86_64.zip</code></a>: portable. Unzip anywhere, run <code>ferrum.exe</code>.
               </li>
             </ul>
             <p className="os-note">
@@ -432,10 +429,10 @@ export function DownloadPage() {
             <h2>macOS (Apple silicon)</h2>
             <ul>
               <li>
-                <code>ferrum-{v}-macos-arm64.dmg</code>: open it and drag Ferrum to Applications.
+                <a href={fileUrl(`ferrum-${v}-macos-arm64.dmg`)} download><code>ferrum-{v}-macos-arm64.dmg</code></a>: open it and drag Ferrum to Applications.
               </li>
               <li>
-                <code>ferrum-{v}-macos-arm64.zip</code>: the same app, zipped.
+                <a href={fileUrl(`ferrum-${v}-macos-arm64.zip`)} download><code>ferrum-{v}-macos-arm64.zip</code></a>: the same app, zipped.
               </li>
             </ul>
             <p className="os-note">
