@@ -403,12 +403,16 @@ fn send(wb: &mut Workbench, entry: &'static Entry) {
 /// The download that was started to send `id` to the host is in the store: send it, if the
 /// window is still connected to a host of that platform.
 pub fn downloaded_for_host(wb: &mut Workbench, id: &str) {
-    if !for_host(wb, id) || wb.components.host.sending.is_some() {
+    if !for_host(wb, id) {
         return;
     }
-    if let Some(entry) = super::entry(id) {
-        send(wb, entry);
+    let Some(entry) = super::entry(id) else { return };
+    // One transfer at a time: the file stays here, and the next Install sends it at once.
+    if wb.components.host.sending.is_some() {
+        let text = format!("{} was downloaded. Another language server is being sent; choose Install again when that is done.", super::title(id));
+        return wb.notify(Level::Info, &text);
     }
+    send(wb, entry);
 }
 
 /// Drain the host store's answers. Returns whether something visible changed.

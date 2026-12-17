@@ -1354,7 +1354,6 @@ pub fn register(wb: &mut Workbench) {
                 Some("addSymbolsFont") => After::AddSymbolsFont,
                 Some("reloadGrammars") => After::ReloadGrammars,
                 Some("startLanguageServer") => After::StartLanguageServer,
-                Some("sendToHost") => After::SendToHost,
                 Some(other) => {
                     log::warn!("ferrum.components.install: unknown \"then\": {other:?}");
                     After::Nothing
