@@ -102,6 +102,8 @@ crates/ferrum-syntax/*                  -> ferrum-syntax:* ferrum-grammar-pack:*
 crates/ferrum-grammar-pack/*            -> ferrum-grammar-pack:* ferrum:components_grammars
 crates/ferrum-lsp/*                     -> @lsp ferrum-remote:* ferrum-server:*
 crates/ferrum-collab/*                  -> @collab
+# rules.rs holds the language servers' names and platforms, which the release scripts read.
+crates/ferrum-components/src/rules.rs   -> @components sh:scripts/test-release-components.sh
 crates/ferrum-components/*              -> @components
 crates/ferrum-gfx/*                     -> ferrum-gfx:* @ui ferrum:script_mode ferrum:energy ferrum:agent_typing
 # Wide on purpose: the platform layer sits under every crate; its own tests plus the app's start-up and process suites.
@@ -213,6 +215,9 @@ scripts/licenses-allowed.txt            -> @packaging
 scripts/third-party-notices.sh          -> @packaging
 scripts/components-manifest.sh          -> @packaging ferrum-components:*
 scripts/release-components.sh           -> @packaging ferrum-components:*
+scripts/lsp-servers.tsv                 -> sh:scripts/test-release-components.sh
+scripts/check-lsp-pins.sh               -> sh:scripts/test-release-components.sh
+scripts/fetch-lsp-servers.sh            -> sh:scripts/test-release-components.sh
 scripts/test-release-components.sh      -> sh:scripts/test-release-components.sh
 scripts/check-feature-builds.sh         -> none
 scripts/build-*.sh                      -> none

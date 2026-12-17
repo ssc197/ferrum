@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
-# Tests for components-manifest.sh, check-built-manifest.sh, release-components.sh and the
-# component options of package-linux.sh. Everything happens in a temporary directory (never the
+# Tests for components-manifest.sh, check-built-manifest.sh, release-components.sh, the language
+# server list (check-lsp-pins.sh, fetch-lsp-servers.sh) and the component options of package-linux.sh. Everything happens in a temporary directory (never the
 # real dist/); small stand-in files and stand-in ferrum stubs are used where a real build is not
 # needed. The real x86_64 build runs once at the end (several minutes the first time), with its
 # own cargo target directory under the temporary directory, so target/ of the checkout is left
 # as it was (the server build uses the usual target directory: it is a reproducible build of the
 # same sources). Set FERRUM_TEST_TARGET_DIR to keep that directory between runs.
+# The network is never used: the language servers of these tests are small stand-ins, listed in a
+# stand-in list and put into a stand-in cache (the real list is only checked, offline).
 #
 # Usage: scripts/test-release-components.sh [--full]
 #   (no flag)  the quick run: everything except the real build
@@ -144,6 +146,157 @@ FERRUM_TEST_NOTICES_LICENSES="$T/lics" FERRUM_TEST_NOTICES_MUSL_LIBC="$T/libc.a"
 cmp -s "$T/n3.txt" "$T/n1.txt" || fail "the notices from a copy of the licence texts differ"
 pass "third-party-notices.sh fails on a licence text for a version Cargo.lock or the toolchain does not have"
 
+# 2c. the language servers: the list, the fetch step (stand-ins from a cache, no network), the licences
+PINS_CHECK=(bash "$REPO/scripts/check-lsp-pins.sh")
+"${PINS_CHECK[@]}" > "$T/pins.out" 2>&1 || { cat "$T/pins.out" >&2; fail "check-lsp-pins.sh on scripts/lsp-servers.tsv"; }
+REAL_PINS="$REPO/scripts/lsp-servers.tsv"
+[ "$("${PINS_CHECK[@]}" --ids | wc -l)" = "$(grep -c '^file	' "$REAL_PINS")" ] || fail "check-lsp-pins.sh --ids does not print one id per file line"
+"${PINS_CHECK[@]}" --ids | grep -qx 'lsp-rust-analyzer-linux-x86_64' || fail "check-lsp-pins.sh --ids lacks lsp-rust-analyzer-linux-x86_64"
+if grep -n '@' "$REAL_PINS"; then fail "scripts/lsp-servers.tsv holds an @"; fi
+pass "check-lsp-pins.sh accepts scripts/lsp-servers.tsv and prints its ids"
+# every rule, one broken list each
+pins_fail() { # <message fragment> <sed expression>
+  sed -e "$2" "$REAL_PINS" > "$T/bad-pins.tsv"
+  cmp -s "$REAL_PINS" "$T/bad-pins.tsv" && fail "test setup: '$2' changed nothing"
+  FERRUM_TEST_LSP_PINS="$T/bad-pins.tsv" expect_fail "$1" "${PINS_CHECK[@]}"
+}
+pins_fail "release asset of the project" '/^file	ty	linux-x86_64/s|https://|http://|'
+pins_fail "release asset of the project" '/^file	ty	linux-x86_64/s|github\.com|gitlab.com|'
+pins_fail "release asset of the project" '/^file	ty	linux-x86_64/s|astral-sh/ty|someone/else|'
+pins_fail "release asset of the project" '/^file	ty	linux-x86_64/s|$|?x=1|'
+pins_fail "file of the project" '/^licence	taplo/s|https://github.com/|https://raw.githubusercontent.com/|'
+pins_fail "no file and no absent line for marksman on macos-aarch64" '/^file	marksman	macos-aarch64/d'
+pins_fail "no licence line for marksman" '/^licence	marksman/d'
+pins_fail "no server line for taplo" '/	taplo	/d'
+pins_fail "unknown server" 's/^server	ty	/server	pyright	/'
+pins_fail "unknown platform" '/^file	ty	linux-x86_64/s/linux-x86_64/linux-riscv64/'
+pins_fail "64 lower-case hex digits" '/^file	ty	linux-x86_64/s/	[0-9a-f]\{64\}	/	ABCDEF	/'
+pins_fail "is there twice" '/^file	ty	linux-aarch64/s/linux-aarch64/linux-x86_64/'
+pins_fail "unknown kind" '/^file	ty	linux-x86_64/s/	tar\.gz	/	7z	/'
+pins_fail "bad member" '/^file	ty	linux-x86_64/s|	ty-x86_64-unknown-linux-musl/ty	|	../ty	|'
+pins_fail "has no member" '/^file	marksman	linux-x86_64/s/	-	/	marksman	/'
+pins_fail "ends in .exe" '/^file	ty	windows-x86_64/s/	ty\.exe	/	ty	/'
+pins_fail "is not one this check allows" 's/^\(server	ty	[^	]*\)	MIT	/\1	GPL-3.0-only	/'
+pins_fail "bad version" 's/^\(server	ty\)	[^	]*	/\1	1.5 0	/'
+pins_fail "an empty field" '/^file	ty	linux-x86_64/s/	tar\.gz	/		/'
+pins_fail "carriage return" '/^server	ty/s/$/\r/'
+pass "check-lsp-pins.sh refuses each kind of broken list, and says why"
+
+# A stand-in list and its cache: 15 files in every kind (and one absent), tiny executables with the
+# first bytes of their platform's format.
+LP="$T/lsp"; mkdir "$LP" "$LP/src" "$LP/cache"
+python3 -I - "$LP" <<'PYL'
+import gzip, hashlib, io, os, sys, tarfile, zipfile
+root = sys.argv[1]
+MAGIC = {
+    "linux-x86_64": b"\x7fELF" + b"\0" * 14 + b"\x3e\x00",
+    "linux-aarch64": b"\x7fELF" + b"\0" * 14 + b"\xb7\x00",
+    "windows-x86_64": b"MZ",
+    "macos-aarch64": b"\xcf\xfa\xed\xfe\x0c\x00\x00\x01",
+}
+UNIVERSAL = b"\xca\xfe\xba\xbe\x00\x00\x00\x02" + b"\x01\x00\x00\x07" + b"\0" * 16 + b"\x01\x00\x00\x0c" + b"\0" * 16
+VERSIONS = {"rust-analyzer": "2026-01-05", "ty": "9.8.7", "marksman": "2026-02-03", "taplo": "0.0.1"}
+lines = []
+def put(url, data):
+    sha = hashlib.sha256(data).hexdigest()
+    open(os.path.join(root, "cache", sha + "-" + url.rsplit("/", 1)[1]), "wb").write(data)
+    return sha
+for name, version in VERSIONS.items():
+    project = "https://github.com/example/" + name
+    lines.append("\t".join(["server", name, version, "MIT OR Apache-2.0" if name == "rust-analyzer" else "MIT", project]))
+    for platform, magic in MAGIC.items():
+        if name == "taplo" and platform == "macos-aarch64":
+            lines.append("\t".join(["absent", name, platform, "no build for the test"]))
+            continue
+        exe = (UNIVERSAL if (name, platform) == ("marksman", "macos-aarch64") else magic) + ("%s for %s\n" % (name, platform)).encode()
+        open(os.path.join(root, "src", "%s-%s" % (name, platform)), "wb").write(exe)
+        win = platform.startswith("windows")
+        kind = {"rust-analyzer": "zip" if win else "gz", "ty": "zip" if win else "tar.gz", "marksman": "raw", "taplo": "zip" if win else "gz"}[name]
+        member = "-"
+        if kind == "raw":
+            data = exe
+        elif kind == "gz":
+            data = gzip.compress(exe, mtime=0)
+        elif kind == "zip":
+            member = name + ".exe"
+            b = io.BytesIO()
+            with zipfile.ZipFile(b, "w") as z:
+                z.writestr("other.pdb", b"not the program")
+                z.writestr(member, exe)
+            data = b.getvalue()
+        else:
+            member = "%s-%s/%s" % (name, platform, name)
+            b = io.BytesIO()
+            with tarfile.open(fileobj=b, mode="w:gz") as t:
+                i = tarfile.TarInfo(member); i.size = len(exe)
+                t.addfile(i, io.BytesIO(exe))
+            data = b.getvalue()
+        url = "%s/releases/download/%s/%s-%s.%s" % (project, version, name, platform, kind)
+        lines.append("\t".join(["file", name, platform, kind, member, put(url, data), url]))
+    for title in (["LICENSE-MIT", "LICENSE-APACHE"] if name == "rust-analyzer" else ["LICENSE"]):
+        url = "%s/raw/%s/%s" % (project, version, title)
+        text = ("The %s of %s.\r\nSecond line, no line end at the end" % (title, name)).encode()
+        lines.append("\t".join(["licence", name, title, put(url, text), url]))
+open(os.path.join(root, "pins.tsv"), "w", newline="\n").write("# a stand-in list\n\n" + "\n".join(lines) + "\n")
+PYL
+export FERRUM_TEST_LSP_PINS="$LP/pins.tsv" FERRUM_LSP_CACHE="$LP/cache" FERRUM_LSP_OFFLINE=1
+FETCH=(bash "$REPO/scripts/fetch-lsp-servers.sh")
+"${PINS_CHECK[@]}" | grep -qx 'ok: 4 servers, 15 files, 1 absent' || fail "check-lsp-pins.sh on the stand-in list"
+"${FETCH[@]}" --out "$LP/out" > "$LP/fetch.log" 2>&1 || { cat "$LP/fetch.log" >&2; fail "fetch-lsp-servers.sh from the cache"; }
+[ "$(cd "$LP/out" && ls | wc -l)" = 16 ] || fail "fetch-lsp-servers.sh should write 15 files and the notices"
+for s in rust-analyzer:2026-01-05 ty:9.8.7 marksman:2026-02-03 taplo:0.0.1; do
+  for p in linux-x86_64 linux-aarch64 windows-x86_64 macos-aarch64; do
+    [ "$s $p" != "taplo:0.0.1 macos-aarch64" ] || continue
+    f="ferrum-lsp-${s%%:*}-${s##*:}-$p"; case "$p" in windows-*) f="$f.exe";; esac
+    cmp -s "$LP/src/${s%%:*}-$p" "$LP/out/$f" || fail "$f is not the executable of its download, byte for byte"
+  done
+done
+[ ! -e "$LP/out/ferrum-lsp-taplo-0.0.1-macos-aarch64" ] || fail "an absent platform got a file"
+N="$LP/out/ferrum-language-servers-NOTICES.txt"
+grep -qx 'rust-analyzer 2026-01-05' "$N" && grep -qx 'Licence: MIT OR Apache-2.0' "$N" && grep -qx -- '---- rust-analyzer: LICENSE-APACHE ----' "$N" \
+  && grep -qx 'The LICENSE of taplo.' "$N" && grep -qx '  ferrum-lsp-ty-9.8.7-windows-x86_64.exe' "$N" \
+  && grep -qx '      https://github.com/example/ty/releases/download/9.8.7/ty-windows-x86_64.zip' "$N" || fail "the language servers' notices lack a server, a licence, a text or a file"
+if grep -q $'\r' "$N" || grep -q "$HOME\|$REPO\|$T" "$N"; then fail "the language servers' notices hold a carriage return or a path of this machine"; fi
+"${FETCH[@]}" --out "$LP/out2" > /dev/null 2>&1 || fail "second fetch"
+diff -r "$LP/out" "$LP/out2" > /dev/null || fail "two fetches wrote different files"
+expect_fail "already holds" "${FETCH[@]}" --out "$LP/out2"
+pass "fetch-lsp-servers.sh: every kind of download from the cache, unchanged executables, notices, the same twice"
+# the manifest lists them after everything else, and the lines pass the rules (name, .exe)
+bash "$REPO/scripts/components-manifest.sh" 1.2.3 "$LP/out" > "$LP/out.tsv"
+[ "$(cut -f1 "$LP/out.tsv" | tr '\n' ' ')" = "$("${PINS_CHECK[@]}" --ids | tr '\n' ' ')" ] || fail "the manifest's language server ids are not those of the list, in its order"
+[ "$(awk -F'\t' '$1 == "lsp-ty-windows-x86_64" {print $2}' "$LP/out.tsv")" = "ferrum-lsp-ty-9.8.7-windows-x86_64.exe" ] || fail "lsp-ty-windows-x86_64 line"
+pass "manifest lines for the language servers"
+# a cached file that is not what the list says is never used
+TYZ="$(ls "$LP/cache"/*-ty-linux-x86_64.tar.gz)"
+cp "$TYZ" "$LP/ty.keep"; echo tampered >> "$TYZ"
+expect_fail "is not in the cache" "${FETCH[@]}" --out "$LP/out3"
+grep -q "has the SHA-256" "$T/xout" || fail "a tampered cache file was not reported"
+[ ! -e "$TYZ" ] || fail "a tampered cache file was kept"
+[ -z "$(ls "$LP/out3" 2>/dev/null)" ] || fail "a failed fetch left files behind"
+cp "$LP/ty.keep" "$TYZ"
+# a member that is not in the archive, and an executable for another platform
+sed '/^file	ty	linux-x86_64/s|	ty-linux-x86_64/ty	|	ty-linux-x86_64/nope	|' "$LP/pins.tsv" > "$LP/pins-member.tsv"
+FERRUM_TEST_LSP_PINS="$LP/pins-member.tsv" expect_fail "no 'ty-linux-x86_64/nope' in" "${FETCH[@]}" --out "$LP/out4"
+[ -z "$(ls "$LP/out4" 2>/dev/null)" ] || fail "a failed fetch left files behind"
+MKL="$(grep '^file	marksman	linux-x86_64' "$LP/pins.tsv" | cut -f6,7)"; MKA="$(grep '^file	marksman	linux-aarch64' "$LP/pins.tsv" | cut -f6,7)"
+awk -F'\t' -v OFS='\t' -v l="$MKL" -v a="$MKA" '$1 == "file" && $2 == "marksman" && $3 == "linux-x86_64" { split(a, x, "\t"); $6 = x[1]; $7 = x[2] } { print }' "$LP/pins.tsv" > "$LP/pins-arch.tsv"
+FERRUM_TEST_LSP_PINS="$LP/pins-arch.tsv" expect_fail "is not an executable for linux-x86_64" "${FETCH[@]}" --out "$LP/out5"
+pass "fetch-lsp-servers.sh fails on a tampered cache file, a missing member and an executable of another platform"
+# the licence check of a components directory with language servers
+mkdir "$LP/comp"; cp "$LP/out"/* "$LP/comp/"
+bash "$REPO/scripts/components-manifest.sh" 1.2.3 "$LP/comp" > "$LP/comp/components.tsv"
+"${LIC[@]}" "$LP/comp" > "$LP/lic.out" 2>&1 || { cat "$LP/lic.out" >&2; fail "check-licenses.sh --components with language servers"; }
+grep -q "names each one's version, licence and licence text" "$LP/lic.out" || fail "the language servers were not checked"
+mv "$LP/comp/ferrum-language-servers-NOTICES.txt" "$LP/notices.keep"
+expect_fail "ferrum-language-servers-NOTICES.txt is not beside the language servers" "${LIC[@]}" "$LP/comp"
+grep -v '^taplo 0.0.1$' "$LP/notices.keep" > "$LP/comp/ferrum-language-servers-NOTICES.txt"
+expect_fail "has no section for taplo 0.0.1" "${LIC[@]}" "$LP/comp"
+cp "$LP/notices.keep" "$LP/comp/ferrum-language-servers-NOTICES.txt"
+mv "$LP/comp/ferrum-lsp-ty-9.8.7-linux-x86_64" "$LP/comp/ferrum-lsp-ty-9.8.6-linux-x86_64"
+bash "$REPO/scripts/components-manifest.sh" 1.2.3 "$LP/comp" > "$LP/comp/components.tsv"
+expect_fail "is not the file of a server and version in scripts/lsp-servers.tsv" "${LIC[@]}" "$LP/comp"
+pass "check-licenses.sh --components: the language servers' list, versions and notices"
+
 # 3. check-built-manifest.sh against stub binaries. A stub writes the dump the real binary writes;
 #    like the real binary it carries the manifest text (here in a comment), as build.rs embeds it.
 make_stub() { # <path> <tsv the stub was "built" from>
@@ -237,17 +390,23 @@ pass "release-components.sh refuses the home directory, the repository root, dis
 # the new flags are accepted (the run stops at the output-directory check, before any build)
 expect_fail "was not written by this script" "${REL[@]}" --no-grammars --no-zip --out "$T/foreign"
 expect_fail "unknown argument: --no-grammar" "${REL[@]}" --no-grammar --out "$T/foreign"
-pass "release-components.sh accepts --no-grammars and --no-zip and refuses a misspelt flag"
+expect_fail "was not written by this script" "${REL[@]}" --no-language-servers --out "$T/foreign"
+pass "release-components.sh accepts --no-grammars, --no-zip and --no-language-servers and refuses a misspelt flag"
 
 [ "$QUICK" = 0 ] || { echo "all quick checks passed (the real build was skipped; pass --full to run it)"; exit 0; }
 
 # 6. the real x86_64 build, once. It is a one-architecture run, so it must be marked as such.
+#    The language servers are the stand-ins of 2c (the list, the cache and "no network" are still exported).
 command -v zip >/dev/null 2>&1 && command -v unzip >/dev/null 2>&1 || fail "the real part needs zip and unzip"
 R="$T/real"
 bash "$REPO/scripts/release-components.sh" --no-aarch64 --out "$R" > "$T/release.log" 2>&1 || { tail -30 "$T/release.log" >&2; fail "release-components.sh --no-aarch64"; }
 V="$(sed -n 's/^version *= *"\(.*\)"/\1/p' "$REPO/crates/ferrum/Cargo.toml" | head -1)"
 ZIPN="ferrum-components-$V-linux-x86_64-incomplete.zip"
-[ "$(wc -l < "$R/components.tsv")" = 6 ] || fail "components.tsv should have 6 lines (the server, the font, four grammar groups)"
+[ "$(wc -l < "$R/components.tsv")" = 21 ] || fail "components.tsv should have 21 lines (the server, the font, four grammar groups, 15 language servers)"
+[ "$(grep '^lsp-' "$R/components.tsv")" = "$(cat "$LP/out.tsv")" ] || fail "the language server lines are not those of the fetched files"
+cmp -s "$R/ferrum-language-servers-NOTICES.txt" "$LP/out/ferrum-language-servers-NOTICES.txt" || fail "ferrum-language-servers-NOTICES.txt is not the fetch step's"
+grep -q "^language server lines: 15 lines, .* SHA-256 of the lines $(sha256sum < "$LP/out.tsv" | cut -d' ' -f1)\$" "$T/release.log" || fail "the language server lines' summary is not printed"
+grep -q "the offline zip holds no language server" "$T/release.log" || fail "the run does not say that the zip holds no language server"
 [ "$(cut -f1 "$R/components.tsv" | LC_ALL=C sort | uniq -d | wc -l)" = 0 ] || fail "an id appears twice"
 GFILES=(); for g in web systems scripting data; do GFILES+=("ferrum-grammars-$g-$V-linux-x86_64.so"); done
 for f in "ferrum-server-$V-x86_64" SymbolsNerdFontMono-Regular.ttf "${GFILES[@]}"; do
@@ -257,7 +416,7 @@ for f in "ferrum-server-$V-x86_64" SymbolsNerdFontMono-Regular.ttf "${GFILES[@]}
 done
 grep -q '^server lines:' "$T/release.log" && grep -q "^server-x86_64	" "$T/release.log" || fail "the server lines are not printed"
 WANT_ZIP="$( { echo "ferrum-server-$V-x86_64"; echo SymbolsNerdFontMono-Regular.ttf; echo ferrum-grammars-NOTICES.txt; printf '%s\n' "${GFILES[@]}"; (cd "$REPO/crates/ferrum-gfx/fonts" && ls SymbolsNerdFont-*.txt); } | LC_ALL=C sort | tr '\n' ' ')"
-[ "$(unzip -Z1 "$R/$ZIPN" | LC_ALL=C sort | tr '\n' ' ')" = "$WANT_ZIP" ] || fail "the zip does not hold exactly the server, the font, its five licence files, the four grammar libraries and their notices at its root"
+[ "$(unzip -Z1 "$R/$ZIPN" | LC_ALL=C sort | tr '\n' ' ')" = "$WANT_ZIP" ] || fail "the zip does not hold exactly the server, the font, its five licence files, the four grammar libraries and their notices at its root (and no language server)"
 cmp -s "$R/ferrum-grammars-NOTICES.txt" <(bash "$REPO/scripts/third-party-notices.sh" --grammars) || fail "ferrum-grammars-NOTICES.txt is not the grammar notice"
 for f in "$REPO"/crates/ferrum-gfx/fonts/SymbolsNerdFont-*.txt; do cmp -s "$f" "$R/$(basename "$f")" || fail "$(basename "$f") beside the font differs from the repository's"; done
 bash "$REPO/scripts/check-licenses.sh" --components "$R" > "$T/lic-real.out" 2>&1 || { cat "$T/lic-real.out" >&2; fail "check-licenses.sh --components on the real output"; }
@@ -276,10 +435,21 @@ pass "a second run reproduces the manifest and the zip"
 # --no-grammars --no-zip (what build-windows.ps1 uses): the server and the font only, no grammar line, no zip
 R2="$T/real2"
 bash "$REPO/scripts/release-components.sh" --no-aarch64 --no-grammars --no-zip --out "$R2" > "$T/release3.log" 2>&1 || { tail -30 "$T/release3.log" >&2; fail "release-components.sh --no-grammars --no-zip"; }
-[ "$(wc -l < "$R2/components.tsv")" = 2 ] || fail "--no-grammars: components.tsv should have 2 lines"
+[ "$(wc -l < "$R2/components.tsv")" = 17 ] || fail "--no-grammars: components.tsv should have 17 lines (the server, the font, 15 language servers)"
 grep -q '^grammars-' "$R2/components.tsv" && fail "--no-grammars left a grammars- line"
 ls "$R2"/ferrum-grammars-* "$R2"/*.zip >/dev/null 2>&1 && fail "--no-grammars --no-zip left a grammar file or a zip"
-pass "--no-grammars --no-zip: two lines, no grammar line, no grammar file, no zip"
+pass "--no-grammars --no-zip: the server, the font and the language servers; no grammar line, no grammar file, no zip"
+# --no-language-servers: a development output, marked and loud; no language server line or file
+R3="$T/real3"
+bash "$REPO/scripts/release-components.sh" --no-language-servers --no-aarch64 --no-grammars --no-zip --out "$R3" > "$T/release4.log" 2>&1 || { tail -30 "$T/release4.log" >&2; fail "release-components.sh --no-language-servers"; }
+[ "$(wc -l < "$R3/components.tsv")" = 2 ] || fail "--no-language-servers: components.tsv should have 2 lines"
+ls "$R3"/ferrum-lsp-* "$R3"/ferrum-language-servers-NOTICES.txt >/dev/null 2>&1 && fail "--no-language-servers left a language server file or the notices"
+grep -q 'language servers' "$R3/.incomplete" && grep -q 'server-aarch64' "$R3/.incomplete" || fail ".incomplete does not name the language servers and server-aarch64"
+grep -q 'WARNING: --no-language-servers' "$T/release4.log" || fail "no warning for --no-language-servers"
+grep -q 'upload exactly' "$T/release4.log" && fail "a run without language servers printed an upload list"
+grep -q '^language server lines:' "$T/release4.log" && fail "a run without language servers printed their lines"
+expect_fail ".incomplete" "${PACK[@]}" --components "$R3" --no-build --out "$T/pkg3"
+pass "--no-language-servers: marked .incomplete, warns, no upload list, and package-linux.sh refuses it"
 
 TD="${FERRUM_TEST_TARGET_DIR:-$T/target}"
 BIN="$TD/debug/ferrum"
