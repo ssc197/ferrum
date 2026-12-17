@@ -1,5 +1,5 @@
-//! Probes as asserting tests of the correct
-//! behaviour (each seen failing on the unfixed tree first).
+//! How agents are launched and what they are told: the user's own CLI script, a sanitized
+//! PATH, the gate key over every instruction file, and neutral framing of repository text.
 
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;

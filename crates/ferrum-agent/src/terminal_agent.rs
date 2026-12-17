@@ -1272,7 +1272,7 @@ mod tests {
         assert_eq!(a.last().unwrap().id, "a31");
         // The entries past the first 32 are one summary entry, not one each
         assert_eq!(r.iter().map(|r| r.index).collect::<Vec<_>>(), vec![32]);
-        assert_eq!(r[0].id, None); // The summary names no entry
+        assert_eq!(r[0].id, None);
         assert!(r[0].reason.contains("8 more"), "{:?}", r[0].reason);
         // a huge list: the rejected list stays bounded
         let mut list: Vec<Value> = (0..100_000).map(|_| json!("bad")).collect();

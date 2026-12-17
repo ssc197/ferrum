@@ -4,7 +4,7 @@
 //! context audit, replay, catch-up, deterministic review).
 //!
 //! No UI, no async runtime: threads + channels + a [`Waker`]; the UI thread drains events
-//! with `poll`. for the protocol summary, the safety model and the
+//! with `poll`.
 //!
 //! Layout:
 //! * [`jsonrpc`], [`protocol`]: ACP v1 framing and message shapes (untrusted input).

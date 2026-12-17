@@ -1077,7 +1077,7 @@ mod tests {
             assert!(added(name), "{name:?} was skipped");
         }
         for name in ["\u{0421}l\u{0430}ude \u{0421}\u{043E}de", "\u{FF23}\u{FF4F}\u{FF44}\u{FF45}\u{FF58}", "Co\u{200D}dex", "Claucle Cocle", "(odex",
-            "Ferrurn", "Claude Code 2", "Cl\u{00E1}ude Code"] // Vendor words no longer refuse a custom agent
+            "Ferrurn", "Claude Code 2", "Cl\u{00E1}ude Code"]
         {
             assert!(!added(name), "{name:?} was added");
         }
