@@ -120,7 +120,18 @@
 /// in order when the first one's program is not found on the host. A protocol 20 server does not
 /// read the field and starts the first command line only (not found: reported as before); a
 /// protocol 20 client never sends it. Nothing branches on this number.
-pub const PROTOCOL_VERSION: u16 = 21;
+/// 22 = language servers sent to the host (additive, behind [`CAP_LSP_INSTALL`]): the store
+/// channel (`OpenLspStore`: `LspStoreQuery` / `LspStoreState`, `LspStorePut` / `LspStoreData` /
+/// `LspStoreCommit` / `LspStoreCancel`, `LspStoreRemove`, `LspStoreDone`), by which the editor
+/// asks what the host has, sends a language server's program in bounded pieces and removes it;
+/// `ServerConfigW.installable`, trailing: the file (name, size, SHA-256) of the editor's
+/// component list that the host may start for a command it does not find on its `PATH`; and
+/// `LspManagerMsg` kind 5 (an installed program the host cannot execute). A protocol 21 server
+/// does not list the capability: the client opens no store channel and sends no such field (a
+/// missing server is reported as before), and such a server never sends kind 5. A protocol 21
+/// client never opens the channel and never sends the field: nothing is started from the
+/// host's store for it. Nothing branches on this number.
+pub const PROTOCOL_VERSION: u16 = 22;
 pub const MIN_COMPATIBLE: u16 = 1;
 
 /// What a server of this version implements (sent in `Welcome.caps`; the client hides
@@ -162,7 +173,14 @@ pub const CAPABILITIES: &[&str] = &[
     CAP_TERMINAL_CHAT,
     CAP_GIT_PROBLEM,
     CAP_GIT_WORKTREES,
+    CAP_LSP_INSTALL,
 ];
+
+/// The server keeps language servers the editor sends it (protocol 22, see
+/// [`PROTOCOL_VERSION`]): it serves the store channel (`OpenLspStore`) and starts a stored
+/// program for a `ServerConfigW` with `installable`, after checking the file against it. A
+/// client opens no such channel and sends no such field to a server that does not list it.
+pub const CAP_LSP_INSTALL: &str = "lsp-install";
 
 /// The git channel reports why a repository cannot be read and answers `GitCancelLoad`
 /// (`GitProblem`, `GitSlow`; protocol 18).
