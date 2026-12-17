@@ -10,6 +10,8 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+use crate::engine::path_rules::{self, PathRule};
+
 pub const MAX_TEMPLATES: usize = 64;
 pub const MAX_INSTANCES_PER_TEMPLATE: usize = 2000;
 pub const MAX_INSTANCES: usize = 10_000;
@@ -288,6 +290,7 @@ pub fn quick_template(name: &str, base_url: &str, auth: Auth, reads_allow: bool)
         log_query_values: false,
         allow_in_routines: false,
         vars: Vec::new(),
+        path_rules: Vec::new(),
         extra: Map::new(),
     };
     t.validate().map_err(|e| e.0)?;
@@ -592,6 +595,11 @@ pub struct Template {
     /// Non-secret per-instance variables usable as `{name}` in base URLs.
     #[serde(default)]
     pub vars: Vec<String>,
+    /// The key's path rules: which paths may be read without a card, which ask and which are
+    /// refused (`engine::path_rules`). Empty: every read follows the environment's `reads`.
+    /// Not written when empty, so a file without rules is rewritten byte for byte.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub path_rules: Vec<PathRule>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
@@ -834,6 +842,7 @@ impl Template {
         for p in &self.read_posts {
             check_path_pattern(p)?;
         }
+        path_rules::check_rules(&self.path_rules).map_err(ModelError)?;
         for (k, v) in &self.fixed_headers {
             check_header_name(k)?;
             if header_forbidden_for_template(k) || k.eq_ignore_ascii_case("authorization") {

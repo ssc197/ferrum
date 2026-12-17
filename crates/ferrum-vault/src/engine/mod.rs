@@ -12,6 +12,7 @@
 pub mod http;
 pub mod limits;
 pub mod mask;
+pub mod path_rules;
 pub mod request;
 pub mod url;
 
