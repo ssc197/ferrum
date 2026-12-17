@@ -453,6 +453,65 @@ fn an_installed_program_that_cannot_run_is_reported_once_and_not_restarted() {
     assert!(!mt.buf.iter().any(|e| cannot(e).is_some()));
 }
 
+/// The servers started from a program that is to be removed are stopped, each with a flag that
+/// says when its process is gone, and stay stopped (a document opened meanwhile starts nothing)
+/// until a restart; a server started from any other program keeps running.
+#[test]
+fn servers_of_a_program_are_stopped_and_stay_stopped_until_a_restart() {
+    use std::sync::atomic::Ordering;
+    let dir = tempfile::tempdir().unwrap();
+    let ext = if cfg!(windows) { ".exe" } else { "" };
+    let (mine, theirs) = (dir.path().join(format!("store-copy{ext}")), dir.path().join(format!("on-path{ext}")));
+    std::fs::copy(fake_bin(), &mine).unwrap();
+    std::fs::copy(fake_bin(), &theirs).unwrap();
+    let cfg = |command: &str, lang: &str| ServerConfig { command: command.into(), language_ids: vec![lang.into()], ..fake_config(&[]) };
+    let mut mt = Mt::new(vec![cfg("mine", "fake"), cfg("theirs", "other")], fast());
+    let (m2, t2) = (mine.clone(), theirs.clone());
+    mt.m.set_command_check(std::sync::Arc::new(move |c, _| if c.command == "mine" { Ok(m2.clone()) } else { Ok(t2.clone()) }));
+    let key = mt.m.did_open(&root(), &uri("/tmp/a.fake"), "fake", 1, "").unwrap();
+    let other = mt.m.did_open(&root(), &uri("/tmp/a.other"), "other", 1, "").unwrap();
+    for _ in 0..2 {
+        mt.wait(|e| matches!(e, ManagerEvent::Lsp { event: LspEvent::Initialized { .. }, .. }).then_some(()));
+    }
+    let pid = mt.m.client(&key).unwrap().process_id();
+
+    let stopped = mt.m.stop_programs(&|p| p == mine);
+    assert_eq!(stopped.iter().map(|(k, _)| k).collect::<Vec<_>>(), [&key]);
+    assert!(mt.m.client(&key).is_none());
+    assert!(mt.m.client(&other).is_some(), "another program's server keeps running");
+    let deadline = Instant::now() + TIMEOUT;
+    while !stopped[0].1.load(Ordering::SeqCst) {
+        assert!(Instant::now() < deadline, "the stopped server did not end");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    #[cfg(target_os = "linux")]
+    assert!(!std::path::Path::new(&format!("/proc/{pid}")).exists(), "process {pid} is still there");
+    let _ = pid;
+    // The file can go now, on every system.
+    std::fs::remove_file(&mine).unwrap();
+
+    // It stays stopped: a poll, and a document opened meanwhile, start nothing.
+    mt.drain_now();
+    mt.buf.clear();
+    mt.m.did_open(&root(), &uri("/tmp/b.fake"), "fake", 1, "");
+    std::thread::sleep(Duration::from_millis(150)); // negative check: let any restart surface
+    mt.drain_now();
+    assert!(mt.m.client(&key).is_none());
+    assert!(!mt.buf.iter().any(|e| matches!(e, ManagerEvent::ServerStarted { .. } | ManagerEvent::ServerRestarting { .. } | ManagerEvent::ServerNotInstalled { .. })), "{:?}", mt.buf);
+    // Asked again, nothing runs from that program: nothing to stop.
+    assert!(mt.m.stop_programs(&|p| p == mine).is_empty());
+
+    // The restart looks for the program again: it is gone, and once it is back the server runs.
+    assert!(mt.m.restart(&key));
+    mt.wait(|e| matches!(e, ManagerEvent::ServerNotInstalled { .. }).then_some(()));
+    assert_eq!(mt.m.status(&key), Some(ServerStatus::NotInstalled));
+    std::fs::copy(fake_bin(), &mine).unwrap();
+    assert!(mt.m.restart(&key));
+    mt.wait(|e| matches!(e, ManagerEvent::ServerStarted { restart: true, .. }).then_some(()));
+    assert!(mt.m.client(&key).is_some());
+    assert!(mt.m.client(&other).is_some());
+}
+
 #[test]
 fn the_loader_message_is_the_line_that_names_what_is_missing() {
     use ferrum_lsp::manager::loader_message;
