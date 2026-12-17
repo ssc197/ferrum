@@ -2382,6 +2382,7 @@ mod tests {
             budget: None,
             offer_reads_grant: false,
             path_rule: None,
+            allow_path: None,
         }
     }
 

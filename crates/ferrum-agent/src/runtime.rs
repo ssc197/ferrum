@@ -174,6 +174,10 @@ pub enum Choice {
     /// A connection card's "Always Allow Reads of <template> <environment> in This Folder"
     /// (for the Vault; decided by the app through [`AgentRuntime::answer_connection`]).
     AllowReadsInFolder,
+    /// A connection card's "Always Allow <method> <pattern>": allow this request and add that
+    /// path rule to the key (for the Vault; decided by the app through
+    /// [`AgentRuntime::answer_connection`]).
+    AllowPathAlways,
     /// Deny. Always present on every prompt (synthesized when the agent offers no reject
     /// option). For an agent-side request it answers the agent's `reject_once` option when
     /// there is one, else `{"outcome": "cancelled"}`: never another option by position.
@@ -187,7 +191,7 @@ pub enum Choice {
 impl Choice {
     pub fn allows(&self) -> bool {
         match self {
-            Choice::AllowOnce | Choice::AllowSession | Choice::AllowReadsInFolder => true,
+            Choice::AllowOnce | Choice::AllowSession | Choice::AllowReadsInFolder | Choice::AllowPathAlways => true,
             Choice::Deny => false,
             Choice::Agent { kind, .. } => kind.allows(),
         }
@@ -205,6 +209,7 @@ impl Choice {
             Choice::AllowOnce => "AllowOnce".into(),
             Choice::AllowSession => "AllowSession".into(),
             Choice::AllowReadsInFolder => "AllowReadsInFolder".into(),
+            Choice::AllowPathAlways => "AllowPathAlways".into(),
             Choice::Deny => "Deny".into(),
             Choice::Agent { option_id, kind } => format!("Agent:{}:{}", kind_name(kind), reveal(option_id)),
         }

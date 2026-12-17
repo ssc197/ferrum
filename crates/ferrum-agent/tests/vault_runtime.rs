@@ -251,6 +251,7 @@ fn card(rpc_id: &str) -> ConnectionCard {
         facts: vec!["Reads from stage".into()],
         reason: None,
         reads_grant_label: None,
+        allow_path: None,
         rpc_id: rpc_id.into(),
         limit: false,
         budget_more: None,

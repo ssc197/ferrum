@@ -22,7 +22,7 @@ use ferrum_agent::bridge::claude::hub::TOOL_TIMEOUT_MS;
 use ferrum_agent::policy::{reveal, reveal_text};
 use ferrum_agent::runtime::{Choice, ConnectionCard, McpReqId, PromptId};
 use ferrum_gfx::{Color, Cx, FontId, Point, Rect, Scene, TextStyle};
-use ferrum_vault::service::{CardDecision, CardFacts, Command, Failure, HubReply, Outcome};
+use ferrum_vault::service::{CardDecision, CardFacts, Command, Failure, HubReply, Outcome, PathRuleAsk};
 use std::time::Duration;
 
 /// The start of the fact that names the headers a request of the local address left out.
@@ -52,6 +52,16 @@ pub const PROPOSED_FIRST_UNKNOWN: &str = "Your key goes to {host}. Proposed by a
 pub const PROPOSED_FACT: &str = "Set up from {agent}'s proposal on {date}";
 /// [`PROPOSED_FACT`] for a mark whose agent or date Ferrum does not know.
 pub const PROPOSED_FACT_UNKNOWN: &str = "Set up from an agent's proposal";
+
+/// Why a read asks although the key's reads setting or the folder would let it run: none of
+/// the key's path rules allows it.
+pub const NO_PATH_RULE: &str = "No path rule allows this read";
+/// ... or one of them says ask for this path.
+pub const PATH_RULE_ASKS: &str = "A path rule asks for this path";
+/// The rule "Always Allow <method> <pattern>" adds, whole (the button may be narrower than it).
+pub const ADDS_PATH_RULE: &str = "Always Allow adds this path rule to {key}: allow {method} {pattern}";
+/// Under it when the pattern holds a `*`.
+pub const ALSO_ALLOWS: &str = "Also allows every other path of this shape.";
 
 /// The host of `url` as the request goes to it (with its port when the URL names one): what
 /// follows the scheme up to the path, the query or the fragment, without user info. Whole,
@@ -164,6 +174,20 @@ pub fn card_of(facts: &CardFacts, agent_name: &str, rpc_id: &str) -> ConnectionC
     if facts.added_after_grant {
         shown.push(ADDED_AFTER_GRANT.to_string());
     }
+    // why a read asks although reads are allowed: the key's path rules
+    match facts.path_rule {
+        Some(PathRuleAsk::NoRuleAllows) => shown.push(NO_PATH_RULE.to_string()),
+        Some(PathRuleAsk::RuleAsks) => shown.push(PATH_RULE_ASKS.to_string()),
+        None => {}
+    }
+    // the rule the card offers to add, as the service made it: shown whole, and what else it allows
+    let allow_path = facts.allow_path.as_ref().filter(|_| facts.path_rule == Some(PathRuleAsk::NoRuleAllows) && !facts.write && !facts.deletes && !facts.protected && facts.budget.is_none());
+    if let Some(o) = allow_path {
+        shown.push(ADDS_PATH_RULE.replace("{key}", &one_line(&facts.template)).replace("{method}", &one_line(&o.method)).replace("{pattern}", &one_line(&o.pattern)));
+        if o.wildcard() {
+            shown.push(ALSO_ALLOWS.to_string());
+        }
+    }
     shown.push(one_line(&facts.auth_fact));
     // a key set up from an agent's proposal: the warning until it was used once (painted above
     // the buttons, `FactPlace::Proposed`), then one plain fact
@@ -221,6 +245,7 @@ pub fn card_of(facts: &CardFacts, agent_name: &str, rpc_id: &str) -> ConnectionC
         facts: shown,
         reason,
         reads_grant_label,
+        allow_path: allow_path.map(|o| (one_line(&o.method), one_line(&o.pattern))),
         rpc_id: one_line(rpc_id),
         limit: false,
         budget_more: facts.budget.map(|b| b.more),
@@ -253,6 +278,7 @@ pub fn limit_card(made: u32, rpc_id: &str) -> ConnectionCard {
         facts: vec![format!("This turn made {} requests. Continue?", thousands(made as usize))],
         reason: None,
         reads_grant_label: None,
+        allow_path: None,
         rpc_id: one_line(rpc_id),
         limit: true,
         budget_more: None,
@@ -289,6 +315,11 @@ const GRANT: &str = "Reads allowed in this folder";
 const ASKED_GRANT: &str = "Asked to allow reads in this folder";
 /// A reads grant the service refused, or that never reached it: nothing was stored.
 const NOT_GRANTED: &str = "Reads in this folder not allowed";
+/// "Always Allow" of a path: the request was sent and the key holds the rule now.
+pub const PATH_ADDED: &str = "Path rule added, and sent";
+/// ... or the request was sent and the key does not hold the rule (its settings changed
+/// meanwhile, or the rule could not be written).
+pub const PATH_NOT_ADDED: &str = "Allowed once and sent; the path rule was not added";
 
 /// Body lines a card shows after Show All: every frame wraps and measures only
 /// these, however long the body; Open Request shows the rest.
@@ -810,6 +841,7 @@ pub fn answered_label(c: &ConnectionCard, choice: &Choice) -> Option<String> {
     Some(match choice {
         Choice::Deny => DENIED.to_string(),
         Choice::AllowReadsInFolder => "Allowing reads in this folder: sending\u{2026}".to_string(),
+        Choice::AllowPathAlways => "Allowing this path: sending\u{2026}".to_string(),
         _ => SENDING.to_string(),
     })
 }
@@ -954,8 +986,19 @@ fn decision_of(choice: &Choice, card: &ConnectionCard) -> Option<CardDecision> {
         Choice::AllowOnce => Some(CardDecision::AllowOnce),
         // only on a card that offered it (the runtime offers it only then too)
         Choice::AllowReadsInFolder if card.reads_grant_label.is_some() && !card.write && !card.protected => Some(CardDecision::AllowReadsInFolder),
+        // only on a card that offered it; the decision names no pattern (the service derives
+        // the rule again from the request it holds)
+        Choice::AllowPathAlways if card.allow_path.is_some() && !card.write && !card.deletes && !card.protected => Some(CardDecision::AllowPathAlways),
         _ => None,
     }
+}
+
+/// Does the key of `reference` hold the `allow` rule `method` `pattern` in the model the
+/// service last sent?
+fn holds_path_rule(wb: &Workbench, reference: &str, method: &str, pattern: &str) -> bool {
+    use ferrum_vault::engine::path_rules::Then;
+    let template = reference.split('/').next().unwrap_or("");
+    super::ui(wb).snap.as_ref().and_then(|s| s.connections.template(template)).is_some_and(|t| t.path_rules.iter().any(|r| r.then == Then::Allow && r.method == method && r.path == pattern))
 }
 
 /// Was the call `arrived` (the workbench clock at its `McpRequest`) given up by the agent at
@@ -1034,9 +1077,17 @@ pub fn on_connection_answered(wb: &mut Workbench, conn: &str, prompt: PromptId, 
     hub::deciding(wb, conn, req);
     hub::decide_sent(wb);
     let (c, rpc, ch, write) = (conn.to_string(), call.rpc_id.clone(), choice.clone(), card.write);
+    let offered = (decision == CardDecision::AllowPathAlways).then(|| (card.reference.clone(), card.allow_path.clone()));
     super::send(wb, Command::HubDecide { call: call.svc, decision }, move |wb, _cx, r| {
         // what happened, from the service's own answer (also when the call ended meanwhile)
-        let label = unsent.then(|| (decided_label(&ch, write, &r), decided_end(write, &r)));
+        let mut label = unsent.then(|| (decided_label(&ch, write, &r), decided_end(write, &r)));
+        // "Always Allow" of a path: whether the key holds the rule now is read from the
+        // service's own model, never assumed from the click
+        if let (Some((l, _)), Some((reference, Some((method, pattern))))) = (label.as_mut(), &offered)
+            && *l == SENT
+        {
+            *l = if holds_path_rule(wb, reference, method, pattern) { PATH_ADDED } else { PATH_NOT_ADDED }.to_string();
+        }
         hub::decided(wb, &c, req, &rpc, r);
         if let Some((l, end)) = label {
             relabel(wb, &c, prompt, l, Some(end));
@@ -1071,6 +1122,7 @@ mod tests {
             added_after_grant: false, // (the new CardFacts member added_after_grant, before offer_reads_grant)
             offer_reads_grant: false,
             path_rule: None,
+            allow_path: None,
             budget: None,
         }
     }
