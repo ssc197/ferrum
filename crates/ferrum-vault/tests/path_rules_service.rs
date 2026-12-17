@@ -16,7 +16,7 @@ use std::time::Duration;
 
 use base64::Engine as _;
 use ferrum_vault::endpoint::http::Method;
-use ferrum_vault::endpoint::translate::to_call;
+use ferrum_vault::endpoint::translate::{PATH_BLOCKED, of_rpc, to_call};
 use ferrum_vault::engine::SystemClock;
 use ferrum_vault::engine::path_rules::{PathRule, Then};
 use ferrum_vault::fake_http::{FakeServer, Script};
@@ -867,6 +867,14 @@ fn the_tool_and_the_local_address_decide_alike() {
         assert_eq!(by_address, want, "{method:?} {path} by the local address");
     }
     assert_eq!(f.sent(), 4, "the two allowed reads, once by each door");
+    // the local address answers a blocked path with a sentence of its own, without the name:
+    // the same for every blocked path of every key, and not the one of a refused method
+    let answer = |message: &str| -> Value { serde_json::from_slice(&of_rpc(&hub::tool_error(&json!(1), "not_allowed", message), false).body).unwrap() };
+    for name in ["orders/default", "catalogs/catalog/stage"] {
+        assert_eq!(answer(&blocked(name).1), json!({"ferrum_error": {"code": "not_allowed", "message": PATH_BLOCKED}}));
+    }
+    assert_ne!(answer("the method DELETE is not allowed for orders/default")["ferrum_error"]["message"], json!(PATH_BLOCKED));
+    assert_ne!(answer("this path is not allowed for ; nothing was sent")["ferrum_error"]["message"], json!(PATH_BLOCKED), "only the service's own answer");
     // and both doors describe the key alike
     let by_tool = f.describe();
     let by_address = ok(f.hub(ChatMode::Asking, to_call(Method::Get, Some("orders"), None, None, &[], None).unwrap()));

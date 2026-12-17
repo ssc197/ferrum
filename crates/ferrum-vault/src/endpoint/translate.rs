@@ -331,6 +331,10 @@ const STATUS: [(&str, u16); 22] = [
     ("plan_changed", 409),
 ];
 
+/// What the local address answers for a path one of the key's path rules blocks: the same for
+/// every blocked path, with no name in it.
+pub const PATH_BLOCKED: &str = "that path is not allowed for this connection; nothing was sent";
+
 /// The one sentence a refusal with `code` says. A service message can quote the agent's own
 /// text (a header, parameter or connection name), so it is never passed on as it is, except
 /// the fixed sentences of [`PASSED_SENTENCES`].
@@ -351,6 +355,7 @@ fn sentence(code: &str, message: &str) -> &'static str {
         "no_keys" => "that connection has no stored key; the user can add one in Ferrum's Vault view; nothing was sent",
         "unknown_connection" if one_environment(message) => "that connection has more than one environment; the local address reaches connections that have one",
         "unknown_connection" => "no connection of that name is turned on for this folder; GET the address alone for the names",
+        "not_allowed" if crate::service::is_path_blocked(message) => PATH_BLOCKED,
         "not_allowed" => "that method is not allowed for this connection; nothing was sent",
         "bad_path" => "the path is not allowed (no .., no //, no encoded slash, dot or backslash, no control character); nothing was sent",
         "bad_header" => "a header cannot be sent as it is: it changes what the request does, is sent twice, is over 1024 bytes or not visible ASCII, or more than 8 would be kept; nothing was sent",

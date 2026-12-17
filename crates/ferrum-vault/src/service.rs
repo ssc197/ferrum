@@ -1162,10 +1162,19 @@ fn path_verdict(t: &Template, p: &Prepared, req: &AgentRequest) -> Verdict {
     path_rules::verdict(&t.path_rules, &p.method, p.path(), overridden)
 }
 
-/// The one answer of every request a `block` rule refuses: it names the connection only,
-/// never the rule or the path.
+/// The answer of every request a `block` rule refuses, with the connection for `{name}`: it
+/// names the connection only, never the rule or the path.
+pub const PATH_BLOCKED: &str = "this path is not allowed for {name}; nothing was sent";
+
+/// The one answer of every request a `block` rule refuses.
 fn blocked(reference: &str) -> CallError {
-    CallError::new(Code::NotAllowed, format!("this path is not allowed for {reference}; nothing was sent"))
+    CallError::new(Code::NotAllowed, PATH_BLOCKED.replace("{name}", reference))
+}
+
+/// Is `message` the answer of a request a `block` rule refused ([`PATH_BLOCKED`] of any
+/// connection)?
+pub fn is_path_blocked(message: &str) -> bool {
+    PATH_BLOCKED.split_once("{name}").is_some_and(|(head, tail)| message.len() > head.len() + tail.len() && message.starts_with(head) && message.ends_with(tail))
 }
 
 /// The request card's facts of the prepared request `p`, the `HubCall`
