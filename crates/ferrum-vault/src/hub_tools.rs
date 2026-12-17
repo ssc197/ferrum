@@ -19,7 +19,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{Map, Value, json};
 
-use crate::engine::{Access, ReadPolicy, needs_approval};
+use crate::engine::{Access, ReadPolicy, needs_approval, path_rules};
 use crate::hub::{DescribeArgs, ListArgs, shown};
 use crate::model::{Connections, Folders, Instance, Reads, Template};
 use crate::openapi::{self, Reduced};
@@ -324,6 +324,9 @@ pub fn list(conns: &Connections, folders: &Folders, folder: Option<&str>, facts:
     Ok(json!({"instances": rows, "total": total, "next_cursor": next}))
 }
 
+/// What `describe_connection` says beside a key's allowed paths.
+pub const OTHER_PATHS_ASK: &str = "A read of a path that is not listed here waits for the user's approval. In a pattern, * stands for one path segment and ** for the rest of the path.";
+
 /// `describe_connection` for `folder`. `doc`: the template's stored document as the
 /// service's cache gives it (None: no document, or one that does not match the copy).
 pub fn describe(conns: &Connections, folders: &Folders, folder: Option<&str>, doc: Option<&Reduced>, a: &DescribeArgs) -> Result<Value, (String, String)> {
@@ -346,6 +349,14 @@ pub fn describe(conns: &Connections, folders: &Folders, folder: Option<&str>, do
             "limits": {"per_second": t.limits.per_second, "concurrent": t.limits.concurrent, "timeout_secs": t.limits.timeout_secs},
         },
     });
+    // A key with path rules: the paths its `allow` rules name, so the agent can stay on them,
+    // and that every other read asks. Never an `ask` or `block` rule: those would say which
+    // spellings to try around. A key without rules has neither member.
+    if !t.path_rules.is_empty() {
+        let allowed: Vec<Value> = path_rules::allowed(&t.path_rules).into_iter().map(|r| json!({"method": r.method, "path": r.path})).collect();
+        out["rules"]["allowed_paths"] = Value::Array(allowed);
+        out["rules"]["other_paths"] = Value::String(OTHER_PATHS_ASK.into());
+    }
     let Value::Object(m) = &mut out else { unreachable!("an object literal") };
     let Some(doc) = doc else {
         m.insert("openapi".into(), Value::Null);

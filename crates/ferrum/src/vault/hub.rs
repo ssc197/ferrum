@@ -2381,6 +2381,7 @@ mod tests {
             added_after_grant: false, // (the new CardFacts member added_after_grant, before offer_reads_grant)
             budget: None,
             offer_reads_grant: false,
+            path_rule: None,
         }
     }
 

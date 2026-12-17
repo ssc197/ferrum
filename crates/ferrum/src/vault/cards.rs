@@ -1070,6 +1070,7 @@ mod tests {
             reason: Some("make\u{202e} it".into()),
             added_after_grant: false, // (the new CardFacts member added_after_grant, before offer_reads_grant)
             offer_reads_grant: false,
+            path_rule: None,
             budget: None,
         }
     }

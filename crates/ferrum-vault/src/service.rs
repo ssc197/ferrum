@@ -32,6 +32,7 @@ use crate::engine::{
     Access, AgentRequest, AllowAll, Auth, BasicUser, CallContext, CallError, Clock, Code, Engine, EngineConfig, ExactGate, METHOD_OVERRIDE_HEADERS, Prepared, method_parameter,
     RateSpec, ReadPolicy, Response, SharedSecrets, Target, needs_approval,
 };
+use crate::engine::path_rules::{self, Verdict};
 use crate::hub::{FetchArgs, ToolCall, shown};
 use crate::hub_tools::{self, ToolCode};
 use crate::import::{self, ApplyReport, Format, ImportError, MAX_IMPORT, Mapping, PreviewRow, Source, Summary};
@@ -819,10 +820,42 @@ pub struct CardFacts {
     /// A read that asks only because this instance was added after the folder's reads grant
     /// was given (a grant covers the instances it was given for).
     pub added_after_grant: bool,
-    /// "Always Allow Reads" is offered: a read in an environment that is not protected.
+    /// "Always Allow Reads" is offered: a read in an environment that is not protected, and
+    /// not one the key's path rules make ask (the grant would not lift that).
     pub offer_reads_grant: bool,
+    /// The key's path rules make this read ask, whatever its reads setting or a grant says
+    /// (it may ask for another reason too); None for a write and for a key without rules.
+    pub path_rule: Option<PathRuleAsk>,
     /// The key's budget is spent: the card asks for that (Stop, or Allow More), whatever the request.
     pub budget: Option<Budget>,
+}
+
+/// Why a key's path rules make a read ask.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PathRuleAsk {
+    /// The key has rules and none of them allows this read.
+    NoRuleAllows,
+    /// A rule of the key says ask for this path.
+    RuleAsks,
+}
+
+impl PathRuleAsk {
+    /// The words of the call log's last column, after "approved by you" or "denied by you".
+    fn log_words(self) -> &'static str {
+        match self {
+            PathRuleAsk::NoRuleAllows => "no path rule allows this read",
+            PathRuleAsk::RuleAsks => "a path rule asks for this path",
+        }
+    }
+
+    /// What the rules say about a read: None when they do not make it ask (or refuse it).
+    fn of(verdict: Verdict) -> Option<PathRuleAsk> {
+        match verdict {
+            Verdict::Ask => Some(PathRuleAsk::RuleAsks),
+            Verdict::NoMatch => Some(PathRuleAsk::NoRuleAllows),
+            Verdict::NoRules | Verdict::Allow | Verdict::Block => None,
+        }
+    }
 }
 
 /// A spent budget, as its card says it: "`template` made `used` calls in the last 24 hours (its
@@ -997,9 +1030,21 @@ const HUB_LOCKED: &str = "the vault is locked; the user can unlock it in Ferrum'
 
 /// The `why` of a read the sealed rule allowed (the call log's last column).
 pub const READ_BY_RULE: &str = "read (allowed by rule)";
+/// The `why` of a read of a key with path rules that one of them allowed.
+pub const READ_BY_PATH_RULE: &str = "read (allowed by path rule)";
+/// The `why` of a request a `block` rule of the key refused.
+pub const BLOCKED_BY_PATH_RULE: &str = "blocked by path rule";
 const READ_ONLY: &str = "the chat is in a mode that changes nothing";
 /// The `why` of a request the user allowed on its card (the call log's last column).
 pub const APPROVED: &str = "approved by you";
+/// The `why` of a card's answer: `words`, and for a read the key's path rules made ask, why.
+fn by_you(words: &str, rule: Option<PathRuleAsk>) -> String {
+    match rule {
+        Some(r) => format!("{words} ({})", r.log_words()),
+        None => words.to_string(),
+    }
+}
+
 /// The calls waiting for a card over all chats; one more is refused (`rate_limited`).
 pub const MAX_CARDS: usize = 64;
 /// The note of a response whose escaped text could not be checked.
@@ -1105,6 +1150,24 @@ fn read_by_rule(p: &Prepared, folders: &Folders, folder: &str, r: &Reference) ->
     p.access == Access::Read && !p.protected && !needs_approval(p.access, p.reads, p.protected, grant)
 }
 
+/// What the key's path rules (the sealed copy's: `t` is the effective template) say about the
+/// prepared request `p`: its method and its path under the base, without the query, as they
+/// will be sent. A request whose method the service may read from a header or a `_method`
+/// parameter is matched by `ask` and `block` rules of every method.
+fn path_verdict(t: &Template, p: &Prepared, req: &AgentRequest) -> Verdict {
+    if t.path_rules.is_empty() {
+        return Verdict::NoRules;
+    }
+    let overridden = p.headers.iter().any(|(k, _)| METHOD_OVERRIDE_HEADERS.iter().any(|o| k.eq_ignore_ascii_case(o))) || method_parameter(req);
+    path_rules::verdict(&t.path_rules, &p.method, p.path(), overridden)
+}
+
+/// The one answer of every request a `block` rule refuses: it names the connection only,
+/// never the rule or the path.
+fn blocked(reference: &str) -> CallError {
+    CallError::new(Code::NotAllowed, format!("this path is not allowed for {reference}; nothing was sent"))
+}
+
 /// The request card's facts of the prepared request `p`, the `HubCall`
 /// `call`. Every text that can hold the agent's words (the headers it set, the body, the reason)
 /// goes through the engine's masker, though the secret check refused any key in the request.
@@ -1162,6 +1225,7 @@ fn card_facts(call: u64, p: &Prepared, r: &Reference, t: &Template, a: &FetchArg
         reason: a.reason.as_deref().map(mask),
         added_after_grant: added_after_grant && read && !p.protected,
         offer_reads_grant: read && !p.protected,
+        path_rule: None,
         budget: None,
     }
 }
@@ -1591,6 +1655,8 @@ struct Waiting {
     credentials: Credentials,
     /// The card was for a spent budget: an allow adds this many calls first.
     more: Option<u32>,
+    /// The key's path rules made the read ask (the card said so, and offered no grant).
+    path_rule: Option<PathRuleAsk>,
 }
 
 /// What of a target says how the credentials go out and is not in [`Prepared`].
@@ -5490,13 +5556,27 @@ impl State {
             self.hub_record = Some(CallRecord::of_entry(&engine.log_refused(&target, &a.request, &why("read-only mode"), &e), write));
             return Some(engine_error(&e, true));
         }
+        // 5. The key's path rules (the sealed copy's), on the request as it will be sent. A
+        // path a rule blocks is refused here, read or write, before any card: nothing is sent,
+        // and the answer is the same for every blocked path.
+        let verdict = path_verdict(t, &prepared, &a.request);
+        if verdict == Verdict::Block {
+            let e = blocked(&target.reference);
+            self.hub_record = Some(CallRecord::of_entry(&engine.log_refused(&target, &a.request, &why(BLOCKED_BY_PATH_RULE), &e), write));
+            return Some(engine_error(&e, false));
+        }
+        // A read of a key with rules runs without a card only when a rule allows it AND the
+        // reads setting or the folder's grant would let it run: the rules never loosen. Every
+        // other read of such a key asks, whatever the setting or a grant says.
+        let asks_by_rule = if write { None } else { PathRuleAsk::of(verdict) };
+        let runs = path_rules::read_runs(read_by_rule(&prepared, folders, folder, &r), verdict);
         // 6. Everything but a read the sealed rule allows waits for the user's card; so does
         // every request of a key set up from an agent's proposal until one of it was sent
         // (the first card is the second look, whatever the rule says).
         let first_of_proposed = t.proposed.as_ref().is_some_and(|m| !m.used);
         // A spent budget (the sealed copy's): every request of the key waits for the user, a read the rule allows included
         let budget = self.spent_budget(&t.name, t.limits.per_day);
-        if budget.is_some() || first_of_proposed || !read_by_rule(&prepared, folders, folder, &r) {
+        if budget.is_some() || first_of_proposed || !runs {
             if self.cards.len() >= MAX_CARDS {
                 return err(ToolCode::RateLimited, TOO_MANY_WAITING.to_string());
             }
@@ -5506,14 +5586,20 @@ impl State {
                 facts.offer_reads_grant = false;
                 facts.budget = budget;
             }
+            if asks_by_rule.is_some() {
+                // a grant would not lift what the path rules ask for: not offered either
+                facts.offer_reads_grant = false;
+                facts.path_rule = asks_by_rule;
+            }
             let credentials = credentials(&target);
-            let waiting = Waiting { chat: call.chat.clone(), who: call.who.clone(), window: call.window, folder: folder.to_string(), reference: r, request: a.request.clone(), target, approved: prepared, credentials, more: budget.map(|b| b.more) };
+            let waiting = Waiting { chat: call.chat.clone(), who: call.who.clone(), window: call.window, folder: folder.to_string(), reference: r, request: a.request.clone(), target, approved: prepared, credentials, more: budget.map(|b| b.more), path_rule: asks_by_rule };
             self.cards.insert(id, waiting);
             return Some(HubReply::NeedsCard(Box::new(facts)));
         }
-        // 5. A read the sealed rule allows runs now.
+        // 7. A read the sealed rule allows runs now.
         let (name, per_day) = (t.name.clone(), t.limits.per_day);
-        let sent = self.submit_fetch(id, id, (call.chat.clone(), call.window), &engine, target, a.request.clone(), why(READ_BY_RULE), prepared);
+        let by = if verdict == Verdict::Allow { READ_BY_PATH_RULE } else { READ_BY_RULE };
+        let sent = self.submit_fetch(id, id, (call.chat.clone(), call.window), &engine, target, a.request.clone(), why(by), prepared);
         if sent.is_none() {
             self.count_call(&name, per_day, None);
         }
@@ -5603,7 +5689,7 @@ impl State {
         self.hub_record = Some(CallRecord { write: w_write, ..CallRecord::bare(RecordTool::Fetch, &w.reference.to_string()) });
         if decision == CardDecision::Deny {
             if let Some(e) = self.engine.clone() {
-                self.hub_record = Some(CallRecord::of_entry(&e.log_refused(&w.target, &w.request, &ctx("denied by you"), &CallError::new(Code::Denied, DENIED_BY_USER)), w_write));
+                self.hub_record = Some(CallRecord::of_entry(&e.log_refused(&w.target, &w.request, &ctx(&by_you("denied by you", w.path_rule)), &CallError::new(Code::Denied, DENIED_BY_USER)), w_write));
             }
             return err(ToolCode::Denied, DENIED_BY_USER);
         }
@@ -5616,7 +5702,9 @@ impl State {
             return err(ToolCode::Denied, AGENT_MODE_OFF);
         }
         let grant = decision == CardDecision::AllowReadsInFolder;
-        if grant && (w.approved.access == Access::Write || w.approved.protected) {
+        // (nor for a read the key's path rules make ask: its card offers no grant, as a grant
+        // would not lift it)
+        if grant && (w.approved.access == Access::Write || w.approved.protected || w.path_rule.is_some()) {
             return err(ToolCode::Denied, NO_GRANT);
         }
         // The copy as it is now: a template, instance, switch or key changed since the card
@@ -5653,6 +5741,13 @@ impl State {
         };
         if prepared != w.approved {
             self.hub_record = Some(CallRecord::of_entry(&engine.log_refused(&target, &w.request, &ctx("changed since approved"), &CallError::new(Code::Denied, CHANGED_SINCE)), w_write));
+            return err(ToolCode::Denied, CHANGED_SINCE);
+        }
+        // The key's path rules as the copy holds them at this click: a path that is blocked
+        // now is not sent, whatever the card showed. Any other change of the rules leaves the
+        // card as it is: the click is the approval a rule's "ask" wants.
+        if path_verdict(t, &prepared, &w.request) == Verdict::Block {
+            self.hub_record = Some(CallRecord::of_entry(&engine.log_refused(&target, &w.request, &ctx(BLOCKED_BY_PATH_RULE), &CallError::new(Code::Denied, CHANGED_SINCE)), w_write));
             return err(ToolCode::Denied, CHANGED_SINCE);
         }
         if self.fetches.len() >= MAX_FETCHES {
@@ -5714,7 +5809,7 @@ impl State {
         }
         // The gate holds the request the user APPROVED, not the one prepared now: whatever the
         // check above lets through, the worker sends only what the card showed.
-        let approved_ctx = ctx(APPROVED);
+        let approved_ctx = ctx(&by_you(APPROVED, w.path_rule));
         drop(prepared);
         // the mark of a proposed key not used yet becomes used once this request was sent
         let mark = t.proposed.as_ref().is_some_and(|m| !m.used).then(|| w.reference.template.clone());

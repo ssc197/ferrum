@@ -1953,6 +1953,7 @@ fn facts_of(url: &str, proposed: Option<Proposed>) -> CardFacts {
         reason: None,
         added_after_grant: false,
         offer_reads_grant: true,
+        path_rule: None,
         budget: None,
     }
 }
