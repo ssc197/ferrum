@@ -752,3 +752,89 @@ fn a_path_of_the_longest_length_is_decided() {
     let escaped = format!("/{}", "%41".repeat(600));
     assert_eq!(get(&[allow("/*"), ask(&format!("/{}", "a".repeat(500)))], &escaped), Verdict::NoMatch);
 }
+
+// ---------------------------------------------------------------- the rule a card offers
+
+/// The pattern offered for a `GET` of `path` on a key that allows `/base` already.
+fn offered(path: &str) -> Option<String> {
+    ferrum_vault::engine::path_rules::suggest(&[allow("/base")], "GET", path).map(|r| {
+        assert_eq!((r.method.as_str(), &r.then, r.extra.is_empty()), ("GET", &Then::Allow, true), "{path}");
+        assert_eq!(check_rule(&r), Ok(()), "{path}");
+        assert!(matches_narrowly(&r.path, path), "the offered rule allows the path asked for: {path}");
+        r.path
+    })
+}
+
+#[test]
+fn an_offered_pattern_keeps_names_and_stars_only_numbers_and_uuids() {
+    let table = [
+        ("/customers", "/customers"),
+        ("/customers/7", "/customers/*"),
+        ("/customers/0007/orders/12", "/customers/*/orders/*"),
+        ("/customers/123e4567-e89b-12d3-a456-426614174000", "/customers/*"),
+        ("/customers/123E4567-E89B-12D3-A456-426614174000/keys", "/customers/*/keys"),
+        // a word is a name, however much it looks like an id
+        ("/keys/0123456789abcdef", "/keys/0123456789abcdef"),
+        ("/keys/deadbeefdeadbeefdeadbeefdeadbeef", "/keys/deadbeefdeadbeefdeadbeefdeadbeef"),
+        ("/keys/3fZk9Qw2LmN8xYt1", "/keys/3fZk9Qw2LmN8xYt1"),
+        ("/items/a1", "/items/a1"),
+        ("/items/1a", "/items/1a"),
+        ("/items/1.5", "/items/1.5"),
+        ("/items/-1", "/items/-1"),
+        ("/v2/items", "/v2/items"),
+        ("/items/123e4567e89b12d3a456426614174000", "/items/123e4567e89b12d3a456426614174000"),
+        ("/items/123e4567-e89b-12d3-a456-42661417400", "/items/123e4567-e89b-12d3-a456-42661417400"),
+        ("/items/123e4567-e89b-12d3-a456-42661417400g", "/items/123e4567-e89b-12d3-a456-42661417400g"),
+        ("/Customers/7", "/Customers/*"),
+        ("/reports/export.csv", "/reports/export.csv"),
+    ];
+    for (path, pattern) in table {
+        assert_eq!(offered(path).as_deref(), Some(pattern), "{path}");
+    }
+}
+
+#[test]
+fn nothing_is_offered_for_a_path_that_is_not_plain_or_is_numbers_only() {
+    for path in [
+        "/", "/7", "/7/8", "/123e4567-e89b-12d3-a456-426614174000", "/7/123e4567-e89b-12d3-a456-426614174000", // every segment a wildcard
+        "/customers/", "/customers//7", "/customers/7/", // an empty segment
+        "/customers/%37", "/customers/7%2Fkeys", "/customers/7;v=1", "/customers/a:b", "/customers/a@b", "/customers/a~b", "/customers/a+b", "/customers/a,b", "/customers/a=b", "/customers/a!b", "/customers/(a)", "/customers/a$b",
+        "/customers/*", "/customers/**", "/*", "/a*b/7", // a star sent as text
+        "/customers/..", "/./customers", "/customers/...", // dots only
+        "customers/7", "", // not a path
+    ] {
+        assert_eq!(offered(path), None, "{path:?}");
+    }
+}
+
+#[test]
+fn a_rule_is_offered_for_get_and_head_only() {
+    let rules = [allow("/base")];
+    let suggest = ferrum_vault::engine::path_rules::suggest;
+    assert_eq!(suggest(&rules, "HEAD", "/customers/7"), Some(PathRule::new("HEAD", "/customers/*", Then::Allow)));
+    for m in ["POST", "PUT", "PATCH", "DELETE", "*", "get", "", "OPTIONS"] {
+        assert_eq!(suggest(&rules, m, "/customers/7"), None, "{m}");
+    }
+}
+
+#[test]
+fn a_rule_is_offered_only_to_a_sound_list_with_room_that_lacks_it() {
+    let suggest = ferrum_vault::engine::path_rules::suggest;
+    // never a key's first rule
+    assert_eq!(suggest(&[], "GET", "/customers/7"), None);
+    // the rule standing for rules the confirmed settings lost, and every list that is not sound
+    assert_eq!(suggest(&[PathRule::matches_nothing()], "GET", "/customers/7"), None);
+    assert_eq!(suggest(&[allow("/base"), PathRule::matches_nothing()], "GET", "/customers/7"), None);
+    assert_eq!(suggest(&[allow("/base"), PathRule::new("GET", "/a*b", Then::Allow)], "GET", "/customers/7"), None);
+    assert_eq!(suggest(&[allow("/base"), PathRule::new("GET", "/a", Then::Other("deny".into()))], "GET", "/customers/7"), None);
+    // a full list: 63 rules take one more, 64 none
+    let many = |n: usize| -> Vec<PathRule> { (0..n).map(|i| allow(&format!("/r{i}"))).collect() };
+    assert!(suggest(&many(MAX_RULES - 1), "GET", "/customers/7").is_some());
+    assert_eq!(suggest(&many(MAX_RULES), "GET", "/customers/7"), None);
+    assert_eq!(suggest(&many(MAX_RULES + 1), "GET", "/customers/7"), None);
+    // the same method and pattern is in the list, whatever it decides
+    for then in [Then::Allow, Then::Ask, Then::Block] {
+        assert_eq!(suggest(&[allow("/base"), PathRule::new("GET", "/customers/*", then)], "GET", "/customers/7"), None);
+    }
+    assert!(suggest(&[allow("/base"), PathRule::new("HEAD", "/customers/*", Then::Allow)], "GET", "/customers/7").is_some(), "another method's rule is another rule");
+}

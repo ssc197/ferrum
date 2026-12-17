@@ -189,6 +189,50 @@ pub fn allowed(rules: &[PathRule]) -> Vec<&PathRule> {
     rules.iter().filter(|r| r.then == Then::Allow).collect()
 }
 
+/// Is `seg` a record's number or id: ASCII digits only, or a UUID (8-4-4-4-12 hex digits)?
+fn is_id(seg: &str) -> bool {
+    let b = seg.as_bytes();
+    if !b.is_empty() && b.iter().all(u8::is_ascii_digit) {
+        return true;
+    }
+    b.len() == 36 && b.iter().enumerate().all(|(n, c)| if matches!(n, 8 | 13 | 18 | 23) { *c == b'-' } else { c.is_ascii_hexdigit() })
+}
+
+/// The `allow` rule a card may offer to add for the read `method` `path` (the path under the
+/// key's base, without the query, as sent) that none of `rules` allows. None when there is
+/// nothing safe to offer:
+///
+/// * the key has no rules yet (a first rule changes what every other read of the key does, so
+///   it is made in the key's form), its list is not sound, or it is full;
+/// * the method is not `GET` or `HEAD`;
+/// * a segment of the path is not plain ([`is_plain`]);
+/// * every segment would be a wildcard;
+/// * a rule of this method and pattern is in the list already.
+///
+/// The pattern is the path itself: a segment that is a number or a UUID becomes `*`, every
+/// other segment stays as it was sent. Nothing else of the request shapes it.
+pub fn suggest(rules: &[PathRule], method: &str, path: &str) -> Option<PathRule> {
+    if rules.is_empty() || rules.len() >= MAX_RULES || check_rules(rules).is_err() {
+        return None;
+    }
+    if !matches!(method, "GET" | "HEAD") || !path.starts_with('/') {
+        return None;
+    }
+    let segs = segments(path);
+    if !segs.iter().all(|s| is_plain(s)) || segs.iter().all(|s| is_id(s)) {
+        return None;
+    }
+    let pattern: String = segs.iter().map(|s| if is_id(s) { "/*".to_string() } else { format!("/{s}") }).collect();
+    let rule = PathRule::new(method, &pattern, Then::Allow);
+    if check_rule(&rule).is_err() || !matches_narrowly(&rule.path, path) {
+        return None;
+    }
+    if rules.iter().any(|r| r.method == rule.method && r.path == rule.path) {
+        return None;
+    }
+    Some(rule)
+}
+
 // ------------------------------------------------------------------------------- matching
 
 /// How one kind of pattern reads its segments.

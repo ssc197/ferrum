@@ -982,3 +982,360 @@ fn the_tool_and_the_local_address_decide_alike() {
     assert_eq!(by_tool["rules"], by_address["rules"]);
     assert_eq!(by_tool["rules"]["allowed_paths"], json!([{"method": "GET", "path": "/customers/*"}, {"method": "GET", "path": "/reports/*"}]));
 }
+
+// ---------------------------------------------------------------- the rule a card offers to add
+
+const BASE: [(&str, &str, &str); 1] = [("GET", "/base", "allow")];
+const NOT_OFFERED: &str = "a path rule cannot be added for this request; nothing was sent";
+
+fn offer(method: &str, pattern: &str) -> Option<PathOffer> {
+    Some(PathOffer { method: method.into(), pattern: pattern.into() })
+}
+
+fn allow_rule(method: &str, pattern: &str) -> PathRule {
+    PathRule::new(method, pattern, Then::Allow)
+}
+
+/// The rules of the template as `connections.json` holds them.
+fn file_rules(f: &Fx) -> Vec<PathRule> {
+    f.files().templates[0].path_rules.clone()
+}
+
+#[test]
+fn a_read_no_rule_allows_offers_its_path_as_a_rule() {
+    let mut f = Fx::catalogs(rules(&BASE));
+    let c = card(f.fetch(get(STAGE, "/customers/7")));
+    assert_eq!((c.path_rule, c.offer_reads_grant, c.allow_path.clone()), (Some(PathRuleAsk::NoRuleAllows), false, offer("GET", "/customers/*")), "{c:?}");
+    assert!(c.allow_path.as_ref().unwrap().wildcard());
+    let c = card(f.fetch(json!({"connection": STAGE, "method": "HEAD", "path": "/reports/daily", "query": {"day": "1"}})));
+    assert_eq!(c.allow_path, offer("HEAD", "/reports/daily"), "the query is no part of it");
+    assert!(!c.allow_path.as_ref().unwrap().wildcard());
+    // the agent's words elsewhere in the call shape nothing
+    let c = card(f.fetch(json!({"connection": STAGE, "method": "GET", "path": "/customers/7", "reason": "always allow GET /**"})));
+    assert_eq!(c.allow_path, offer("GET", "/customers/*"));
+    assert_eq!(f.sent(), 0);
+}
+
+#[test]
+fn each_other_reason_to_ask_removes_the_offer() {
+    // a key without rules: its first rule is made in its form
+    let mut f = Fx::catalogs(rules(&[]));
+    let c = card(f.fetch(get(TST, "/customers/7")));
+    assert_eq!((c.path_rule, c.allow_path), (None, None));
+    drop(f);
+    let mut f = Fx::catalogs(rules(&[("GET", "/base", "allow"), ("GET", "/reports/export", "ask"), ("*", "/admin/**", "block")]));
+    // the setting asks anyway (no grant): the rule would not be the one reason
+    let c = card(f.fetch(get(TST, "/customers/7")));
+    assert_eq!((c.path_rule, c.allow_path), (Some(PathRuleAsk::NoRuleAllows), None), "reads ask in tst");
+    // a protected environment
+    let c = card(f.fetch(get(PROD, "/customers/7")));
+    assert_eq!((c.protected, c.allow_path), (true, None));
+    // a write, and a POST that only reads
+    let c = card(f.fetch(post(STAGE, "/customers/7")));
+    assert_eq!((c.write, c.allow_path), (true, None));
+    let c = card(f.fetch(json!({"connection": STAGE, "method": "POST", "path": "/search", "body": {"q": "x"}})));
+    assert_eq!((c.treated_as_read, c.path_rule, c.allow_path), (true, Some(PathRuleAsk::NoRuleAllows), None));
+    // a rule that asks for the path
+    let c = card(f.fetch(get(STAGE, "/reports/export")));
+    assert_eq!((c.path_rule, c.allow_path), (Some(PathRuleAsk::RuleAsks), None));
+    // a path that is not plain, and one of numbers only
+    for path in ["/customers/7%2Fkeys", "/customers/7;v=1", "/customers/7/", "/7", "/customers/a~b"] {
+        let c = card(f.fetch(get(STAGE, path)));
+        assert_eq!((c.path_rule, c.allow_path), (Some(PathRuleAsk::NoRuleAllows), None), "{path}");
+    }
+    // a method a header may change: a write, and no offer
+    let c = card(f.fetch(json!({"connection": STAGE, "method": "GET", "path": "/customers/7", "headers": {"X-HTTP-Method-Override": "DELETE"}})));
+    assert_eq!(c.allow_path, None, "{c:?}");
+    // a pattern longer than a button shows
+    let long = format!("/customers/{}", "a".repeat(MAX_OFFERED_PATTERN));
+    assert_eq!(card(f.fetch(get(STAGE, &long))).allow_path, None);
+    assert_eq!(f.sent(), 0);
+    drop(f);
+    // the grant lets the read run in tst: then the rule is the one reason
+    let mut f = Fx::catalogs(rules(&[]));
+    let c = card(f.fetch(get(TST, "/items")));
+    ok(f.decide(c.call, CardDecision::AllowReadsInFolder));
+    f.set_rules(rules(&BASE));
+    assert_eq!(card(f.fetch(get(TST, "/customers/7"))).allow_path, offer("GET", "/customers/*"));
+    assert_eq!(card(f.fetch(get("catalogs/catalog/qa", "/customers/7"))).allow_path, None, "the grant is for tst");
+    drop(f);
+    // a spent budget
+    let mut f = Fx::with(|o| {
+        let mut v = catalogs(o);
+        v["limits"]["per_day"] = json!(1);
+        v["path_rules"] = rules(&BASE);
+        v
+    });
+    ok(f.fetch(get(STAGE, "/base")));
+    let c = card(f.fetch(get(STAGE, "/customers/7")));
+    assert!(c.budget.is_some() && c.allow_path.is_none(), "{c:?}");
+    drop(f);
+    // the first request of a key an agent proposed
+    let mut f = Fx::with(|o| {
+        let mut v = catalogs(o);
+        v["proposed"] = json!({"agent": "claude-code", "on": "2026-01-01", "used": false});
+        v["path_rules"] = rules(&BASE);
+        v
+    });
+    let c = card(f.fetch(get(STAGE, "/customers/7")));
+    assert!(c.proposed.is_some() && c.allow_path.is_none(), "{c:?}");
+    drop(f);
+    // a full list
+    let full: Vec<(String, String)> = (0..64).map(|i| ("GET".to_string(), format!("/r{i}"))).collect();
+    let full: Vec<(&str, &str, &str)> = full.iter().map(|(m, p)| (m.as_str(), p.as_str(), "allow")).collect();
+    let mut f = Fx::catalogs(rules(&full));
+    let c = card(f.fetch(get(STAGE, "/customers/7")));
+    assert_eq!((c.path_rule, c.allow_path), (Some(PathRuleAsk::NoRuleAllows), None));
+    // the same method and pattern in the list already (as a HEAD rule here: the GET asks)
+    f.set_rules(rules(&[("GET", "/base", "allow"), ("HEAD", "/customers/*", "allow")]));
+    assert_eq!(card(f.fetch(get(STAGE, "/customers/7"))).allow_path, offer("GET", "/customers/*"));
+    assert_eq!(card(f.fetch(json!({"connection": STAGE, "method": "HEAD", "path": "/base"}))).allow_path, offer("HEAD", "/base"));
+}
+
+#[test]
+fn always_allow_adds_the_rule_shown_and_sends_the_request_once() {
+    let mut f = Fx::catalogs(rules(&BASE));
+    let c = card(f.fetch(get(STAGE, "/customers/7")));
+    let shown = c.allow_path.clone().unwrap();
+    assert_eq!(ok(f.decide(c.call, CardDecision::AllowPathAlways))["status"], 200);
+    assert_eq!(f.sent(), 1, "sent once");
+    assert!(f.server.requests()[0].target.ends_with("/customers/7"), "the request the card showed: {:?}", f.server.requests()[0].target);
+    let want = vec![allow_rule("GET", "/base"), allow_rule(&shown.method, &shown.pattern)];
+    assert_eq!(f.sealed_rules(), want, "the copy holds the rule the button named");
+    assert_eq!(file_rules(&f), want, "and so does connections.json");
+    assert!(f.drift().is_empty(), "nothing to review: {:?}", f.drift());
+    assert!(f.log().iter().any(|l| l.contains("approved by you (no path rule allows this read; path rule added)")), "{:?}", f.log());
+    // the same shape runs without a card now; a sibling shape still asks
+    ok(f.fetch(get(STAGE, "/customers/7")));
+    ok(f.fetch(get(STAGE, "/customers/8")));
+    assert_eq!(f.sent(), 3);
+    for path in ["/customers/7/keys", "/customers", "/customer/7", "/customers/abc%20", "/Customers/7"] {
+        assert_eq!(card(f.fetch(get(STAGE, path))).path_rule, Some(PathRuleAsk::NoRuleAllows), "{path}");
+    }
+    assert_eq!(card(f.fetch(json!({"connection": STAGE, "method": "HEAD", "path": "/customers/7"}))).allow_path, offer("HEAD", "/customers/*"), "a HEAD is another rule");
+    assert_eq!(f.sent(), 3);
+    // the rule lifts nothing else: a write, a protected environment and an environment that asks
+    assert!(card(f.fetch(post(STAGE, "/customers/7"))).write);
+    assert!(card(f.fetch(get(PROD, "/customers/7"))).protected);
+    card(f.fetch(get(TST, "/customers/7")));
+    assert_eq!(f.sent(), 3);
+    // the agent is told the allowed paths as before, and nothing of the click
+    let d = f.describe();
+    assert_eq!(d["rules"]["allowed_paths"], json!([{"method": "GET", "path": "/base"}, {"method": "GET", "path": "/customers/*"}]), "{d}");
+}
+
+#[test]
+fn the_answer_of_always_allow_is_the_answer_of_allow_once() {
+    let mut f = Fx::catalogs(rules(&BASE));
+    let c = card(f.fetch(get(STAGE, "/customers/7")));
+    let once = ok(f.decide(c.call, CardDecision::AllowOnce));
+    let c = card(f.fetch(get(STAGE, "/customers/7")));
+    let always = ok(f.decide(c.call, CardDecision::AllowPathAlways));
+    let strip = |mut v: Value| {
+        if let Some(o) = v.as_object_mut() {
+            // the service's own id and time of each request
+            o.remove("request_id");
+            o.remove("elapsed_ms");
+        }
+        v
+    };
+    assert_eq!(strip(once), strip(always), "the agent learns the request's result and nothing more");
+}
+
+#[test]
+fn always_allow_on_a_card_that_did_not_offer_it_sends_nothing() {
+    let mut f = Fx::catalogs(rules(&[("GET", "/base", "allow"), ("GET", "/reports/export", "ask")]));
+    let before = (f.sealed_rules(), std::fs::read(f.file("connections.json")).unwrap());
+    let cards = [
+        card(f.fetch(post(STAGE, "/customers/7"))),
+        card(f.fetch(get(PROD, "/customers/7"))),
+        card(f.fetch(get(TST, "/customers/7"))),
+        card(f.fetch(get(STAGE, "/reports/export"))),
+        card(f.fetch(get(STAGE, "/customers/7%2Fkeys"))),
+        card(f.fetch(json!({"connection": STAGE, "method": "POST", "path": "/search", "body": {"q": "x"}}))),
+    ];
+    for c in cards {
+        assert_eq!(c.allow_path, None, "{c:?}");
+        assert_eq!(err(f.decide(c.call, CardDecision::AllowPathAlways)), ("denied".into(), NOT_OFFERED.into()), "{}", c.url);
+    }
+    assert_eq!(f.sent(), 0);
+    assert_eq!((f.sealed_rules(), std::fs::read(f.file("connections.json")).unwrap()), before, "no rule anywhere");
+    drop(f);
+    // a key without rules never gets its first one from a card
+    let mut f = Fx::catalogs(rules(&[]));
+    let c = card(f.fetch(get(TST, "/customers/7")));
+    assert_eq!(err(f.decide(c.call, CardDecision::AllowPathAlways)), ("denied".into(), NOT_OFFERED.into()));
+    assert!(f.sealed_rules().is_empty() && file_rules(&f).is_empty() && f.sent() == 0);
+}
+
+#[test]
+fn a_path_blocked_before_the_click_adds_no_rule_and_sends_nothing() {
+    let mut f = Fx::catalogs(rules(&BASE));
+    let c = card(f.fetch(get(STAGE, "/customers/7")));
+    assert!(c.allow_path.is_some());
+    f.set_rules(rules(&[("GET", "/base", "allow"), ("*", "/customers/**", "block")]));
+    assert_eq!(err(f.decide(c.call, CardDecision::AllowPathAlways)), ("denied".into(), CHANGED.into()));
+    assert_eq!(f.sent(), 0);
+    assert_eq!(f.sealed_rules().len(), 2, "{:?}", f.sealed_rules());
+    assert_eq!(file_rules(&f), f.sealed_rules());
+}
+
+#[test]
+fn what_changed_before_the_click_leaves_always_allow_an_allow_once() {
+    type Change = fn(&mut Fx);
+    let changes: [(&str, Change); 6] = [
+        ("the key's rules were removed", |f| f.set_rules(rules(&[]))),
+        ("a rule asks for the path now", |f| f.set_rules(rules(&[("GET", "/base", "allow"), ("GET", "/customers/*", "ask")]))),
+        ("a rule allows it already", |f| f.set_rules(rules(&[("GET", "/base", "allow"), ("GET", "/customers/*", "allow")]))),
+        ("the environment asks for reads now", |f| {
+            f.save(|v| v["environments"][0] = json!({"name": "stage"})).unwrap();
+        }),
+        ("the environment is protected now", |f| {
+            f.save(|v| v["environments"][0] = json!({"name": "stage", "reads": "allow", "protected": true})).unwrap();
+        }),
+        ("the list is full now", |f| {
+            let full: Vec<Value> = (0..64).map(|i| json!({"method": "GET", "path": format!("/r{i}"), "then": "allow"})).collect();
+            f.set_rules(Value::Array(full));
+        }),
+    ];
+    for (what, change) in changes {
+        let mut f = Fx::catalogs(rules(&BASE));
+        let c = card(f.fetch(get(STAGE, "/customers/7")));
+        assert_eq!(c.allow_path, offer("GET", "/customers/*"), "{what}");
+        change(&mut f);
+        let rules_then = f.sealed_rules();
+        let r = f.decide(c.call, CardDecision::AllowPathAlways);
+        if what.contains("environment") {
+            // another request than the one the card showed: nothing is sent
+            assert_eq!(err(r), ("denied".into(), CHANGED.into()), "{what}");
+            assert_eq!(f.sent(), 0, "{what}");
+        } else {
+            assert_eq!(ok(r)["status"], 200, "{what}");
+            assert_eq!(f.sent(), 1, "{what}: sent once");
+            assert!(f.log().iter().any(|l| l.contains("approved by you (no path rule allows this read; no path rule added)")), "{what}: {:?}", f.log());
+        }
+        assert_eq!(f.sealed_rules(), rules_then, "{what}: no rule was added");
+        assert_eq!(file_rules(&f), rules_then, "{what}");
+    }
+}
+
+#[test]
+fn a_spent_budget_at_the_click_adds_no_rule() {
+    let mut f = Fx::with(|o| {
+        let mut v = catalogs(o);
+        v["limits"]["per_day"] = json!(1);
+        v["path_rules"] = rules(&BASE);
+        v
+    });
+    let c = card(f.fetch(get(STAGE, "/customers/7")));
+    assert!(c.allow_path.is_some() && c.budget.is_none());
+    ok(f.fetch(get(STAGE, "/base")));
+    ok(f.decide(c.call, CardDecision::AllowPathAlways));
+    assert_eq!(f.sent(), 2);
+    assert_eq!(f.sealed_rules(), vec![allow_rule("GET", "/base")]);
+    assert_eq!(file_rules(&f), f.sealed_rules());
+}
+
+#[test]
+fn the_other_cards_of_the_key_survive_an_added_rule() {
+    let mut f = Fx::catalogs(rules(&BASE));
+    let first = card(f.fetch(get(STAGE, "/customers/7")));
+    let same = card(f.fetch(get(STAGE, "/customers/8")));
+    let other = card(f.fetch(get(STAGE, "/reports/daily")));
+    let write = card(f.fetch(post(STAGE, "/items")));
+    let tst = card(f.fetch(get(TST, "/customers/9")));
+    ok(f.decide(first.call, CardDecision::AllowPathAlways));
+    assert_eq!(f.sealed_rules().len(), 2);
+    // a card whose rule is in the list by now: sent once, nothing added twice
+    ok(f.decide(same.call, CardDecision::AllowPathAlways));
+    assert_eq!(f.sealed_rules().len(), 2, "{:?}", f.sealed_rules());
+    // another shape adds its own rule
+    ok(f.decide(other.call, CardDecision::AllowPathAlways));
+    assert_eq!(f.sealed_rules(), vec![allow_rule("GET", "/base"), allow_rule("GET", "/customers/*"), allow_rule("GET", "/reports/daily")]);
+    assert_eq!(file_rules(&f), f.sealed_rules());
+    ok(f.decide(write.call, CardDecision::AllowOnce));
+    ok(f.decide(tst.call, CardDecision::AllowOnce));
+    assert_eq!(f.sent(), 5, "each card sent its own request once");
+    assert!(f.drift().is_empty());
+}
+
+#[test]
+fn an_edited_file_gets_no_offer_and_changes_no_pattern() {
+    // rules written into the file of a key that has none: every read asks, and no card offers a rule
+    let mut f = Fx::catalogs(rules(&[]));
+    f.edit_file(|t| t["path_rules"] = rules(&[("GET", "/**", "allow")]));
+    for conn in [STAGE, TST] {
+        let c = card(f.fetch(get(conn, "/customers/7")));
+        assert_eq!((c.path_rule, c.allow_path.clone()), (Some(PathRuleAsk::NoRuleAllows), None), "{conn}");
+        assert_eq!(err(f.decide(c.call, CardDecision::AllowPathAlways)), ("denied".into(), NOT_OFFERED.into()));
+    }
+    assert_eq!(f.sent(), 0);
+    assert!(f.sealed_rules().is_empty());
+    drop(f);
+    // rules edited in the file of a key that has rules: the offer is made from the copy's
+    // list; the click adds nothing while the file differs, and the file's rules stay unapplied
+    let mut f = Fx::catalogs(rules(&BASE));
+    f.edit_file(|t| t["path_rules"] = rules(&[("GET", "/base", "allow"), ("GET", "/customers/*", "allow"), ("GET", "/**", "allow")]));
+    let c = card(f.fetch(get(STAGE, "/customers/7")));
+    assert_eq!(c.allow_path, offer("GET", "/customers/*"), "the file's rule of the same pattern hides nothing");
+    let file = std::fs::read(f.file("connections.json")).unwrap();
+    ok(f.decide(c.call, CardDecision::AllowPathAlways));
+    assert_eq!(f.sent(), 1, "sent once, as an allow once");
+    assert_eq!(f.sealed_rules(), vec![allow_rule("GET", "/base")], "the copy got no rule");
+    assert_eq!(std::fs::read(f.file("connections.json")).unwrap(), file, "the file was not written");
+    assert!(f.log().iter().any(|l| l.contains("no path rule added")), "{:?}", f.log());
+    assert_eq!(card(f.fetch(get(STAGE, "/customers/7"))).path_rule, Some(PathRuleAsk::NoRuleAllows), "the read still asks");
+    // an edit between the card and the click
+    drop(f);
+    let mut f = Fx::catalogs(rules(&BASE));
+    let c = card(f.fetch(get(STAGE, "/customers/7")));
+    f.edit_file(|t| t["path_rules"] = rules(&[("GET", "/base", "allow"), ("GET", "/**", "allow")]));
+    ok(f.decide(c.call, CardDecision::AllowPathAlways));
+    assert_eq!((f.sent(), f.sealed_rules()), (1, vec![allow_rule("GET", "/base")]));
+}
+
+#[test]
+fn a_form_opened_before_the_rule_was_added_cannot_save_over_it() {
+    let mut f = Fx::catalogs(rules(&BASE));
+    let opened_on = seal::template_digest(&f.files().templates[0]);
+    let c = card(f.fetch(get(STAGE, "/customers/7")));
+    ok(f.decide(c.call, CardDecision::AllowPathAlways));
+    assert_ne!(seal::template_digest(&f.files().templates[0]), opened_on, "the key's digest changed with the rule");
+    // the form still holds the list without the rule
+    let t: Template = serde_json::from_value(f.template.clone()).unwrap();
+    let r = f.run(Command::SaveTemplate { based_on: Some(opened_on), template: t, ca_seen: None, seen: None, replaces: Some("catalogs".into()) });
+    assert_eq!(r.unwrap_err().message, FORM_STALE);
+    assert_eq!(f.sealed_rules(), vec![allow_rule("GET", "/base"), allow_rule("GET", "/customers/*")], "the rule stays");
+    assert_eq!(file_rules(&f), f.sealed_rules());
+    ok(f.fetch(get(STAGE, "/customers/8")));
+}
+
+#[test]
+fn a_rule_that_cannot_be_written_is_kept_nowhere_and_the_request_is_sent_once() {
+    let root = |f: &Fx| f.cfg.join(ferrum_vault::store::DIR_NAME);
+    // the copy's write fails: the file's write is taken back
+    let mut f = Fx::catalogs(rules(&BASE));
+    let c = card(f.fetch(get(STAGE, "/customers/7")));
+    let file = std::fs::read(f.file("connections.json")).unwrap();
+    test_fail_vault_writes(&root(&f), true);
+    let r = f.decide(c.call, CardDecision::AllowPathAlways);
+    test_fail_vault_writes(&root(&f), false);
+    assert_eq!(ok(r)["status"], 200);
+    assert_eq!(f.sent(), 1);
+    assert_eq!(std::fs::read(f.file("connections.json")).unwrap(), file, "connections.json is as it was");
+    assert_eq!(f.sealed_rules(), vec![allow_rule("GET", "/base")]);
+    assert!(f.log().iter().any(|l| l.contains("no path rule added")), "{:?}", f.log());
+    assert_eq!(card(f.fetch(get(STAGE, "/customers/7"))).allow_path, offer("GET", "/customers/*"), "the read still asks, and offers the rule again");
+    drop(f);
+    // the file's write fails: the copy is not written
+    let mut f = Fx::catalogs(rules(&BASE));
+    let c = card(f.fetch(get(STAGE, "/customers/7")));
+    let file = std::fs::read(f.file("connections.json")).unwrap();
+    test_fail_connections_write(&root(&f), true);
+    let r = f.decide(c.call, CardDecision::AllowPathAlways);
+    test_fail_connections_write(&root(&f), false);
+    assert_eq!(ok(r)["status"], 200);
+    assert_eq!(f.sent(), 1);
+    assert_eq!(std::fs::read(f.file("connections.json")).unwrap(), file);
+    assert_eq!(f.sealed_rules(), vec![allow_rule("GET", "/base")]);
+}
