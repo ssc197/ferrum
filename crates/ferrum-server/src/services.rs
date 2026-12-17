@@ -22,6 +22,7 @@ pub fn is_open(m: &Msg) -> bool {
             | Msg::OpenReplace(_)
             | Msg::OpenGit(_)
             | Msg::OpenLsp(_)
+            | Msg::OpenLspStore(_)
             | Msg::OpenTerminal(_)
             | Msg::OpenAgentHost(_)
             | Msg::OpenAgentChild(_)
@@ -40,6 +41,10 @@ pub fn open(cx: &Cx, m: Msg) -> OpenResult {
         Msg::OpenReplace(o) => (Box::new(ReplaceSvc::open(cx, o)), 0),
         Msg::OpenGit(o) => (Box::new(GitSvc::open(cx, o)), 0),
         Msg::OpenLsp(_) => (Box::new(crate::lsp::LspSvc::open(cx)), 0),
+        Msg::OpenLspStore(_) if crate::switches::without_cap(ferrum_remote_proto::version::CAP_LSP_INSTALL) => {
+            return Err((code::UNSUPPORTED, "this server keeps no language servers".into()));
+        }
+        Msg::OpenLspStore(_) => (Box::new(crate::lspstore::StoreSvc::open(cx)), 0),
         Msg::OpenTerminal(o) => {
             // `Opened.info`: a terminal agent's real program (empty for an ordinary terminal)
             let t = crate::term::TermSvc::open(cx, o)?;

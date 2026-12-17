@@ -84,6 +84,10 @@ struct Inner {
     reaped: AtomicBool,
     /// True once the reader thread has stopped consuming stdout.
     reader_done: Mutex<bool>,
+    /// The first lines the server wrote to its standard error (bounded), and whether that
+    /// stream has ended: what a program that cannot run says before it exits.
+    stderr_head: Mutex<(Vec<String>, bool)>,
+    stderr_cv: Condvar,
     reader_cv: Condvar,
     root: PathBuf,
     /// The server's pid (valid for process-tree calls until the child is reaped).
@@ -348,6 +352,8 @@ impl LspClient {
             exited: AtomicBool::new(false),
             reaped: AtomicBool::new(false),
             reader_done: Mutex::new(false),
+            stderr_head: Mutex::new((Vec::new(), false)),
+            stderr_cv: Condvar::new(),
             reader_cv: Condvar::new(),
             root: root.clone(),
             pid,
@@ -372,8 +378,17 @@ impl LspClient {
         })?;
         // stderr
         let n2 = name.clone();
+        let ein = inner.clone();
         std::thread::Builder::new().name(format!("lsp-err-{name}")).spawn(move || {
-            drain_stderr(BufReader::new(stderr), |l| log::debug!("lsp[{n2}] stderr: {l}"));
+            drain_stderr(BufReader::new(stderr), |l| {
+                log::debug!("lsp[{n2}] stderr: {l}");
+                let mut head = lock(&ein.stderr_head);
+                if head.0.len() < STDERR_HEAD_LINES && !l.trim().is_empty() {
+                    head.0.push(l.chars().take(STDERR_HEAD_CHARS).collect());
+                }
+            });
+            lock(&ein.stderr_head).1 = true;
+            ein.stderr_cv.notify_all();
         })?;
         // reader
         let rin = inner.clone();
@@ -464,6 +479,13 @@ impl LspClient {
     pub fn is_alive(&self) -> bool {
         lock(&self.inner.state).phase != Phase::Dead
     }
+    /// The first non-empty lines the server wrote to its standard error (at most a few short
+    /// ones). When the server exits before it answered `initialize`, they are complete by the
+    /// time [`LspEvent::ServerExited`] is polled (bounded wait for the stream's end).
+    pub fn stderr_head(&self) -> Vec<String> {
+        lock(&self.inner.stderr_head).0.clone()
+    }
+
     pub fn capabilities(&self) -> Option<Arc<ServerCapabilities>> {
         lock(&self.inner.caps).clone()
     }
@@ -824,6 +846,12 @@ fn poll_for_exit(inner: &Inner) {
 
 /// Longest stderr line kept; the rest of an over-long line is discarded.
 const MAX_STDERR_LINE: usize = 8 * 1024;
+
+/// How much of the start of a server's standard error is kept ([`LspClient::stderr_head`]).
+const STDERR_HEAD_LINES: usize = 8;
+const STDERR_HEAD_CHARS: usize = 300;
+/// How long an exit before `initialize` was answered waits for the end of standard error.
+const STDERR_HEAD_WAIT: Duration = Duration::from_millis(300);
 
 /// Read `r` to EOF line by line, passing lossily-decoded, length-capped lines
 /// to `f`. Never stops on invalid UTF-8 (closing the pipe would kill the
@@ -1356,7 +1384,22 @@ impl Inner {
                 None => self.emit(LspEvent::Response { id: RequestId(id), method: p.method, result: Err(err) }),
             }
         }
-        self.emit(LspEvent::ServerExited { code, expected: self.exit_expected.load(Ordering::SeqCst) });
+        let expected = self.exit_expected.load(Ordering::SeqCst);
+        // A program that could not run said why on its standard error and is gone: let that
+        // be read before the exit is reported (never longer than the bound; a process that
+        // inherited the stream may keep it open).
+        if !expected && lock(&self.caps).is_none() {
+            let deadline = Instant::now() + STDERR_HEAD_WAIT;
+            let mut head = lock(&self.stderr_head);
+            while !head.1 {
+                let now = Instant::now();
+                if now >= deadline {
+                    break;
+                }
+                head = self.stderr_cv.wait_timeout(head, deadline - now).unwrap_or_else(|e| e.into_inner()).0;
+            }
+        }
+        self.emit(LspEvent::ServerExited { code, expected });
     }
 
     fn wait_not_starting(&self, deadline: Instant) -> Phase {

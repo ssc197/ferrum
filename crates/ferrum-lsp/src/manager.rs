@@ -145,6 +145,43 @@ pub enum ManagerEvent {
     /// The command check ([`LspManager::set_command_check`]) refused to spawn the server.
     /// Emitted once per server; no retries.
     ServerRefused { server: ServerKey, command: String, reason: String },
+    /// A program the embedder installed itself ([`LspManager::set_own_programs`]) cannot be
+    /// executed on this system: it could not be spawned, or it exited before it answered
+    /// `initialize` and said that the system lacks what it needs. `reason` is one line.
+    /// Emitted once per start; the server is not started again by itself.
+    ServerCannotRun { server: ServerKey, command: String, reason: String },
+}
+
+/// Says whether a program (the path the command check answered) is one the embedder installed
+/// itself. See [`LspManager::set_own_programs`].
+pub type OwnPrograms = std::sync::Arc<dyn Fn(&Path) -> bool + Send + Sync>;
+
+/// The line of `lines` (a program's first standard error lines) that says the system cannot
+/// run the program: a missing or too old C library, a missing shared library, a missing
+/// loader, a file of another architecture.
+pub fn loader_message(lines: &[String]) -> Option<&str> {
+    const SIGNS: [&str; 9] = [
+        "GLIBC",
+        "GLIBCXX",
+        "libstdc++",
+        "error while loading shared libraries",
+        "Error loading shared library",
+        "Error relocating",
+        "cannot open shared object file",
+        "Exec format error",
+        "cannot execute",
+    ];
+    lines.iter().map(String::as_str).find(|l| SIGNS.iter().any(|s| l.contains(s)))
+}
+
+/// Does this spawn error say that the system cannot execute the file at all: no loader for it
+/// (`ENOENT` for a file that exists), not a program of this system (`ENOEXEC`), or no permission
+/// to run anything from where it lies (`EACCES`)? Every other error (`EAGAIN`, `ENOMEM`,
+/// `EMFILE`, `ETXTBSY`, ...) may pass and is not one.
+pub fn cannot_execute(err: &std::io::Error) -> bool {
+    /// `ENOEXEC` on Linux and macOS.
+    const ENOEXEC: i32 = 8;
+    matches!(err.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied) || (cfg!(unix) && err.raw_os_error() == Some(ENOEXEC))
 }
 
 /// Decides, right before every spawn (first start and restarts), which program a server
@@ -193,6 +230,8 @@ struct Slot {
     /// Set while a detached graceful shutdown of the previous process is still running;
     /// the restart waits for it (the new server must not start next to the old tree).
     stopping: Option<Arc<AtomicBool>>,
+    /// The running program is one the embedder installed ([`LspManager::set_own_programs`]).
+    own: bool,
 }
 
 pub struct LspManager {
@@ -209,6 +248,7 @@ pub struct LspManager {
     doc_server: HashMap<String, ServerKey>,
     pending_events: Vec<ManagerEvent>,
     command_check: Option<CommandCheck>,
+    own_programs: Option<OwnPrograms>,
     sup: Supervisor,
     default_limits: ResourceLimits,
     /// Per primary language id.
@@ -249,6 +289,7 @@ impl LspManager {
             doc_server: HashMap::new(),
             pending_events: Vec::new(),
             command_check: None,
+            own_programs: None,
             sup,
             default_limits: ResourceLimits::default(),
             limits: HashMap::new(),
@@ -350,6 +391,14 @@ impl LspManager {
         self.command_check = Some(check);
     }
 
+    /// Tell the manager which programs the embedder installed itself (asked with the path the
+    /// command check answered). Such a program that the system cannot execute is reported
+    /// once ([`ManagerEvent::ServerCannotRun`]) and left alone: starting it again would fail
+    /// the same way. Every other failure, and every other program, is handled as before.
+    pub fn set_own_programs(&mut self, own: OwnPrograms) {
+        self.own_programs = Some(own);
+    }
+
     /// Replace the server table (affects servers started afterwards).
     pub fn set_configs(&mut self, configs: Vec<ServerConfig>) {
         self.set_configs_scoped(configs, Vec::new());
@@ -437,6 +486,7 @@ impl LspManager {
                     sup_id: None,
                     mem_kills: Vec::new(),
                     stopping: None,
+                    own: false,
                 },
             );
             self.start_slot(&key, false);
@@ -528,13 +578,18 @@ impl LspManager {
             let Some(client) = &slot.client else { continue };
             for ev in client.poll() {
                 if matches!(ev, LspEvent::ServerExited { expected: false, .. }) {
-                    crashed.push((key.clone(), client.os_memory_limit_hit()));
+                    // An installed program that ended before `initialize` was answered and
+                    // said the system cannot run it.
+                    let unrunnable = if slot.own && client.capabilities().is_none() { loader_message(&client.stderr_head()).map(str::to_string) } else { None };
+                    crashed.push((key.clone(), client.os_memory_limit_hit(), unrunnable));
                 }
                 out.push(ManagerEvent::Lsp { server: key.clone(), event: ev });
             }
         }
-        for (key, os_limit) in crashed {
-            if os_limit {
+        for (key, os_limit, unrunnable) in crashed {
+            if let Some(reason) = unrunnable {
+                self.cannot_run(&key, reason, &mut out);
+            } else if os_limit {
                 // the OS stopped it at the Job Object memory limit: same event as a polled kill
                 let usage = self.usage(&key).unwrap_or_default();
                 let limit = self.limits_for_server(&key).hard_rss.unwrap_or(0);
@@ -684,6 +739,19 @@ impl LspManager {
         }
     }
 
+    /// The installed program of `key` cannot be executed here: no restart, one event.
+    fn cannot_run(&mut self, key: &ServerKey, reason: String, out: &mut Vec<ManagerEvent>) {
+        let Some(slot) = self.servers.get_mut(key) else { return };
+        slot.client = None;
+        if let Some(id) = slot.sup_id.take() {
+            self.sup.unregister(id);
+        }
+        slot.status = ServerStatus::NotInstalled;
+        slot.restart_at = None;
+        log::warn!("language server `{}` cannot run here: {reason}", slot.config.command);
+        out.push(ManagerEvent::ServerCannotRun { server: key.clone(), command: slot.config.command.clone(), reason });
+    }
+
     fn on_crash(&mut self, key: &ServerKey, reason: String, out: &mut Vec<ManagerEvent>) {
         let Some(slot) = self.servers.get_mut(key) else { return };
         slot.client = None;
@@ -717,9 +785,13 @@ impl LspManager {
         slot.restart_at = None;
         slot.stopping = None;
         let mut config = slot.config.clone();
+        slot.own = false;
         if let Some(check) = &self.command_check {
             match check_first(check, &mut config, &key.root) {
-                Ok(program) => config.command = program.to_string_lossy().into_owned(),
+                Ok(program) => {
+                    slot.own = self.own_programs.as_ref().is_some_and(|own| own(&program));
+                    config.command = program.to_string_lossy().into_owned();
+                }
                 Err(crate::ProgramError::NotFound(why)) => {
                     slot.status = ServerStatus::NotInstalled;
                     log::warn!("language server `{}` not installed: {why}", slot.config.command);
@@ -753,6 +825,16 @@ impl LspManager {
                 slot.status = ServerStatus::Running;
                 let documents = if restart { slot.docs.values().map(|(u, _)| u.clone()).collect() } else { vec![] };
                 self.pending_events.push(ManagerEvent::ServerStarted { server: key.clone(), restart, documents });
+            }
+            // The file is there (it was just checked) and the system cannot execute it: no
+            // loader for it, another architecture, a file system that runs nothing. Any other
+            // spawn failure (no memory, too many processes or files, a file still being
+            // written) may pass: it is handled below like every failed start.
+            Err(e) if slot.own && key.root.is_dir() && e.chain().any(|c| c.downcast_ref::<std::io::Error>().is_some_and(cannot_execute)) => {
+                let reason = e.chain().last().map(|c| c.to_string()).unwrap_or_else(|| format!("{e:#}"));
+                let mut evs = Vec::new();
+                self.cannot_run(key, reason, &mut evs);
+                self.pending_events.extend(evs);
             }
             Err(e) if is_not_found(&e) && key.root.is_dir() => {
                 slot.status = ServerStatus::NotInstalled;

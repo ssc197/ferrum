@@ -11,6 +11,7 @@
 //! translated, the language server and the client agree on Linux paths.
 
 use crate::conn::{Chan, Connection};
+use crate::lspstore::HostFile;
 use crate::Waker;
 use ferrum_lsp::lsp_types::{self, TextDocumentContentChangeEvent, TextDocumentSyncCapability, TextDocumentSyncKind, Uri};
 use ferrum_lsp::manager::ServerStatus;
@@ -44,6 +45,8 @@ pub enum RemoteManagerEvent {
     ServerRestarting { server: RemoteServerKey, attempt: u32, delay: Duration },
     ServerFailed { server: RemoteServerKey, reason: String },
     ServerRefused { server: RemoteServerKey, command: String, reason: String },
+    /// The program the host started from its store cannot be executed there (protocol 22).
+    ServerCannotRun { server: RemoteServerKey, command: String, reason: String },
 }
 
 #[derive(Debug, Clone)]
@@ -56,7 +59,7 @@ pub enum RemoteSupervisionEvent {
     ServerStopped { server: RemoteServerKey, reason: StopReason },
 }
 
-fn config_out(c: &ServerConfig) -> msg::ServerConfigW {
+fn config_out(c: &ServerConfig, files: &[(String, HostFile)]) -> msg::ServerConfigW {
     let mut env: Vec<(String, String)> = c.env.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
     env.sort();
     msg::ServerConfigW {
@@ -67,6 +70,7 @@ fn config_out(c: &ServerConfig) -> msg::ServerConfigW {
         language_ids: c.language_ids.clone(),
         allow_utf8: c.allow_utf8_positions,
         alternatives: c.alternatives.clone(),
+        installable: files.iter().find(|(command, _)| *command == c.command).map(|(_, f)| f.wire()),
     }
 }
 
@@ -193,6 +197,8 @@ pub struct RemoteLsp {
     /// so requests can be sent through `&self` (like `LspClient`).
     pending: std::sync::Mutex<HashMap<u64, (RemoteServerKey, String)>>,
     supervision: Vec<RemoteSupervisionEvent>,
+    /// The files the host may start from its store, by command ([`RemoteLsp::set_host_files`]).
+    host_files: Vec<(String, HostFile)>,
 }
 
 fn status_in(status: u8, reason: u8) -> ServerStatus {
@@ -218,7 +224,17 @@ impl RemoteLsp {
             doc_server: HashMap::new(),
             pending: Default::default(),
             supervision: Vec::new(),
+            host_files: Vec::new(),
         }
+    }
+
+    /// The language server files of the editor's component list for the host's platform, by
+    /// the command each is the program of. They travel with the configurations sent from now
+    /// on (call it before [`RemoteLsp::set_configs_scoped`]): the host starts its stored copy
+    /// of one only while it equals the file named here. Leave it empty for a server without
+    /// the `lsp-install` capability.
+    pub fn set_host_files(&mut self, files: Vec<(String, HostFile)>) {
+        self.host_files = files;
     }
 
     pub fn set_configs(&mut self, configs: Vec<ServerConfig>) {
@@ -227,8 +243,8 @@ impl RemoteLsp {
 
     pub fn set_configs_scoped(&mut self, base: Vec<ServerConfig>, scoped: Vec<(RemotePath, Vec<ServerConfig>)>) {
         self.chan.send(msg::LspSetConfigs {
-            base: base.iter().map(config_out).collect(),
-            scoped: scoped.iter().map(|(r, cs)| (r.clone(), cs.iter().map(config_out).collect())).collect(),
+            base: base.iter().map(|c| config_out(c, &self.host_files)).collect(),
+            scoped: scoped.iter().map(|(r, cs)| (r.clone(), cs.iter().map(|c| config_out(c, &self.host_files)).collect())).collect(),
         });
         self.configs = base;
         self.scoped = scoped;
@@ -446,6 +462,7 @@ impl RemoteLsp {
                         1 => RemoteManagerEvent::ServerNotInstalled { server, command: m.text },
                         2 => RemoteManagerEvent::ServerRestarting { server, attempt: m.num as u32, delay: Duration::from_millis(m.num2) },
                         3 => RemoteManagerEvent::ServerFailed { server, reason: m.text },
+                        5 => RemoteManagerEvent::ServerCannotRun { server, command: m.text, reason: m.text2 },
                         _ => RemoteManagerEvent::ServerRefused { server, command: m.text, reason: m.text2 },
                     });
                 }

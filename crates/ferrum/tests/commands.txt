@@ -263,6 +263,7 @@ ferrum.components.installFromFolder core
 ferrum.components.remove core
 ferrum.components.removeOld core
 ferrum.components.serverDontAsk core
+ferrum.components.serverInstall core
 ferrum.components.serverNotNow core
 ferrum.features.disable core
 ferrum.features.enable core

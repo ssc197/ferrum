@@ -856,6 +856,11 @@ impl Chan {
         }
     }
 
+    /// The link the channel is open on, for a thread that sends on it by itself (`self.id`).
+    pub fn link(&self) -> Option<Link> {
+        self.link.clone()
+    }
+
     /// Messages sent on this channel after the open message.
     pub fn sent(&self) -> u64 {
         self.sent.load(Ordering::Relaxed)

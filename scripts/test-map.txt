@@ -41,7 +41,7 @@
 @agents = ferrum-agent:* ferrum:agent_* ferrum:chat_* ferrum:forge_chat ferrum:forge_agent_mode ferrum-server:agents ferrum-server:agent_guard ferrum:lib:agent @chat
 
 # Remote windows (WSL, SSH, containers) and the server they start.
-@remote = ferrum-remote:* ferrum-remote-proto:* ferrum-server:* ferrum:remote ferrum:remote_launchers ferrum:agent_remote ferrum:agent_remote_container ferrum:agent_remote_ssh ferrum:agent_mode_remote ferrum:lib:host
+@remote = ferrum-remote:* ferrum-remote-proto:* ferrum-server:* ferrum:remote ferrum:remote_launchers ferrum:lsp_install_remote ferrum:agent_remote ferrum:agent_remote_container ferrum:agent_remote_ssh ferrum:agent_mode_remote ferrum:lib:host
 
 # The integrated terminal.
 @terminal = ferrum-term:* ferrum:terminal ferrum:terminal_windows ferrum:lib:terminal
@@ -59,7 +59,7 @@
 @journal = ferrum:journal_* ferrum:signal_quit
 
 # Language servers.
-@lsp = ferrum-lsp:* ferrum:lsp ferrum:lsp_limits ferrum:lsp_install ferrum:lsp_servers ferrum:lib:lsp
+@lsp = ferrum-lsp:* ferrum:lsp ferrum:lsp_limits ferrum:lsp_install ferrum:lsp_install_remote ferrum:lsp_servers ferrum:lib:lsp
 
 # Collaboration.
 @collab = ferrum-collab:* ferrum:collab ferrum:lib:collab
@@ -68,7 +68,7 @@
 @platform = ferrum-platform:* ferrum:cli_info ferrum:watcher_release ferrum:signal_quit ferrum:altgr_keys ferrum-term:*
 
 # Optional components and grammar packs.
-@components = ferrum-components:* ferrum-grammar-pack:* ferrum:components ferrum:components_font ferrum:components_grammars ferrum:lsp_install ferrum:lsp_servers ferrum:forge_components ferrum:extensions_view ferrum:lib:components
+@components = ferrum-components:* ferrum-grammar-pack:* ferrum:components ferrum:components_font ferrum:components_grammars ferrum:lsp_install ferrum:lsp_install_remote ferrum:lsp_servers ferrum:forge_components ferrum:extensions_view ferrum:lib:components
 
 # The look: every suite that paints the window and so uses the shared widgets and the renderer.
 @ui = ferrum:forge_* ferrum:settings_ui ferrum:tooltips ferrum:title_bar_narrow ferrum:layout_controls ferrum:explorer_header ferrum:narrow_text ferrum:dialogs ferrum:brand_icons ferrum:extensions_view ferrum:chat_popups ferrum:chat_select ferrum:chat_links ferrum:chat_pickers ferrum:agent_mode_pane ferrum:agent_mode_nav ferrum:agent_mode_firstrun ferrum:toast_hover ferrum:vault_ui ferrum:vault_scale ferrum:lib:view_kit ferrum:lib:dropdown ferrum:lib:modal
@@ -102,8 +102,9 @@ crates/ferrum-syntax/*                  -> ferrum-syntax:* ferrum-grammar-pack:*
 crates/ferrum-grammar-pack/*            -> ferrum-grammar-pack:* ferrum:components_grammars
 crates/ferrum-lsp/*                     -> @lsp ferrum-remote:* ferrum-server:*
 crates/ferrum-collab/*                  -> @collab
-# rules.rs holds the language servers' names and platforms, which the release scripts read.
-crates/ferrum-components/src/rules.rs   -> @components sh:scripts/test-release-components.sh
+# rules.rs holds the language servers' names and platforms, which the release scripts read; the
+# remote server compiles the same file to check what the editor sends to its store.
+crates/ferrum-components/src/rules.rs   -> @components sh:scripts/test-release-components.sh ferrum-server:lsp_store
 crates/ferrum-components/*              -> @components
 crates/ferrum-gfx/*                     -> ferrum-gfx:* @ui ferrum:script_mode ferrum:energy ferrum:agent_typing
 # Wide on purpose: the platform layer sits under every crate; its own tests plus the app's start-up and process suites.

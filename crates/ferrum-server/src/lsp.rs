@@ -6,10 +6,12 @@
 //! distro's `PATH` with the program-resolution policy (`ferrum_lsp::resolve_program`: no
 //! relative paths, no relative `PATH` entries), and a program inside the server root runs
 //! only when the client said that root is trusted; one under a folder the client marked
-//! untrusted never runs.
+//! untrusted never runs. A command that is not on `PATH` may be started from the host's store
+//! of language servers (`lspstore`), under the rules given there.
 
 use crate::conv::{key_in, np, server_config, server_key};
 use crate::host::{Cx, Outbox, Service};
+use crate::lspstore::StoreFile;
 use ferrum_lsp::lsp_types::TextDocumentContentChangeEvent;
 use ferrum_lsp::manager::{LimitAction, ManagerEvent, ServerStatus, StopReason, SupervisionEvent};
 use ferrum_lsp::{LspEvent, LspManager, ManagerOptions, ProgramError, ProgressUpdate, RequestId, ResourceUsage, ServerConfig, ServerKey};
@@ -30,20 +32,41 @@ fn under(p: &Path, base: &Path) -> bool {
     p.starts_with(base)
 }
 
+/// The files of the editor's component list that may be started from the host's store, by the
+/// command they are the program of (`ServerConfigW.installable`, checked when it arrives).
+pub type Installable = RwLock<HashMap<String, StoreFile>>;
+
 /// The spawn check (see the module docs).
-pub fn check_command(trust: &RwLock<Trust>, cfg: &ServerConfig, root: &Path) -> Result<PathBuf, ProgramError> {
+pub fn check_command(trust: &RwLock<Trust>, files: &Installable, cfg: &ServerConfig, root: &Path) -> Result<PathBuf, ProgramError> {
     use ProgramError::Refused;
     let t = trust.read().unwrap_or_else(|e| e.into_inner());
     if let Some(bad) = t.untrusted.iter().find(|u| under(u, root)) {
         return Err(Refused(format!("the server root {} contains the untrusted folder {}", root.display(), bad.display())));
     }
+    let root_real = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let root_trusted = t.trusted.iter().any(|tr| under(root, tr) || under(&root_real, tr));
     // The login-shell PATH (adopted at startup), without the Windows entries interop appends.
     let path = cfg.env.get("PATH").cloned().or_else(|| Some(crate::loginenv::path()));
     let path_env = path.map(|p| std::ffi::OsString::from(crate::loginenv::linux_only_path(&p, &crate::env::automount_root())));
-    let program = ferrum_lsp::resolve_program(&cfg.command, path_env.as_deref(), root)?;
+    let program = match ferrum_lsp::resolve_program(&cfg.command, path_env.as_deref(), root) {
+        // What the user set and what `PATH` holds come first, under every command line of the
+        // language. Only a program that is found under none of them, for a command the editor
+        // named a file of its component list for, is taken from the host's store (size and
+        // SHA-256 checked against that file), and only for a root the client marked trusted:
+        // any other folder gets no server this way. The checks below apply to it as well.
+        Err(ProgramError::NotFound(why)) => {
+            let other_on_path = cfg.alternatives.iter().any(|(command, _)| ferrum_lsp::resolve_program(command, path_env.as_deref(), root).is_ok());
+            let stored = if !other_on_path && root_trusted {
+                let file = files.read().unwrap_or_else(|e| e.into_inner()).get(&cfg.command).cloned();
+                file.as_ref().and_then(crate::lspstore::program)
+            } else {
+                None
+            };
+            stored.ok_or(ProgramError::NotFound(why))?
+        }
+        found => found?,
+    };
     let real = std::fs::canonicalize(&program).map_err(|e| Refused(format!("{}: {e}", program.display())))?;
-    let root_real = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
-    let root_trusted = t.trusted.iter().any(|tr| under(root, tr) || under(&root_real, tr));
     // No language server for a root the client has not marked trusted in this connection
     // (enforced here as well as in the client: a confused client cannot be talked into it
     // by workspace content).
@@ -65,6 +88,7 @@ pub fn check_command(trust: &RwLock<Trust>, cfg: &ServerConfig, root: &Path) -> 
 pub struct LspSvc {
     m: LspManager,
     trust: Arc<RwLock<Trust>>,
+    files: Arc<Installable>,
     /// Client request id -> (server, language-client id) and back.
     reqs: HashMap<u64, (ServerKey, RequestId)>,
     back: HashMap<(ServerKey, i64), u64>,
@@ -82,9 +106,12 @@ impl LspSvc {
         let opts = ManagerOptions { shutdown_timeout: Duration::from_millis(1500), ..Default::default() };
         let mut m = LspManager::with_options(Vec::new(), cx.waker.clone(), opts);
         let trust = Arc::new(RwLock::new(Trust::default()));
-        let t2 = trust.clone();
-        m.set_command_check(Arc::new(move |cfg: &ServerConfig, root: &Path| check_command(&t2, cfg, root)));
-        LspSvc { m, trust, reqs: HashMap::new(), back: HashMap::new(), out: Outbox::default(), status: Vec::new(), refused: Default::default() }
+        let files: Arc<Installable> = Default::default();
+        let (t2, f2) = (trust.clone(), files.clone());
+        m.set_command_check(Arc::new(move |cfg: &ServerConfig, root: &Path| check_command(&t2, &f2, cfg, root)));
+        // A stored program that this host cannot execute is said once and not started again.
+        m.set_own_programs(Arc::new(crate::lspstore::is_own));
+        LspSvc { m, trust, files, reqs: HashMap::new(), back: HashMap::new(), out: Outbox::default(), status: Vec::new(), refused: Default::default() }
     }
 
     /// The client marked a folder containing `root` trusted (and none inside it untrusted).
@@ -215,6 +242,12 @@ impl LspSvc {
                 m.text2 = reason;
                 self.out.push(m);
             }
+            ManagerEvent::ServerCannotRun { server, command, reason } => {
+                let mut m = base(5, &server);
+                m.text = command;
+                m.text2 = reason;
+                self.out.push(m);
+            }
         }
     }
 }
@@ -276,6 +309,20 @@ impl Service for LspSvc {
                     }
                     cfg
                 };
+                // The files the editor's component list has for this host, by command: only
+                // the bare name of the catalogue server the file is the program of.
+                let mut files = HashMap::new();
+                for w in c.base.iter().chain(c.scoped.iter().flat_map(|(_, cs)| cs.iter())) {
+                    let Some(f) = &w.installable else { continue };
+                    match crate::lspstore::checked(f) {
+                        Ok(file) if file.server == w.command => {
+                            files.insert(w.command.clone(), file);
+                        }
+                        Ok(_) => log::warn!("the file {} is not the program of `{}`: not used", f.id, w.command),
+                        Err(why) => log::warn!("the file named for `{}` is not used: {why}", w.command),
+                    }
+                }
+                *self.files.write().unwrap_or_else(|e| e.into_inner()) = files;
                 let base: Vec<ServerConfig> = c.base.iter().map(with_env).collect();
                 let scoped = c.scoped.iter().map(|(r, cs)| (np(r), cs.iter().map(with_env).collect())).collect();
                 self.m.set_configs_scoped(base, scoped);

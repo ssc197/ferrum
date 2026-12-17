@@ -106,6 +106,10 @@ pub struct Host {
     /// The open agent host channels of this connection (channel -> its folder, trust and
     /// once-only decisions used): an agent child channel names one and gets its folder.
     pub agent_hosts: crate::agent::AgentHosts,
+    /// The language server being received on one of this connection's store channels (its
+    /// catalogue name): a second transfer is refused until it ended, and so is a removal of
+    /// that server, from any channel.
+    pub lsp_transfer: Mutex<Option<&'static str>>,
 }
 
 /// One server-side subscriber to watcher events: its queue and its worker's waker.
@@ -358,6 +362,7 @@ pub fn run() -> i32 {
         vault_relay: Default::default(),
         fs_subs: Mutex::new(Vec::new()),
         agent_hosts: Mutex::new(HashMap::new()),
+        lsp_transfer: Mutex::new(None),
     });
     let link = match Link::start(input, output, Arc::new(HostHandler(host.clone())), LinkOptions::default()) {
         Ok(l) => l,
@@ -430,6 +435,7 @@ impl Host {
             vault_relay: Default::default(),
             fs_subs: Mutex::new(Vec::new()),
             agent_hosts: Mutex::new(HashMap::new()),
+            lsp_transfer: Mutex::new(None),
         });
         (host, sd_rx)
     }

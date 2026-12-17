@@ -136,6 +136,12 @@ record! {
 record! { pub struct BranchEntryW { name: String, is_current: bool, is_remote: bool } }
 record! { pub struct ServerKeyW { language_id: String, root: RemotePath } }
 record! {
+    /// One language server file of the editor's component list (protocol 22): the component
+    /// id (`lsp-<server>-<platform>`), the plain file name, the size and the SHA-256 (32
+    /// bytes). The host checks every field itself and never takes a path from it.
+    pub struct LspFileW { id: String, file: String, size: u64, sha256: Bytes }
+}
+record! {
     pub struct ServerConfigW {
         command: String,
         args: Vec<String>,
@@ -149,6 +155,11 @@ record! {
         /// 21): the first whose program is found on the host is started, `command` first. A
         /// server that does not read them starts `command` only.
         alternatives: Vec<(String, Vec<String>)> = Vec::new(),
+        /// The file the host may start for `command` when the program is on its `PATH` under
+        /// none of the command lines (protocol 22, capability `lsp-install`): the copy in the
+        /// host's store, only while its size and SHA-256 equal these. `None`: nothing is
+        /// started from the store.
+        installable: Option<LspFileW> = None,
     }
 }
 record! { pub struct LspServerStatusW { server: ServerKeyW, status: u8, reason: u8 } }
@@ -354,6 +365,11 @@ record! {
     }
 }
 record! { pub struct OpenLsp {} }
+record! {
+    /// The host's store of language servers (protocol 22, capability `lsp-install`): one
+    /// channel carries the questions, one transfer at a time and the removals.
+    pub struct OpenLspStore {}
+}
 record! {
     pub struct OpenTerminal {
         shell: Option<String>,
@@ -700,7 +716,9 @@ record! {
 record! {
     /// `kind`: 0 started (`flag` = restart, `docs` = URIs to re-open), 1 not installed
     /// (`text` = command), 2 restarting (`num` = attempt, `num2` = delay ms), 3 failed
-    /// (`text` = reason), 4 refused (`text` = command, `text2` = reason).
+    /// (`text` = reason), 4 refused (`text` = command, `text2` = reason), 5 (protocol 22)
+    /// cannot run: the program the host started from its store could not be executed there
+    /// (`text` = command, `text2` = the first line of the reason); it is not started again.
     pub struct LspManagerMsg {
         kind: u8,
         server: ServerKeyW,
@@ -714,6 +732,41 @@ record! {
 }
 record! { pub struct LspStatus { servers: Vec<LspServerStatusW> } }
 record! { pub struct LspSupervision { server: ServerKeyW, event_json: String } }
+
+// ---- language server store (protocol 22, capability `lsp-install`) -----------------------------
+
+record! {
+    /// What the host has of the catalogue's language servers: answered by [`LspStoreState`]
+    /// with one row per server of the host's catalogue. `files`: the editor's files for the
+    /// host's platform (a server's row says whether a file of that size is in the store).
+    pub struct LspStoreQuery { id: u64, files: Vec<LspFileW> }
+}
+record! {
+    /// `on_path`: the program of that name on the host's login `PATH`. `installed`: the
+    /// host's store holds a file of the size [`LspStoreQuery`] named for the server.
+    pub struct LspStoreRowW { server: String, on_path: Option<String>, installed: bool }
+}
+record! { pub struct LspStoreState { id: u64, rows: Vec<LspStoreRowW> } }
+record! {
+    /// Begin sending `file` to the host's store. The host works the destination out itself
+    /// (from the id and the SHA-256), accepts one transfer at a time per connection and at
+    /// most `file.size` bytes of [`LspStoreData`] with this `id`, then [`LspStoreCommit`].
+    /// Answered once: [`LspStoreDone`] when the file is in place (size and SHA-256 equal),
+    /// else [`Error`] with nothing left on the host.
+    pub struct LspStorePut { id: u64, file: LspFileW }
+}
+record! { pub struct LspStoreData { id: u64, data: Bytes } }
+record! { pub struct LspStoreCommit { id: u64 } }
+record! {
+    /// Give the transfer up: what was received is deleted. Answered [`Error`] (`CANCELLED`).
+    pub struct LspStoreCancel { id: u64 }
+}
+record! {
+    /// Remove the host's stored copies of the server `file_id` names (a component id).
+    /// Answered [`LspStoreDone`] or [`Error`].
+    pub struct LspStoreRemove { id: u64, file_id: String }
+}
+record! { pub struct LspStoreDone { id: u64 } }
 
 // ---- terminal ----------------------------------------------------------------------------------
 
@@ -1265,6 +1318,7 @@ messages! {
     0x0111 => OpenCollabSession,
     0x0112 => OpenCollabDocs,
     0x0113 => OpenVaultRelay,
+    0x0114 => OpenLspStore,
 
     0x8201 => DocLoad,
     0x0202 => DocHead,
@@ -1389,6 +1443,15 @@ messages! {
     0x0A1D => AgentHistoryDone,
     0x8A1E => AgentPaths,
     0x0A1F => AgentPathsDone,
+
+    0x8F01 => LspStoreQuery,
+    0x0F02 => LspStoreState,
+    0x8F03 => LspStorePut,
+    0x0F04 => LspStoreData,
+    0x0F05 => LspStoreCommit,
+    0x0F06 => LspStoreCancel,
+    0x8F07 => LspStoreRemove,
+    0x0F08 => LspStoreDone,
 
     0x0E01 => VaultRelayData,
     0x0E02 => VaultRelayEof,

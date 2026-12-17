@@ -212,6 +212,10 @@ it, or you install it from a file as above.
   `ferrum --remote wsl+Ubuntu /home/you/project` (the folder is a Linux path). Opening a
   `\\wsl$\...` folder offers to reopen it in WSL. Ferrum installs the server in the distribution
   under `~/.ferrum-server/` together with a `ferrum .` launcher in `~/.ferrum-server/bin`.
+  A language server that is missing in the distribution, on the SSH host or in the container can
+  be installed from the window too (rust-analyzer, ty, Marksman, Taplo): Ferrum downloads it on
+  your computer and sends it over the connection, so the other machine needs no internet access.
+  It is kept under `~/.ferrum-server/lsp/` there; *Language Servers...* lists and removes it.
 - **SSH**: *Connect to Host...*, *Add New SSH Host...* (hosts come from your `~/.ssh/config`), or
   `ferrum --remote ssh-remote+<host> /path/on/host`.
 - **Containers**: *Attach to Running Container...*.

@@ -31,7 +31,7 @@ pub use client::{LspClient, Requests};
 pub use program::{ProgramError, resolve_program};
 pub use resource::{Activity, CpuRunaway, MemoryMetric, ResourceLimits, ResourceUsage};
 pub use manager::{
-    CommandCheck, LimitAction, LspManager, ManagerEvent, ManagerOptions, ServerKey, StopReason, SupervisionEvent,
+    CommandCheck, LimitAction, LspManager, ManagerEvent, ManagerOptions, OwnPrograms, ServerKey, StopReason, SupervisionEvent,
 };
 
 pub type Waker = Arc<dyn Fn() + Send + Sync>;
