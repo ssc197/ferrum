@@ -390,3 +390,83 @@ fn alternatives_are_checked_in_order_and_the_first_found_runs() {
     mt.wait(|e| matches!(e, ManagerEvent::ServerStarted { restart: true, .. }).then_some(()));
     assert_eq!(checked(&seen), ["first", "second", "first", "second"]);
 }
+
+/// A program the embedder installed and the system cannot execute: said once, never restarted,
+/// reported as not installed. The same failures of any other program are handled as before.
+#[cfg(unix)]
+#[test]
+fn an_installed_program_that_cannot_run_is_reported_once_and_not_restarted() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let script = |name: &str, text: &str| {
+        let p = dir.path().join(name);
+        std::fs::write(&p, text).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o700)).unwrap();
+        p
+    };
+    // What a glibc program says on a system whose C library is too old, then exit 1.
+    let old_libc = script(
+        "old-libc",
+        "#!/bin/sh\necho \"$0: /lib/x86_64-linux-gnu/libc.so.6: version \\`GLIBC_2.34' not found (required by $0)\" >&2\nexit 1\n",
+    );
+    // A file whose loader does not exist: the spawn itself fails (no such file).
+    let no_loader = script("no-loader", "#!/nonexistent/ld-linux-x86-64.so.2\n");
+    // A program that just crashes without such a message.
+    let crashes = script("crashes", "#!/bin/sh\necho 'panicked at src/main.rs' >&2\nexit 101\n");
+    let start = |program: &std::path::Path, own: bool| {
+        let cfg = ServerConfig { command: "srv".into(), language_ids: vec!["fake".into()], ..Default::default() };
+        let mut mt = Mt::new(vec![cfg], fast());
+        let p = program.to_path_buf();
+        mt.m.set_command_check(std::sync::Arc::new(move |_, _| Ok(p.clone())));
+        let store = dir.path().to_path_buf();
+        mt.m.set_own_programs(std::sync::Arc::new(move |p| own && p.starts_with(&store)));
+        let key = mt.m.did_open(&root(), &uri("/tmp/a.fake"), "fake", 1, "").unwrap();
+        (mt, key)
+    };
+    let cannot = |e: &ManagerEvent| match e {
+        ManagerEvent::ServerCannotRun { command, reason, .. } => Some((command.clone(), reason.clone())),
+        _ => None,
+    };
+
+    let (mut mt, key) = start(&old_libc, true);
+    let (command, reason) = mt.wait(cannot);
+    assert_eq!(command, "srv");
+    assert!(reason.contains("GLIBC_2.34' not found"), "{reason}");
+    assert_eq!(mt.m.status(&key), Some(ServerStatus::NotInstalled));
+    std::thread::sleep(Duration::from_millis(150)); // negative check: let any restart surface
+    mt.drain_now();
+    assert!(!mt.buf.iter().any(|e| matches!(e, ManagerEvent::ServerRestarting { .. } | ManagerEvent::ServerStarted { restart: true, .. } | ManagerEvent::ServerCannotRun { .. })), "{:?}", mt.buf);
+
+    let (mut mt, key) = start(&no_loader, true);
+    let (_, reason) = mt.wait(cannot);
+    assert!(reason.contains("No such file or directory"), "{reason}");
+    assert_eq!(mt.m.status(&key), Some(ServerStatus::NotInstalled));
+    assert!(mt.m.client(&key).is_none());
+
+    // Not the embedder's program: the crash path, with its restarts.
+    let (mut mt, _) = start(&old_libc, false);
+    mt.wait(|e| matches!(e, ManagerEvent::ServerRestarting { .. }).then_some(()));
+    assert!(!mt.buf.iter().any(|e| cannot(e).is_some()));
+    // The embedder's program that fails for another reason: the crash path too.
+    let (mut mt, _) = start(&crashes, true);
+    mt.wait(|e| matches!(e, ManagerEvent::ServerRestarting { .. }).then_some(()));
+    assert!(!mt.buf.iter().any(|e| cannot(e).is_some()));
+}
+
+#[test]
+fn the_loader_message_is_the_line_that_names_what_is_missing() {
+    use ferrum_lsp::manager::loader_message;
+    let l = |s: &[&str]| s.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+    let glibc = l(&["warning: something", "rust-analyzer: /lib/libc.so.6: version `GLIBC_2.32' not found (required by rust-analyzer)"]);
+    assert_eq!(loader_message(&glibc), Some(glibc[1].as_str()));
+    for one in [
+        "marksman: error while loading shared libraries: libstdc++.so.6: cannot open shared object file: No such file or directory",
+        "Error loading shared library ld-linux-x86-64.so.2: No such file or directory (needed by /home/u/.ferrum-server/lsp/x/y/z)",
+        "Error relocating /home/u/x: __strtol_internal: symbol not found",
+        "/bin/sh: 1: /home/u/x: Exec format error",
+    ] {
+        assert_eq!(loader_message(&l(&[one])), Some(one));
+    }
+    assert_eq!(loader_message(&l(&["thread 'main' panicked at src/main.rs:3", "error: unknown option"])), None);
+    assert_eq!(loader_message(&[]), None);
+}
