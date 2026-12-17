@@ -427,6 +427,8 @@ pub struct ChatView {
     card_view: Rect,
     catchup_open: bool,
     last_width: f32,
+    /// `UiTheme::id` of the theme `cache` was laid out with (its colours are baked in).
+    theme_seen: u64,
     session_seen: Option<String>,
     /// Card option labels as shown (dump-state).
     shown_cards: Vec<Value>,
@@ -597,6 +599,7 @@ impl ChatView {
             card_view: Rect::ZERO,
             catchup_open: false,
             last_width: 0.0,
+            theme_seen: 0,
             session_seen: None,
             shown_cards: Vec::new(),
             link_ok: HashMap::new(),
@@ -1252,9 +1255,10 @@ impl SidebarView for ChatView {
         self.slash_anchor = None;
         self.at_anchor = None;
         let w = rect.w;
-        if (w - self.last_width).abs() > 0.5 {
+        if (w - self.last_width).abs() > 0.5 || self.theme_seen != wb.theme.id {
             self.cache.clear();
             self.last_width = w;
+            self.theme_seen = wb.theme.id;
         }
         super::ensure_detect(wb, false);
         // A folder on a network share (a WSL folder opened from Windows): the walk for the
@@ -3125,7 +3129,26 @@ impl ChatView {
             "inputShown": welcome.is_none(),
             "meter": self.meter.map(|(u, s, p)| json!({"used": u, "size": s, "percent": p})),
             "forge": self.forge_dump(welcome.is_none(), wb.commands.test_mode),
+            "textColors": wb.commands.test_mode.then(|| self.text_colors(wb)),
         });
+    }
+
+    /// dump-state `/agent/view/textColors`: the colour each laid-out transcript item of the
+    /// shown chat starts with, beside the theme's text colours.
+    fn text_colors(&self, wb: &Workbench) -> Value {
+        let hex = |c: Color| {
+            let [r, g, b, a] = c.to_u8();
+            format!("#{r:02x}{g:02x}{b:02x}{a:02x}")
+        };
+        let sid = self.session_seen.as_deref().unwrap_or("");
+        let mut items: Vec<(usize, String)> = self
+            .cache
+            .iter()
+            .filter(|((s, _), _)| s == sid)
+            .filter_map(|((_, i), l)| l.blocks().next().and_then(|(b, _)| b.lines.first()).map(|ln| (*i, hex(ln.shaped.style_at(0).color))))
+            .collect();
+        items.sort();
+        json!({"fg": hex(wb.theme.fg), "editorFg": hex(wb.theme.editor_fg), "items": items})
     }
 
     /// dump-state `/chat`: what the Forge chat painted.

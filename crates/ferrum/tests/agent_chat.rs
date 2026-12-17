@@ -324,3 +324,41 @@ fn chat_is_keyboard_operable_and_the_status_item_follows_the_agent() {
     let k = state(&e, "keys.json");
     assert_eq!(k["agent"]["follow"]["mode"], "Side", "Enter on Follow Agent toggles following");
 }
+
+/// A theme switch repaints the messages already on screen in the new theme's text colours:
+/// none keeps the colour it was first laid out with.
+#[test]
+fn messages_on_screen_take_the_new_themes_colours() {
+    let turns = json!([[{"text": "Plain words from the agent."}]]);
+    let e = env(true, "claude", turns);
+    let s = format!(
+        "{OPEN}{SUBMIT}{}settle\n{}\
+         cmd workbench.action.selectTheme\nsettle\ntype Ferrum Light\nsettle\nkey enter\nsettle\n{}",
+        turn_done(0),
+        dump(&e, "before.json"),
+        dump(&e, "after.json")
+    );
+    let (code, out) = run(&e, &s, &[&p(&e.ws)]);
+    assert_eq!(code, 0, "{out}");
+    let colors = |name: &str| {
+        let st = state(&e, name);
+        (st["theme"].clone(), st["agent"]["view"]["textColors"].clone())
+    };
+    let (theme0, c0) = colors("before.json");
+    let (theme1, c1) = colors("after.json");
+    assert_eq!(theme1, "Ferrum Light", "the theme was switched: {theme0} -> {theme1}");
+    assert_ne!(c0["editorFg"], c1["editorFg"], "the two themes' message colours differ: {c0} {c1}");
+    // the user's message (the theme's foreground) and the agent's reply (the editor's)
+    let check = |c: &Value| {
+        let items = c["items"].as_array().cloned().unwrap_or_default();
+        assert!(items.len() >= 2, "both messages laid out: {c}");
+        let shown: Vec<&Value> = items.iter().map(|it| &it[1]).collect();
+        assert!(shown.contains(&&c["fg"]), "the user's message has the theme's foreground: {c}");
+        assert!(shown.contains(&&c["editorFg"]), "the reply has the theme's editor foreground: {c}");
+        for col in shown {
+            assert!(*col == c["fg"] || *col == c["editorFg"], "every message has a colour of this theme: {c}");
+        }
+    };
+    check(&c0);
+    check(&c1);
+}

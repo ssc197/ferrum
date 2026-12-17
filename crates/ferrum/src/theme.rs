@@ -14,6 +14,9 @@ fn col(t: &Theme, key: &str, default: u32) -> Color {
 /// Every workbench color the UI paints with, resolved once per theme change.
 #[derive(Clone, Debug)]
 pub struct UiTheme {
+    /// Distinct for every theme resolved (`UiTheme::new`), shared by its clones: what a cache
+    /// of laid-out text keeps to know its baked-in colours are still the theme's.
+    pub id: u64,
     pub name: String,
     pub dark: bool,
     /// A high-contrast theme (its `"type"` is `hc`, `hcDark`, `hcLight`...): the agent marks
@@ -285,7 +288,9 @@ impl UiTheme {
         let participants = std::array::from_fn(|i| {
             fk(&format!("ferrum.collab.participant{}", i + 1), Color::from_u8(t.ansi(PARTICIPANT_ANSI[i])))
         });
+        static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let mut th = UiTheme {
+            id: NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             frame_bg: fk("ferrum.frame.background", c("titleBar.activeBackground", 0x181818ff, 0xf8f8f8ff)),
             panel_outline: fk("ferrum.panel.border", c("sideBar.border", 0x2b2b2bff, 0xe5e5e5ff)),
             panel_divider: fk("ferrum.panel.divider", c("tab.border", 0x2b2b2bff, 0xe5e5e5ff)),
