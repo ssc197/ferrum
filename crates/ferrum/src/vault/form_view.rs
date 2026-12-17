@@ -166,10 +166,16 @@ fn hint(r: &FormRow) -> String {
     if r.id == "vars" { format!("Comma-separated, used as {{name}} in base URLs. {}", r.hint) } else { r.hint.clone() }
 }
 
-/// The placeholder of a text row: only the environment's base URL override, whose label is
+/// The placeholder of a text row: the environment's base URL override and a path rule's pattern, whose labels are
 /// not painted (the other rows have their label above and their hint below).
 fn placeholder(r: &FormRow) -> &'static str {
-    if r.id.starts_with("env.") && r.id.ends_with(".base_url") { "Base URL override" } else { "" }
+    if r.id.starts_with("env.") && r.id.ends_with(".base_url") {
+        "Base URL override"
+    } else if r.id.starts_with("path_rules.") && r.id.ends_with(".path") {
+        "/path"
+    } else {
+        ""
+    }
 }
 
 /// The lines a multi-line control shows for `text` (1 to 8).
@@ -204,10 +210,55 @@ fn layout(f: &TemplateForm, fv: &FormView, m: &Metrics, width: f32) -> (Vec<Plac
     let mut i = 0;
     let mut env_label = false;
     let mut methods_done = false;
+    let mut rules_label = false;
     while i < rows.len() {
         let r = &rows[i];
         let x = pad + r.indent.min(1) as f32 * m.px(12.0);
         let cw = pad + w - x;
+        if r.id.starts_with("path_rules.") && !rules_label {
+            rules_label = true;
+            l.put(Rect::new(pad, l.y, w, label_h), Piece::Label("Path rules".into()), None);
+            l.y += label_h;
+        }
+        // a path rule: its method, pattern, decision and Remove on one line; in a narrow
+        // side bar the pattern goes to a line of its own. What the form says about the
+        // rule (or its refusal) is under it.
+        if let Some(n) = r.id.strip_prefix("path_rules.").and_then(|s| s.strip_suffix(".method")) {
+            let prefix = format!("path_rules.{n}.");
+            let part = |what: &str| rows.iter().find(|x| x.id == format!("{prefix}{what}"));
+            let b = m.px(22.0);
+            let (method_w, then_w) = (m.px(84.0), m.px(72.0));
+            let one_line = cw >= m.px(120.0) + method_w + then_w + b + gap * 3.0;
+            let mr = Rect::new(x, l.y, method_w.min(cw), lh);
+            l.put(mr, Piece::Row(r.clone()), Some((mr, hit_of(r))));
+            let path_r = if one_line { Rect::new(mr.right() + gap, l.y, cw - method_w - then_w - b - gap * 3.0, lh) } else { Rect::new(x, l.y + lh + m.px(4.0), cw, lh) };
+            if let Some(p) = part("path") {
+                l.put(path_r, Piece::Row(p.clone()), Some((path_r, hit_of(p))));
+            }
+            let then_x = if one_line { path_r.right() + gap } else { mr.right() + gap };
+            if let Some(p) = part("then") {
+                let tr = Rect::new(then_x, l.y, then_w, lh);
+                l.put(tr, Piece::Row(p.clone()), Some((tr, hit_of(p))));
+            }
+            if let Some(p) = part("remove") {
+                let rr = Rect::new(pad + w - b, l.y + (lh - b) * 0.5, b, b);
+                l.put(rr, Piece::Row(p.clone()), Some((rr, hit_of(p))));
+            }
+            l.y += if one_line { lh } else { lh * 2.0 + m.px(4.0) };
+            match error.as_ref().filter(|(e, _)| e.starts_with(&prefix)).map(|(_, m)| m.clone()) {
+                Some(e) => l.lines(x, &e, true),
+                None => {
+                    if let Some(h) = part("path").map(|p| p.hint.clone()).filter(|h| !h.is_empty()) {
+                        l.lines(x, &h, false);
+                    }
+                }
+            }
+            l.y += gap;
+            while i < rows.len() && rows[i].id.starts_with(&prefix) {
+                i += 1;
+            }
+            continue;
+        }
         // an environment: name, Protected, reads on one line; its base URL, up, down and
         // remove on the next
         if let Some(n) = r.id.strip_prefix("env.").and_then(|s| s.strip_suffix(".name")) {

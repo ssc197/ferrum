@@ -17,6 +17,7 @@ use super::st;
 use crate::modal::Modal;
 use crate::notify::Level;
 use crate::workbench::Workbench;
+use ferrum_vault::engine::path_rules::{self, MAX_RULES, PathRule, Then};
 use ferrum_vault::engine::url::{document_url, parse_base, substitute};
 use ferrum_vault::model::{
     Auth, Environment, ExtraSecretHeader, Instance, Limits, MAX_ENVIRONMENTS, MAX_EXTRA_SECRET_HEADERS, MAX_NOTES, METHODS, ModelError, OpenApiRef, Reads, Reference, Template,
@@ -101,7 +102,111 @@ fn security_row(id: &str) -> bool {
     matches!(id, "base_url" | "agent_headers" | "read_posts" | "allow_http" | "allow_encoded_slash" | "ca_file" | "fixed_headers.add" | "extra_secret_headers.add")
         || id.starts_with("auth.")
         || id.starts_with("methods.")
+        || id == RULES_ADD
         || matches!(env, Some("protected" | "reads" | "base_url"))
+}
+
+/// The methods a path rule may name: any, then the ones Ferrum sends.
+const RULE_METHODS: [&str; 7] = ["*", "GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"];
+/// What a path rule decides.
+const RULE_DECISIONS: [&str; 3] = ["allow", "ask", "block"];
+/// The field of the row that adds a path rule (the Path Rules... entry of a key focuses it).
+pub const RULES_ADD: &str = "path_rules.add";
+/// Under the rules of a key that has none.
+pub const NO_RULES: &str = "No rules: every read follows 'Reads' above.";
+/// Under the rules of a key that has some.
+pub const WITH_RULES: &str = "A read that no rule allows asks.";
+/// What the add row takes.
+pub const RULE_EXAMPLE: &str = "Type a path like /customers/* and press Enter.";
+/// An `ask` or `block` rule whose path an `allow` rule's wildcard covers too.
+pub const RULE_UNDER_ALLOW: &str =
+    "An allow rule also covers this path; spellings of it that Ferrum does not recognise would run without asking. List the allowed paths specifically if this matters.";
+/// An `ask` or `block` rule that names a method that only writes.
+pub const RULE_WRITES_ONLY: &str = "Reads of this path are not covered; use * to cover them.";
+/// An `allow` rule that ends in `**`, with what it is under for `{path}`.
+pub const RULE_EVERY_PATH_UNDER: &str = "Allows every path under {path}.";
+/// An `allow` rule that is `/**`.
+pub const RULE_EVERY_PATH: &str = "Allows every path of this key.";
+
+fn decision_word(t: &Then) -> &str {
+    match t {
+        Then::Allow => "allow",
+        Then::Ask => "ask",
+        Then::Block => "block",
+        Then::Other(s) => s,
+    }
+}
+
+/// The segments of a pattern (it starts with `/`).
+fn pattern_segments(p: &str) -> Vec<&str> {
+    p.strip_prefix('/').unwrap_or(p).split('/').collect()
+}
+
+/// Do the requests of the `allow` rule `a` and of the `ask` or `block` rule `r` meet in a
+/// method? A rule that names `GET` or `HEAD` and asks or blocks covers every read.
+fn methods_meet(a: &PathRule, r: &PathRule) -> bool {
+    a.method == "*" || r.method == "*" || a.method == r.method || (matches!(r.method.as_str(), "GET" | "HEAD") && matches!(a.method.as_str(), "GET" | "HEAD" | "POST"))
+}
+
+/// The `ask` or `block` rule `r` names a path that a wildcard of the `allow` rule `a` covers:
+/// a path both match (the engine's own matchers decide) in which a name `r` spells out sits
+/// where `a` has `*` or `**`. Another spelling of that name may then match `a` alone.
+fn under_allow_wildcard(r: &PathRule, a: &PathRule) -> bool {
+    if !methods_meet(a, r) || path_rules::check_rule(a).is_err() || path_rules::check_rule(r).is_err() {
+        return false;
+    }
+    let (asegs, mut rsegs) = (pattern_segments(&a.path), pattern_segments(&r.path));
+    // an ask or block rule covers everything under its path: a last `**` or `/` adds nothing
+    if matches!(rsegs.last(), Some(&"**") | Some(&"")) && rsegs.len() > 1 {
+        rsegs.pop();
+    }
+    let rest = asegs.last() == Some(&"**");
+    let head = if rest { asegs.len() - 1 } else { asegs.len() };
+    let n = if rest { (head + 1).max(rsegs.len()) } else { head };
+    if rsegs.len() > n {
+        return false;
+    }
+    let mut named_under_wildcard = false;
+    let mut sample = String::new();
+    for j in 0..n {
+        let wild = j >= head || asegs[j] == "*";
+        let seg = match rsegs.get(j) {
+            Some(&l) if l != "*" => {
+                named_under_wildcard |= wild;
+                if wild { l } else { asegs[j] }
+            }
+            _ if wild => "x",
+            _ => asegs[j],
+        };
+        sample.push('/');
+        sample.push_str(seg);
+    }
+    named_under_wildcard && path_rules::matches_narrowly(&a.path, &sample) && path_rules::matches_widely(&r.path, &sample)
+}
+
+/// What the form says under rule `i` of `rules` (not a refusal: the rule is saved as it is):
+/// an `ask` or `block` rule under an `allow` rule's wildcard, one that names a method that
+/// only writes, an `allow` rule that takes a whole subtree. Empty: nothing to say.
+pub fn rule_warnings(rules: &[PathRule], i: usize) -> String {
+    let Some(r) = rules.get(i) else { return String::new() };
+    let mut out: Vec<String> = Vec::new();
+    match r.then {
+        Then::Allow => {
+            if let Some(under) = r.path.strip_suffix("/**") {
+                out.push(if under.is_empty() { RULE_EVERY_PATH.to_string() } else { RULE_EVERY_PATH_UNDER.replace("{path}", under) });
+            }
+        }
+        Then::Ask | Then::Block => {
+            if rules.iter().any(|a| a.then == Then::Allow && under_allow_wildcard(r, a)) {
+                out.push(RULE_UNDER_ALLOW.to_string());
+            }
+            if matches!(r.method.as_str(), "POST" | "PUT" | "PATCH" | "DELETE") {
+                out.push(RULE_WRITES_ONLY.to_string());
+            }
+        }
+        Then::Other(_) => {}
+    }
+    out.join(" ")
 }
 
 /// The hint under Variables (comma-separated names, used as `{name}` in base URLs).
@@ -235,6 +340,10 @@ pub struct TemplateForm {
     /// The vault is locked (the last snapshot): the security rows say a change needs it
     /// unlocked ([`LOCKED_HINT`]).
     pub locked: bool,
+    /// Per path rule of the draft: its method was chosen (by the user here, or it came with
+    /// the template). A rule added here keeps following its decision until then: `GET` while
+    /// it allows, `*` once it asks or blocks.
+    rule_method_chosen: Vec<bool>,
     /// This form among the forms opened in this process (a dialog answers only its own).
     id: u64,
     /// The draft as the form opened ([`changed`](Self::changed)).
@@ -443,13 +552,13 @@ impl TemplateForm {
             extra: Map::new(),
         };
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-        TemplateForm { base: draft.clone(), draft, original: None, error: None, more: false, rev: 0, saving: false, focus: None, ca: None, ca_sealed: None, doc_busy: false, doc_cut: None, locked: false, id }
+        TemplateForm { base: draft.clone(), draft, original: None, error: None, more: false, rev: 0, saving: false, focus: None, ca: None, ca_sealed: None, doc_busy: false, doc_cut: None, locked: false, rule_method_chosen: Vec::new(), id }
     }
 
     /// Edit `t` (members this Ferrum does not know are kept). Its name is read-only: Rename...
     /// renames.
     pub fn edit(t: &Template) -> TemplateForm {
-        TemplateForm { draft: t.clone(), base: t.clone(), original: Some(t.name.clone()), ..TemplateForm::new() }
+        TemplateForm { draft: t.clone(), base: t.clone(), original: Some(t.name.clone()), rule_method_chosen: vec![true; t.path_rules.len()], ..TemplateForm::new() }
     }
 
     /// This form among the forms opened in this process.
@@ -504,6 +613,18 @@ impl TemplateForm {
         }
         let mut add = row("env.add", "Add environment", FieldKind::Text, "", "a-z, 0-9 and -, like stage or prod", 0);
         add.read_only = n >= MAX_ENVIRONMENTS;
+        v.push(add);
+        // the key's path rules: per rule its method, pattern, decision and Remove; then the row
+        // that adds one, with what the list means under it
+        for (i, r) in t.path_rules.iter().enumerate() {
+            v.push(row(format!("path_rules.{i}.method"), "Method", pick(&RULE_METHODS), &r.method, "", 1));
+            v.push(row(format!("path_rules.{i}.path"), "Path", FieldKind::Text, &r.path, &rule_warnings(&t.path_rules, i), 1));
+            v.push(row(format!("path_rules.{i}.then"), "Decision", pick(&RULE_DECISIONS), decision_word(&r.then), "", 1));
+            v.push(row(format!("path_rules.{i}.remove"), "Remove", FieldKind::Button, "", "", 1));
+        }
+        let meaning = if t.path_rules.is_empty() { NO_RULES } else { WITH_RULES };
+        let mut add = row(RULES_ADD, "Add rule", FieldKind::Text, "", &format!("{meaning} {RULE_EXAMPLE}"), 0);
+        add.read_only = t.path_rules.len() >= MAX_RULES;
         v.push(add);
         v.push(row("auth.scheme", "Auth", pick(&SCHEMES), scheme_word(&t.auth), "", 0));
         match &t.auth {
@@ -656,6 +777,18 @@ impl TemplateForm {
                 }
                 t.environments.push(Environment::new(&name));
             }
+            "path_rules.add" => {
+                let rule = PathRule::new("GET", text(value)?.trim(), Then::Allow);
+                path_rules::check_rule(&rule).map_err(|e| sentence(&e))?;
+                if t.path_rules.len() >= MAX_RULES {
+                    return Err(format!("At most {MAX_RULES} path rules."));
+                }
+                if t.path_rules.contains(&rule) {
+                    return Err("This rule is listed already.".into());
+                }
+                t.path_rules.push(rule);
+                self.rule_method_chosen.push(false);
+            }
             "auth.scheme" => {
                 let w = text(value)?;
                 let a = scheme(&w).ok_or("That is not an auth scheme.")?;
@@ -780,6 +913,38 @@ impl TemplateForm {
             t.extra_secret_headers.remove(i);
             return Ok(());
         }
+        if let Some((i, what)) = field.strip_prefix("path_rules.").and_then(|r| r.split_once('.')) {
+            let i = i.parse::<usize>().ok().filter(|i| *i < t.path_rules.len()).ok_or_else(unknown)?;
+            self.rule_method_chosen.resize(t.path_rules.len(), true);
+            let r = &mut t.path_rules[i];
+            match what {
+                "path" => r.path = text(value)?.trim().to_string(),
+                "method" => {
+                    let m = text(value)?;
+                    r.method = RULE_METHODS.into_iter().find(|x| *x == m).ok_or("That is not a method a rule can name.")?.to_string();
+                    self.rule_method_chosen[i] = true;
+                }
+                "then" => {
+                    r.then = match text(value)?.as_str() {
+                        "allow" => Then::Allow,
+                        "ask" => Then::Ask,
+                        "block" => Then::Block,
+                        _ => return Err("A rule allows, asks or blocks.".into()),
+                    };
+                    // a method nobody chose follows the decision: an ask or a block is for
+                    // every method, an allow for GET only (never wider than it was added)
+                    if !self.rule_method_chosen[i] {
+                        r.method = if r.then == Then::Allow { "GET" } else { "*" }.to_string();
+                    }
+                }
+                "remove" => {
+                    t.path_rules.remove(i);
+                    self.rule_method_chosen.remove(i);
+                }
+                _ => return Err(unknown()),
+            }
+            return Ok(());
+        }
         let (i, what) = field.strip_prefix("env.").and_then(|r| r.split_once('.')).ok_or_else(unknown)?;
         let i = i.parse::<usize>().ok().filter(|i| *i < t.environments.len()).ok_or_else(unknown)?;
         match what {
@@ -861,6 +1026,10 @@ impl TemplateForm {
                 }
             }
         }
+        for (i, r) in t.path_rules.iter().enumerate() {
+            path_rules::check_rule(r).or_else(|e| refuse(format!("path_rules.{i}.path"), e))?;
+        }
+        path_rules::check_rules(&t.path_rules).or_else(|e| refuse(RULES_ADD, e))?;
         self.check_auth()?;
         if let Some(r) = &t.test {
             // the path with the default statuses, then the statuses
@@ -1631,6 +1800,7 @@ fn commands() -> Vec<crate::commands::Command> {
         .category("Vault"),
         Cmd::new("vault.edit", "Edit Connection...", |wb, cx, a| edit(wb, cx, a, None)).hidden(),
         Cmd::new("vault.openNotes", "Open API Notes", |wb, cx, a| edit(wb, cx, a, Some("notes"))).hidden(),
+        Cmd::new("vault.pathRules", "Path Rules...", |wb, cx, a| edit(wb, cx, a, Some(RULES_ADD))).hidden(),
         // test-only: no keybinding can set a draft field; the form view
         // calls `form_set` itself
         Cmd::new("vault.form.set", "Set Connection Template Field", |wb, _cx, a| form_set(wb, a)).test_only(),
@@ -1694,7 +1864,7 @@ mod tests {
     fn the_rows_follow_the_specs_order() {
         let f = TemplateForm::new();
         let want = [
-            "name", "description", "base_url", "has_projects", "env.add", "auth.scheme", "auth.token", "methods.GET", "methods.HEAD", "methods.POST", "methods.PUT", "methods.PATCH",
+            "name", "description", "base_url", "has_projects", "env.add", "path_rules.add", "auth.scheme", "auth.token", "methods.GET", "methods.HEAD", "methods.POST", "methods.PUT", "methods.PATCH",
             "methods.DELETE", "test.method", "limits.per_second", "limits.concurrent", "limits.timeout_secs", "limits.per_day", "notes", "more",
         ];
         assert_eq!(ids(&f), want);
@@ -2106,5 +2276,209 @@ mod tests {
         assert!(f.draft.fixed_headers.is_empty());
         f.set("fixed_headers.add", &json!("Accept: application/json, text/plain, application/problem+json")).unwrap();
         assert_eq!(f.draft.fixed_headers.len(), 1, "a long value that is not a key stays allowed");
+    }
+
+    // ---------------------------------------------------------------- path rules
+
+    fn rule(method: &str, path: &str, then: Then) -> PathRule {
+        PathRule::new(method, path, then)
+    }
+
+    fn rule_of(f: &TemplateForm, i: usize) -> (String, String, String) {
+        let r = &f.draft.path_rules[i];
+        (r.method.clone(), r.path.clone(), decision_word(&r.then).to_string())
+    }
+
+    fn value_of(f: &TemplateForm, id: &str) -> Option<FormRow> {
+        f.rows().into_iter().find(|r| r.id == id)
+    }
+
+    #[test]
+    fn the_rules_rows_follow_the_environments_and_say_what_the_list_means() {
+        let mut f = filled();
+        let at = |f: &TemplateForm, id: &str| ids(f).iter().position(|x| x == id);
+        assert_eq!(at(&f, RULES_ADD), at(&f, "env.add").map(|i| i + 1), "{:?}", ids(&f));
+        assert!(at(&f, RULES_ADD) < at(&f, "auth.scheme"));
+        let add = value_of(&f, RULES_ADD).unwrap();
+        assert_eq!((add.label.as_str(), add.kind.clone(), add.value.as_str()), ("Add rule", FieldKind::Text, ""));
+        assert!(add.hint.starts_with(NO_RULES), "{}", add.hint);
+        f.set(RULES_ADD, &json!("/customers/*")).unwrap();
+        f.set(RULES_ADD, &json!(" /reports/daily ")).unwrap();
+        let rows: Vec<String> = ids(&f).into_iter().filter(|x| x.starts_with("path_rules.")).collect();
+        assert_eq!(rows, ["path_rules.0.method", "path_rules.0.path", "path_rules.0.then", "path_rules.0.remove", "path_rules.1.method", "path_rules.1.path", "path_rules.1.then", "path_rules.1.remove", "path_rules.add"]);
+        assert!(value_of(&f, RULES_ADD).unwrap().hint.starts_with(WITH_RULES));
+        assert_eq!(rule_of(&f, 0), ("GET".into(), "/customers/*".into(), "allow".into()), "a new rule allows a GET");
+        assert_eq!(rule_of(&f, 1).1, "/reports/daily", "trimmed");
+        assert_eq!(value_of(&f, "path_rules.0.method").unwrap().kind, pick(&["*", "GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"]));
+        assert_eq!(value_of(&f, "path_rules.0.then").unwrap().kind, pick(&["allow", "ask", "block"]));
+        assert_eq!(value_of(&f, "path_rules.1.remove").unwrap().kind, FieldKind::Button);
+        assert!(!ids(&f).iter().any(|x| x.starts_with("path_rules.") && (x.ends_with(".up") || x.ends_with(".down"))), "the order of the list means nothing");
+        assert!(f.changed());
+    }
+
+    #[test]
+    fn rules_are_edited_and_removed() {
+        let mut f = filled();
+        for p in ["/a", "/b", "/c"] {
+            f.set(RULES_ADD, &json!(p)).unwrap();
+        }
+        f.set("path_rules.1.path", &json!("/b/*")).unwrap();
+        f.set("path_rules.1.method", &json!("HEAD")).unwrap();
+        f.set("path_rules.2.then", &json!("block")).unwrap();
+        assert_eq!(rule_of(&f, 1), ("HEAD".into(), "/b/*".into(), "allow".into()));
+        assert_eq!(rule_of(&f, 2), ("*".into(), "/c".into(), "block".into()));
+        f.set("path_rules.0.remove", &Value::Null).unwrap();
+        assert_eq!(f.draft.path_rules.len(), 2);
+        assert_eq!(rule_of(&f, 0), ("HEAD".into(), "/b/*".into(), "allow".into()));
+        // the chosen method stays with its rule after the one before it went
+        f.set("path_rules.0.then", &json!("ask")).unwrap();
+        assert_eq!(rule_of(&f, 0).0, "HEAD");
+        assert!(f.set("path_rules.5.path", &json!("/x")).is_err());
+        assert!(f.set("path_rules.0.method", &json!("OPTIONS")).is_err());
+        assert!(f.set("path_rules.0.then", &json!("deny")).is_err());
+        assert!(f.set("path_rules.0.up", &Value::Null).is_err());
+        assert_eq!(rule_of(&f, 0), ("HEAD".into(), "/b/*".into(), "ask".into()), "a refusal changes nothing");
+    }
+
+    #[test]
+    fn a_method_nobody_chose_follows_the_decision() {
+        let mut f = filled();
+        f.set(RULES_ADD, &json!("/admin")).unwrap();
+        assert_eq!(rule_of(&f, 0).0, "GET");
+        f.set("path_rules.0.then", &json!("ask")).unwrap();
+        assert_eq!(rule_of(&f, 0).0, "*", "an ask is for every method");
+        f.set("path_rules.0.then", &json!("block")).unwrap();
+        assert_eq!(rule_of(&f, 0).0, "*");
+        f.set("path_rules.0.then", &json!("allow")).unwrap();
+        assert_eq!(rule_of(&f, 0).0, "GET", "back to allow: never wider than it was added");
+        // a chosen method is left alone
+        f.set("path_rules.0.method", &json!("DELETE")).unwrap();
+        f.set("path_rules.0.then", &json!("block")).unwrap();
+        assert_eq!(rule_of(&f, 0).0, "DELETE");
+        f.set("path_rules.0.method", &json!("GET")).unwrap();
+        f.set("path_rules.0.then", &json!("ask")).unwrap();
+        assert_eq!(rule_of(&f, 0).0, "GET", "GET was chosen");
+        // the rules a template came with were chosen
+        let mut t = filled().draft;
+        t.path_rules = vec![rule("GET", "/a", Then::Allow)];
+        let mut f = TemplateForm::edit(&t);
+        f.set("path_rules.0.then", &json!("block")).unwrap();
+        assert_eq!(rule_of(&f, 0).0, "GET");
+    }
+
+    #[test]
+    fn a_rule_that_is_not_one_is_refused_on_its_row_and_nothing_is_saved() {
+        let mut f = filled();
+        for bad in ["customers", "", "/a*b", "/**/a", "/a b", "/a/../b", "/a?x=1"] {
+            let e = f.set(RULES_ADD, &json!(bad)).unwrap_err();
+            assert!(e.chars().next().is_some_and(char::is_uppercase) && !e.contains(bad) || bad.is_empty(), "{bad:?}: {e}");
+        }
+        assert!(f.draft.path_rules.is_empty(), "nothing was added");
+        f.set(RULES_ADD, &json!("/customers/*")).unwrap();
+        assert_eq!(f.set(RULES_ADD, &json!("/customers/*")).unwrap_err(), "This rule is listed already.");
+        assert!(f.validate(&empty()).is_ok());
+        // an edit is taken as typed and refused at Save, on its row
+        f.set(RULES_ADD, &json!("/ok")).unwrap();
+        f.set("path_rules.1.path", &json!("/a*b")).unwrap();
+        let (field, m) = f.validate(&empty()).unwrap_err();
+        assert_eq!(field, "path_rules.1.path");
+        assert!(m.contains("* stands for one whole segment"), "{m}");
+        f.set("path_rules.1.path", &json!("no-slash")).unwrap();
+        let (field, m) = f.validate(&empty()).unwrap_err();
+        assert_eq!((field.as_str(), m.as_str()), ("path_rules.1.path", "A path rule's pattern must start with / and be at most 512 bytes."));
+        f.set("path_rules.1.path", &json!("/fine")).unwrap();
+        assert_eq!(f.validate(&empty()).unwrap().path_rules, vec![rule("GET", "/customers/*", Then::Allow), rule("GET", "/fine", Then::Allow)]);
+        // a rule of another version (a decision or a member this Ferrum does not know)
+        let mut t = filled().draft;
+        t.path_rules = vec![rule("GET", "/a", Then::Other("deny".into()))];
+        assert_eq!(TemplateForm::edit(&t).validate(&empty()).unwrap_err().0, "path_rules.0.path");
+    }
+
+    #[test]
+    fn the_list_takes_sixty_four_rules() {
+        let mut f = filled();
+        for i in 0..MAX_RULES {
+            f.set(RULES_ADD, &json!(format!("/r{i}"))).unwrap();
+        }
+        assert!(value_of(&f, RULES_ADD).unwrap().read_only, "full");
+        assert_eq!(f.set(RULES_ADD, &json!("/one-more")).unwrap_err(), "At most 64 path rules.");
+        assert!(f.validate(&empty()).is_ok());
+        let mut t = f.draft.clone();
+        t.path_rules.push(rule("GET", "/one-more", Then::Allow));
+        assert_eq!(TemplateForm::edit(&t).validate(&empty()).unwrap_err().0, RULES_ADD);
+    }
+
+    #[test]
+    fn an_ask_or_block_under_an_allowed_wildcard_is_warned_about() {
+        let warned = |list: &[PathRule], i: usize| rule_warnings(list, i).contains(RULE_UNDER_ALLOW);
+        let allow = |p: &str| rule("GET", p, Then::Allow);
+        // the name the rule spells out sits where the allow has a wildcard
+        for (a, r) in [
+            ("/reports/*", rule("GET", "/reports/export", Then::Ask)),
+            ("/reports/*", rule("*", "/reports/export", Then::Block)),
+            ("/reports/*", rule("HEAD", "/reports/export.csv", Then::Block)),
+            ("/v1/**", rule("*", "/v1/admin/**", Then::Block)),
+            ("/v1/**", rule("*", "/v1/admin", Then::Block)),
+            ("/**", rule("*", "/admin", Then::Ask)),
+            ("/customers/*/keys", rule("*", "/customers/7", Then::Block)),
+            ("/customers/*/*", rule("*", "/customers/*/keys", Then::Block)),
+            ("/a/*/c", rule("*", "/a/b", Then::Ask)),
+        ] {
+            assert!(warned(&[allow(a), r.clone()], 1), "allow {a} with {r:?}");
+            assert!(warned(&[r.clone(), allow(a)], 0), "whatever the order: allow {a} with {r:?}");
+            assert_eq!(rule_warnings(&[allow(a), r], 0).contains(RULE_UNDER_ALLOW), false, "the allow rule itself is not warned for it");
+        }
+        // no warning: the allow names the same segment, lies elsewhere, has no wildcard, or
+        // is for other requests
+        for (a, r) in [
+            ("/reports/export", rule("*", "/reports/export", Then::Ask)),
+            ("/reports/*", rule("*", "/reports/*", Then::Ask)),
+            ("/reports/*", rule("*", "/reports/a/b", Then::Block)),
+            ("/reports/*", rule("*", "/other/export", Then::Block)),
+            ("/reports/*", rule("*", "/reports", Then::Block)),
+            ("/customers/*", rule("*", "/customers/*/keys", Then::Block)),
+            ("/reports/*", rule("DELETE", "/reports/export", Then::Block)),
+            ("/reports/*", rule("*", "/reports/a%20b", Then::Block)),
+        ] {
+            assert!(!warned(&[allow(a), r.clone()], 1), "allow {a} with {r:?}");
+        }
+        // a rule of a read method covers every read: an allow for HEAD or a POST meets it
+        assert!(warned(&[rule("HEAD", "/r/*", Then::Allow), rule("GET", "/r/x", Then::Ask)], 1));
+        assert!(warned(&[rule("POST", "/r/*", Then::Allow), rule("GET", "/r/x", Then::Ask)], 1));
+        assert!(!warned(&[rule("PUT", "/r/*", Then::Allow), rule("GET", "/r/x", Then::Ask)], 1));
+        assert!(warned(&[rule("*", "/r/*", Then::Allow), rule("DELETE", "/r/x", Then::Block)], 1));
+    }
+
+    #[test]
+    fn a_whole_subtree_and_a_write_only_rule_are_warned_about() {
+        let w = |r: PathRule| rule_warnings(&[r], 0);
+        assert_eq!(w(rule("GET", "/v1/**", Then::Allow)), "Allows every path under /v1.");
+        assert_eq!(w(rule("*", "/a/b/**", Then::Allow)), "Allows every path under /a/b.");
+        assert_eq!(w(rule("GET", "/**", Then::Allow)), RULE_EVERY_PATH);
+        assert_eq!(w(rule("GET", "/v1/*", Then::Allow)), "");
+        assert_eq!(w(rule("*", "/v1/**", Then::Block)), "", "a block of a subtree is what it is for");
+        for m in ["POST", "PUT", "PATCH", "DELETE"] {
+            assert_eq!(w(rule(m, "/admin", Then::Block)), RULE_WRITES_ONLY, "{m}");
+            assert_eq!(w(rule(m, "/admin", Then::Ask)), RULE_WRITES_ONLY, "{m}");
+            assert_eq!(w(rule(m, "/admin", Then::Allow)), "", "{m}");
+        }
+        for m in ["*", "GET", "HEAD"] {
+            assert_eq!(w(rule(m, "/admin", Then::Block)), "", "{m}");
+        }
+        // both at once, on the rule's row
+        let list = [rule("*", "/r/*", Then::Allow), rule("DELETE", "/r/x", Then::Block)];
+        assert_eq!(rule_warnings(&list, 1), format!("{RULE_UNDER_ALLOW} {RULE_WRITES_ONLY}"));
+        let mut f = filled();
+        f.draft.path_rules = list.to_vec();
+        assert_eq!(value_of(&f, "path_rules.1.path").unwrap().hint, rule_warnings(&list, 1));
+        assert_eq!(value_of(&f, "path_rules.0.path").unwrap().hint, "");
+        assert!(f.validate(&empty()).is_ok(), "a warning refuses nothing");
+    }
+
+    #[test]
+    fn the_add_row_says_a_locked_vault_is_needed_for_the_rules() {
+        let mut f = filled();
+        f.locked = true;
+        assert!(value_of(&f, RULES_ADD).unwrap().hint.ends_with(LOCKED_HINT));
     }
 }
