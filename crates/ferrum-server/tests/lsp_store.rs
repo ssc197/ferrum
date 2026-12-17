@@ -38,7 +38,7 @@ fn hex(b: &[u8]) -> String {
 /// The fake server's bytes as the editor's component list would name them for `server`.
 fn host_file(server: &str) -> HostFile {
     let data = std::fs::read(FAKE).unwrap();
-    HostFile { id: format!("lsp-{server}-{}", platform()), file: format!("{server}-0.1.2-{}", platform()), size: data.len() as u64, sha256: sha(&data) }
+    HostFile { id: format!("lsp-{server}-{}", platform()), file: format!("ferrum-lsp-{server}-0.1.2-{}", platform()), size: data.len() as u64, sha256: sha(&data) }
 }
 
 fn wire(f: &HostFile) -> LspFileW {
@@ -150,14 +150,19 @@ impl Host {
             })
         });
         started?;
+        let pid = self.pid(l, key);
+        Ok(std::fs::read_link(format!("/proc/{pid}/exe")).unwrap())
+    }
+
+    /// The process id of the running server.
+    fn pid(&self, l: &mut RemoteLsp, key: &RemoteServerKey) -> u64 {
         let id = l.request_raw(key, "fake/pid", serde_json::Value::Null);
-        let pid = self.e.wait("the server's pid", 30, || {
+        self.e.wait("the server's pid", 30, || {
             l.poll().into_iter().find_map(|e| match e {
                 RemoteManagerEvent::Lsp { event: ferrum_lsp::LspEvent::Response { id: rid, result, .. }, .. } if rid == id => Some(result.unwrap()["pid"].as_u64().unwrap()),
                 _ => None,
             })
-        });
-        Ok(std::fs::read_link(format!("/proc/{pid}/exe")).unwrap())
+        })
     }
 }
 
@@ -271,7 +276,7 @@ fn what_does_not_match_is_refused_and_leaves_nothing() {
 
     // More bytes than the request named, by hand: refused at the byte that is too many.
     let raw = RelayChannel::open(&h.e.conn, Msg::OpenLspStore(OpenLspStore {}), h.e.waker.clone(), None);
-    let small = LspFileW { id: format!("lsp-ty-{}", platform()), file: "ty-1".into(), size: 4, sha256: Bytes(sha(b"abcd").to_vec()) };
+    let small = LspFileW { id: format!("lsp-ty-{}", platform()), file: format!("ferrum-lsp-ty-1-{}", platform()), size: 4, sha256: Bytes(sha(b"abcd").to_vec()) };
     let answer = |what: &str| {
         h.e.wait(what, 30, || {
             raw.drain().into_iter().find_map(|m| match m {
@@ -304,7 +309,7 @@ fn what_does_not_match_is_refused_and_leaves_nothing() {
     raw.send(Msg::LspStoreData(LspStoreData { id: 74, data: Bytes(b"abcd".to_vec()) }));
     raw.send(Msg::LspStoreCommit(LspStoreCommit { id: 74 }));
     assert_eq!(answer("the good one"), Ok(74));
-    assert_eq!(std::fs::read(h.store_root().join("ty").join(&hex(&sha(b"abcd"))[..16]).join("ty-1")).unwrap(), b"abcd");
+    assert_eq!(std::fs::read(h.store_root().join("ty").join(&hex(&sha(b"abcd"))[..16]).join(format!("ferrum-lsp-ty-1-{}", platform()))).unwrap(), b"abcd");
     h.e.finish();
 }
 
@@ -312,7 +317,7 @@ fn what_does_not_match_is_refused_and_leaves_nothing() {
 fn one_transfer_at_a_time_and_a_closed_channel_leaves_nothing() {
     let h = host();
     let open = || RelayChannel::open(&h.e.conn, Msg::OpenLspStore(OpenLspStore {}), h.e.waker.clone(), None);
-    let file = |server: &str| LspFileW { id: format!("lsp-{server}-{}", platform()), file: format!("{server}-1"), size: 4, sha256: Bytes(sha(b"abcd").to_vec()) };
+    let file = |server: &str| LspFileW { id: format!("lsp-{server}-{}", platform()), file: format!("ferrum-lsp-{server}-1-{}", platform()), size: 4, sha256: Bytes(sha(b"abcd").to_vec()) };
     let answer = |c: &RelayChannel, what: &str| {
         h.e.wait(what, 30, || {
             c.drain().into_iter().find_map(|m| match m {
@@ -415,13 +420,53 @@ fn a_stored_program_starts_only_when_it_matches_and_the_folder_is_trusted() {
     assert!(matches!(h.put(&mut store, &f), StoreEvent::Done { .. }));
     assert!(h.rows(&mut store, std::slice::from_ref(&f)).iter().any(|r| r.server == "taplo" && r.installed));
     let raw = RelayChannel::open(&h.e.conn, Msg::OpenLspStore(OpenLspStore {}), h.e.waker.clone(), None);
-    let newer = HostFile { id: f.id.clone(), file: "taplo-newer".into(), size: 4, sha256: sha(b"abcd") };
+    let newer = HostFile { id: f.id.clone(), file: format!("ferrum-lsp-taplo-0.1.3-{}", platform()), size: 4, sha256: sha(b"abcd") };
     raw.send(Msg::LspStorePut(LspStorePut { id: 9, file: wire(&newer) }));
     raw.send(Msg::LspStoreData(LspStoreData { id: 9, data: Bytes(b"abcd".to_vec()) }));
     raw.send(Msg::LspStoreCommit(LspStoreCommit { id: 9 }));
     h.e.wait("the newer file", 30, || raw.drain().into_iter().find_map(|m| matches!(m, Msg::LspStoreDone(_)).then_some(())));
     assert!(h.stored(&newer).is_file() && !at.exists(), "the older copy is removed");
     assert_eq!(std::fs::read_dir(h.store_root().join("taplo")).unwrap().count(), 1);
+    h.e.finish();
+}
+
+/// Removing a stored server while it runs: the server is stopped first and has ended when the
+/// removal is answered, every stored copy is gone, and the server reports its program missing.
+/// A server that runs from the user's own program, on another channel of the connection, is
+/// not stopped.
+#[test]
+fn removing_a_stored_server_stops_the_one_that_runs_from_it() {
+    let h = host_with(&["ty"], &[]);
+    let mut store = h.store();
+    let f = host_file("taplo");
+    assert!(matches!(h.put(&mut store, &f), StoreEvent::Done { .. }));
+    let (mut stored, stored_key) = h.lsp("taplo", &[], vec![("taplo".to_string(), f.clone())], true);
+    assert_eq!(h.outcome(&mut stored, &stored_key), Ok(h.stored(&f)));
+    let stored_pid = h.pid(&mut stored, &stored_key);
+    let (mut own, own_key) = h.lsp("ty", &[], Vec::new(), true);
+    assert_eq!(h.outcome(&mut own, &own_key), Ok(std::fs::canonicalize(FAKE).unwrap()));
+    let own_pid = h.pid(&mut own, &own_key);
+    let running = |pid: u64| Path::new(&format!("/proc/{pid}")).exists();
+    assert!(running(stored_pid) && running(own_pid));
+
+    let id = store.remove(&f.id);
+    assert!(matches!(h.end(&mut store, id), StoreEvent::Done { .. }));
+    assert!(!running(stored_pid), "the server that ran from the stored copy has ended before the answer");
+    assert!(h.nothing_of("taplo"));
+    // The stopped server looks for its program again and finds none.
+    let missing = h.e.wait("the stopped server's report", 30, || {
+        stored.poll().into_iter().find_map(|e| match e {
+            RemoteManagerEvent::ServerNotInstalled { command, .. } => Some(command),
+            _ => None,
+        })
+    });
+    assert_eq!(missing, "taplo");
+    // The user's own server was not touched: the same process still answers.
+    assert!(running(own_pid));
+    assert_eq!(h.pid(&mut own, &own_key), own_pid);
+    // Removing what is not there, with nothing running from it, is answered at once.
+    let id = store.remove(&f.id);
+    assert!(matches!(h.end(&mut store, id), StoreEvent::Done { .. }));
     h.e.finish();
 }
 
@@ -453,7 +498,7 @@ fn a_stored_program_the_host_cannot_run_is_said_once() {
     let h = host();
     let raw = RelayChannel::open(&h.e.conn, Msg::OpenLspStore(OpenLspStore {}), h.e.waker.clone(), None);
     let send = |id: u64, server: &str, text: &str| {
-        let f = HostFile { id: format!("lsp-{server}-{}", platform()), file: format!("{server}-1"), size: text.len() as u64, sha256: sha(text.as_bytes()) };
+        let f = HostFile { id: format!("lsp-{server}-{}", platform()), file: format!("ferrum-lsp-{server}-1-{}", platform()), size: text.len() as u64, sha256: sha(text.as_bytes()) };
         raw.send(Msg::LspStorePut(LspStorePut { id, file: wire(&f) }));
         raw.send(Msg::LspStoreData(LspStoreData { id, data: Bytes(text.as_bytes().to_vec()) }));
         raw.send(Msg::LspStoreCommit(LspStoreCommit { id }));
@@ -491,7 +536,7 @@ fn a_cancelled_transfer_leaves_nothing_on_the_host() {
     assert!(matches!(h.end(&mut store, id), StoreEvent::Failed { why: StoreFailure::Cancelled, .. }));
     // In the middle: the file is a pipe that has given half of its bytes.
     let data = vec![7u8; 400_000];
-    let f = HostFile { id: format!("lsp-ty-{}", platform()), file: "ty-1".into(), size: data.len() as u64, sha256: sha(&data) };
+    let f = HostFile { id: format!("lsp-ty-{}", platform()), file: format!("ferrum-lsp-ty-1-{}", platform()), size: data.len() as u64, sha256: sha(&data) };
     let (reader, mut writer) = std::io::pipe().unwrap();
     let source = std::fs::File::from(std::os::fd::OwnedFd::from(reader));
     let id = store.put(f.clone(), Box::new(move || Ok(source)));

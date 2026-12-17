@@ -18,7 +18,6 @@ use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-const VER: &str = env!("CARGO_PKG_VERSION");
 const FAKE: &str = env!("CARGO_BIN_EXE_ferrum-fake-lsp");
 const TY: &str = "ty";
 const OLD: &str = "pyright-langserver";
@@ -32,13 +31,17 @@ fn id(server: &str) -> String {
     ferrum_components::lsp::id_here(server).unwrap()
 }
 
+/// The servers' own version, which a file name carries and the store keeps the file under.
+const SV: &str = "1.5.0";
+
 /// The component's file name, as a release names it.
 fn file(server: &str) -> String {
-    format!("{server}-{VER}-{}{}", platform(), if cfg!(windows) { ".exe" } else { "" })
+    format!("ferrum-lsp-{server}-{SV}-{}{}", platform(), if cfg!(windows) { ".exe" } else { "" })
 }
 
+/// Where the release serves it: under the one tag all versions of Ferrum share.
 fn url_path(server: &str) -> String {
-    format!("/v{VER}/{}", file(server))
+    format!("/language-servers/{}", file(server))
 }
 
 fn server_bytes() -> Vec<u8> {
@@ -99,7 +102,7 @@ fn trust(cfg: &Path, ws: &Path, trusted: bool) {
 
 impl Env {
     fn stored(&self, server: &str) -> PathBuf {
-        self.comps.join(id(server)).join(VER).join(file(server))
+        self.comps.join(id(server)).join(SV).join(file(server))
     }
 
     /// Put `data` in the store as the server's file, the way a commit leaves it.
@@ -374,6 +377,7 @@ fn the_list_shows_states_installs_and_removes() {
     e.put_server("taplo");
     e.put_stored("rust-analyzer", &server_bytes());
     let installed = format!("/components/installed/{}", id(TY));
+    let installed_text = format!("Installed (Ferrum's copy, {})", size_text(&server_bytes()));
     let mut script = format!(
         "settle\n{MISSING}\n{PROMPTED}\nsettle\nclick-toast Not Now\nsettle\n{LIST}\ndump-state {}\n{}\n{READY}\nsettle\n{LIST}\ndump-state {}\n{}\nsettle\ndump-state {}\n",
         e.root.join("list.json").display(),
@@ -382,19 +386,16 @@ fn the_list_shows_states_installs_and_removes() {
         pick("Python"),
         e.root.join("offer.json").display(),
     );
-    // Where the system lets a running program's file go, remove it from the list too.
-    if cfg!(unix) {
-        script.push_str(&format!("{}\nwait-state 10000 {installed} null\nsettle\n", pick("Remove")));
-    } else {
-        script.push_str("key escape\nsettle\n");
-    }
+    // Remove it from the list too: the running server is stopped first, so the file goes on
+    // every system.
+    script.push_str(&format!("{}\nwait-state 10000 {installed} null\nwait-for 15000 /lsp/servers/0/status == \"NotInstalled\"\nsettle\n", pick("Remove")));
     script.push_str(&format!("cmd ferrum.lsp.statusMenu\nsettle\ndump-state {}\n{}\nsettle", e.root.join("menu.json").display(), pick("Language Servers")));
     let st = e.run(&script);
 
     let first = e.dump("list.json");
     let taplo = e.on_path("taplo");
     let want = vec![
-        ("rust-analyzer (Rust language server)".to_string(), "Installed (Ferrum's copy)".to_string()),
+        ("rust-analyzer (Rust language server)".to_string(), installed_text.clone()),
         (TY_ROW.to_string(), format!("Not installed ({})", size_text(&server_bytes()))),
         ("Marksman (Markdown language server)".to_string(), "Not available as a download".to_string()),
         ("Taplo (TOML language server)".to_string(), format!("On PATH ({})", taplo.display())),
@@ -403,7 +404,8 @@ fn the_list_shows_states_installs_and_removes() {
 
     // Installed from the list: the file is in the store and the waiting document has its server.
     let after = e.dump("after.json");
-    assert_eq!(state_of(&after, TY_ROW), "Installed (Ferrum's copy)");
+    // An installed copy is listed with its size on disk.
+    assert_eq!(state_of(&after, TY_ROW), installed_text);
     assert_eq!(after["lsp"]["servers"][0]["status"], "Ready", "{}", after["lsp"]);
     assert_eq!(after["components"]["installed"][id(TY)], "downloaded", "{}", after["components"]);
     assert_eq!(e.server.hits(&url_path(TY)), 1);
@@ -417,14 +419,13 @@ fn the_list_shows_states_installs_and_removes() {
     assert!(list(&menu).iter().any(|(n, _)| n == "Language Servers..."), "{}", menu["quickInput"]);
     // The menu's entry opened the list again.
     assert_eq!(list(&st).iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(), want.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>());
-    if cfg!(unix) {
-        assert!(!e.stored(TY).exists());
-        assert_eq!(state_of(&st, TY_ROW), want[1].1);
-        // The running server is not stopped by the removal.
-        assert_eq!(st["lsp"]["servers"][0]["status"], "Ready", "{}", st["lsp"]);
-    } else {
-        assert!(e.stored(TY).exists(), "Keep / Escape removes nothing");
-    }
+    assert!(!e.stored(TY).exists());
+    assert_eq!(state_of(&st, TY_ROW), want[1].1);
+    // The server that ran from the removed copy was stopped; the prompt does not come back.
+    assert_eq!(st["lsp"]["servers"][0]["status"], "NotInstalled", "{}", st["lsp"]);
+    assert!(e.received().iter().any(|m| m == "shutdown"), "{:?}", e.received());
+    assert!(prompts(&st).is_empty(), "{}", st["toasts"]);
+    assert_eq!(st["components"]["serverPrompts"][TY], 1, "asked once, before the install: {}", st["components"]);
     assert!(e.stored("rust-analyzer").exists(), "the other server's copy is untouched");
 }
 
@@ -435,7 +436,7 @@ fn the_list_changes_nothing_unless_asked() {
     e.put_server("taplo");
     e.put_stored(TY, &server_bytes());
     let st = e.run(&format!("settle\n{READY}\nsettle\n{LIST}\n{}\nsettle\n{}\nsettle\n{LIST}\n{}\nsettle\n{LIST}\n{}\nsettle\n{LIST}", pick("Python"), pick("Keep"), pick("TOML"), pick("Markdown")));
-    assert_eq!(state_of(&st, TY_ROW), "Installed (Ferrum's copy)");
+    assert_eq!(state_of(&st, TY_ROW), format!("Installed (Ferrum's copy, {})", size_text(&server_bytes())));
     assert_eq!(std::fs::read(e.stored(TY)).unwrap(), server_bytes());
     assert_eq!(st["components"]["jobs"], json!({}), "{}", st["components"]);
     assert_eq!(st["components"]["lastError"], Value::Null);
@@ -474,7 +475,7 @@ fn the_list_in_an_untrusted_folder_starts_nothing() {
     let first = e.dump("list.json");
     assert_eq!(state_of(&first, TY_ROW), format!("Not installed ({})", size_text(&server_bytes())));
     assert_eq!(list(&first).len(), 4, "{}", first["quickInput"]);
-    assert_eq!(state_of(&st, TY_ROW), "Installed (Ferrum's copy)");
+    assert_eq!(state_of(&st, TY_ROW), format!("Installed (Ferrum's copy, {})", size_text(&server_bytes())));
     assert_eq!(std::fs::read(e.stored(TY)).unwrap(), server_bytes());
     assert_eq!(st["lsp"]["servers"], json!([]), "{}", st["lsp"]);
     assert!(prompts(&st).is_empty(), "{}", st["toasts"]);

@@ -29,6 +29,21 @@ pub struct Entry {
     pub sha256: [u8; 32],
 }
 
+impl Entry {
+    /// A language server's own version, which its file name carries
+    /// (`ferrum-lsp-<server>-<version>-<platform>`); `None` for every other component.
+    pub fn server_version(&self) -> Option<&str> {
+        let (server, platform) = crate::rules::lsp_id(&self.id)?;
+        crate::rules::lsp_file_version(server, platform, &self.file)
+    }
+
+    /// The version the store keeps this component under: a language server's own, so that it
+    /// outlives an update of Ferrum; for every other component `version`, Ferrum's.
+    pub fn store_version<'a>(&'a self, version: &'a str) -> &'a str {
+        self.server_version().unwrap_or(version)
+    }
+}
+
 /// Parse `<id>\t<file>\t<size>\t<sha256 hex>` lines. Blank lines and lines starting with `#`
 /// are skipped. The first error names its line number (1-based).
 pub fn parse_tsv(text: &str) -> Result<Vec<Entry>, String> {
@@ -121,17 +136,24 @@ lsp-taplo-linux-aarch64\tferrum-lsp-taplo-0.10.0-linux-aarch64\t10170648\t82df9d
             let (server, platform) = crate::lsp::parse_id(&e.id).unwrap();
             assert!(e.file.starts_with(&format!("ferrum-lsp-{}-", server.name)) && e.file.contains(platform), "{e:?}");
         }
+        // The store keeps each under the server's own version, whatever Ferrum's is; every
+        // other component under Ferrum's.
+        let versions: Vec<&str> = v.iter().map(|e| e.store_version("0.3.0")).collect();
+        assert_eq!(versions, ["2026-12-14", "1.5.0", "2026-02-08", "0.10.0"]);
+        assert_eq!(v[1].server_version(), Some("1.5.0"));
+        let font = Entry { id: "symbols-font".into(), file: "ferrum-lsp-ty-1.5.0-linux-x86_64".into(), size: 1, sha256: [0; 32] };
+        assert_eq!((font.server_version(), font.store_version("0.3.0")), (None, "0.3.0"));
     }
 
     #[test]
     fn language_server_ids_are_accepted_for_known_servers_and_platforms() {
         let h = h();
         for (id, file) in [
-            ("lsp-rust-analyzer-linux-x86_64", "rust-analyzer-1.0-linux-x86_64"),
-            ("lsp-rust-analyzer-windows-x86_64", "rust-analyzer-1.0-windows-x86_64.exe"),
-            ("lsp-marksman-linux-aarch64", "marksman"),
-            ("lsp-taplo-macos-aarch64", "taplo"),
-            ("lsp-taplo-windows-x86_64", "taplo.EXE"),
+            ("lsp-rust-analyzer-linux-x86_64", "ferrum-lsp-rust-analyzer-1.0-linux-x86_64"),
+            ("lsp-rust-analyzer-windows-x86_64", "ferrum-lsp-rust-analyzer-1.0-windows-x86_64.exe"),
+            ("lsp-marksman-linux-aarch64", "ferrum-lsp-marksman-2026-02-08-linux-aarch64"),
+            ("lsp-taplo-macos-aarch64", "ferrum-lsp-taplo-0.10.0+build_2-macos-aarch64"),
+            ("lsp-taplo-windows-x86_64", "ferrum-lsp-taplo-0.10.0-windows-x86_64.EXE"),
         ] {
             let v = parse_tsv(&line(id, file, "9", &h)).unwrap_or_else(|e| panic!("{id}: {e}"));
             assert_eq!((v[0].id.as_str(), v[0].file.as_str()), (id, file));
@@ -155,10 +177,23 @@ lsp-taplo-linux-aarch64\tferrum-lsp-taplo-0.10.0-linux-aarch64\t10170648\t82df9d
             assert!(!is_id(id), "{id}");
         }
         // The file is a program: `.exe` on Windows and only there.
-        assert!(parse_tsv(&line("lsp-taplo-windows-x86_64", "taplo", "9", &h)).is_err());
+        assert!(parse_tsv(&line("lsp-taplo-windows-x86_64", "ferrum-lsp-taplo-1.0-windows-x86_64", "9", &h)).is_err());
         assert!(parse_tsv(&line("lsp-taplo-windows-x86_64", ".exe", "9", &h)).is_err());
-        assert!(parse_tsv(&line("lsp-taplo-linux-x86_64", "taplo.exe", "9", &h)).is_err());
+        assert!(parse_tsv(&line("lsp-taplo-linux-x86_64", "ferrum-lsp-taplo-1.0-linux-x86_64.exe", "9", &h)).is_err());
         assert!(parse_tsv(&line("lsp-taplo-linux-x86_64", "../taplo", "9", &h)).is_err());
+        // The file is named for the server, its own version and the platform of the id.
+        for file in [
+            "taplo",
+            "taplo-1.0-linux-x86_64",
+            "ferrum-lsp-taplo-linux-x86_64",
+            "ferrum-lsp-taplo--linux-x86_64",
+            "ferrum-lsp-taplo-.1-linux-x86_64",
+            "ferrum-lsp-ty-1.0-linux-x86_64",
+            "ferrum-lsp-taplo-1.0-linux-aarch64",
+            "ferrum-lsp-taplo-1.0-linux-x86_64-x",
+        ] {
+            assert!(parse_tsv(&line("lsp-taplo-linux-x86_64", file, "9", &h)).is_err(), "{file}");
+        }
         // Every fixed id is an id; nothing else is.
         assert!(IDS.iter().all(|i| is_id(i)));
         assert!(!is_id("nope") && !is_id(""));
@@ -235,6 +270,7 @@ lsp-taplo-linux-aarch64\tferrum-lsp-taplo-0.10.0-linux-aarch64\t10170648\t82df9d
             format!("nope\tf\t1\t{h}"),
             format!("lsp-nope-linux-x86_64\tf\t1\t{h}"),
             format!("lsp-taplo-windows-x86_64\ttaplo\t1\t{h}"),
+            format!("lsp-taplo-linux-x86_64\ttaplo\t1\t{h}"),
         ];
         for b in bad {
             assert!(crate::rules::check_line(&b, &IDS).is_err(), "rules accept {b:?}");

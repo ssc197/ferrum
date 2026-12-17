@@ -17,6 +17,11 @@
 //! user's own plain directories. Once a file is in place the server's older copies (other
 //! hashes) are removed, and so is what a transfer that never ended left behind.
 //!
+//! **Removing.** A server is removed with every copy the store has of it. The language servers
+//! of the connection that run from a stored copy are stopped first, and the removal waits
+//! (at most [`STOP_WAIT`]) until they have ended; a server that runs from the user's own program
+//! is not touched.
+//!
 //! **Running.** [`program`] is what the spawn check asks for a command that is not on `PATH`:
 //! the stored file, only if its size and SHA-256 equal what the editor's component list says
 //! (hashed the first time in this run and again whenever its size, time, identity or mode
@@ -46,6 +51,11 @@ pub const MAX_FILE: u64 = 512 * 1024 * 1024;
 /// A leftover of a transfer that never ended (the server was killed) is deleted when it is
 /// older than this.
 const STALE_PART: Duration = Duration::from_secs(3600);
+
+/// How long a removal waits for the language servers it stopped to end. One that does not
+/// answer is killed after two steps of 1.5 s, so this is reached only when something is badly
+/// wrong; the removal is tried then all the same.
+pub const STOP_WAIT: Duration = Duration::from_secs(8);
 
 /// A file of the editor's component list, every field checked.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -465,6 +475,42 @@ pub fn rows(root: Option<&Path>, files: &[StoreFile]) -> Vec<msg::LspStoreRowW> 
         .collect()
 }
 
+/// The language server channels of the connection that were asked to stop what runs from a
+/// directory of the store. Dropped (the removal is over, however it ended), it tells them to
+/// look for their program again.
+struct Stopped(Vec<(crossbeam_channel::Sender<crate::lsp::StoreAsk>, crate::host::Waker)>);
+
+impl Drop for Stopped {
+    fn drop(&mut self) {
+        for (tx, waker) in &self.0 {
+            let _ = tx.send(crate::lsp::StoreAsk::Resume);
+            waker();
+        }
+    }
+}
+
+/// Stop the language servers of this connection that run from a program under `dir`, and wait,
+/// at most `wait`, until their processes have ended. Runs on the store channel's own thread.
+fn stop_running(host: &Host, dir: &Path, wait: Duration) -> Stopped {
+    let deadline = std::time::Instant::now() + wait;
+    let left = || deadline.saturating_duration_since(std::time::Instant::now());
+    let mut asked = Vec::new();
+    let mut answers = Vec::new();
+    for link in host.lsp_links.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+        let (answer, rx) = crossbeam_channel::bounded(1);
+        if link.tx.send(crate::lsp::StoreAsk::Stop { dir: dir.to_path_buf(), answer }).is_ok() {
+            (link.waker)();
+            asked.push((link.tx.clone(), link.waker.clone()));
+            answers.push(rx);
+        }
+    }
+    let gone: Vec<_> = answers.iter().filter_map(|rx| rx.recv_timeout(left()).ok()).flatten().collect();
+    while gone.iter().any(|g| !g.load(Ordering::SeqCst)) && !left().is_zero() {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    Stopped(asked)
+}
+
 // ---------------------------------------------------------------- the channel
 
 /// The server of the transfer that runs on this connection.
@@ -558,7 +604,11 @@ impl Service for StoreSvc {
                         return Err("it is being sent".to_string());
                     }
                     match &self.root {
-                        Some(root) => remove(root, server),
+                        Some(root) => {
+                            // A running program is stopped before its file goes.
+                            let _stopped = stop_running(&self.host, &root.join(server), STOP_WAIT);
+                            remove(root, server)
+                        }
                         None => Ok(()),
                     }
                 });
@@ -603,6 +653,11 @@ mod tests {
         format!("lsp-{server}-{}", host_platform().expect("a platform with language servers"))
     }
 
+    /// A server's file as the component list names it, for this host's platform.
+    fn named(server: &str, version: &str) -> String {
+        format!("ferrum-lsp-{server}-{version}-{}", host_platform().expect("a platform with language servers"))
+    }
+
     fn wire(server: &str, file: &str, data: &[u8]) -> msg::LspFileW {
         msg::LspFileW { id: id(server), file: file.into(), size: data.len() as u64, sha256: Bytes(sha(data).to_vec()) }
     }
@@ -615,11 +670,11 @@ mod tests {
 
     #[test]
     fn only_a_language_server_file_of_this_host_passes_the_checks() {
-        let ok = checked(&wire("taplo", "taplo-1.0", DATA)).unwrap();
-        assert_eq!((ok.server, ok.file.as_str(), ok.size), ("taplo", "taplo-1.0", DATA.len() as u64));
+        let ok = checked(&wire("taplo", &named("taplo", "1.0"), DATA)).unwrap();
+        assert_eq!((ok.server, ok.file.as_str(), ok.size), ("taplo", named("taplo", "1.0").as_str(), DATA.len() as u64));
         let other = if host_platform() == Some("linux-x86_64") { "linux-aarch64" } else { "linux-x86_64" };
         let bad = |f: &dyn Fn(&mut msg::LspFileW)| {
-            let mut w = wire("taplo", "taplo-1.0", DATA);
+            let mut w = wire("taplo", &named("taplo", "1.0"), DATA);
             f(&mut w);
             checked(&w)
         };
@@ -634,7 +689,9 @@ mod tests {
             ("an absolute path", bad(&|w| w.file = "/tmp/taplo".into())),
             ("a dot file", bad(&|w| w.file = ".profile".into())),
             ("an empty name", bad(&|w| w.file = String::new())),
-            ("an exe", bad(&|w| w.file = "taplo.exe".into())),
+            ("an exe", bad(&|w| w.file = format!("{}.exe", named("taplo", "1.0")))),
+            ("a name without the server's version", bad(&|w| w.file = "taplo".into())),
+            ("another server's name", bad(&|w| w.file = named("ty", "1.0"))),
             ("a newline", bad(&|w| w.file = "taplo\nx".into())),
             ("no size", bad(&|w| w.size = 0)),
             ("too large", bad(&|w| w.size = MAX_FILE + 1)),
@@ -648,12 +705,12 @@ mod tests {
     fn a_transfer_ends_in_a_private_program_at_the_computed_path_or_in_nothing() {
         let d = tempfile::tempdir().unwrap();
         let root = d.path().join(".ferrum-server").join("lsp");
-        let f = checked(&wire("taplo", "taplo-1.0", DATA)).unwrap();
+        let f = checked(&wire("taplo", &named("taplo", "1.0"), DATA)).unwrap();
         let mut t = Transfer::begin(&root, f.clone()).unwrap();
         t.write(&DATA[..5]).unwrap();
         t.write(&DATA[5..]).unwrap();
         let at = t.commit().unwrap();
-        assert_eq!(at, root.join("taplo").join(&hex(&sha(DATA))[..16]).join("taplo-1.0"));
+        assert_eq!(at, root.join("taplo").join(&hex(&sha(DATA))[..16]).join(named("taplo", "1.0")));
         assert_eq!(std::fs::read(&at).unwrap(), DATA);
         assert_eq!(mode(&at), 0o500);
         for dir in [root.clone(), root.join("taplo"), at.parent().unwrap().to_path_buf()] {
@@ -663,7 +720,7 @@ mod tests {
         assert_eq!(program_in(&root, &f), Some(at.clone()));
 
         // Other bytes of the same size, one byte too many, too few: nothing is left.
-        let g = checked(&wire("ty", "ty-1.0", DATA)).unwrap();
+        let g = checked(&wire("ty", &named("ty", "1.0"), DATA)).unwrap();
         let mut t = Transfer::begin(&root, g.clone()).unwrap();
         t.write(b"#!/bin/sh\nexit 1\n").unwrap();
         assert!(t.commit().unwrap_err().contains("checksum"));
@@ -684,7 +741,7 @@ mod tests {
     fn a_link_at_the_destination_is_replaced_and_never_followed() {
         let d = tempfile::tempdir().unwrap();
         let root = d.path().join("lsp");
-        let f = checked(&wire("taplo", "taplo-1.0", DATA)).unwrap();
+        let f = checked(&wire("taplo", &named("taplo", "1.0"), DATA)).unwrap();
         let victim = d.path().join("victim");
         std::fs::write(&victim, b"the user's own file").unwrap();
         let at = path_of(&root, &f);
@@ -697,7 +754,7 @@ mod tests {
         assert!(std::fs::symlink_metadata(&at).unwrap().is_file());
         assert_eq!(std::fs::read(&victim).unwrap(), b"the user's own file");
         // A link in the place of a directory: nothing is written through it.
-        let g = checked(&wire("ty", "ty-1.0", DATA)).unwrap();
+        let g = checked(&wire("ty", &named("ty", "1.0"), DATA)).unwrap();
         let elsewhere = d.path().join("elsewhere");
         std::fs::create_dir(&elsewhere).unwrap();
         std::os::unix::fs::symlink(&elsewhere, root.join("ty")).unwrap();
@@ -712,7 +769,7 @@ mod tests {
     fn a_stored_program_runs_only_while_it_equals_the_list() {
         let d = tempfile::tempdir().unwrap();
         let root = d.path().join("lsp");
-        let f = checked(&wire("marksman", "marksman-1.0", DATA)).unwrap();
+        let f = checked(&wire("marksman", &named("marksman", "1.0"), DATA)).unwrap();
         assert_eq!(program_in(&root, &f), None);
         let mut t = Transfer::begin(&root, f.clone()).unwrap();
         t.write(DATA).unwrap();
@@ -764,9 +821,9 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let root = d.path().join("lsp");
         const NEWER: &[u8] = b"#!/bin/sh\nexit 0 # newer\n";
-        let old = checked(&wire("taplo", "taplo-1.0", DATA)).unwrap();
-        let new = checked(&wire("taplo", "taplo-1.1", NEWER)).unwrap();
-        let other = checked(&wire("ty", "ty-1.0", DATA)).unwrap();
+        let old = checked(&wire("taplo", &named("taplo", "1.0"), DATA)).unwrap();
+        let new = checked(&wire("taplo", &named("taplo", "1.1"), NEWER)).unwrap();
+        let other = checked(&wire("ty", &named("ty", "1.0"), DATA)).unwrap();
         let old_at = put(&root, &old, DATA);
         let other_at = put(&root, &other, DATA);
         assert_eq!(program_in(&root, &old), Some(old_at.clone()));
@@ -791,7 +848,7 @@ mod tests {
     fn leftovers_of_killed_transfers_are_removed_by_the_next_one() {
         let d = tempfile::tempdir().unwrap();
         let root = d.path().join("lsp");
-        let f = checked(&wire("taplo", "taplo-1.0", DATA)).unwrap();
+        let f = checked(&wire("taplo", &named("taplo", "1.0"), DATA)).unwrap();
         let aged = |p: &Path, age: Duration| {
             std::fs::write(p, b"half a file").unwrap();
             File::options().write(true).open(p).unwrap().set_modified(SystemTime::now() - age).unwrap();
@@ -823,7 +880,7 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let base = d.path().join("base");
         let root = base.join("lsp");
-        let f = checked(&wire("taplo", "taplo-1.0", DATA)).unwrap();
+        let f = checked(&wire("taplo", &named("taplo", "1.0"), DATA)).unwrap();
         let at = put(&root, &f, DATA);
         let files = std::slice::from_ref(&f);
         assert_eq!(program_in(&root, &f), Some(at.clone()));
@@ -846,7 +903,7 @@ mod tests {
     fn only_a_copy_that_passes_the_check_is_listed_as_installed() {
         let d = tempfile::tempdir().unwrap();
         let root = d.path().join("lsp");
-        let f = checked(&wire("taplo", "taplo-1.0", DATA)).unwrap();
+        let f = checked(&wire("taplo", &named("taplo", "1.0"), DATA)).unwrap();
         let at = put(&root, &f, DATA);
         let files = std::slice::from_ref(&f);
         assert!(installed(Some(&root), files, "taplo"));
@@ -870,7 +927,7 @@ mod tests {
     fn a_write_error_is_not_reported_as_too_large() {
         let d = tempfile::tempdir().unwrap();
         let root = d.path().join("lsp");
-        let f = checked(&wire("taplo", "taplo-1.0", DATA)).unwrap();
+        let f = checked(&wire("taplo", &named("taplo", "1.0"), DATA)).unwrap();
         let mut t = Transfer::begin(&root, f.clone()).unwrap();
         // The private file as a handle that cannot be written.
         t.out = Some(File::open(&t.part).unwrap());

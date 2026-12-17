@@ -26,14 +26,41 @@ pub fn lsp_id(id: &str) -> Option<(&'static str, &'static str)> {
     })
 }
 
-/// A language server's file is a program: on Windows its name must end in `.exe` (nothing else is
-/// started there by its path alone), and nowhere else may it.
-fn check_lsp_file(platform: &str, file: &str) -> Result<(), String> {
+/// The release tag every language server file is published under, whatever the version of
+/// Ferrum: the files are named for the server's own version and are published once.
+pub const LSP_RELEASE_TAG: &str = "language-servers";
+
+/// The shape of a language server's own version: letters, digits and `. + _ -`, starting with a
+/// letter or a digit (`1.5.0`, `2026-12-14`). It names a directory of the store.
+pub fn lsp_version(s: &str) -> bool {
+    s.bytes().next().is_some_and(|b| b.is_ascii_alphanumeric()) && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b'+'))
+}
+
+/// The server's own version in the name of its file,
+/// `ferrum-lsp-<server>-<version>-<platform>` (with `.exe` after it for Windows, and only there).
+/// `None`: the name does not have that form.
+pub fn lsp_file_version<'a>(server: &str, platform: &str, file: &'a str) -> Option<&'a str> {
+    let exe = file.len() > 4 && file[file.len() - 4..].eq_ignore_ascii_case(".exe");
+    if exe != platform.starts_with("windows-") {
+        return None;
+    }
+    let stem = if exe { &file[..file.len() - 4] } else { file };
+    let version = stem.strip_prefix("ferrum-lsp-")?.strip_prefix(server)?.strip_prefix('-')?.strip_suffix(platform)?.strip_suffix('-')?;
+    lsp_version(version).then_some(version)
+}
+
+/// A language server's file is a program named for the server's own version: on Windows its name
+/// must end in `.exe` (nothing else is started there by its path alone), and nowhere else may it.
+fn check_lsp_file(server: &str, platform: &str, file: &str) -> Result<(), String> {
     let exe = file.len() > 4 && file[file.len() - 4..].eq_ignore_ascii_case(".exe");
     match (platform.starts_with("windows-"), exe) {
-        (true, false) => Err(format!("bad file name {file:?}: a Windows language server must end in .exe")),
-        (false, true) => Err(format!("bad file name {file:?}: only a Windows language server ends in .exe")),
-        _ => Ok(()),
+        (true, false) => return Err(format!("bad file name {file:?}: a Windows language server must end in .exe")),
+        (false, true) => return Err(format!("bad file name {file:?}: only a Windows language server ends in .exe")),
+        _ => {}
+    }
+    match lsp_file_version(server, platform, file) {
+        Some(_) => Ok(()),
+        None => Err(format!("bad file name {file:?}: a language server is named ferrum-lsp-{server}-<version>-{platform}")),
     }
 }
 
@@ -49,8 +76,8 @@ pub fn check_line<'a>(line: &'a str, ids: &[&str]) -> Result<Fields<'a>, String>
         return Err(format!("unknown id {id:?}"));
     }
     check_file_name(file)?;
-    if let Some((_, platform)) = lsp {
-        check_lsp_file(platform, file)?;
+    if let Some((server, platform)) = lsp {
+        check_lsp_file(server, platform, file)?;
     }
     // Digits only: no sign, no spaces, no leading zero (the one canonical spelling).
     if !size.bytes().all(|b| b.is_ascii_digit()) || (size.len() > 1 && size.starts_with('0')) {

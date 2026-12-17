@@ -214,7 +214,7 @@ fn run(req: &Request, sh: &Shared) -> Result<PathBuf, FetchError> {
     // the cleanup can never follow a link out of the store. The new partial is fresh and stays.
     remove_stale_partials(&req.store.join(".partial"));
     let mut progress = Progress::new(req.entry.size);
-    match req.source.locate(&req.version, &req.entry.file) {
+    match req.source.locate(&req.version, &req.entry) {
         Location::Path(p) => {
             // The same careful open as Install from File: no link followed, a regular file only.
             let f = crate::install::open_untrusted(&p).map_err(|e| match e.kind() {

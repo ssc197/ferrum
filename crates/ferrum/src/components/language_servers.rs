@@ -15,7 +15,19 @@
 //! it was installed, the documents that waited get their server ([`arrived`]).
 //!
 //! "Language Servers..." ([`manage`]) lists the catalogue with each server's state on this
-//! computer, installs the one that is picked and offers to remove Ferrum's installed copy.
+//! computer (an installed copy with its size on disk), installs the one that is picked and
+//! offers to remove Ferrum's installed copy.
+//!
+//! An installed server is kept under its own version, not Ferrum's: an update of Ferrum whose
+//! list names the same file runs it as before, with no download. A list that names another
+//! file for the server (a newer version of it) finds none installed and offers the install as
+//! above; when that file has arrived and passed its check, the older copies are deleted.
+//!
+//! Removing Ferrum's copy ([`stop_for_removal`], [`removal_ended`]) first stops the servers that
+//! run from it and waits for them to end, since a running program's file cannot be deleted on
+//! every system. A server the user has on `PATH` or names in `ferrum.lsp.servers` is never
+//! stopped or touched by it. A removed server is not offered again by the prompt in this
+//! session; the status menu and the list still offer the install.
 //!
 //! **A WSL, SSH or container window.** Its language servers run on the host, so everything
 //! above is about the host there: the entry is the one for the host's platform (told by the
@@ -237,8 +249,11 @@ pub fn program(command: &str) -> Option<PathBuf> {
 /// What this window asked (session only).
 #[derive(Default)]
 pub struct Prompts {
-    /// Servers already asked about this session.
+    /// Servers already asked about this session, and the ones the user removed in it: neither
+    /// is offered by the prompt again.
     asked: Vec<&'static str>,
+    /// The servers stopped for the removal of a component (its id), until it has ended.
+    stopped: Vec<(String, Vec<crate::lsp::backend::ServerKey>)>,
     /// How many install prompts were shown per server (`/components/serverPrompts`).
     shown: Vec<(&'static str, u32)>,
 }
@@ -285,6 +300,46 @@ pub fn missing(wb: &mut Workbench, language: &str, command: &str) -> bool {
         None => shown.push((server.name, 1)),
     }
     true
+}
+
+/// The user removes Ferrum's copy of `server`: the prompt does not offer it again in this
+/// session (the servers that lose their program report it missing right after).
+fn not_offered_again(wb: &mut Workbench, server: &'static Server) {
+    wb.toasts.dismiss_key(&key(server.name));
+    if !wb.components.server_prompts.asked.contains(&server.name) {
+        wb.components.server_prompts.asked.push(server.name);
+    }
+}
+
+/// The component `id` is about to be removed from this computer's store. If it is a language
+/// server of this platform, stop every server that runs from Ferrum's stored copy and keep it
+/// stopped until [`removal_ended`]; the answer has one flag per stopped server, set when its
+/// process tree is gone. A server started from the user's own program (on `PATH`, or the
+/// command of `ferrum.lsp.servers`) runs from another file and is left alone.
+pub fn stop_for_removal(wb: &mut Workbench, id: &str) -> Vec<std::sync::Arc<std::sync::atomic::AtomicBool>> {
+    let Some((server, platform)) = lsp::parse_id(id) else { return Vec::new() };
+    // A window on a host runs no server of this computer, and what it asks is about the host.
+    if lsp::this_platform() != Some(platform) || wb.host.is_remote() {
+        return Vec::new();
+    }
+    not_offered_again(wb, server);
+    let Some(dir) = super::store().map(|s| s.root().join(id)) else { return Vec::new() };
+    let stopped = crate::lsp::supervision::stop_programs(wb, &|program| program.starts_with(&dir));
+    let (keys, gone): (Vec<_>, Vec<_>) = stopped.into_iter().unzip();
+    if !keys.is_empty() {
+        log::info!("language server {id}: stopped {} running server(s) to remove it", keys.len());
+        wb.components.server_prompts.stopped.push((id.to_string(), keys));
+    }
+    gone
+}
+
+/// The removal of the component `id` has ended (the file is gone, or could not be removed): the
+/// servers stopped for it look for their program again.
+pub fn removal_ended(wb: &mut Workbench, id: &str) {
+    let stopped = &mut wb.components.server_prompts.stopped;
+    let Some(i) = stopped.iter().position(|(s, _)| s == id) else { return };
+    let (_, keys) = stopped.remove(i);
+    crate::lsp::supervision::resume(wb, &keys);
 }
 
 fn server_arg(a: &Value) -> Option<&'static Server> {
@@ -602,8 +657,9 @@ struct Listed {
     on_path: Option<PathBuf>,
     /// The component of this platform (`None`: this build has no download of the server here).
     entry: Option<&'static Entry>,
-    /// A file of the entry's size is in the install directory or the store.
-    installed: bool,
+    /// A file of the entry's size is in the install directory or the store (on a host: a copy
+    /// that passed its check): its size on disk.
+    installed: Option<u64>,
     downloading: Option<u8>,
     /// The file is on its way to the host.
     sending: Option<u8>,
@@ -615,7 +671,7 @@ fn listed(wb: &Workbench, server: &Server) -> Listed {
     let cwd = std::env::current_dir().unwrap_or_default();
     let on_path = ferrum_lsp::resolve_program(server.name, std::env::var_os("PATH").as_deref(), &cwd).ok();
     let entry = component(server.name).map(|(_, e)| e);
-    let installed = entry.is_some_and(|e| super::located(&e.id).iter().any(|(_, p)| std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.len() == e.size)));
+    let installed = entry.and_then(|e| super::located(&e.id).iter().find_map(|(_, p)| std::fs::metadata(p).ok().filter(|m| m.is_file() && m.len() == e.size).map(|m| m.len())));
     let downloading = entry.and_then(|e| super::download_percent(wb, &e.id));
     Listed { on_path, entry, installed, downloading, sending: None, host: false }
 }
@@ -626,25 +682,31 @@ fn listed_on_host(wb: &Workbench, server: &Server, row: Option<&HostRow>) -> Lis
     Listed {
         on_path: row.and_then(|r| r.on_path.as_ref()).map(PathBuf::from),
         entry,
-        installed: entry.is_some() && row.is_some_and(|r| r.installed),
+        // The host says "installed" only of a copy that equals the entry: it has its size.
+        installed: entry.filter(|_| row.is_some_and(|r| r.installed)).map(|e| e.size),
         downloading: entry.and_then(|e| super::download_percent(wb, &e.id)),
         sending: entry.and_then(|e| send_percent(wb, &e.id)),
         host: true,
     }
 }
 
-pub const INSTALLED: &str = "Installed (Ferrum's copy)";
+/// "Installed (Ferrum's copy, 12.3 MB)": the copy with its size on disk.
+pub fn installed_text(bytes: u64) -> String {
+    format!("Installed (Ferrum's copy, {})", super::megabytes(bytes))
+}
+
 pub const NOT_AVAILABLE: &str = "Not available as a download";
 pub const NOT_FOR_HOST: &str = "Not available for this host";
 
 impl Listed {
-    /// The row's state: "On PATH (/usr/bin/ty)", "Installed (Ferrum's copy)", "Not installed
-    /// (12.3 MB)", "Downloading 40%", "Not available as a download". A program on `PATH` is named
-    /// first, together with what there is of Ferrum's copy.
+    /// The row's state: "On PATH (/usr/bin/ty)", "Installed (Ferrum's copy, 12.3 MB)" with the
+    /// copy's size on disk, "Not installed (12.3 MB)" with the size of the download,
+    /// "Downloading 40%", "Not available as a download". A program on `PATH` is named first,
+    /// together with what there is of Ferrum's copy.
     fn text(&self) -> String {
         let copy = match (self.sending.map(|p| ("Sending", p)).or(self.downloading.map(|p| ("Downloading", p))), self.entry) {
             (Some((what, p)), _) => Some(format!("{what} {p}%")),
-            (None, Some(_)) if self.installed => Some(INSTALLED.to_string()),
+            (None, Some(_)) if self.installed.is_some() => self.installed.map(installed_text),
             (None, Some(e)) if self.on_path.is_none() => Some(format!("Not installed ({})", super::megabytes(e.size))),
             (None, None) if self.on_path.is_none() => Some(if self.host { NOT_FOR_HOST } else { NOT_AVAILABLE }.to_string()),
             _ => None,
@@ -674,7 +736,7 @@ pub fn manage(wb: &mut Workbench) {
         if l.downloading.is_some() {
             return;
         }
-        if l.installed {
+        if l.installed.is_some() {
             let items = vec![
                 QuickItem { label: format!("Remove {}", server.title), description: "Ferrum's copy".into(), id: entry.id.clone(), ..Default::default() },
                 QuickItem { label: "Keep".into(), ..Default::default() },
@@ -728,7 +790,7 @@ fn show_host_list(wb: &mut Workbench, rows: Vec<HostRow>) {
         if l.downloading.is_some() || l.sending.is_some() {
             return;
         }
-        if l.installed {
+        if l.installed.is_some() {
             let items = vec![
                 QuickItem { label: format!("Remove {}", server.title), description: format!("Ferrum's copy in {label}"), id: entry.id.clone(), ..Default::default() },
                 QuickItem { label: "Keep".into(), ..Default::default() },
@@ -746,10 +808,12 @@ fn show_host_list(wb: &mut Workbench, rows: Vec<HostRow>) {
     });
 }
 
-/// Remove the host's stored copies of `server`. A running server keeps running; the next start
-/// finds none.
+/// Remove the host's stored copies of `server`. The host stops the servers that run from its
+/// stored copy first and waits for them to end; they report the program missing right after,
+/// and the prompt does not offer it again in this session.
 fn remove_from_host(wb: &mut Workbench, server: &'static Server, id: &str) {
     let label = wb.host.label();
+    not_offered_again(wb, server);
     match host_store(wb) {
         Some(store) => {
             let request = store.remove(id);
@@ -797,22 +861,26 @@ mod tests {
     fn the_list_names_each_state() {
         static ENTRY: std::sync::OnceLock<Entry> = std::sync::OnceLock::new();
         let e = ENTRY.get_or_init(|| Entry { id: "lsp-ty-linux-x86_64".into(), file: "ty".into(), size: 12_340_000, sha256: [0; 32] });
-        let row = |on_path: Option<&str>, entry: bool, installed: bool, downloading: Option<u8>| Listed { on_path: on_path.map(PathBuf::from), entry: entry.then_some(e), installed, downloading, sending: None, host: false }.text();
-        let on_host = |on_path: Option<&str>, entry: bool, installed: bool, sending: Option<u8>| Listed { on_path: on_path.map(PathBuf::from), entry: entry.then_some(e), installed, downloading: None, sending, host: true }.text();
+        let size = |installed: bool| installed.then_some(e.size);
+        let row = |on_path: Option<&str>, entry: bool, installed: bool, downloading: Option<u8>| Listed { on_path: on_path.map(PathBuf::from), entry: entry.then_some(e), installed: size(installed), downloading, sending: None, host: false }.text();
+        let on_host = |on_path: Option<&str>, entry: bool, installed: bool, sending: Option<u8>| Listed { on_path: on_path.map(PathBuf::from), entry: entry.then_some(e), installed: size(installed), downloading: None, sending, host: true }.text();
         assert_eq!(on_host(None, true, false, None), "Not installed (12.3 MB)");
-        assert_eq!(on_host(None, true, true, None), "Installed (Ferrum's copy)");
+        assert_eq!(on_host(None, true, true, None), "Installed (Ferrum's copy, 12.3 MB)");
         assert_eq!(on_host(None, true, false, Some(40)), "Sending 40%");
         assert_eq!(on_host(None, false, false, None), "Not available for this host");
         assert_eq!(on_host(Some("/usr/bin/ty"), false, false, None), "On PATH (/usr/bin/ty)");
-        assert_eq!(on_host(Some("/usr/bin/ty"), true, true, None), "On PATH (/usr/bin/ty), Installed (Ferrum's copy)");
+        assert_eq!(on_host(Some("/usr/bin/ty"), true, true, None), "On PATH (/usr/bin/ty), Installed (Ferrum's copy, 12.3 MB)");
         assert_eq!(row(None, true, false, None), "Not installed (12.3 MB)");
-        assert_eq!(row(None, true, true, None), "Installed (Ferrum's copy)");
+        assert_eq!(row(None, true, true, None), "Installed (Ferrum's copy, 12.3 MB)");
         assert_eq!(row(None, true, false, Some(40)), "Downloading 40%");
         assert_eq!(row(None, false, false, None), "Not available as a download");
         assert_eq!(row(Some("/usr/bin/ty"), false, false, None), "On PATH (/usr/bin/ty)");
         assert_eq!(row(Some("/usr/bin/ty"), true, false, None), "On PATH (/usr/bin/ty)");
-        assert_eq!(row(Some("/usr/bin/ty"), true, true, None), "On PATH (/usr/bin/ty), Installed (Ferrum's copy)");
+        assert_eq!(row(Some("/usr/bin/ty"), true, true, None), "On PATH (/usr/bin/ty), Installed (Ferrum's copy, 12.3 MB)");
         assert_eq!(row(Some("/usr/bin/ty"), true, false, Some(7)), "On PATH (/usr/bin/ty), Downloading 7%");
+        // The size shown for an installed copy is the file's own, not the list's.
+        let small = Listed { on_path: None, entry: Some(e), installed: Some(2_600_000), downloading: None, sending: None, host: false };
+        assert_eq!(small.text(), "Installed (Ferrum's copy, 2.6 MB)");
     }
 
     /// A channel that is gone with answers outstanding: everything that waited ends, each

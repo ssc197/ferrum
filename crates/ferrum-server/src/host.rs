@@ -110,6 +110,9 @@ pub struct Host {
     /// catalogue name): a second transfer is refused until it ended, and so is a removal of
     /// that server, from any channel.
     pub lsp_transfer: Mutex<Option<&'static str>>,
+    /// The language server channels of this connection, as its store channels reach them:
+    /// before a stored server is removed, the servers that run from it are stopped.
+    pub lsp_links: Mutex<Vec<crate::lsp::StoreLink>>,
 }
 
 /// One server-side subscriber to watcher events: its queue and its worker's waker.
@@ -363,6 +366,7 @@ pub fn run() -> i32 {
         fs_subs: Mutex::new(Vec::new()),
         agent_hosts: Mutex::new(HashMap::new()),
         lsp_transfer: Mutex::new(None),
+        lsp_links: Mutex::new(Vec::new()),
     });
     let link = match Link::start(input, output, Arc::new(HostHandler(host.clone())), LinkOptions::default()) {
         Ok(l) => l,
@@ -436,6 +440,7 @@ impl Host {
             fs_subs: Mutex::new(Vec::new()),
             agent_hosts: Mutex::new(HashMap::new()),
             lsp_transfer: Mutex::new(None),
+            lsp_links: Mutex::new(Vec::new()),
         });
         (host, sd_rx)
     }

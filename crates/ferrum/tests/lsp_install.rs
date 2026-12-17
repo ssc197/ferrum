@@ -31,12 +31,25 @@ fn id() -> String {
     ferrum_components::lsp::id_here(SERVER).unwrap()
 }
 
-/// The component's file name, as a release names it.
-fn file() -> String {
-    format!("{SERVER}-{VER}-{}{}", platform(), if cfg!(windows) { ".exe" } else { "" })
+/// The server's own version, which its file name carries and the store keeps it under.
+const SV: &str = "2026-12-14";
+
+fn file_of(version: &str, platform: &str) -> String {
+    format!("ferrum-lsp-{SERVER}-{version}-{platform}{}", if platform.starts_with("windows") { ".exe" } else { "" })
 }
 
+/// The component's file name, as a release names it.
+fn file() -> String {
+    file_of(SV, platform())
+}
+
+/// Where the release serves it: under the one tag all versions of Ferrum share.
 fn url_path() -> String {
+    format!("/language-servers/{}", file())
+}
+
+/// Where a release of this version of Ferrum would serve it, and never does.
+fn versioned_url_path() -> String {
     format!("/v{VER}/{}", file())
 }
 
@@ -81,7 +94,7 @@ fn env() -> Env {
     let data = server_bytes();
     let other = if platform() == "linux-x86_64" { "linux-aarch64" } else { "linux-x86_64" };
     let manifest = root.join("components.tsv");
-    std::fs::write(&manifest, format!("{}{}", line(&id(), &file(), &data), line(&format!("lsp-{SERVER}-{other}"), "rust-analyzer-other", b"another platform's"))).unwrap();
+    std::fs::write(&manifest, format!("{}{}", line(&id(), &file(), &data), line(&format!("lsp-{SERVER}-{other}"), &file_of(SV, other), b"another platform's"))).unwrap();
     let server = FakeRelease::start(vec![(url_path(), data)]).unwrap();
     std::fs::write(cfg.join("settings.json"), json!({ "ferrum.components.source": server.origin() }).to_string()).unwrap();
     std::fs::write(ws.join("main.rs"), "fn main() {}\n").unwrap();
@@ -101,18 +114,22 @@ fn trust(cfg: &Path, ws: &Path, trusted: bool) {
 
 impl Env {
     fn stored(&self) -> PathBuf {
-        self.comps.join(id()).join(VER).join(file())
+        self.comps.join(id()).join(SV).join(file())
     }
 
     /// Put `data` in the store as the server's file, the way a commit leaves it.
     fn put_stored(&self, data: &[u8]) {
-        let p = self.stored();
+        self.put_at(&self.stored(), data);
+    }
+
+    /// Put `data` at `p` in the store, the way a commit leaves a server's file.
+    fn put_at(&self, p: &Path, data: &[u8]) {
         std::fs::create_dir_all(p.parent().unwrap()).unwrap();
-        std::fs::write(&p, data).unwrap();
+        std::fs::write(p, data).unwrap();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o500)).unwrap();
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o500)).unwrap();
         }
     }
 
@@ -182,6 +199,8 @@ fn shown(st: &Value) -> &Value {
 const MISSING: &str = "wait-for 15000 /status contains \"rust-analyzer: not installed\"";
 const PROMPTED: &str = "wait-for 15000 /toasts contains \"language support\"";
 const READY: &str = "wait-for 20000 /lsp/servers/0/status == \"Ready\"";
+/// A server that ran and whose program is gone (the status bar keeps the name the server gave).
+const STOPPED_MISSING: &str = "wait-for 15000 /lsp/servers/0/status == \"NotInstalled\"";
 /// The plain notification of a server that cannot be installed from here.
 const PLAIN: &str = "No language server for Rust";
 
@@ -235,6 +254,8 @@ fn prompt_then_install_starts_the_server_for_the_open_document() {
     assert!(st["toasts"].as_array().unwrap().is_empty(), "{}", st["toasts"]);
     assert_eq!(e.received().iter().filter(|x| *x == "initialize").count(), 1);
     assert_eq!(e.server.hits(&url_path()), 1);
+    // The file came from the release all versions share, never from this version's.
+    assert_eq!(e.server.hits(&versioned_url_path()), 0);
 }
 
 /// "Not Now" is for this session: a later start of the same server asks nothing more, the next
@@ -352,7 +373,7 @@ fn no_entry_keeps_the_plain_notification() {
     let hint = if cfg!(windows) { "in PowerShell" } else { "in a terminal" };
     let want = format!("No language server for Rust: `rust-analyzer` was not found. Install it {hint} with `rustup component add rust-analyzer`, or set \"ferrum.lsp.servers\".");
     let other = if platform() == "linux-x86_64" { "linux-aarch64" } else { "linux-x86_64" };
-    for tsv in [String::new(), line(&format!("lsp-{SERVER}-{other}"), "rust-analyzer-other", b"another platform's")] {
+    for tsv in [String::new(), line(&format!("lsp-{SERVER}-{other}"), &file_of(SV, other), b"another platform's")] {
         let e = env();
         std::fs::write(&e.manifest, &tsv).unwrap();
         let st = e.run(&format!("settle\n{MISSING}\nwait-for 15000 /notifications contains \"{PLAIN}\"\nsettle\ncmd ferrum.lsp.statusMenu\nsettle"));
@@ -439,14 +460,145 @@ fn the_extensions_view_has_one_row_for_this_platform() {
     assert!(prompts(&st).is_empty(), "{}", st["toasts"]);
     assert_eq!(std::fs::read(e.stored()).unwrap(), server_bytes());
 
-    // Uninstall while the server runs: the editor goes on. (Where the system lets a running
-    // program's file go, it is gone and the row says so; the running server is not stopped.)
+    // Uninstall while the server runs: it is stopped first, then the file goes, on every system.
+    // The row offers the install again and the prompt does not come back.
+    std::fs::remove_file(&e.log).unwrap();
     let st = e.run(&format!(
-        "settle\n{READY}\n{OPEN}\nwait-state 10000 /extensions/rows/{i}/state \"Installed\"\nadvance 500\nclick-at /extensions/rows/{i}/buttonRects/0\nwait-delta 10000 /components/scans 1\nsettle"
+        "settle\n{READY}\n{OPEN}\nwait-state 10000 /extensions/rows/{i}/state \"Installed\"\nadvance 500\nclick-at /extensions/rows/{i}/buttonRects/0\n{STOPPED_MISSING}\nwait-for 10000 /extensions/rows/{i}/buttons/0 == \"Install\"\nsettle"
     ));
-    if cfg!(unix) {
-        assert!(!e.stored().exists());
-        assert_eq!(rows(&st)[i]["buttons"], json!(["Install"]), "{}", rows(&st)[i]);
-        assert_eq!(st["lsp"]["servers"][0]["status"], "Ready", "{}", st["lsp"]);
+    assert!(!e.stored().exists());
+    assert!(!e.comps.join(id()).exists(), "the server's folder is gone too");
+    assert_eq!(rows(&st)[i]["buttons"], json!(["Install"]), "{}", rows(&st)[i]);
+    assert_eq!(st["lsp"]["servers"][0]["status"], "NotInstalled", "{}", st["lsp"]);
+    assert!(e.received().iter().any(|m| m == "shutdown"), "the running server was asked to stop: {:?}", e.received());
+    assert!(prompts(&st).is_empty(), "{}", st["toasts"]);
+    assert_eq!(*shown(&st), 0, "{}", st["components"]);
+    assert!(!notifications(&st).iter().any(|n| n.contains(PLAIN) || n.contains("Could not remove")), "{:?}", notifications(&st));
+}
+
+/// An older version of the server, as an earlier Ferrum's list named it, with bytes of its own.
+const OLD_SV: &str = "2026-11-02";
+
+fn old_bytes() -> Vec<u8> {
+    let mut b = server_bytes();
+    b.extend_from_slice(b"an older build");
+    b
+}
+
+/// A version of Ferrum whose list names the server file that is already installed runs it with
+/// no download: the store keeps it under the server's own version, so no part of its path is
+/// Ferrum's version, and nothing is asked of the release, shared or this version's.
+#[test]
+fn an_installed_server_outlives_an_update_of_ferrum() {
+    let e = env();
+    e.put_stored(&server_bytes());
+    assert_eq!(e.stored(), e.comps.join(id()).join("2026-12-14").join(file()));
+    assert!(!e.stored().components().any(|c| c.as_os_str() == VER), "{}", e.stored().display());
+    let st = e.run(&format!("settle\n{READY}\nsettle"));
+    assert_eq!(st["lsp"]["servers"][0]["status"], "Ready", "{}", st["lsp"]);
+    assert_eq!(*shown(&st), 0);
+    assert!(st["toasts"].as_array().unwrap().is_empty(), "{}", st["toasts"]);
+    assert_eq!(st["components"]["installed"][id()], "downloaded", "{}", st["components"]);
+    assert_eq!((e.server.hits(&url_path()), e.server.hits(&versioned_url_path())), (0, 0));
+    assert_eq!(std::fs::read(e.stored()).unwrap(), server_bytes());
+    assert!(!e.comps.join(id()).join(VER).exists());
+}
+
+/// The list names a newer version of the server: the installed older copy is not run and the
+/// install is offered. Once the newer file has arrived and passed its check, the older copy is
+/// deleted, and so is one that an earlier build kept under Ferrum's version.
+#[test]
+fn a_newer_server_version_is_offered_and_replaces_the_older_copy() {
+    let e = env();
+    let old = e.comps.join(id()).join(OLD_SV).join(file_of(OLD_SV, platform()));
+    let by_ferrum_version = e.comps.join(id()).join(VER).join(format!("{SERVER}-{VER}-{}", platform()));
+    e.put_at(&old, &old_bytes());
+    e.put_at(&by_ferrum_version, &old_bytes());
+    let asked = e.root.join("asked.json");
+    let st = e.run(&format!("settle\n{MISSING}\n{PROMPTED}\nsettle\ndump-state {}\nclick-toast Install\n{READY}\nsettle", asked.display()));
+    let a: Value = serde_json::from_str(&std::fs::read_to_string(&asked).unwrap()).unwrap();
+    assert_eq!(prompts(&a).len(), 1, "{}", a["toasts"]);
+    assert_eq!(a["components"]["installed"][id()], Value::Null, "{}", a["components"]);
+    assert_eq!(e.received().iter().filter(|m| *m == "initialize").count(), 1, "only the newer server ran: {:?}", e.received());
+
+    assert_eq!(st["lsp"]["servers"][0]["status"], "Ready", "{}", st["lsp"]);
+    assert_eq!(std::fs::read(e.stored()).unwrap(), server_bytes());
+    assert!(!old.exists() && !old.parent().unwrap().exists(), "the older copy is gone");
+    assert!(!by_ferrum_version.parent().unwrap().exists(), "the copy kept under Ferrum's version is gone");
+    let left: Vec<_> = std::fs::read_dir(e.comps.join(id())).unwrap().map(|d| d.unwrap().file_name()).collect();
+    assert_eq!(left, [SV], "one copy of the server");
+    assert_eq!(e.server.hits(&url_path()), 1);
+}
+
+/// A download of the newer version that ends early, or with other bytes, installs nothing and
+/// deletes nothing: the older copy is where it was.
+#[test]
+fn a_failed_download_of_a_newer_version_leaves_the_older_copy() {
+    for (fault, said) in [
+        (Fault::Truncate(4096), "The download ended early"),
+        (Fault::Tamper, "The download did not match the expected checksum. Nothing was installed."),
+    ] {
+        let e = env();
+        let old = e.comps.join(id()).join(OLD_SV).join(file_of(OLD_SV, platform()));
+        e.put_at(&old, &old_bytes());
+        e.server.set_fault(&url_path(), Some(fault.clone()));
+        let st = e.run(&format!("settle\n{MISSING}\n{PROMPTED}\nsettle\nclick-toast Install\nwait-for 15000 /notifications contains \"{said}\"\nsettle"));
+        assert_eq!(st["components"]["lastError"][0], id(), "{fault:?}: {}", st["components"]);
+        assert_eq!(std::fs::read(&old).unwrap(), old_bytes(), "{fault:?}: the older copy is whole");
+        assert!(!e.stored().exists(), "{fault:?}");
+        assert_eq!(st["lsp"]["servers"][0]["status"], "NotInstalled", "{fault:?}: {}", st["lsp"]);
+        assert!(e.received().is_empty(), "{fault:?}: nothing was started");
     }
+}
+
+/// Removing the installed server from the list while it runs: the server is stopped, then its
+/// file is deleted. The prompt does not offer it again in this session, also when the server is
+/// looked for again; the status menu and the list still offer the install.
+#[test]
+fn removing_a_running_server_stops_it_and_is_not_prompted_again() {
+    let e = env();
+    e.put_stored(&server_bytes());
+    let gone = format!("/components/installed/{}", id());
+    let st = e.run(&format!(
+        "settle\n{READY}\nsettle\ncmd ferrum.lsp.manageServers\nsettle\ntype Rust\nsettle\nadvance 500\nkey enter\nsettle\ntype Remove\nsettle\nadvance 500\nkey enter\n\
+         wait-state 10000 {gone} null\n{STOPPED_MISSING}\nsettle\ncmd ferrum.lsp.restartServer\nsettle\n{STOPPED_MISSING}\nsettle\ndump-state {}\ncmd ferrum.lsp.statusMenu\nsettle\ndump-state {}\nkey escape\nsettle\ncmd ferrum.lsp.manageServers\nsettle",
+        e.root.join("removed.json").display(),
+        e.root.join("menu.json").display()
+    ));
+    assert!(!e.stored().exists());
+    assert!(!e.comps.join(id()).exists());
+    let got = e.received();
+    assert_eq!(got.iter().filter(|m| *m == "initialize").count(), 1, "{got:?}");
+    assert!(got.iter().any(|m| m == "shutdown"), "the running server was asked to stop: {got:?}");
+    let r: Value = serde_json::from_str(&std::fs::read_to_string(e.root.join("removed.json")).unwrap()).unwrap();
+    assert_eq!(r["lsp"]["servers"][0]["status"], "NotInstalled", "{}", r["lsp"]);
+    assert!(prompts(&r).is_empty(), "{}", r["toasts"]);
+    assert_eq!(*shown(&r), 0, "{}", r["components"]);
+    assert!(!notifications(&r).iter().any(|n| n.contains(PLAIN) || n.contains("Could not remove")), "{:?}", notifications(&r));
+    let m: Value = serde_json::from_str(&std::fs::read_to_string(e.root.join("menu.json")).unwrap()).unwrap();
+    let want = format!("Install rust-analyzer ({})", size_text(&server_bytes()));
+    assert!(m["quickInput"]["items"].as_array().unwrap().iter().any(|i| i == want.as_str()), "{}", m["quickInput"]);
+    let items = st["quickInput"]["items"].as_array().unwrap_or_else(|| panic!("no list: {}", st["quickInput"]));
+    assert_eq!(items[0], "rust-analyzer (Rust language server)", "{items:?}");
+    assert_eq!(st["quickInput"]["descriptions"][0], format!("Not installed ({})", size_text(&server_bytes())), "{}", st["quickInput"]);
+    assert_eq!(e.server.hits(&url_path()), 0);
+}
+
+/// The user's own server, on `PATH`, is never stopped or touched when Ferrum's copy is removed.
+#[test]
+fn removing_ferrums_copy_leaves_the_users_server_running() {
+    let e = env();
+    let on_path = e.bin.join(format!("{SERVER}{}", if cfg!(windows) { ".exe" } else { "" }));
+    std::fs::copy(FAKE, &on_path).unwrap();
+    e.put_stored(&server_bytes());
+    let gone = format!("/components/installed/{}", id());
+    let st = e.run(&format!("settle\n{READY}\nsettle\ncmd ferrum.components.remove {{\"id\":\"{}\"}}\nwait-state 10000 {gone} null\nsettle\nsettle", id()));
+    assert!(!e.stored().exists());
+    assert!(on_path.is_file(), "the user's program is untouched");
+    assert_eq!(st["lsp"]["servers"][0]["status"], "Ready", "{}", st["lsp"]);
+    // One start and, when Ferrum closed, one stop: it ran from before the removal to the end.
+    let got = e.received();
+    assert_eq!(got.iter().filter(|m| *m == "initialize").count(), 1, "{got:?}");
+    assert_eq!(got.iter().filter(|m| *m == "shutdown").count(), 1, "{got:?}");
+    assert!(prompts(&st).is_empty(), "{}", st["toasts"]);
 }
