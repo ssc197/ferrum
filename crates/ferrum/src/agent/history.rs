@@ -346,6 +346,9 @@ fn claude_request(wb: &mut Workbench, req: Value, done: impl FnOnce(Value) -> Ms
     let tx = wb.agent.history.tx.clone();
     let waker = wb.waker.clone();
     let Some((_, path)) = folder(wb) else { return };
+    // the folder as opened, when its links make it another path (a terminal there may have
+    // recorded that spelling)
+    let opened = super::hostfs::root_display(wb).map(|p| p.to_string_lossy().into_owned()).filter(|p| *p != path);
     let trusted = wb.agents_trusted();
     let remote = if super::hostfs::folder_is_remote(wb) {
         if !wb.host.conn().is_some_and(|c| c.server_has(ferrum_remote::version::CAP_AGENT_HISTORY)) {
@@ -369,7 +372,8 @@ fn claude_request(wb: &mut Workbench, req: Value, done: impl FnOnce(Value) -> Ms
         let answer = match remote {
             Some(r) => r.host.history(&req.to_string()).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()).unwrap_or_else(|| json!({"ok": false, "error": "the remote host did not answer"})),
             None => {
-                let env = h::ops::Env { folder: path, claude_dir: ferrum_agent::customize::Homes::from_env().map(|h| h.claude_dir), trusted, trash: &trash_local };
+                let also = wsl_store(&path).or_else(|| opened.as_deref().and_then(wsl_store));
+                let env = h::ops::Env { folder: path, aliases: opened.into_iter().collect(), claude_dir: ferrum_agent::customize::Homes::from_env().map(|h| h.claude_dir), also, trusted, trash: &trash_local };
                 h::ops::serve(&env, &req)
             }
         };
@@ -379,6 +383,24 @@ fn claude_request(wb: &mut Workbench, req: Value, done: impl FnOnce(Value) -> Ms
     if let Err(e) = r {
         log::warn!("chat history: no thread: {e}");
     }
+}
+
+/// A folder inside a WSL distribution opened as a Windows share (`\\wsl.localhost\Ubuntu\
+/// home\u\proj`): Claude Code run in that distribution's terminal keeps its sessions under the
+/// Linux path (`/home/u/proj`) in the distribution user's store, reached through the same share
+/// (`\\wsl.localhost\Ubuntu\home\u\.claude`). The user is the one whose home holds the
+/// folder (`/home/<user>/...`, `/root/...`); a folder elsewhere has no store known here.
+fn wsl_store(folder: &str) -> Option<h::claude::Place> {
+    let (distro, linux) = crate::host::launch::wsl_location(folder)?;
+    let l = std::str::from_utf8(linux.as_bytes()).ok()?.to_string();
+    let mut parts = l.split('/').filter(|c| !c.is_empty());
+    let home = match (parts.next()?, parts.next()) {
+        ("home", Some(user)) if user != "." && user != ".." => format!("/home/{user}"),
+        ("root", _) => "/root".to_string(),
+        _ => return None,
+    };
+    let dir = ferrum_remote::path::wsl_to_windows(&ferrum_remote::RemotePath::parse(&format!("{home}/.claude")).ok()?, &distro, "/mnt/")?;
+    Some(h::claude::Place { claude_dir: PathBuf::from(dir), folders: vec![l] })
 }
 
 /// The Codex connection, when it runs and is ready.
@@ -1356,6 +1378,20 @@ mod tests {
     /// ms since the epoch of a UTC date and time.
     fn at(y: i64, mo: u32, d: u32, h: i64, mi: i64, s: i64) -> i64 {
         (ferrum_agent::routines::tz::days_from_civil(y, mo, d) * 86_400 + h * 3600 + mi * 60 + s) * 1000
+    }
+
+    /// A WSL folder opened as a Windows share: the distribution user's store, under the
+    /// Linux path, through the same share.
+    #[test]
+    fn a_wsl_share_folder_reads_the_distributions_store() {
+        let p = wsl_store(r"\\wsl.localhost\Ubuntu\home\u\proj").unwrap();
+        assert_eq!(p.claude_dir, PathBuf::from(r"\\wsl.localhost\Ubuntu\home\u\.claude"));
+        assert_eq!(p.folders, ["/home/u/proj"]);
+        assert_eq!(wsl_store(r"\\wsl$\Debian\root\x").unwrap().claude_dir, PathBuf::from(r"\\wsl.localhost\Debian\root\.claude"));
+        assert_eq!(wsl_store(r"\\wsl$\Ubuntu\home\u\proj\").unwrap().folders, ["/home/u/proj"]);
+        for f in [r"C:\Users\u\proj", "/home/u/proj", r"\\wsl.localhost\Ubuntu\srv\x", r"\\wsl.localhost\Ubuntu\home", r"\\server\share\home\u"] {
+            assert_eq!(wsl_store(f), None, "{f}");
+        }
     }
 
     #[test]

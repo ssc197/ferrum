@@ -349,6 +349,9 @@ fn stamp_w_at(s: &manifest::Stamp, p: &Path) -> AgentStampW {
 /// the once-only decisions an agent spawn of this connection already used.
 pub struct HostShared {
     root: PathBuf,
+    /// The folder as the client named it, when its links make that another path than
+    /// `root` (a chat started in a terminal there may have recorded either).
+    opened: Option<PathBuf>,
     trusted: bool,
     /// The folder is a scratch folder of this host (Agent Mode, protocol 15): routines never
     /// run in one.
@@ -387,11 +390,14 @@ impl AgentHost {
         if !root.is_absolute() || !root.is_dir() {
             return Err((code::NOT_FOUND, format!("{} is not a folder", root.display())));
         }
+        let opened = root.clone();
         let root = std::fs::canonicalize(&root).map_err(|e| (code::NOT_FOUND, format!("{}: {e}", root.display())))?;
+        let opened = (opened != root).then_some(opened);
         let tracker = manifest::Tracker::new(&root, manifest::MAX_ENTRIES);
         let scratch = is_scratch(&root);
         let sh = Arc::new(HostShared {
             root,
+            opened,
             trusted: o.trusted,
             scratch,
             once_used: Mutex::new(std::collections::HashSet::new()),
@@ -581,15 +587,26 @@ fn history(sh: &HostShared, json: &str) -> serde_json::Value {
         let base = p.parent().map(Path::to_path_buf).unwrap_or_default();
         ferrum_workspace::fsops::apply(&ferrum_workspace::fsops::ResourceOp::Delete { path: p.to_path_buf(), recursive: false, ignore_if_not_exists: false }, &[base]).map(|_| ())
     };
-    let env_vars = agent_env(&[]);
-    let lookup = |k: &str| env_vars.iter().rev().find(|(n, _)| n == k).map(|(_, v)| v.clone());
     let env = ferrum_agent::history::ops::Env {
         folder: sh.root.to_string_lossy().into_owned(),
-        claude_dir: ferrum_agent::customize::Homes::from_vars(&lookup).map(|h| h.claude_dir),
+        aliases: sh.opened.iter().map(|p| p.to_string_lossy().into_owned()).collect(),
+        claude_dir: history_claude_dir(&agent_env(&[]), &|k| std::env::var(k).ok()),
+        also: None,
         trusted: sh.trusted,
         trash: &trash,
     };
     ferrum_agent::history::ops::serve(&env, &req)
+}
+
+/// Claude Code's directory in this distribution (`$CLAUDE_CONFIG_DIR`, else `$HOME/.claude`):
+/// from the login environment, or this server's own when that was not captured (a shell it
+/// cannot ask, a timeout), the user's home either way.
+fn history_claude_dir(login: &[(String, String)], own: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
+    let lookup = |k: &str| {
+        let found = login.iter().rev().find(|(n, _)| n == k).map(|(_, v)| v.clone());
+        if login.is_empty() || (found.is_none() && k == "HOME") { own(k) } else { found }
+    };
+    ferrum_agent::customize::Homes::from_vars(&lookup).map(|h| h.claude_dir)
 }
 
 /// A routine run of a WSL window (protocol 11): in THIS channel's folder only, with this
@@ -1288,5 +1305,36 @@ mod listing_tests {
             l.get(Path::new(&format!("/r{i}")), Duration::from_secs(60), walk_of(&walks, None, 0));
         }
         assert!(lock(&l.folders).len() <= LISTING_FOLDERS);
+    }
+}
+
+#[cfg(test)]
+mod history_tests {
+    use super::*;
+
+    fn vars(v: &[(&str, &str)]) -> Vec<(String, String)> {
+        v.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+    }
+
+    /// The distribution user's store: `$CLAUDE_CONFIG_DIR` when set, else `$HOME/.claude`; from
+    /// the login environment, or this server's own when the login shell could not be asked.
+    #[test]
+    fn the_store_is_the_distribution_users() {
+        let own = |k: &str| match k {
+            "HOME" => Some("/home/own".to_string()),
+            _ => None,
+        };
+        assert_eq!(history_claude_dir(&vars(&[("HOME", "/home/u")]), &own), Some(PathBuf::from("/home/u/.claude")));
+        assert_eq!(history_claude_dir(&vars(&[("HOME", "/home/u"), ("CLAUDE_CONFIG_DIR", "/home/u/cc")]), &own), Some(PathBuf::from("/home/u/cc")));
+        // no login environment: the server's own
+        assert_eq!(history_claude_dir(&[], &own), Some(PathBuf::from("/home/own/.claude")));
+        let own_cfg = |k: &str| match k {
+            "HOME" => Some("/home/own".to_string()),
+            "CLAUDE_CONFIG_DIR" => Some("/srv/cc".to_string()),
+            _ => None,
+        };
+        assert_eq!(history_claude_dir(&[], &own_cfg), Some(PathBuf::from("/srv/cc")));
+        // a login environment without HOME still has the user's home
+        assert_eq!(history_claude_dir(&vars(&[("PATH", "/usr/bin")]), &own), Some(PathBuf::from("/home/own/.claude")));
     }
 }

@@ -8,7 +8,8 @@
 //!   only metadata and the first and last [`claude::EDGE_BYTES`] of the newest
 //!   [`LIST_MAX`] files; a transcript reads at most [`claude::READ_MAX`] (the newest part).
 //!   Symbolic links are never followed; a line whose `cwd` names another folder makes the
-//!   file someone else's (skipped).
+//!   file someone else's (skipped; a Windows `cwd` is compared in any letter case and
+//!   separator). Sessions started outside Ferrum (`claude` in a terminal) are listed alike.
 //! * [`codex`]: the shapes of Codex's `thread/list` / `thread/read` answers (asked through
 //!   the Codex bridge, `_ferrum/history`), turned into the same [`Summary`] / [`Transcript`].
 //! * [`index`]: Ferrum's own index in its state folder (owner-only file): chats Ferrum

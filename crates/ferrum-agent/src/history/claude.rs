@@ -8,6 +8,13 @@
 //! characters is cut there and followed by `-<hash>` (the directories with that prefix are
 //! looked at, and only files whose recorded `cwd` is this folder are taken).
 //!
+//! Every session of the folder is listed, whoever started it (Ferrum, `claude` in a
+//! terminal). The `cwd` is the directory as the starting shell spelled it: on Windows
+//! (`C:\Users\u\proj` -> `C--Users-u-proj`) it is compared in any letter case, with either
+//! separator and without a trailing one; a folder reached through a link may be recorded under
+//! each of its spellings ([`Place::folders`]); one folder's sessions may be in two stores (a
+//! WSL folder opened on Windows: Windows' and the distribution's).
+//!
 //! Lines are JSON objects with a `type`: `user` / `assistant` (`message.content`: a string
 //! or blocks `text`, `thinking`, `tool_use`, `tool_result`), `ai-title` (`aiTitle`),
 //! `custom-title` (`customTitle`), `summary` (`summary`), and many bookkeeping types that
@@ -17,6 +24,8 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
+
+use ferrum_platform::winpath;
 
 use super::{Item, LIST_MAX, Listing, Summary, TEXT_MAX, TITLE_MAX, Transcript, cap, is_uuid, one_line, parse_iso_ms};
 use crate::bridge::claude::tools::{Mapped, map_tool_use, result_text, strip_ansi};
@@ -35,6 +44,53 @@ pub fn encode_dir(folder: &str) -> String {
     folder.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect()
 }
 
+/// A Windows path (`C:\x`, `c:/x`, `\\server\share\x`, `\\?\C:\x`): compared the way Windows
+/// names files (any letter case, either separator, no trailing separator).
+fn windows_shaped(p: &str) -> bool {
+    let w = winpath::parse(p);
+    w.is_absolute() && matches!(w.prefix, winpath::Prefix::Drive(_) | winpath::Prefix::Unc { .. })
+}
+
+/// `folder` as Claude Code spells a working directory: a Windows path in its display form
+/// (`C:\Users\u\proj`, no verbatim prefix, no trailing separator), any other path without a
+/// trailing `/`.
+fn spelled(folder: &str) -> String {
+    if windows_shaped(folder) {
+        return winpath::display(&winpath::parse(folder));
+    }
+    let t = folder.trim_end_matches('/');
+    if t.is_empty() { folder.to_string() } else { t.to_string() }
+}
+
+/// Does the `cwd` a session recorded name `folder`? Windows paths: in any letter case, with
+/// either separator, with or without a trailing separator; other paths: exactly (a trailing
+/// `/` aside).
+pub fn same_folder(recorded: &str, folder: &str) -> bool {
+    if windows_shaped(recorded) && windows_shaped(folder) {
+        return winpath::eq(recorded, folder);
+    }
+    spelled(recorded) == spelled(folder)
+}
+
+/// Where a folder's sessions may be: Claude Code's directory on one host, and every
+/// spelling of the folder a session there may have recorded as its `cwd` (the first is the
+/// folder's own: tool paths of a transcript are shown relative to it).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Place {
+    pub claude_dir: PathBuf,
+    pub folders: Vec<String>,
+}
+
+impl Place {
+    pub fn new(claude_dir: &Path, folder: &str) -> Place {
+        Place { claude_dir: claude_dir.to_path_buf(), folders: vec![folder.to_string()] }
+    }
+
+    fn matches(&self, cwd: &str) -> bool {
+        self.folders.iter().any(|f| same_folder(cwd, f))
+    }
+}
+
 /// Is `p` a real directory (not a symbolic link)?
 fn real_dir(p: &Path) -> bool {
     std::fs::symlink_metadata(p).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink())
@@ -47,19 +103,46 @@ pub fn project_dirs(claude_dir: &Path, folder: &str) -> Vec<PathBuf> {
     if !real_dir(&projects) {
         return Vec::new();
     }
-    let name = encode_dir(folder);
+    let name = encode_dir(&spelled(folder));
+    // a Windows store names one folder in any letter case (`C--Users-u-proj` and
+    // `c--users-u-Proj` are one directory there)
+    let any_case = windows_shaped(folder);
     if name.len() <= NAME_MAX {
         let d = projects.join(&name);
-        return if real_dir(&d) { vec![d] } else { Vec::new() };
+        if real_dir(&d) {
+            return vec![d];
+        }
+        if !any_case {
+            return Vec::new();
+        }
     }
-    let prefix = format!("{}-", &name[..NAME_MAX]);
+    let prefix = if name.len() <= NAME_MAX { None } else { Some(format!("{}-", &name[..NAME_MAX])) };
     let Ok(rd) = std::fs::read_dir(&projects) else { return Vec::new() };
     rd.take(SCAN_MAX)
         .filter_map(Result::ok)
-        .filter(|e| e.file_name().to_str().is_some_and(|n| n.starts_with(&prefix)))
+        .filter(|e| {
+            e.file_name().to_str().is_some_and(|n| match &prefix {
+                Some(p) if any_case => n.len() > p.len() && n.is_char_boundary(p.len()) && n[..p.len()].eq_ignore_ascii_case(p),
+                Some(p) => n.starts_with(p.as_str()),
+                None => n.eq_ignore_ascii_case(&name),
+            })
+        })
         .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
         .map(|e| e.path())
         .collect()
+}
+
+/// The store directories of every spelling of `place`'s folder (each once).
+fn place_dirs(place: &Place) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = Vec::new();
+    for f in &place.folders {
+        for d in project_dirs(&place.claude_dir, f) {
+            if !out.contains(&d) {
+                out.push(d);
+            }
+        }
+    }
+    out
 }
 
 /// Open a regular file without following a link at the last component.
@@ -136,7 +219,7 @@ fn clean_user(raw: &str) -> Option<String> {
     Some(t.to_string())
 }
 
-fn note_line(f: &mut Facts, v: &Value, folder: &str) {
+fn note_line(f: &mut Facts, v: &Value, place: &Place) {
     if !v.is_object() {
         return;
     }
@@ -145,7 +228,7 @@ fn note_line(f: &mut Facts, v: &Value, folder: &str) {
         && f.cwd.is_none()
     {
         f.cwd = Some(c.to_string());
-        if c != folder {
+        if !place.matches(c) {
             f.other_folder = true;
         }
     }
@@ -189,7 +272,7 @@ enum Skip {
     OtherFolder,
 }
 
-fn summarize(path: &Path, id: &str, len: u64, mtime_ms: i64, folder: &str) -> Result<Summary, Skip> {
+fn summarize(path: &Path, id: &str, len: u64, mtime_ms: i64, place: &Place) -> Result<Summary, Skip> {
     let mut f = open_nofollow(path).map_err(|_| Skip::Unreadable)?;
     let whole = len <= EDGE_BYTES * 2;
     let mut head = Vec::new();
@@ -199,7 +282,7 @@ fn summarize(path: &Path, id: &str, len: u64, mtime_ms: i64, folder: &str) -> Re
     let mut bad = 0u32;
     for l in &head_lines {
         match serde_json::from_slice::<Value>(l) {
-            Ok(v) => note_line(&mut facts, &v, folder),
+            Ok(v) => note_line(&mut facts, &v, place),
             Err(_) => bad += 1,
         }
     }
@@ -211,7 +294,7 @@ fn summarize(path: &Path, id: &str, len: u64, mtime_ms: i64, folder: &str) -> Re
         let mut t = Facts::default();
         for l in lines_of(&tail, true, false) {
             if let Ok(v) = serde_json::from_slice::<Value>(l) {
-                note_line(&mut t, &v, folder);
+                note_line(&mut t, &v, place);
             }
         }
         // the newest titles win; the start of the file names the folder and the time
@@ -225,9 +308,15 @@ fn summarize(path: &Path, id: &str, len: u64, mtime_ms: i64, folder: &str) -> Re
         if facts.first_user.is_none() {
             facts.first_user = t.first_user;
         }
-        if facts.parsed == 0 && head_lines.is_empty() {
+        if facts.first_ms.is_none() {
+            facts.first_ms = t.first_ms;
+        }
+        // a first line longer than the head (a pasted image, say): the end of the file
+        // still names the folder and the chat
+        if facts.parsed == 0 && t.parsed == 0 && head_lines.is_empty() {
             return Err(Skip::TooLarge);
         }
+        facts.parsed += t.parsed;
     }
     if facts.parsed == 0 {
         return Err(if bad > 0 || !head.is_empty() { Skip::Unreadable } else { Skip::Empty });
@@ -250,29 +339,39 @@ fn mtime_ms(m: &std::fs::Metadata) -> i64 {
 
 /// The newest [`LIST_MAX`] sessions of `folder` in Claude Code's store at `claude_dir`.
 pub fn list(claude_dir: &Path, folder: &str) -> Listing {
-    let mut files: Vec<(i64, u64, String, PathBuf)> = Vec::new();
-    for dir in project_dirs(claude_dir, folder) {
-        let Ok(rd) = std::fs::read_dir(&dir) else { continue };
-        for e in rd.take(SCAN_MAX).filter_map(Result::ok) {
-            let name = e.file_name();
-            let Some(id) = name.to_str().and_then(|n| n.strip_suffix(".jsonl")).filter(|s| is_uuid(s)) else { continue };
-            // never a link (the entry's own type, not its target's)
-            if !e.file_type().is_ok_and(|t| t.is_file()) {
-                continue;
+    list_in(&[Place::new(claude_dir, folder)])
+}
+
+/// The newest [`LIST_MAX`] sessions of a folder in all of `places` (a session id once).
+pub fn list_in(places: &[Place]) -> Listing {
+    let mut files: Vec<(i64, u64, String, PathBuf, usize)> = Vec::new();
+    for (pi, place) in places.iter().enumerate() {
+        for dir in place_dirs(place) {
+            let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+            for e in rd.take(SCAN_MAX).filter_map(Result::ok) {
+                let name = e.file_name();
+                let Some(id) = name.to_str().and_then(|n| n.strip_suffix(".jsonl")).filter(|s| is_uuid(s)) else { continue };
+                // never a link (the entry's own type, not its target's)
+                if !e.file_type().is_ok_and(|t| t.is_file()) {
+                    continue;
+                }
+                let Ok(m) = std::fs::symlink_metadata(e.path()) else { continue };
+                files.push((mtime_ms(&m), m.len(), id.to_string(), e.path(), pi));
             }
-            let Ok(m) = std::fs::symlink_metadata(e.path()) else { continue };
-            files.push((mtime_ms(&m), m.len(), id.to_string(), e.path()));
         }
     }
     files.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.2.cmp(&b.2)));
+    // the same session in two places (two spellings of one directory): its newest file
+    let mut seen = std::collections::HashSet::new();
+    files.retain(|f| seen.insert(f.2.to_ascii_lowercase()));
     let mut out = Listing::default();
     if files.len() > LIST_MAX {
         out.notes.push(format!("Claude Code: only the newest {LIST_MAX} of {} chats are listed.", files.len()));
         files.truncate(LIST_MAX);
     }
     let (mut unreadable, mut large) = (0, 0);
-    for (mt, len, id, path) in files {
-        match summarize(&path, &id, len, mt, folder) {
+    for (mt, len, id, path, pi) in files {
+        match summarize(&path, &id, len, mt, &places[pi]) {
             Ok(s) => out.items.push(s),
             Err(Skip::Unreadable) => unreadable += 1,
             Err(Skip::TooLarge) => large += 1,
@@ -296,17 +395,24 @@ pub fn list(claude_dir: &Path, folder: &str) -> Listing {
 /// The session file of `id` for `folder`, when it is there (a regular file, not a link,
 /// whose content names this folder).
 pub fn session_file(claude_dir: &Path, folder: &str, id: &str) -> Option<PathBuf> {
+    session_file_in(&[Place::new(claude_dir, folder)], id).map(|(p, _)| p)
+}
+
+/// The session file of `id` in `places`, and the place it is in.
+fn session_file_in<'a>(places: &'a [Place], id: &str) -> Option<(PathBuf, &'a Place)> {
     if !is_uuid(id) {
         return None;
     }
-    for dir in project_dirs(claude_dir, folder) {
-        let p = dir.join(format!("{id}.jsonl"));
-        let Ok(m) = std::fs::symlink_metadata(&p) else { continue };
-        if !m.is_file() {
-            continue;
-        }
-        if summarize(&p, id, m.len(), mtime_ms(&m), folder).is_ok() {
-            return Some(p);
+    for place in places {
+        for dir in place_dirs(place) {
+            let p = dir.join(format!("{id}.jsonl"));
+            let Ok(m) = std::fs::symlink_metadata(&p) else { continue };
+            if !m.is_file() {
+                continue;
+            }
+            if summarize(&p, id, m.len(), mtime_ms(&m), place).is_ok() {
+                return Some((p, place));
+            }
         }
     }
     None
@@ -315,7 +421,12 @@ pub fn session_file(claude_dir: &Path, folder: &str, id: &str) -> Option<PathBuf
 /// The transcript of session `id` of `folder` (at most [`READ_MAX`] bytes: the newest
 /// part of a bigger file, with a note).
 pub fn read(claude_dir: &Path, folder: &str, id: &str) -> Result<Transcript, String> {
-    let p = session_file(claude_dir, folder, id).ok_or("Claude Code has no such chat for this folder.")?;
+    read_in(&[Place::new(claude_dir, folder)], id)
+}
+
+/// [`read`] of session `id` in any of `places`.
+pub fn read_in(places: &[Place], id: &str) -> Result<Transcript, String> {
+    let (p, place) = session_file_in(places, id).ok_or("Claude Code has no such chat for this folder.")?;
     let mut f = open_nofollow(&p).map_err(|e| format!("cannot read the chat: {e}"))?;
     let len = f.metadata().map(|m| m.len()).unwrap_or(0);
     let mut t = Transcript::default();
@@ -326,7 +437,7 @@ pub fn read(claude_dir: &Path, folder: &str, id: &str) -> Result<Transcript, Str
     }
     let mut buf = Vec::new();
     (&mut f).take(READ_MAX).read_to_end(&mut buf).map_err(|e| format!("cannot read the chat: {e}"))?;
-    let cwd = PathBuf::from(folder);
+    let cwd = PathBuf::from(place.folders.first().map(String::as_str).unwrap_or_default());
     let mut bad = 0u32;
     let mut title: (Option<String>, Option<String>, Option<String>) = (None, None, None);
     for l in lines_of(&buf, cut, false) {
@@ -415,7 +526,12 @@ fn line_assistant(t: &mut Transcript, v: &Value, cwd: &Path) {
 
 /// Move session `id`'s file of `folder` to the trash (`trash`: the host's trash).
 pub fn trash(claude_dir: &Path, folder: &str, id: &str, trash: &dyn Fn(&Path) -> Result<(), String>) -> Result<(), String> {
-    let p = session_file(claude_dir, folder, id).ok_or("Claude Code has no such chat for this folder.")?;
+    trash_in(&[Place::new(claude_dir, folder)], id, trash)
+}
+
+/// [`trash`] of session `id` in any of `places`.
+pub fn trash_in(places: &[Place], id: &str, trash: &dyn Fn(&Path) -> Result<(), String>) -> Result<(), String> {
+    let (p, _) = session_file_in(places, id).ok_or("Claude Code has no such chat for this folder.")?;
     trash(&p)
 }
 
@@ -574,6 +690,149 @@ mod tests {
         let l = list(h.path(), folder);
         assert_eq!(l.items.len(), LIST_MAX);
         assert!(l.notes.iter().any(|n| n.contains("newest 100 of 105")), "{:?}", l.notes);
+    }
+
+    /// A session started by `claude` in a terminal, laid out as Claude Code writes it: no
+    /// entry of Ferrum's own anywhere, bookkeeping lines first, a meta caveat, a `/clear`, then
+    /// the conversation and its title.
+    fn terminal_session(dir: &Path, id: &str, cwd: &str) {
+        let mut s = line(serde_json::json!({"type": "file-history-snapshot", "messageId": "m0", "snapshot": {"messageId": "m0", "trackedFileBackups": {}, "timestamp": "2026-12-01T09:00:00.000Z"}, "isSnapshotUpdate": false}));
+        s += &line(serde_json::json!({"parentUuid": null, "isSidechain": false, "userType": "external", "cwd": cwd, "sessionId": id, "version": "2.1.3", "gitBranch": "main", "type": "user", "isMeta": true, "message": {"role": "user", "content": "<local-command-caveat>Caveat: the messages below were generated by the user while running local commands.</local-command-caveat>"}, "uuid": "u0", "timestamp": "2026-12-01T09:00:00.000Z"}));
+        s += &line(serde_json::json!({"parentUuid": "u0", "isSidechain": false, "userType": "external", "cwd": cwd, "sessionId": id, "version": "2.1.3", "type": "user", "message": {"role": "user", "content": "<command-name>/clear</command-name>\n<command-message>clear</command-message>\n<command-args></command-args>"}, "uuid": "u1", "timestamp": "2026-12-01T09:00:01.000Z"}));
+        s += &line(serde_json::json!({"parentUuid": "u1", "isSidechain": false, "userType": "external", "cwd": cwd, "sessionId": id, "version": "2.1.3", "type": "user", "message": {"role": "user", "content": "why does the build fail"}, "uuid": "u2", "timestamp": "2026-12-01T09:00:05.000Z"}));
+        s += &line(serde_json::json!({"parentUuid": "u2", "isSidechain": false, "userType": "external", "cwd": cwd, "sessionId": id, "version": "2.1.3", "type": "assistant", "message": {"role": "assistant", "content": [{"type": "text", "text": "A missing feature flag."}]}, "uuid": "a1", "timestamp": "2026-12-01T09:00:09.000Z"}));
+        s += &line(serde_json::json!({"type": "ai-title", "aiTitle": "Build failure", "sessionId": id}));
+        std::fs::write(dir.join(format!("{id}.jsonl")), s).unwrap();
+    }
+
+    #[test]
+    fn a_session_started_in_a_terminal_is_listed_and_read() {
+        let h = tempfile::tempdir().unwrap();
+        let folder = "/home/u/proj";
+        let d = h.path().join("projects").join("-home-u-proj");
+        std::fs::create_dir_all(&d).unwrap();
+        terminal_session(&d, A, folder);
+        let l = list(h.path(), folder);
+        assert_eq!(l.items.len(), 1, "{l:?}");
+        assert_eq!(l.items[0].title, "Build failure");
+        assert_eq!(l.items[0].messages, Some(2));
+        let t = read(h.path(), folder, A).unwrap();
+        assert_eq!(t.items, vec![Item::User("/clear".into()), Item::User("why does the build fail".into()), Item::Agent("A missing feature flag.".into())]);
+    }
+
+    /// Windows: `claude` in cmd or PowerShell records the directory as the shell spelled it
+    /// (`c:\users\u\Proj` after `cd c:\users\u\Proj`); NTFS names one folder in any case.
+    #[test]
+    fn windows_spellings_of_the_folder_match() {
+        let h = tempfile::tempdir().unwrap();
+        let folder = r"C:\Users\u\proj";
+        assert_eq!(encode_dir(folder), "C--Users-u-proj");
+        let d = h.path().join("projects").join("C--Users-u-proj");
+        std::fs::create_dir_all(&d).unwrap();
+        terminal_session(&d, A, r"c:\users\u\Proj");
+        terminal_session(&d, B, "C:/Users/u/proj/");
+        // another folder whose name encodes the same: never listed
+        terminal_session(&d, "33333333-3333-4333-8333-333333333333", r"C:\Users-u\proj");
+        let l = list(h.path(), folder);
+        let mut ids: Vec<&str> = l.items.iter().map(|s| s.id.as_str()).collect();
+        ids.sort();
+        assert_eq!(ids, [A, B], "{l:?}");
+        assert!(read(h.path(), folder, A).is_ok());
+        // the folder named with a trailing separator, a lower-case drive, forward slashes
+        assert_eq!(list(h.path(), r"C:\Users\u\proj\").items.len(), 2);
+        assert_eq!(list(h.path(), "c:/Users/u/proj").items.len(), 2);
+    }
+
+    /// The store directory itself in another case (a store copied from Windows, or a
+    /// case-sensitive directory): found by its name in any case, for a Windows folder only.
+    #[test]
+    fn a_windows_store_directory_in_another_case_is_found() {
+        let h = tempfile::tempdir().unwrap();
+        let d = h.path().join("projects").join("c--Users-u-proj");
+        std::fs::create_dir_all(&d).unwrap();
+        terminal_session(&d, A, r"c:\Users\u\proj");
+        assert_eq!(list(h.path(), r"C:\Users\u\proj").items.len(), 1);
+        // a Linux folder is matched exactly
+        let p = h.path().join("projects").join("-Home-u-proj");
+        std::fs::create_dir_all(&p).unwrap();
+        terminal_session(&p, B, "/Home/u/proj");
+        assert!(list(h.path(), "/home/u/proj").items.is_empty());
+    }
+
+    #[test]
+    fn folder_comparison() {
+        assert!(same_folder(r"C:\Users\u\proj", r"c:\users\U\PROJ"));
+        assert!(same_folder(r"C:\Users\u\proj\", "C:/Users/u/proj"));
+        assert!(same_folder(r"\\?\C:\Users\u\proj", r"C:\Users\u\proj"));
+        assert!(same_folder(r"\\wsl.localhost\Ubuntu\home\u\proj", r"\\WSL.LOCALHOST\Ubuntu\home\u\proj\"));
+        assert!(!same_folder(r"C:\Users\u\proj", r"C:\Users\u\proj2"));
+        assert!(!same_folder(r"C:\Users\u\proj", r"D:\Users\u\proj"));
+        assert!(same_folder("/home/u/proj", "/home/u/proj/"));
+        assert!(!same_folder("/home/u/proj", "/home/u/Proj"));
+        assert!(!same_folder("/home/u/proj", r"C:\home\u\proj"));
+    }
+
+    /// A folder opened through a link: a terminal there may have recorded the linked path or
+    /// the resolved one; each spelling has its own store directory.
+    #[test]
+    fn every_spelling_of_a_linked_folder_is_read() {
+        let h = tempfile::tempdir().unwrap();
+        let (real, link) = ("/data/work/proj", "/home/u/proj");
+        let dr = h.path().join("projects").join(encode_dir(real));
+        let dl = h.path().join("projects").join(encode_dir(link));
+        std::fs::create_dir_all(&dr).unwrap();
+        std::fs::create_dir_all(&dl).unwrap();
+        terminal_session(&dr, A, real);
+        terminal_session(&dl, B, link);
+        let place = Place { claude_dir: h.path().to_path_buf(), folders: vec![real.into(), link.into()] };
+        let mut ids: Vec<String> = list_in(std::slice::from_ref(&place)).items.into_iter().map(|s| s.id).collect();
+        ids.sort();
+        assert_eq!(ids, [A, B]);
+        assert!(read_in(std::slice::from_ref(&place), B).is_ok());
+        // one spelling alone sees its own
+        assert_eq!(list(h.path(), real).items.len(), 1);
+    }
+
+    /// Sessions of one folder kept in two stores (Windows and a WSL distribution): both
+    /// listed, each read and trashed from its own store.
+    #[test]
+    fn two_stores_are_listed_together() {
+        let win = tempfile::tempdir().unwrap();
+        let wsl = tempfile::tempdir().unwrap();
+        let dw = win.path().join("projects").join(encode_dir(r"\\wsl.localhost\Ubuntu\home\u\proj"));
+        let dl = wsl.path().join("projects").join("-home-u-proj");
+        std::fs::create_dir_all(&dw).unwrap();
+        std::fs::create_dir_all(&dl).unwrap();
+        terminal_session(&dw, A, r"\\wsl.localhost\Ubuntu\home\u\proj");
+        let p = dl.join(format!("{B}.jsonl"));
+        terminal_session(&dl, B, "/home/u/proj");
+        let places = [Place::new(win.path(), r"\\wsl.localhost\Ubuntu\home\u\proj"), Place::new(wsl.path(), "/home/u/proj")];
+        assert_eq!(list_in(&places).items.len(), 2);
+        assert!(read_in(&places, B).is_ok());
+        let gone = std::cell::RefCell::new(Vec::new());
+        trash_in(&places, B, &|x: &Path| {
+            gone.borrow_mut().push(x.to_path_buf());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(gone.borrow().as_slice(), &[p]);
+    }
+
+    /// A first line longer than the head (a pasted image): the end of the file names the
+    /// folder and the chat.
+    #[test]
+    fn a_huge_first_line_does_not_hide_the_chat() {
+        let h = tempfile::tempdir().unwrap();
+        let folder = "/w/p";
+        let d = h.path().join("projects").join(encode_dir(folder));
+        std::fs::create_dir_all(&d).unwrap();
+        let mut s = line(serde_json::json!({"type": "user", "cwd": folder, "message": {"content": [{"type": "image", "source": {"type": "base64", "data": "A".repeat(200 * 1024)}}, {"type": "text", "text": "what is this"}]}}));
+        s += &line(serde_json::json!({"type": "assistant", "cwd": folder, "timestamp": "2026-12-01T09:00:00.000Z", "message": {"content": [{"type": "text", "text": "a cat"}]}}));
+        s += &line(serde_json::json!({"type": "ai-title", "aiTitle": "Image question"}));
+        std::fs::write(d.join(format!("{A}.jsonl")), s).unwrap();
+        let l = list(h.path(), folder);
+        assert_eq!(l.items.len(), 1, "{l:?}");
+        assert_eq!(l.items[0].title, "Image question");
     }
 
     #[test]
