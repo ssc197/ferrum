@@ -8,6 +8,11 @@ use ferrum_vault::engine::url::check_path;
 use ferrum_vault::model::Template;
 use serde_json::{Value, json};
 
+/// The rules' answer for a request whose method alone says whether it reads.
+fn decide(rules: &[PathRule], method: &str, path: &str, any_method: bool) -> Verdict {
+    verdict(rules, method, path, matches!(method, "GET" | "HEAD"), any_method)
+}
+
 fn allow(path: &str) -> PathRule {
     PathRule::new("GET", path, Then::Allow)
 }
@@ -21,7 +26,7 @@ fn block(path: &str) -> PathRule {
 }
 
 fn get(rules: &[PathRule], path: &str) -> Verdict {
-    verdict(rules, "GET", path, false)
+    decide(rules, "GET", path, false)
 }
 
 // ---------------------------------------------------------------- what may be saved
@@ -197,13 +202,13 @@ fn an_allow_rule_matches_its_own_spelling_only() {
 #[test]
 fn an_allow_rule_is_for_its_own_method() {
     let rules = [allow("/a")];
-    assert_eq!(verdict(&rules, "GET", "/a", false), Verdict::Allow);
+    assert_eq!(decide(&rules, "GET", "/a", false), Verdict::Allow);
     for m in ["HEAD", "POST", "PUT", "PATCH", "DELETE", "get"] {
-        assert_eq!(verdict(&rules, m, "/a", false), Verdict::NoMatch, "{m}");
+        assert_eq!(decide(&rules, m, "/a", false), Verdict::NoMatch, "{m}");
     }
     let any = [PathRule::new("*", "/a", Then::Allow)];
     for m in ["GET", "HEAD", "POST"] {
-        assert_eq!(verdict(&any, m, "/a", false), Verdict::Allow, "{m}");
+        assert_eq!(decide(&any, m, "/a", false), Verdict::Allow, "{m}");
     }
 }
 
@@ -245,7 +250,7 @@ fn an_ask_or_block_rule_matches_every_spelling_of_its_path() {
         assert!(matches_widely("/**", p), "{p}");
         assert!(matches_widely("/REPORTS/Export", p), "a pattern is folded like the path: {p}");
     }
-    for p in ["/reports/exports", "/reports/export-old", "/reports/export_2", "/reports/exporter.json", "/reports/x/export", "/reports", "/reports/export/x", "/export"] {
+    for p in ["/reports/exports", "/reports/export-old", "/reports/export_2", "/reports/exporter.json", "/reports/x/export", "/reports", "/export"] {
         assert!(!matches_widely("/reports/export", p), "another path: {p}");
     }
 }
@@ -259,6 +264,67 @@ fn a_double_star_of_an_ask_or_block_rule_covers_its_own_path_too() {
         assert!(!matches_widely("/v1/admin/**", p), "{p}");
     }
     assert!(matches_widely("/**", "/"), "everything");
+}
+
+#[test]
+fn an_ask_or_block_rule_covers_everything_under_its_path() {
+    for p in ["/reports/export/2024", "/reports/export/2024/q1.csv", "/reports/export/", "/reports/export.json/x", "/reports/EXPORT/x", "/reports/export;v=1/x/y", "/reports/%65xport/x", "/reports/export%2F2024", "/reports/export%20/x"] {
+        assert!(matches_widely("/reports/export", p), "{p}");
+        assert!(matches_widely("/reports/export/", p), "a pattern spelled with a trailing slash: {p}");
+        assert!(matches_widely("/reports/*", p), "{p}");
+        assert!(matches_widely("/reports", p), "{p}");
+    }
+    // the rule's last segment ends where the path's does: a sibling is another path
+    for p in ["/reports/exports", "/reports/exportx", "/reports/exports/2024", "/reports/export-old/x", "/reports", "/report/export/x", "/x/reports/export"] {
+        assert!(!matches_widely("/reports/export", p), "{p}");
+    }
+    assert!(matches_widely("/admin", "/admin/users/7"));
+    assert!(matches_widely("/", "/anything/at/all"), "the root covers every path");
+    // a pattern that ends in ** is as it was
+    assert!(matches_widely("/v1/admin/**", "/v1/admin") && matches_widely("/v1/admin/**", "/v1/admin/x/y") && !matches_widely("/v1/admin/**", "/v1/adminx"));
+    // an allow rule covers its own path and nothing under it
+    for p in ["/reports/export/2024", "/reports/export/", "/reports/export.json"] {
+        assert!(!matches_narrowly("/reports/export", p), "{p}");
+    }
+    let rules = [allow("/reports/**"), ask("/reports/export")];
+    assert_eq!(get(&rules, "/reports/export/2024"), Verdict::Ask);
+    assert_eq!(get(&rules, "/reports/export.json/x"), Verdict::Ask);
+    assert_eq!(get(&rules, "/reports/exports"), Verdict::Allow);
+    assert_eq!(get(&rules, "/reports/exportx/2024"), Verdict::Allow);
+    let rules = [allow("/reports/**"), PathRule::new("GET", "/reports/export", Then::Block), allow("/reports/exports")];
+    assert_eq!(get(&rules, "/reports/export/2024"), Verdict::Block);
+    assert_eq!(get(&rules, "/reports/exports"), Verdict::Allow, "an allow on another literal still works");
+}
+
+#[test]
+fn an_ask_or_block_rule_of_a_read_method_covers_every_read() {
+    let read = |rules: &[PathRule], method: &str, path: &str| verdict(rules, method, path, true, false);
+    let write = |rules: &[PathRule], method: &str, path: &str| verdict(rules, method, path, false, false);
+    let rules = [PathRule::new("*", "/reports/*", Then::Allow), ask("/reports/export")];
+    assert_eq!(read(&rules, "GET", "/reports/export"), Verdict::Ask);
+    assert_eq!(read(&rules, "HEAD", "/reports/export"), Verdict::Ask);
+    assert_eq!(read(&rules, "POST", "/reports/export"), Verdict::Ask, "a POST the key counts as a read");
+    assert_eq!(read(&rules, "HEAD", "/reports/daily"), Verdict::Allow);
+    assert_eq!(write(&rules, "POST", "/reports/export"), Verdict::Allow, "a write is not a read (and a write always has its card)");
+    // a block that names HEAD refuses a GET; one that names GET leaves a write alone
+    let rules = [PathRule::new("*", "/x", Then::Allow), PathRule::new("HEAD", "/x", Then::Block)];
+    assert_eq!(read(&rules, "GET", "/x"), Verdict::Block);
+    assert_eq!(read(&rules, "POST", "/x"), Verdict::Block);
+    assert_eq!(write(&rules, "DELETE", "/x"), Verdict::Allow);
+    let rules = [PathRule::new("GET", "/x", Then::Block)];
+    assert_eq!(write(&rules, "DELETE", "/x"), Verdict::NoMatch);
+    assert_eq!(write(&rules, "POST", "/x"), Verdict::NoMatch);
+    // a rule of a write method is for that method
+    for m in ["POST", "PUT", "PATCH", "DELETE"] {
+        let rules = [PathRule::new("*", "/x", Then::Allow), PathRule::new(m, "/x", Then::Block)];
+        assert_eq!(read(&rules, "GET", "/x"), Verdict::Allow, "{m}");
+        assert_eq!(read(&rules, "HEAD", "/x"), Verdict::Allow, "{m}");
+        assert_eq!(write(&rules, m, "/x"), Verdict::Block, "{m}");
+    }
+    // an allow rule stays with the method it names
+    let rules = [allow("/x")];
+    assert_eq!(read(&rules, "HEAD", "/x"), Verdict::NoMatch);
+    assert_eq!(read(&rules, "POST", "/x"), Verdict::NoMatch);
 }
 
 #[test]
@@ -276,15 +342,15 @@ fn an_encoded_slash_is_also_read_as_a_separator() {
 #[test]
 fn an_ask_or_block_rule_of_any_method_or_its_own() {
     let rules = [PathRule::new("DELETE", "/items/*", Then::Block), PathRule::new("POST", "/items", Then::Ask)];
-    assert_eq!(verdict(&rules, "DELETE", "/items/7", false), Verdict::Block);
-    assert_eq!(verdict(&rules, "GET", "/items/7", false), Verdict::NoMatch);
-    assert_eq!(verdict(&rules, "POST", "/items", false), Verdict::Ask);
-    assert_eq!(verdict(&rules, "PUT", "/items", false), Verdict::NoMatch);
+    assert_eq!(decide(&rules, "DELETE", "/items/7", false), Verdict::Block);
+    assert_eq!(decide(&rules, "GET", "/items/7", false), Verdict::NoMatch);
+    assert_eq!(decide(&rules, "POST", "/items", false), Verdict::Ask);
+    assert_eq!(decide(&rules, "PUT", "/items", false), Verdict::NoMatch);
     // a request whose method the service may take from a header or a parameter: every method's rules
-    assert_eq!(verdict(&rules, "POST", "/items/7", true), Verdict::Block);
-    assert_eq!(verdict(&rules, "GET", "/items", true), Verdict::Ask);
+    assert_eq!(decide(&rules, "POST", "/items/7", true), Verdict::Block);
+    assert_eq!(decide(&rules, "GET", "/items", true), Verdict::Ask);
     // an allow rule is never widened that way
-    assert_eq!(verdict(&[PathRule::new("GET", "/a", Then::Allow)], "POST", "/a", true), Verdict::NoMatch);
+    assert_eq!(decide(&[PathRule::new("GET", "/a", Then::Allow)], "POST", "/a", true), Verdict::NoMatch);
 }
 
 // ---------------------------------------------------------------- the strongest decision wins
@@ -393,8 +459,8 @@ fn a_list_with_a_rule_that_is_not_one_allows_nothing() {
     assert!(check_rule(&lost[0]).is_err());
     for p in ["/", "/a", "/a/b"] {
         for m in ["GET", "HEAD", "POST", "DELETE"] {
-            assert_eq!(verdict(&lost, m, p, false), Verdict::NoMatch, "{m} {p}");
-            assert_eq!(verdict(&lost, m, p, true), Verdict::NoMatch, "{m} {p}");
+            assert_eq!(decide(&lost, m, p, false), Verdict::NoMatch, "{m} {p}");
+            assert_eq!(decide(&lost, m, p, true), Verdict::NoMatch, "{m} {p}");
         }
     }
 }
@@ -497,6 +563,45 @@ fn narrowly(pattern: &str, path: &str) -> bool {
     s.len() == p.len()
 }
 
+/// The wide match, written a second time: each reading of the path (as sent, folded, folded
+/// with an encoded slash as a separator) against the pattern as a prefix of whole segments.
+fn widely(pattern: &str, path: &str) -> bool {
+    fn fold(seg: &str) -> String {
+        let seg = seg.split(';').next().unwrap();
+        let (mut out, mut rest) = (String::new(), seg);
+        while let Some(c) = rest.chars().next() {
+            let hex = rest.get(1..3).filter(|_| c == '%').and_then(|h| u8::from_str_radix(h, 16).ok());
+            match hex {
+                Some(v) if (v as char).is_ascii_alphanumeric() || "-._~".contains(v as char) => out.push((v as char).to_ascii_lowercase()),
+                Some(_) => out.push_str(&rest[..3].to_ascii_lowercase()),
+                None => out.push(c.to_ascii_lowercase()),
+            }
+            rest = &rest[if hex.is_some() { 3 } else { c.len_utf8() }..];
+        }
+        out
+    }
+    fn trimmed(mut v: Vec<String>) -> Vec<String> {
+        if v.len() > 1 && v.last().unwrap().is_empty() {
+            v.pop();
+        }
+        v
+    }
+    let literal = |a: &str, b: &str| a == b || (b.starts_with(a) && (b[a.len()..].starts_with('.') || b.contains('%')));
+    let covers = |p: &[String], s: &[String], empty_ok: bool| s.len() >= p.len() && p.iter().zip(s).all(|(a, b)| if a == "*" { empty_ok || !b.is_empty() } else { literal(a, b) }) && (empty_ok || s[p.len()..].iter().all(|b| !b.is_empty()));
+    let mut p: Vec<String> = pattern[1..].split('/').map(str::to_string).collect();
+    if p.last().is_some_and(|x| x.is_empty()) {
+        p.pop();
+    }
+    if p.last().is_some_and(|x| x == "**") {
+        p.pop();
+    }
+    let raw: Vec<String> = path[1..].split('/').map(str::to_string).collect();
+    let pf: Vec<String> = p.iter().map(|x| if x == "*" { x.clone() } else { fold(x) }).collect();
+    let folded = trimmed(raw.iter().map(|x| fold(x)).collect());
+    let split = trimmed(folded.iter().flat_map(|x| x.split("%2f")).map(str::to_string).collect());
+    covers(&p, &raw, false) || covers(&pf, &folded, true) || covers(&pf, &split, true)
+}
+
 #[test]
 fn whatever_runs_with_rules_runs_without_them_and_is_narrowly_allowed() {
     let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
@@ -508,8 +613,12 @@ fn whatever_runs_with_rules_runs_without_them_and_is_narrowly_allowed() {
         // a path a request may carry (an escaped slash only on a key that takes it)
         assert!(check_path(&path, true).is_ok(), "{path}");
         let method = rng.pick(&["GET", "HEAD", "POST"]);
-        let v = verdict(&rules, method, &path, false);
-        let wide = |then: Then| rules.iter().any(|r| r.then == then && (r.method == "*" || r.method == method) && matches_widely(&r.path, &path));
+        // a GET and a HEAD read; a POST reads when the key counts its path as a read
+        let read = method != "POST" || rng.below(2) == 0;
+        let v = verdict(&rules, method, &path, read, false);
+        // the test's own reading of an ask or block rule: its method, or any read when it
+        // names a read method; its path and everything under it
+        let wide = |then: Then| rules.iter().any(|r| r.then == then && (r.method == "*" || r.method == method || (read && (r.method == "GET" || r.method == "HEAD"))) && widely(&r.path, &path));
         let narrow = rules.iter().any(|r| r.then == Then::Allow && (r.method == "*" || r.method == method) && narrowly(&r.path, &path));
         // the verdict is the strongest match, by the test's own reading of the rules
         let want = if rules.is_empty() {
@@ -526,7 +635,7 @@ fn whatever_runs_with_rules_runs_without_them_and_is_narrowly_allowed() {
         assert_eq!(v, want, "round {round}: {method} {path} with {rules:?}");
         for today in [false, true] {
             if read_runs(today, v) {
-                assert!(read_runs(today, verdict(&[], method, &path, false)), "rules loosened {method} {path}: {rules:?}");
+                assert!(read_runs(today, verdict(&[], method, &path, read, false)), "rules loosened {method} {path}: {rules:?}");
                 assert!(rules.is_empty() || (narrow && !wide(Then::Ask) && !wide(Then::Block)), "{method} {path} ran with {rules:?}");
             }
         }
@@ -534,6 +643,7 @@ fn whatever_runs_with_rules_runs_without_them_and_is_narrowly_allowed() {
         // moving a rule from allow to ask or block never leaves its paths running
         for r in &rules {
             assert_eq!(matches_narrowly(&r.path, &path), narrowly(&r.path, &path), "{} {path}", r.path);
+            assert_eq!(matches_widely(&r.path, &path), widely(&r.path, &path), "{} {path}", r.path);
             if matches_narrowly(&r.path, &path) {
                 assert!(matches_widely(&r.path, &path), "{} matches {path} narrowly but not widely", r.path);
             }
@@ -541,7 +651,7 @@ fn whatever_runs_with_rules_runs_without_them_and_is_narrowly_allowed() {
         // the order of the list never matters
         let mut reversed = rules.clone();
         reversed.reverse();
-        assert_eq!(verdict(&reversed, method, &path, false), v);
+        assert_eq!(verdict(&reversed, method, &path, read, false), v);
         match v {
             Verdict::Allow => ran += 1,
             Verdict::Block => blocked += 1,

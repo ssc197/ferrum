@@ -548,6 +548,71 @@ fn a_method_set_by_a_header_or_a_parameter_meets_the_rules_of_every_method() {
     assert_eq!(f.sent(), 1);
 }
 
+#[test]
+fn an_ask_or_block_rule_covers_everything_under_its_path() {
+    let mut f = Fx::catalogs(rules(&[("GET", "/reports/**", "allow"), ("GET", "/reports/export", "ask"), ("GET", "/reports/keys", "block")]));
+    ok(f.fetch(get(STAGE, "/reports/daily")));
+    ok(f.fetch(get(STAGE, "/reports/daily/2024")));
+    // a sibling is another path: the segment ends where the rule's does
+    ok(f.fetch(get(STAGE, "/reports/exports")));
+    ok(f.fetch(get(STAGE, "/reports/exportx/2024")));
+    ok(f.fetch(get(STAGE, "/reports/keysmith")));
+    assert_eq!(f.sent(), 5);
+    for path in ["/reports/export/2024", "/reports/export/2024/q1.csv", "/reports/export.json/x", "/reports/Export/2024", "/reports/export;v=1/2024", "/reports/%65xport/a/b/c"] {
+        assert_eq!(card(f.fetch(get(STAGE, path))).path_rule, Some(PathRuleAsk::RuleAsks), "{path}");
+    }
+    for path in ["/reports/keys/7", "/reports/keys/7/secret", "/reports/keys.json/x", "/reports/KEYS/7", "/reports/keys%2F7"] {
+        assert_eq!(err(f.fetch(get(STAGE, path))), blocked(STAGE), "{path}");
+    }
+    assert_eq!(f.sent(), 5, "none of them ran");
+}
+
+#[test]
+fn an_ask_or_block_rule_of_a_read_method_covers_every_read_of_the_path() {
+    let mut f = Fx::with(|o| {
+        let mut v = catalogs(o);
+        v["read_posts"] = json!(["/search", "/reports/export", "/x"]);
+        v["path_rules"] = rules(&[("*", "/reports/*", "allow"), ("*", "/x", "allow"), ("*", "/y", "allow"), ("GET", "/reports/export", "ask"), ("HEAD", "/x", "block"), ("GET", "/y", "block")]);
+        v
+    });
+    ok(f.fetch(get(STAGE, "/reports/daily")));
+    assert_eq!(f.sent(), 1);
+    // the rule names GET: a HEAD and a POST that only reads ask too
+    for method in ["GET", "HEAD", "POST"] {
+        let c = card(f.fetch(json!({"connection": STAGE, "method": method, "path": "/reports/export"})));
+        assert_eq!((c.write, c.path_rule), (false, Some(PathRuleAsk::RuleAsks)), "{method}");
+    }
+    // the rule names HEAD: a GET and a POST that only reads are refused too
+    for method in ["GET", "HEAD", "POST"] {
+        assert_eq!(err(f.fetch(json!({"connection": STAGE, "method": method, "path": "/x"}))), blocked(STAGE), "{method}");
+    }
+    // a write is not a read: a rule of a read method leaves it to its card
+    for (method, path) in [("DELETE", "/x"), ("PUT", "/x"), ("DELETE", "/y"), ("POST", "/y"), ("PUT", "/reports/export")] {
+        let c = card(f.fetch(json!({"connection": STAGE, "method": method, "path": path})));
+        assert_eq!((c.write, c.path_rule), (true, None), "{method} {path}");
+    }
+    assert_eq!(f.sent(), 1);
+}
+
+#[test]
+fn the_list_says_when_only_listed_paths_run_without_asking() {
+    let mut f = Fx::catalogs(rules(&CUSTOMERS));
+    let rows = |f: &mut Fx| ok(f.hub(ChatMode::Asking, tool("list_connections", json!({"template": "catalogs", "project": "catalog"}))))["instances"].as_array().unwrap().clone();
+    let with = rows(&mut f);
+    let stage = with.iter().find(|r| r["connection"] == STAGE).unwrap();
+    assert_eq!((stage["reads"].clone(), stage["allowed_paths_only"].clone()), (json!("allow"), json!(true)), "{stage}");
+    let tst = with.iter().find(|r| r["connection"] == TST).unwrap();
+    assert_eq!((tst["reads"].clone(), tst.get("allowed_paths_only")), (json!("ask"), None), "an instance that asks anyway says nothing more: {tst}");
+    let summary = ok(f.hub(ChatMode::Asking, tool("list_connections", json!({}))));
+    assert_eq!(summary["templates"][0]["has_path_rules"], json!(true), "{summary}");
+    // a key without rules: neither member
+    f.set_rules(rules(&[]));
+    let without = rows(&mut f);
+    assert!(without.iter().all(|r| r.get("allowed_paths_only").is_none()), "{without:?}");
+    let summary = ok(f.hub(ChatMode::Asking, tool("list_connections", json!({}))));
+    assert!(summary["templates"][0].get("has_path_rules").is_none(), "{summary}");
+}
+
 // ---------------------------------------------------------------- writes and the other cards
 
 #[test]

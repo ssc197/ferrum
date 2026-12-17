@@ -1152,14 +1152,14 @@ fn read_by_rule(p: &Prepared, folders: &Folders, folder: &str, r: &Reference) ->
 
 /// What the key's path rules (the sealed copy's: `t` is the effective template) say about the
 /// prepared request `p`: its method and its path under the base, without the query, as they
-/// will be sent. A request whose method the service may read from a header or a `_method`
-/// parameter is matched by `ask` and `block` rules of every method.
+/// will be sent, and whether it only reads. A request whose method the service may read from
+/// a header or a `_method` parameter is matched by `ask` and `block` rules of every method.
 fn path_verdict(t: &Template, p: &Prepared, req: &AgentRequest) -> Verdict {
     if t.path_rules.is_empty() {
         return Verdict::NoRules;
     }
     let overridden = p.headers.iter().any(|(k, _)| METHOD_OVERRIDE_HEADERS.iter().any(|o| k.eq_ignore_ascii_case(o))) || method_parameter(req);
-    path_rules::verdict(&t.path_rules, &p.method, p.path(), overridden)
+    path_rules::verdict(&t.path_rules, &p.method, p.path(), p.access == Access::Read, overridden)
 }
 
 /// The answer of every request a `block` rule refuses, with the connection for `{name}`: it

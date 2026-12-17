@@ -12,7 +12,8 @@
 //!   no `allow` rule, and a read that no rule allows asks;
 //! * an `ask` or `block` rule matches WIDELY: also the path with its escapes decoded, its
 //!   `;parameters` and trailing `/` dropped and its letters without case, a segment followed
-//!   by an extension, and an encoded slash read as a separator.
+//!   by an extension, an encoded slash read as a separator, and every path under its own. One
+//!   that names a read method covers every request that only reads.
 //!
 //! The path is the request's path under the key's base, without the query, as it will be sent.
 
@@ -131,13 +132,17 @@ pub enum Verdict {
 }
 
 /// The rules' answer for the request `method` `path` (the path under the key's base, without
-/// the query, as sent). `any_method`: the method the service will act on is not known from
-/// the request line (a method-override header or parameter): `ask` and `block` rules then
-/// match whatever method they name.
+/// the query, as sent).
+///
+/// An `allow` rule is for the method it names (or `*`). An `ask` or `block` rule is read more
+/// widely: one that names `GET` or `HEAD` covers every request that only reads (`read`: a
+/// `GET`, a `HEAD`, a `POST` the key counts as a read), whatever its method; and when the
+/// method the service will act on is not known from the request line (`any_method`: a
+/// method-override header or parameter), it matches whatever method it names.
 ///
 /// A list that fails [`check_rules`] (a sealed copy written by another version) allows
 /// nothing: its sound `block` and `ask` rules still apply, every other read asks.
-pub fn verdict(rules: &[PathRule], method: &str, path: &str, any_method: bool) -> Verdict {
+pub fn verdict(rules: &[PathRule], method: &str, path: &str, read: bool, any_method: bool) -> Verdict {
     if rules.is_empty() {
         return Verdict::NoRules;
     }
@@ -148,7 +153,8 @@ pub fn verdict(rules: &[PathRule], method: &str, path: &str, any_method: bool) -
         let named = r.method == "*" || r.method == method;
         match r.then {
             Then::Block | Then::Ask => {
-                if (named || any_method) && wide.get_or_insert_with(|| Wide::of(path)).matches(&r.path) {
+                let reads = read && matches!(r.method.as_str(), "GET" | "HEAD");
+                if (named || reads || any_method) && wide.get_or_insert_with(|| Wide::of(path)).matches(&r.path) {
                     if r.then == Then::Block {
                         return Verdict::Block;
                     }
@@ -310,11 +316,18 @@ impl<'a> Wide<'a> {
     /// Does the `ask` or `block` pattern match any reading? A literal segment also matches a
     /// segment that is the literal followed by `.` and anything (`export` and `export.json`),
     /// or that still holds an escape and starts with the literal; `*` matches any one
-    /// segment; a last `**` matches the rest, also when nothing is left.
+    /// segment. The pattern covers everything under its path too, as if it ended in `**`
+    /// (`/reports/export` matches `/reports/export/2024`, and not `/reports/exports`).
     pub fn matches(&self, pattern: &str) -> bool {
         let literal = |a: &str, b: &str| a == b || b.strip_prefix(a).is_some_and(|tail| tail.starts_with('.') || b.contains('%'));
         let shape = Shape { one: &|_| true, literal: &literal, rest: Some(0) };
-        let p = segments(pattern);
+        let mut p = segments(pattern);
+        if p.last() == Some(&"") {
+            p.pop();
+        }
+        if p.last() != Some(&"**") {
+            p.push("**");
+        }
         let exact_shape = Shape { one: &|b| !b.is_empty(), literal: &literal, rest: Some(0) };
         if segments_match(&p, &self.exact, &exact_shape) {
             return true;

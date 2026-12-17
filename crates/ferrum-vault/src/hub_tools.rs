@@ -170,7 +170,7 @@ fn project_names<'a>(conns: &'a Connections, t: &'a Template) -> BTreeSet<&'a st
 
 fn summary(conns: &Connections, t: &Template) -> Value {
     let environments: Vec<Value> = t.environments.iter().map(|e| json!({"name": e.name, "protected": e.protected, "reads": reads(e.reads)})).collect();
-    json!({
+    let mut out = json!({
         "name": t.name,
         "description": t.description,
         "reference_format": reference_format(t),
@@ -179,7 +179,13 @@ fn summary(conns: &Connections, t: &Template) -> Value {
         "methods": t.methods,
         "has_notes": !t.notes.trim().is_empty(),
         "has_openapi": t.openapi.as_ref().is_some_and(|o| o.sha256.is_some()),
-    })
+    });
+    // A key with path rules: its reads run without asking on the paths `describe_connection`
+    // lists only. (No member for a key without rules.)
+    if !t.path_rules.is_empty() {
+        out["has_path_rules"] = Value::Bool(true);
+    }
+    out
 }
 
 /// The cursor's key: the template asked for, or `*` (every template on for the folder).
@@ -247,6 +253,10 @@ fn instance_row(t: &Template, i: &Instance, folders: &Folders, folder: &str, fac
     });
     if let (Some(w), Value::Object(m)) = (why, &mut row) {
         m.insert("why".into(), Value::String(w));
+    }
+    // A key with path rules: "allow" holds for the paths `describe_connection` lists only.
+    if allowed && !t.path_rules.is_empty() {
+        row["allowed_paths_only"] = Value::Bool(true);
     }
     row
 }
