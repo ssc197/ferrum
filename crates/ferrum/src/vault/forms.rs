@@ -169,14 +169,15 @@ fn under_allow_wildcard(r: &PathRule, a: &PathRule) -> bool {
     let mut named_under_wildcard = false;
     let mut sample = String::new();
     for j in 0..n {
-        let wild = j >= head || asegs[j] == "*";
-        let seg = match rsegs.get(j) {
-            Some(&l) if l != "*" => {
-                named_under_wildcard |= wild;
-                if wild { l } else { asegs[j] }
+        // the allow rule's own name at this place; none where it has `*` or is under its `**`
+        let name = asegs.get(j).copied().filter(|s| j < head && *s != "*");
+        let seg = match (rsegs.get(j), name) {
+            (Some(&l), None) if l != "*" => {
+                named_under_wildcard = true;
+                l
             }
-            _ if wild => "x",
-            _ => asegs[j],
+            (_, Some(name)) => name,
+            (_, None) => "x",
         };
         sample.push('/');
         sample.push_str(seg);
@@ -2426,7 +2427,7 @@ mod tests {
         ] {
             assert!(warned(&[allow(a), r.clone()], 1), "allow {a} with {r:?}");
             assert!(warned(&[r.clone(), allow(a)], 0), "whatever the order: allow {a} with {r:?}");
-            assert_eq!(rule_warnings(&[allow(a), r], 0).contains(RULE_UNDER_ALLOW), false, "the allow rule itself is not warned for it");
+            assert!(!rule_warnings(&[allow(a), r], 0).contains(RULE_UNDER_ALLOW), "the allow rule itself is not warned for it");
         }
         // no warning: the allow names the same segment, lies elsewhere, has no wildcard, or
         // is for other requests
