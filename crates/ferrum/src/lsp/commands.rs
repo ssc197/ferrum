@@ -69,6 +69,7 @@ pub fn register(wb: &mut Workbench) {
     r.register(c("ferrum.lsp.showResourceUsage", "Show Resource Usage", |wb, _, _| super::supervision::usage_command(wb)).category("Language Server"));
     r.register(c("ferrum.lsp.configureLimit", "Configure Memory Limit", |wb, cx, _| super::supervision::configure_limit(wb, cx)).category("Language Server").hidden());
     r.register(c("ferrum.lsp.showLog", "Show Language Server Log", |wb, cx, _| show_log(wb, cx)).category("Developer"));
+    r.register(c("ferrum.lsp.manageServers", "Language Servers...", |wb, _, _| crate::components::language_servers::manage(wb)).category("Extensions"));
     r.register(c("ferrum.lsp.statusMenu", "Language Server Status", |wb, _, _| super::supervision::status_menu(wb)).hidden());
 }
 

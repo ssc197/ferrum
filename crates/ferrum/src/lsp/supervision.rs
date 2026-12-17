@@ -509,6 +509,7 @@ pub fn status_menu(wb: &mut Workbench) {
     items.push(QuickItem { label: "Show Log".into(), id: "ferrum.lsp.showLog".into(), ..Default::default() });
     items.push(QuickItem { label: "Show Resource Usage".into(), id: "ferrum.lsp.showResourceUsage".into(), ..Default::default() });
     items.push(QuickItem { label: "Show Problems".into(), id: "workbench.actions.view.problems".into(), ..Default::default() });
+    items.push(QuickItem { label: "Language Servers...".into(), id: "ferrum.lsp.manageServers".into(), ..Default::default() });
     open_pick(wb, "Language server", items, |wb, cx, it| {
         if let Some(server) = it.id.strip_prefix(INSTALL) {
             crate::components::language_servers::install(wb, server);

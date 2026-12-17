@@ -279,6 +279,7 @@ ferrum.journal.retry core
 ferrum.journal.review core
 ferrum.lsp.applyCodeAction languageServers
 ferrum.lsp.configureLimit languageServers
+ferrum.lsp.manageServers languageServers
 ferrum.lsp.restartServer languageServers
 ferrum.lsp.showLog languageServers
 ferrum.lsp.showResourceUsage languageServers

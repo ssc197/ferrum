@@ -13,6 +13,9 @@
 //! Ask Again" (`dont_show` key `components.lsp.<server>`). Nothing is fetched, checked or started
 //! before a document of the language is open and the user clicks. When the file arrives, however
 //! it was installed, the documents that waited get their server ([`arrived`]).
+//!
+//! "Language Servers..." ([`manage`]) lists the catalogue with each server's state on this
+//! computer, installs the one that is picked and offers to remove Ferrum's installed copy.
 
 use super::After;
 use crate::notify::{Level, ToastAction};
@@ -238,6 +241,85 @@ pub fn arrived(wb: &mut Workbench, id: &str) {
     crate::lsp::supervision::start_installed(wb, server.name);
 }
 
+// ---------------------------------------------------------------- the list
+
+/// What "Language Servers..." says of one server of the catalogue, from the files' names and
+/// sizes only (nothing is read or hashed for the list; a copy is checked when it is started).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Listed {
+    /// The user's own program of that name on `PATH`: the one that runs.
+    on_path: Option<PathBuf>,
+    /// The component of this platform (`None`: this build has no download of the server here).
+    entry: Option<&'static Entry>,
+    /// A file of the entry's size is in the install directory or the store.
+    installed: bool,
+    downloading: Option<u8>,
+}
+
+fn listed(wb: &Workbench, server: &Server) -> Listed {
+    let cwd = std::env::current_dir().unwrap_or_default();
+    let on_path = ferrum_lsp::resolve_program(server.name, std::env::var_os("PATH").as_deref(), &cwd).ok();
+    let entry = component(server.name).map(|(_, e)| e);
+    let installed = entry.is_some_and(|e| super::located(&e.id).iter().any(|(_, p)| std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.len() == e.size)));
+    let downloading = entry.and_then(|e| super::download_percent(wb, &e.id));
+    Listed { on_path, entry, installed, downloading }
+}
+
+pub const INSTALLED: &str = "Installed (Ferrum's copy)";
+pub const NOT_AVAILABLE: &str = "Not available as a download";
+
+impl Listed {
+    /// The row's state: "On PATH (/usr/bin/ty)", "Installed (Ferrum's copy)", "Not installed
+    /// (12.3 MB)", "Downloading 40%", "Not available as a download". A program on `PATH` is named
+    /// first, together with what there is of Ferrum's copy.
+    fn text(&self) -> String {
+        let copy = match (self.downloading, self.entry) {
+            (Some(p), _) => Some(format!("Downloading {p}%")),
+            (None, Some(_)) if self.installed => Some(INSTALLED.to_string()),
+            (None, Some(e)) if self.on_path.is_none() => Some(format!("Not installed ({})", super::megabytes(e.size))),
+            (None, None) if self.on_path.is_none() => Some(NOT_AVAILABLE.to_string()),
+            _ => None,
+        };
+        let path = self.on_path.as_ref().map(|p| format!("On PATH ({})", crate::pathfmt::escape(&p.display().to_string())));
+        path.into_iter().chain(copy).collect::<Vec<_>>().join(", ")
+    }
+}
+
+/// "Language Servers...": every server of the catalogue with its state on this computer.
+/// Choosing one that is not installed installs it (and starts it for the documents that wait,
+/// where the folder may run it); choosing Ferrum's installed copy offers to remove it. A server
+/// on `PATH` is the user's: it is shown and left alone.
+pub fn manage(wb: &mut Workbench) {
+    use crate::quick_input::QuickItem;
+    let items: Vec<QuickItem> = lsp::SERVERS
+        .iter()
+        .map(|s| QuickItem { label: s.long_title.to_string(), description: listed(wb, s).text(), id: s.name.to_string(), ..Default::default() })
+        .collect();
+    crate::quick_input::open_pick(wb, "Language servers on this computer", items, |wb, cx, it| {
+        let Some(server) = lsp::server(&it.id) else { return };
+        let l = listed(wb, server);
+        let Some(entry) = l.entry else { return };
+        if l.downloading.is_some() {
+            return;
+        }
+        if l.installed {
+            let items = vec![
+                QuickItem { label: format!("Remove {}", server.title), description: "Ferrum's copy".into(), id: entry.id.clone(), ..Default::default() },
+                QuickItem { label: "Keep".into(), ..Default::default() },
+            ];
+            crate::quick_input::open_pick(wb, &format!("{} is installed", server.long_title), items, |wb, cx, it| {
+                if !it.id.is_empty() {
+                    super::uninstall(wb, &it.id);
+                    cx.request_redraw();
+                }
+            });
+        } else if l.on_path.is_none() {
+            install(wb, server.name);
+            cx.request_redraw();
+        }
+    });
+}
+
 /// `/components/serverPrompts`: install prompts shown per server this session.
 pub fn dump(wb: &Workbench) -> Value {
     let p = &wb.components.server_prompts;
@@ -257,6 +339,21 @@ mod tests {
         for p in ["linux-x86_64", "linux-aarch64", "windows-x86_64", "macos-aarch64"] {
             assert_eq!(for_this_platform(&format!("lsp-taplo-{p}")), here == Some(p), "{p}");
         }
+    }
+
+    #[test]
+    fn the_list_names_each_state() {
+        static ENTRY: std::sync::OnceLock<Entry> = std::sync::OnceLock::new();
+        let e = ENTRY.get_or_init(|| Entry { id: "lsp-ty-linux-x86_64".into(), file: "ty".into(), size: 12_340_000, sha256: [0; 32] });
+        let row = |on_path: Option<&str>, entry: bool, installed: bool, downloading: Option<u8>| Listed { on_path: on_path.map(PathBuf::from), entry: entry.then_some(e), installed, downloading }.text();
+        assert_eq!(row(None, true, false, None), "Not installed (12.3 MB)");
+        assert_eq!(row(None, true, true, None), "Installed (Ferrum's copy)");
+        assert_eq!(row(None, true, false, Some(40)), "Downloading 40%");
+        assert_eq!(row(None, false, false, None), "Not available as a download");
+        assert_eq!(row(Some("/usr/bin/ty"), false, false, None), "On PATH (/usr/bin/ty)");
+        assert_eq!(row(Some("/usr/bin/ty"), true, false, None), "On PATH (/usr/bin/ty)");
+        assert_eq!(row(Some("/usr/bin/ty"), true, true, None), "On PATH (/usr/bin/ty), Installed (Ferrum's copy)");
+        assert_eq!(row(Some("/usr/bin/ty"), true, false, Some(7)), "On PATH (/usr/bin/ty), Downloading 7%");
     }
 
     #[test]
