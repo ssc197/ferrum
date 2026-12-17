@@ -17,8 +17,9 @@ pub struct Server {
 }
 
 /// The catalogue, in the order of [`LSP_SERVERS`].
-pub const SERVERS: [Server; 3] = [
+pub const SERVERS: [Server; 4] = [
     Server { name: "rust-analyzer", title: "rust-analyzer", long_title: "rust-analyzer (Rust language server)" },
+    Server { name: "ty", title: "ty", long_title: "ty (Python language server)" },
     Server { name: "marksman", title: "Marksman", long_title: "Marksman (Markdown language server)" },
     Server { name: "taplo", title: "Taplo", long_title: "Taplo (TOML language server)" },
 ];

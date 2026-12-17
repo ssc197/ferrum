@@ -11,7 +11,7 @@ pub struct Fields<'a> {
 }
 
 /// The language servers a component may carry, by the command that starts them.
-pub const LSP_SERVERS: [&str; 3] = ["rust-analyzer", "marksman", "taplo"];
+pub const LSP_SERVERS: [&str; 4] = ["rust-analyzer", "ty", "marksman", "taplo"];
 
 /// The platforms a language server component is built for.
 pub const LSP_PLATFORMS: [&str; 4] = ["linux-x86_64", "linux-aarch64", "windows-x86_64", "macos-aarch64"];
