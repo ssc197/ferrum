@@ -1,7 +1,6 @@
 //! End-to-end scenarios of saves racing with outside changes (the real
 //! `ferrum` binary in scripted headless mode, private config AND state folders): each
-//! asserts the correct behaviour. They failed on the
-//! tree before the fixes.
+//! asserts the correct behaviour.
 //! `cargo test -p ferrum --test journal_save_races_e2e -- --test-threads=2`
 #![cfg(unix)]
 
@@ -77,6 +76,7 @@ fn script_path(e: &Env, s: &str) -> (PathBuf, PathBuf) {
 }
 
 fn cmd(e: &Env, sp: &Path, args: &[&str]) -> Command {
+    // (`FERRUM_TEST_BIN`: run the scenarios against another build.)
     let mut c = Command::new(std::env::var_os("FERRUM_TEST_BIN").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_ferrum"))));
     c.arg("--no-render").arg("--script").arg(sp).args(args).env("FERRUM_CONFIG_DIR", &e.cfg).env("FERRUM_STATE_DIR", e.cfg.join("state")).env("FERRUM_LOG", "warn");
     c

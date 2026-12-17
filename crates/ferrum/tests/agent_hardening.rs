@@ -1,6 +1,5 @@
-//! End-to-end probes of the AI agent integration, written inverted to assert the correct
-//! behaviour (each was run against the unfixed code and seen failing), plus failing-first
-//! tests for properties that could only be reasoned about. The fake ACP agent and, where it matters, a tiny
+//! End-to-end tests of the AI agent integration against agents that misbehave: each builds a
+//! case that is easy to get wrong and asserts the correct behaviour. The fake ACP agent and, where it matters, a tiny
 //! hostile Python ACP agent written into the temp folder.
 
 #[path = "agent_env/mod.rs"]

@@ -141,9 +141,9 @@ fn the_reference_turn_costs_less_cpu_and_memory_in_agent_mode() {
     // the budget: UI-process CPU during the reference turn <= 80 % of the IDE's in the same
     // run series (asserted with room for noise)
     assert!((agent_cpu as f64) <= 0.85 * ide_cpu as f64, "turn CPU: Agent Mode {agent_cpu} ms, IDE {ide_cpu} ms (target 0.80, asserted 0.85)");
-    // Agent Mode itself. (The old "20 MB below the IDE" was the design's estimate of the
-    // difference while the IDE kept 87 MB after the turn; the memory work since then made
-    // the IDE side small too, so a difference no longer measures Agent Mode.)
+    // the budget: RSS after the reference turn, headless <= 60 MB: an absolute bound on
+    // Agent Mode itself. (A difference to the IDE does not measure Agent Mode: the IDE
+    // side is small too.)
     assert!(agent_rss <= 60 * 1024, "RSS after the turn: Agent Mode {agent_rss} kB (target at most 60 MB)");
     assert!(agent_rss < ide_rss, "Agent Mode is not larger than the IDE after the same turn: {agent_rss} kB vs {ide_rss} kB");
     // the budget: language-server, git and shell processes: 0; none of the IDE

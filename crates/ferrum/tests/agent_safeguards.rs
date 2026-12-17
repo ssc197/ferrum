@@ -1,5 +1,5 @@
-//! Probes as asserting tests of the
-//! correct behaviour (each seen failing on the unfixed tree first).
+//! Safeguards of the chat around a project's own files: file names in `@` references, the
+//! project-skills confirmation, private per-folder modes, the warning about control files.
 
 #[path = "agent_env/mod.rs"]
 mod agent_env;
