@@ -27,7 +27,8 @@
 #                         the package has no downloads. One of the two flags is required: a package
 #                         without a list is never produced by accident.
 #   --allow-incomplete    accept a --components directory marked .incomplete (made with
-#                         release-components.sh --no-aarch64): development packages only
+#                         release-components.sh --no-aarch64 or --no-language-servers): development
+#                         packages only
 #   --allow-no-license    a release (--components) needs the project's LICENSE file at the repository root and
 #                         fails without it ("Add the project's LICENSE file before packaging a release.").
 #                         This flag lets a LOCAL TEST RUN (--check) go on without it; it prints a loud warning
@@ -45,6 +46,9 @@
 #   --target-dir DIR      cargo target directory (default <repo>/target)
 # The server, the symbols font and the grammars are never embedded in the editor: they are components
 # (see release-components.sh); the binary is built with --no-default-features --features gpu.
+# The language servers Ferrum can install are in no package: Ferrum downloads the one a language needs
+# from the release (the list names them, for every platform). Their licence notices
+# (ferrum-language-servers-NOTICES.txt of the --components directory) are in the ferrum .deb and the tar.gz.
 # THIRD-PARTY-NOTICES.txt (scripts/third-party-notices.sh) is the committed file at the repository root;
 # the packages carry it, and the grammar packages the notice beside the libraries.
 # With --dev-no-components only the ferrum .deb and the tar.gz (without components/) are written.
@@ -99,7 +103,7 @@ if [ "$HAVE_COMPONENTS" = 0 ] && [ "$DEV_NO_COMPONENTS" = 0 ]; then
 fi
 if [ "$HAVE_COMPONENTS" = 1 ]; then
   if [ -f "$COMPONENTS/.incomplete" ] && [ "$ALLOW_INCOMPLETE" = 0 ]; then
-    echo "$COMPONENTS is marked .incomplete ($(tr '\n' ' ' < "$COMPONENTS/.incomplete")): it is a development output, not a release. Rebuild it without --no-aarch64, or pass --allow-incomplete for a development package" >&2
+    echo "$COMPONENTS is marked .incomplete ($(tr '\n' ' ' < "$COMPONENTS/.incomplete")): it is a development output, not a release. Rebuild it without --no-aarch64 and --no-language-servers, or pass --allow-incomplete for a development package" >&2
     exit 1
   fi
   MANIFEST="$COMPONENTS/components.tsv"
@@ -353,6 +357,13 @@ if [ "$HAVE_COMPONENTS" = 1 ]; then
   GRAMMAR_NOTICES="$COMPONENTS/ferrum-grammars-NOTICES.txt"
   [ -s "$GRAMMAR_NOTICES" ] || { echo "no $GRAMMAR_NOTICES (release-components.sh writes it beside the grammar libraries)" >&2; exit 1; }
 fi
+# The language servers are downloads, never part of a package; their notices travel with every package
+# whose binary can download them (its list has lsp- lines).
+LSP_NOTICES=""
+if [ "$HAVE_COMPONENTS" = 1 ] && grep -q '^lsp-' "$MANIFEST"; then
+  LSP_NOTICES="$COMPONENTS/ferrum-language-servers-NOTICES.txt"
+  [ -s "$LSP_NOTICES" ] || { echo "no $LSP_NOTICES (release-components.sh writes it beside the language servers)" >&2; exit 1; }
+fi
 
 # ---- tar.gz -----------------------------------------------------------------------------------
 TARNAME="ferrum-$VERSION-x86_64"
@@ -370,6 +381,7 @@ mkdir -p "$T/licenses"
 cp "$REPO"/crates/ferrum-gfx/fonts/OFL-*.txt "$REPO"/crates/ferrum-gfx/fonts/SymbolsNerdFont-*.txt "$T/licenses/"
 cp "$NOTICES" "$T/licenses/THIRD-PARTY-NOTICES.txt"
 [ -z "$GRAMMAR_NOTICES" ] || cp "$GRAMMAR_NOTICES" "$T/licenses/ferrum-grammars-NOTICES.txt"
+[ -z "$LSP_NOTICES" ] || cp "$LSP_NOTICES" "$T/licenses/ferrum-language-servers-NOTICES.txt"
 [ -z "$LICENSE_FILE" ] || cp "$LICENSE_FILE" "$REPO/LICENSE-MIT" "$REPO/LICENSE-APACHE" "$T/licenses/"
 chmod 644 "$T"/licenses/*
 cat > "$T/install.sh" <<'EOF'
@@ -632,6 +644,8 @@ install -m 644 "$REPO/packaging/guides/INSTALL.md" "$D/usr/share/doc/ferrum/INST
 install -m 644 "$REPO"/crates/ferrum-gfx/fonts/OFL-*.txt "$D/usr/share/doc/ferrum/"
 # Ferrum can download the symbols font into an install that has only this package: its licences travel with it.
 install -m 644 "$REPO"/crates/ferrum-gfx/fonts/SymbolsNerdFont-*.txt "$D/usr/share/doc/ferrum/"
+# ... and the language servers it offers to install: their notices travel with it too.
+[ -z "$LSP_NOTICES" ] || install -m 644 "$LSP_NOTICES" "$D/usr/share/doc/ferrum/ferrum-language-servers-NOTICES.txt"
 cat > "$D/usr/share/doc/ferrum/copyright" <<EOF
 Ferrum $VERSION. MIT OR Apache-2.0 (see the source repository).
 
@@ -650,6 +664,12 @@ Ferrum can download the font into an install that has only this package:
 
 The licences of the third-party software inside this package (Rust crates and the Rust standard
 library): /usr/share/doc/ferrum/THIRD-PARTY-NOTICES.txt
+EOF
+[ -z "$LSP_NOTICES" ] || cat >> "$D/usr/share/doc/ferrum/copyright" <<EOF
+
+The language servers Ferrum offers to install are not part of this package: each is a download from
+inside Ferrum, the program its project published. Their licences:
+  /usr/share/doc/ferrum/ferrum-language-servers-NOTICES.txt
 EOF
 RECOMMENDS="libx11-6, libx11-xcb1, libxcursor1, libxi6, libwayland-client0, libwayland-egl1, libegl1"
 [ "$HAVE_COMPONENTS" = 1 ] && RECOMMENDS="ferrum-symbols-font, ferrum-grammars, $RECOMMENDS"
@@ -854,6 +874,9 @@ if [ "$CHECK" = 1 ]; then
   for id in "${FEATURE_IDS[@]}"; do want "$P" "usr/lib/ferrum/features/$id" "ferrum.deb"; done
   unwanted "$P" usr/lib/ferrum/features/collaboration "ferrum.deb"
   want "$P" usr/share/doc/ferrum/THIRD-PARTY-NOTICES.txt "ferrum.deb"
+  # no language server is in a package; their notices are, when the binary can download them
+  [ -z "$LSP_NOTICES" ] || want "$P" usr/share/doc/ferrum/ferrum-language-servers-NOTICES.txt "ferrum.deb"
+  if printf '%s\n' "$P" | grep -q 'ferrum-lsp-'; then fail "ferrum.deb holds a language server"; fi
   # Ferrum can download the symbols font into an install that has only this package: its licences are here too
   for f in LICENSE NOTICE OFL-1.1 Apache-2.0 CC-BY-4.0; do want "$P" "usr/share/doc/ferrum/SymbolsNerdFont-$f.txt" "ferrum.deb"; done
   # the libraries a start cannot do without are Depends, not Recommends
@@ -910,6 +933,8 @@ if [ "$CHECK" = 1 ]; then
     done
     want "$TP" "$TARNAME/licenses/ferrum-grammars-NOTICES.txt" "the tar.gz"
   fi
+  [ -z "$LSP_NOTICES" ] || want "$TP" "$TARNAME/licenses/ferrum-language-servers-NOTICES.txt" "the tar.gz"
+  if printf '%s\n' "$TP" | grep -q 'ferrum-lsp-'; then fail "the tar.gz holds a language server"; fi
   want "$TP" "$TARNAME/licenses/THIRD-PARTY-NOTICES.txt" "the tar.gz"
 
   # install.sh into a temporary PREFIX and HOME (never the real ones)

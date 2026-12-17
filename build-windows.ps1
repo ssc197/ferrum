@@ -9,7 +9,8 @@
 #                                       #   Ferrum-<version>-x64.zip (portable: ferrum.exe, features\installed and a
 #                                       #     marker per feature but Collaboration, components\symbols-font\ with the
 #                                       #     font and its licences, components\grammars-<group>\ with the four grammar
-#                                       #     DLLs, THIRD-PARTY-NOTICES.txt, ferrum-grammars-NOTICES.txt, LICENSE, LICENSE-MIT and LICENSE-APACHE)
+#                                       #     DLLs, THIRD-PARTY-NOTICES.txt, ferrum-grammars-NOTICES.txt,
+#                                       #     ferrum-language-servers-NOTICES.txt, LICENSE, LICENSE-MIT and LICENSE-APACHE)
 #   .\build-windows.ps1 -Package -AllowNoLicense   # a LOCAL TEST run without the project's LICENSE file at the repository
 #                                       # root (a release stops without it: "Add the project's LICENSE file before
 #                                       # packaging a release."); prints a loud warning, the result is not to be released
@@ -231,6 +232,17 @@ if ($Package) {
     if ($LASTEXITCODE -ne 0) { throw "scripts/release-components.sh failed in WSL (see its output above)" }
     if (-not (Test-Path $manifest) -or (Get-Item $manifest).Length -eq 0) { throw "no component list: $manifest is missing or empty" }
     if (Test-Path (Join-Path $PSScriptRoot "dist\components\.incomplete")) { throw "dist\components is marked .incomplete: it is not a release" }
+    # The language servers Ferrum can install (scripts/lsp-servers.tsv): the WSL run fetched each one for every
+    # platform (Windows, Linux for WSL and remote folders, macOS), checked its SHA-256 and wrote its line. The lines
+    # depend only on that list, so they are the same in the Linux and the macOS build of this release: the printed
+    # SHA-256 of the lines is the value to compare. Their licence notices are beside them.
+    $lspNotices = Join-Path $PSScriptRoot "dist\components\ferrum-language-servers-NOTICES.txt"
+    $lspLines = @(Get-Content -LiteralPath $manifest | ForEach-Object { ([string]$_).TrimEnd("`r") } | Where-Object { $_.StartsWith("lsp-") })
+    if ($lspLines.Count -eq 0) { throw "components.tsv has no language server line (lsp-*)" }
+    if (-not (Test-Path -LiteralPath $lspNotices) -or (Get-Item -LiteralPath $lspNotices).Length -eq 0) { throw "no $lspNotices" }
+    $lspSha = [System.Security.Cryptography.SHA256]::Create()
+    try { $lspHash = ([System.BitConverter]::ToString($lspSha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes(($lspLines -join "`n") + "`n")))).Replace("-", "").ToLowerInvariant() } finally { $lspSha.Dispose() }
+    Write-Host ("language server lines: {0} lines, SHA-256 of the lines {1}" -f $lspLines.Count, $lspHash)
     # The licence notices of the grammar crates and the Rust standard library, beside the DLLs and in the components zip
     # (release-components.sh writes them only when it builds the grammars itself, which it does not here).
     $grammarNotices = Join-Path $PSScriptRoot "dist\components\ferrum-grammars-NOTICES.txt"
@@ -315,8 +327,10 @@ if ($Package) {
     Remove-Item -Recurse -Force $zipStage -ErrorAction SilentlyContinue
     New-Item -ItemType Directory -Force -Path $zipStage | Out-Null
     $compZip = Join-Path $compDir "ferrum-components-$Version-windows-x86_64.zip"
+    # The language servers are not in it (several hundred MB): each is installed by itself, from the release or with
+    # Install from File... and its ferrum-lsp-* file.
     $compFiles = @(Get-Content -LiteralPath $manifest | ForEach-Object { ([string]$_).TrimEnd("`r") } |
-        Where-Object { $_.Trim() -ne "" -and -not $_.StartsWith("#") } | ForEach-Object { ($_ -split "`t")[1].Trim() })
+        Where-Object { $_.Trim() -ne "" -and -not $_.StartsWith("#") -and -not $_.StartsWith("lsp-") } | ForEach-Object { ($_ -split "`t")[1].Trim() })
     $nerdLicences = @(Get-ChildItem -Path (Join-Path $PSScriptRoot "crates\ferrum-gfx\fonts") -Filter "SymbolsNerdFont-*.txt")
     if ($nerdLicences.Count -ne 5) { throw "expected the five SymbolsNerdFont-*.txt licence files, found $($nerdLicences.Count)" }
     try {
@@ -330,6 +344,8 @@ if ($Package) {
     try { $czEntries = @($cza.Entries | ForEach-Object { $_.FullName }) } finally { $cza.Dispose() }
     if (@($czEntries | Where-Object { $_.Contains('\') -or $_.Contains('/') }).Count -ne 0) { throw "the components zip has an entry that is not at its root" }
     foreach ($f in ($compFiles + @($nerdLicences | ForEach-Object { $_.Name }) + @("ferrum-grammars-NOTICES.txt"))) { if (-not ($czEntries -ccontains $f)) { throw "the components zip lacks $f" } }
+    if (@($czEntries | Where-Object { $_.StartsWith("ferrum-lsp-") }).Count -ne 0) { throw "the components zip holds a language server" }
+    Write-Host "the components zip holds no language server: each one is installed by itself"
 
     # The licences, per component: the font in dist\components is the font whose five licence files go beside it, the
     # server's and the grammars' crates pass the licence check (WSL: it needs cargo).
@@ -479,6 +495,8 @@ if ($Package) {
     # current above), the grammar libraries' own, and the project's LICENSE when there is one.
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot "THIRD-PARTY-NOTICES.txt") -Destination $bin
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot "dist\components\ferrum-grammars-NOTICES.txt") -Destination $bin
+    # The language servers are downloads, in no package; their notices travel with the exe that offers them.
+    Copy-Item -LiteralPath $lspNotices -Destination $bin
     # LICENSE names the two licence texts (MIT OR Apache-2.0): a package with it carries both.
     $licenceTexts = @("LICENSE-MIT", "LICENSE-APACHE")
     if (Test-Path -LiteralPath $licenseFile) {
@@ -528,7 +546,7 @@ if ($Package) {
         New-Item -ItemType Directory -Force -Path $zg | Out-Null
         Copy-Item -LiteralPath (Join-Path $bin "components\grammars-$g\$($grammarStaged[$g])") -Destination $zg
     }
-    Copy-Item -LiteralPath (Join-Path $bin "THIRD-PARTY-NOTICES.txt"), (Join-Path $bin "ferrum-grammars-NOTICES.txt") -Destination $stage
+    Copy-Item -LiteralPath (Join-Path $bin "THIRD-PARTY-NOTICES.txt"), (Join-Path $bin "ferrum-grammars-NOTICES.txt"), (Join-Path $bin "ferrum-language-servers-NOTICES.txt") -Destination $stage
     if (Test-Path -LiteralPath (Join-Path $bin "LICENSE")) { foreach ($t in (@("LICENSE") + $licenceTexts)) { Copy-Item -LiteralPath (Join-Path $bin $t) -Destination $stage } }
     Copy-Item (Join-Path $PSScriptRoot "packaging\guides\INSTALL.md") (Join-Path $stage "INSTALL.md")
     Copy-Item (Join-Path $PSScriptRoot "packaging\guides\WINDOWS.md") (Join-Path $stage "README-WINDOWS.md")
@@ -544,11 +562,12 @@ if ($Package) {
     $need += @($featureIds | ForEach-Object { "features/$_" })
     $need += @($fontLicences | ForEach-Object { "components/symbols-font/$_" })
     $need += @($grammarGroups | ForEach-Object { "components/grammars-$_/$($grammarStaged[$_])" })
-    $need += @("THIRD-PARTY-NOTICES.txt", "ferrum-grammars-NOTICES.txt")
+    $need += @("THIRD-PARTY-NOTICES.txt", "ferrum-grammars-NOTICES.txt", "ferrum-language-servers-NOTICES.txt")
     if (Test-Path -LiteralPath $licenseFile) { $need += @("LICENSE") + $licenceTexts }
     foreach ($e in $need) { if (-not ($entries -ccontains $e)) { throw "the zip lacks $e" } }
     if ($entries -ccontains "features/collaboration") { throw "the zip holds features/collaboration: Collaboration is off at install" }
     if (@($entries | Where-Object { $_.StartsWith("features/") }).Count -ne ($featureIds.Count + 1)) { throw "the zip holds other files under features/ than installed and $($featureIds -join ', ')" }
+    if (@($entries | Where-Object { $_.Contains("ferrum-lsp-") }).Count -ne 0) { throw "the zip holds a language server: they are downloads" }
     if (@($entries | Where-Object { $_.StartsWith("SymbolsNerdFont-") }).Count -ne 0) { throw "the font's licences must sit with the font (components/symbols-font/), not at the zip's root" }
     Write-Host ("zip: {0} ({1:N1} MB)" -f $zip, ((Get-Item $zip).Length / 1MB))
 

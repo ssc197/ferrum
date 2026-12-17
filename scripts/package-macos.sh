@@ -10,11 +10,14 @@
 # Usage: scripts/package-macos.sh (--components DIR | --dev-no-components) [--check] [--dmg] [--bin PATH]
 #                                 [--no-build] [--out DIR] [--target-dir DIR]
 #   --components DIR      DIR holds components.tsv, written by scripts/release-components.sh (on Linux, from the
-#                         same commit). Its server-x86_64 and server-aarch64 lines become the component list
-#                         compiled into the binary (FERRUM_COMPONENTS_MANIFEST): the remote server that SSH, WSL
-#                         and container windows install is downloaded from the release and checked against
-#                         them. The grammars and the symbols font are inside the macOS binary, so their lines
-#                         are left out. Fails unless DIR has both server lines.
+#                         same commit). Its server-x86_64 and server-aarch64 lines and its language server
+#                         lines (lsp-*, for every platform) become the component list compiled into the binary
+#                         (FERRUM_COMPONENTS_MANIFEST): the remote server that SSH, WSL and container windows
+#                         install, and the language server a language needs, are downloaded from the release
+#                         and checked against them. The grammars and the symbols font are inside the macOS
+#                         binary, so their lines are left out. Fails unless DIR has both server lines and
+#                         language server lines with their notices (ferrum-language-servers-NOTICES.txt, which
+#                         goes into Contents/Resources/licenses/).
 #   --dev-no-components   build a DEVELOPMENT package with no component list (a warning says so): it can
 #                         download nothing, so remote windows need FERRUM_SERVER_BIN. One of the two flags is
 #                         required: a package without a list is never produced by accident.
@@ -23,7 +26,7 @@
 #                         architecture, the ad-hoc signature verifies, and the PACKAGED binary runs once in
 #                         script mode (no window, fresh isolated profile) and writes a state dump; with
 #                         --components, scripts/check-built-manifest.sh also proves the packaged binary
-#                         carries exactly the server lines.
+#                         carries exactly those lines.
 #                         Exit non-zero on the first failure. Touches nothing outside temporary directories.
 #   --dmg                 also write a .dmg (hdiutil)
 #   --bin PATH            use this ferrum binary instead of building target/release/ferrum
@@ -88,17 +91,24 @@ OUT="$(cd "$OUT" && pwd -P)"
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/ferrum-package-macos.XXXXXX")"
 trap 'rm -rf "$WORK"' EXIT
 
-# The macOS list: the two server lines of the release's components.tsv, nothing else.
+# The macOS list: the two server lines and the language server lines of the release's components.tsv,
+# nothing else.
+LSP_NOTICES=""
 MANIFEST=""
 if [ -n "$COMPONENTS" ]; then
   [ -f "$COMPONENTS/components.tsv" ] || { echo "no components.tsv in $COMPONENTS (run scripts/release-components.sh on Linux)" >&2; exit 1; }
-  [ ! -e "$COMPONENTS/.incomplete" ] || { echo "$COMPONENTS is marked .incomplete (built with --no-aarch64): not for a release" >&2; exit 1; }
+  [ ! -e "$COMPONENTS/.incomplete" ] || { echo "$COMPONENTS is marked .incomplete (built with --no-aarch64 or --no-language-servers): not for a release" >&2; exit 1; }
   MANIFEST="$WORK/components-macos.tsv"
-  awk -F '\t' '$1 == "server-x86_64" || $1 == "server-aarch64"' "$COMPONENTS/components.tsv" > "$MANIFEST"
+  awk -F '\t' '$1 == "server-x86_64" || $1 == "server-aarch64" || $1 ~ /^lsp-/' "$COMPONENTS/components.tsv" > "$MANIFEST"
   for id in server-x86_64 server-aarch64; do
     grep -q "^$id"$'\t' "$MANIFEST" || { echo "$COMPONENTS/components.tsv has no $id line" >&2; exit 1; }
   done
+  grep -q '^lsp-' "$MANIFEST" || { echo "$COMPONENTS/components.tsv has no language server line (lsp-*)" >&2; exit 1; }
+  LSP_NOTICES="$COMPONENTS/ferrum-language-servers-NOTICES.txt"
+  [ -s "$LSP_NOTICES" ] || { echo "no $LSP_NOTICES (release-components.sh writes it beside the language servers)" >&2; exit 1; }
   echo "==> component list: $(cut -f2 "$MANIFEST" | tr '\n' ' ')"
+  # The same in every build of a release: compare with the value release-components.sh printed.
+  echo "==> language server lines: $(grep -c '^lsp-' "$MANIFEST") lines, SHA-256 of the lines $(grep '^lsp-' "$MANIFEST" | shasum -a 256 | cut -d' ' -f1)"
 else
   echo "WARNING: --dev-no-components: a DEVELOPMENT package with no component list (no server download)" >&2
 fi
@@ -142,6 +152,8 @@ for f in LICENSE LICENSE-MIT LICENSE-APACHE THIRD-PARTY-NOTICES.txt; do
   [ -f "$REPO/$f" ] || { echo "missing $REPO/$f" >&2; exit 1; }
   cp "$REPO/$f" "$APP/Contents/Resources/licenses/"
 done
+# The language servers are downloads, not part of the bundle; their notices travel with the app that offers them.
+[ -z "$LSP_NOTICES" ] || cp "$LSP_NOTICES" "$APP/Contents/Resources/licenses/ferrum-language-servers-NOTICES.txt"
 
 cat > "$APP/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -200,6 +212,7 @@ if [ "$CHECK" = 1 ]; then
   for f in LICENSE LICENSE-MIT LICENSE-APACHE THIRD-PARTY-NOTICES.txt; do
     [ -s "$A/Contents/Resources/licenses/$f" ] || fail "no licenses/$f"
   done
+  [ -z "$LSP_NOTICES" ] || [ -s "$A/Contents/Resources/licenses/ferrum-language-servers-NOTICES.txt" ] || fail "no licenses/ferrum-language-servers-NOTICES.txt"
   lipo -archs "$A/Contents/MacOS/ferrum" | grep -qw "$ARCH" || fail "binary is not built for $ARCH"
   codesign --verify --strict "$A" || fail "codesign --verify"
   # Listed into a variable first: `unzip -l | grep -q` fails under pipefail when grep stops reading early.
@@ -224,7 +237,7 @@ if [ "$CHECK" = 1 ]; then
       chmod 755 "$WORK/shim/timeout"
       PATH="$WORK/shim:$PATH"
     fi
-    "$REPO/scripts/check-built-manifest.sh" "$A/Contents/MacOS/ferrum" "$MANIFEST" || fail "the packaged binary does not carry the server list"
+    "$REPO/scripts/check-built-manifest.sh" "$A/Contents/MacOS/ferrum" "$MANIFEST" || fail "the packaged binary does not carry the component list"
   fi
   echo "check passed"
 fi

@@ -38,7 +38,7 @@
     folder, each checked against the size and SHA-256 compiled into ferrum.exe. While build-windows.ps1
     builds ferrum.exe with the grammars inside (its $GrammarsAsComponents switch is off) the app never
     reads these files: they are installed so the layout is ready. The licence notices
-    (THIRD-PARTY-NOTICES.txt, ferrum-grammars-NOTICES.txt and, when the build passes -d LicenseFile=...,
+    (THIRD-PARTY-NOTICES.txt, ferrum-grammars-NOTICES.txt, ferrum-language-servers-NOTICES.txt and, when the build passes -d LicenseFile=...,
     LICENSE with LICENSE-MIT and LICENSE-APACHE) are installed beside ferrum.exe.
   * No services, no auto-start, no telemetry; nothing is written outside HKCU and the
     install folder. User settings (%APPDATA%\Ferrum or similar) are NOT touched by uninstall.
@@ -139,6 +139,8 @@
            and the project's LICENSE when the build has one. -->
       <Component Id="ThirdPartyNotices" Guid="0f6d7f41-58a2-4b6e-9b0a-6c2f3c1e7a12" Directory="INSTALLFOLDER">
         <File Id="THIRD_PARTY_NOTICES.txt" Source="$(var.BinDir)\THIRD-PARTY-NOTICES.txt" KeyPath="no" />
+        <!-- The licences of the language servers Ferrum offers to install (they are downloads, not in the MSI). -->
+        <File Id="ferrum_language_servers_NOTICES.txt" Source="$(var.BinDir)\ferrum-language-servers-NOTICES.txt" KeyPath="no" />
         <?ifdef LicenseFile?>
         <File Id="LICENSE" Source="$(var.LicenseFile)" KeyPath="no" />
         <File Id="LICENSE_MIT" Source="$(var.BinDir)\LICENSE-MIT" KeyPath="no" />
