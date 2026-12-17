@@ -143,3 +143,74 @@ fn a_read_no_rule_allows_waits_for_the_user_s_card() {
     assert!(srv.requests().is_empty(), "nothing was sent");
     assert!(call_log(&e).contains("no path rule allows this read"), "{}", call_log(&e));
 }
+
+const PAST_GUARD: &str = "wait 100\nadvance 500\n";
+
+fn card(a: &Value, i: usize) -> &Value {
+    &a["agent"]["cards"][i]
+}
+
+fn texts(v: &Value) -> Vec<String> {
+    v.as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default()
+}
+
+/// A read that no rule allows says so on its card and offers its path as a rule, the method
+/// and the pattern whole on the button; the choice adds that rule, the next request of the
+/// shape runs without a card, and a path a rule asks for says that and offers no rule.
+#[test]
+fn a_card_names_the_rule_it_adds_and_the_next_request_runs() {
+    let srv = FakeServer::start(Script::default()).expect("the fake server");
+    let turn = json!([[fetch(41, "GET", "/orders/7"), fetch(42, "GET", "/orders/8"), fetch(43, "GET", "/reports/export"), {"text": "done"}]]);
+    let e = env_claude(json!({ "turns": turn, "unique_rids": true }));
+    let k = canary(1).0;
+    let f = folder(&e);
+    let mut t = key_with_rules(&srv.origin());
+    t.path_rules.push(PathRule::new("GET", "/reports/export", Then::Ask));
+    let keys: &[(&str, &[(&str, &str)])] = &[("staging-api/default", &[("token", k.as_str())])];
+    seed_vault(&e.cfg, &[t], keys, &[(f.as_str(), NAME)]);
+    let waiting = "wait-for 20000 /vault/hub/waiting == 1\n";
+    let script = format!(
+        "{}{OPEN_CLAUDE}{SUBMIT}{waiting}wait-for 20000 /agent/cards >= 1\nsettle\n{PAST_GUARD}{}cmd agent.test.answer {}\nwait-for 20000 /agent/cards >= 2\n{waiting}settle\n{}cmd agent.denyPermission {}\n{}{}",
+        unlock_lines(),
+        dump(&e, "c.json"),
+        json!({"id": 1, "option": 2}),
+        dump(&e, "d.json"),
+        json!({"id": 2}),
+        turn_done(0),
+        dump(&e, "a.json")
+    );
+    let (code, out) = run(&e, &script);
+    assert_eq!(code, 0, "{out}");
+    let c = state(&e, "c.json");
+    let first = card(&c, 0);
+    let facts = texts(&first["facts"]);
+    for want in ["No path rule allows this read", "Always Allow adds this path rule to staging-api: allow GET /orders/*", "Also allows every other path of this shape."] {
+        assert!(facts.iter().any(|f| f == want), "{want}: {facts:?}");
+    }
+    assert_eq!(texts(&first["offered"]), ["Deny", "Allow Once", "Always Allow GET /orders/*"], "no reads grant, and the rule by its method and pattern");
+    assert_eq!(texts(&first["kinds"]), ["Deny", "AllowOnce", "AllowPathAlways"]);
+    let d = state(&e, "d.json");
+    assert_eq!(card(&d, 0)["answer"], "Path rule added, and sent", "{}", card(&d, 0));
+    let second = card(&d, 1);
+    let facts = texts(&second["facts"]);
+    assert!(facts.iter().any(|f| f == "A path rule asks for this path"), "{facts:?}");
+    assert!(!facts.iter().any(|f| f.starts_with("Always Allow adds") || f.starts_with("Also allows")), "{facts:?}");
+    assert_eq!(texts(&second["offered"]), ["Deny", "Allow Once"]);
+    // the approved request, then the next of its shape without a card; the denied one never
+    let got: Vec<String> = srv.requests().into_iter().map(|q| q.target).collect();
+    assert_eq!(got, ["/api/orders/7", "/api/orders/8"]);
+    for id in [41, 42] {
+        let (v, is_error) = tool_answer(&e, &json!(id)).expect("the tool's answer");
+        assert!(!is_error && v["status"] == 200, "{id}: {v}");
+    }
+    assert_eq!(tool_refusal(&e, 43).0, "denied");
+    // the key holds the rule, as the button named it
+    let file: Value = serde_json::from_slice(&std::fs::read(e.cfg.join("vault/connections.json")).expect("connections.json")).expect("JSON");
+    let rules = file["templates"][0]["path_rules"].as_array().cloned().unwrap_or_default();
+    assert_eq!(rules.last(), Some(&json!({"method": "GET", "path": "/orders/*", "then": "allow"})), "{rules:?}");
+    assert_eq!(rules.len(), 4);
+    let log = call_log(&e);
+    assert!(log.contains("approved by you (no path rule allows this read; path rule added)"), "{log}");
+    assert_eq!(log.matches("allowed by path rule").count(), 1, "{log}");
+    assert!(log.contains("denied by you (a path rule asks for this path)"), "{log}");
+}

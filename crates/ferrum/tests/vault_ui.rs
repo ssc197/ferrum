@@ -22,6 +22,8 @@ mod keystore;
 mod log;
 #[path = "vault_ui/migration.rs"]
 mod migration;
+#[path = "vault_ui/path_rules.rs"]
+mod path_rules;
 #[path = "vault_ui/protect.rs"]
 mod protect;
 #[path = "vault_ui/propose.rs"]
