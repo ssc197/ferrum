@@ -258,7 +258,7 @@ if [ "$LSP" = 1 ]; then
   # The same in every build of a release (Linux, Windows, macOS): they come from scripts/lsp-servers.tsv alone.
   echo
   LSP_LINES="$(grep -E '^lsp-' "$OUT/components.tsv")" || die "no language server line in the manifest"
-  LSP_BYTES="$(printf '%s\n' "$LSP_LINES" | awk -F'\t' '{ n += $3 } END { print n }')"
+  LSP_BYTES="$(printf '%s\n' "$LSP_LINES" | awk -F'\t' '{ n += $3 } END { printf "%.0f\n", n }')"
   echo "language server lines: $(printf '%s\n' "$LSP_LINES" | wc -l | tr -d ' ') lines, $LSP_BYTES bytes ($((LSP_BYTES / 1048576)) MB), SHA-256 of the lines $(printf '%s\n' "$LSP_LINES" | sha256sum | cut -d' ' -f1)"
   printf '%s\n' "$LSP_LINES"
 fi

@@ -92,7 +92,7 @@ $1 == "file" {
   if ($4 == "raw" || $4 == "gz") {
     if ($5 != "-") bad("kind " $4 " has no member: write -")
   } else if ($4 == "tar.gz" || $4 == "zip") {
-    if ($5 !~ /^[A-Za-z0-9._+-]+(\/[A-Za-z0-9._+-]+)*$/ || $5 ~ /(^|\/)\.\.?(\/|$)/) bad("bad member \"" $5 "\": a path inside the archive, no leading /, no . or .. part")
+    if ($5 !~ ("^" word "(/" word ")*$")) bad("bad member \"" $5 "\": a path inside the archive, each part of letters, digits and . + _ - and starting with a letter or a digit")
     else if (($3 ~ /^windows-/) != ($5 ~ /\.[eE][xX][eE]$/)) bad("member \"" $5 "\": a Windows executable ends in .exe, and only a Windows one")
   } else bad("unknown kind \"" $4 "\": raw, gz, tar.gz or zip")
   if (!sha_ok($6)) bad("the SHA-256 must be 64 lower-case hex digits")
@@ -116,7 +116,7 @@ $1 == "licence" {
   if (($2, $3) in lic_seen) bad("licence text " $3 " of " $2 " is there twice")
   lic_seen[$2, $3] = 1
   if (!sha_ok($4)) bad("the SHA-256 must be 64 lower-case hex digits")
-  if (index($5, project[$2] "/raw/") != 1 || substr($5, length(project[$2]) + 6) !~ ("^" word "(/" word ")+$") || $5 ~ /\/\.\.?(\/|$)/)
+  if (index($5, project[$2] "/raw/") != 1 || substr($5, length(project[$2]) + 6) !~ ("^" word "(/" word ")+$"))
     bad("the URL must be a file of the project: " project[$2] "/raw/<release>/<path>")
   licences[$2]++
   next
