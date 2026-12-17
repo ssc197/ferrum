@@ -536,7 +536,7 @@ pub fn control(host: &Arc<Host>, link: &Link, m: Msg) {
                 // some capabilities
                 caps: CAPABILITIES.iter().filter(|c| !crate::switches::without_cap(c)).map(|s| s.to_string()).collect(),
                 pid: std::process::id(),
-                arch: std::env::consts::ARCH.into(),
+                arch: crate::switches::arch(),
                 os: std::env::consts::OS.into(),
             }));
         }
