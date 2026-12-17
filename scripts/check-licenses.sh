@@ -19,7 +19,12 @@
 #                 server (package ferrum-server) is built from pass the crate check. grammars-<group>:
 #                 the grammar crates of that group pass the crate check; the group's crates are the
 #                 `dep:` entries of the feature <group> of package ferrum-grammar-pack (read from
-#                 cargo metadata, so no list is kept here). A component
+#                 cargo metadata, so no list is kept here). lsp-<server>-<platform>: a language
+#                 server, passed on as its project built it. scripts/lsp-servers.tsv must pass
+#                 scripts/check-lsp-pins.sh (the server's licence is one that allows it), the file
+#                 must be named for the server's version in that list, and
+#                 ferrum-language-servers-NOTICES.txt must be beside it with that server's version,
+#                 licence and licence text(s). A component
 #                 with no rule here fails: a new component needs its rule before it is released.
 #
 # A crate passes when its SPDX expression can be satisfied with the allowed licences ("A
@@ -125,6 +130,8 @@ if comp_dir:
                 stray = sorted(d["name"] for d in pack[0]["dependencies"] if d.get("optional") and d.get("kind") is None and d["name"] not in in_groups)
                 if stray:
                     comp_failed.append("ferrum-grammar-pack: optional dependencies in no group feature: " + ", ".join(stray))
+        elif i.startswith("lsp-"):
+            pass  # the language servers: checked against scripts/lsp-servers.tsv below
         elif i != "symbols-font" and not i.startswith("server-"):
             comp_failed.append("%s: no licence rule for this component (add one to scripts/check-licenses.sh --components)" % i)
     for i, f in comp_files.items():
@@ -410,6 +417,38 @@ except zipfile.BadZipFile:
     done
   fi
 fi
+# --components DIR holding language servers: the list they come from is in order, each file is the
+# listed version's, and their notices are beside them with each server's section.
+LSP_CHECKED=0
+if [ -n "$COMPONENTS" ] && grep -q '^lsp-' "$COMPONENTS/components.tsv"; then
+  LSP_CHECKED=1
+  LSP_PINS="${FERRUM_TEST_LSP_PINS:-$REPO/scripts/lsp-servers.tsv}"
+  LSP_NOTE="ferrum-language-servers-NOTICES.txt"
+  if ! bash "$REPO/scripts/check-lsp-pins.sh" > /dev/null; then
+    NOTICE_PROBLEMS+=("scripts/check-lsp-pins.sh failed (see above): the language servers' licences are not checked")
+  else
+    [ -s "$COMPONENTS/$LSP_NOTE" ] || NOTICE_PROBLEMS+=("$LSP_NOTE is not beside the language servers in $COMPONENTS (release-components.sh writes it)")
+    while IFS=$'\t' read -r lid lfile _; do
+      case "$lid" in lsp-*) ;; *) continue;; esac
+      lfile="${lfile%$'\r'}"
+      # the server of the id: the listed one whose name the id starts with and whose platform follows
+      lfound=0
+      while IFS=$'\t' read -r _ lname lversion lspdx _; do
+        case "$lid" in "lsp-$lname-"*) ;; *) continue;; esac
+        lplatform="${lid#"lsp-$lname-"}"
+        lwant="ferrum-lsp-$lname-$lversion-$lplatform"
+        case "$lplatform" in windows-*) lwant="$lwant.exe";; esac
+        [ "$lfile" = "$lwant" ] || continue
+        lfound=1
+        if [ -s "$COMPONENTS/$LSP_NOTE" ]; then
+          grep -qxF -- "$lname $lversion" "$COMPONENTS/$LSP_NOTE" && grep -qxF -- "Licence: $lspdx" "$COMPONENTS/$LSP_NOTE" && grep -qxF -- "  $lfile" "$COMPONENTS/$LSP_NOTE" && grep -q -- "^---- $lname: " "$COMPONENTS/$LSP_NOTE" \
+            || NOTICE_PROBLEMS+=("$lid: $LSP_NOTE has no section for $lname $lversion with its licence ($lspdx), the file $lfile and a licence text")
+        fi
+      done < <(grep '^server'$'\t' "$LSP_PINS")
+      [ "$lfound" = 1 ] || NOTICE_PROBLEMS+=("$lid: $lfile is not the file of a server and version in scripts/lsp-servers.tsv: its licence is not known")
+    done < "$COMPONENTS/components.tsv"
+  fi
+fi
 if [ "${#NOTICE_PROBLEMS[@]}" -gt 0 ]; then
   echo "${#NOTICE_PROBLEMS[@]} notice problem(s):"
   printf '  %s\n' "${NOTICE_PROBLEMS[@]}"
@@ -419,4 +458,5 @@ elif [ -z "$COMPONENTS" ] && [ "${#ROOTS[@]}" = 0 ]; then
 elif [ -n "$COMPONENTS" ] && grep -q '^grammars-' "$COMPONENTS/components.tsv"; then
   echo "ferrum-grammars-NOTICES.txt is beside the grammar libraries and in every zip, and current"
 fi
+[ "$LSP_CHECKED" = 0 ] || echo "ferrum-language-servers-NOTICES.txt is beside the language servers and names each one's version, licence and licence text"
 exit "$RC"

@@ -3,6 +3,8 @@ Ferrum itself is distributed under its own licence (see the LICENSE file of the 
 It contains, or (the remote server and the grammar libraries, which are components) is delivered
 with, the third-party software below. Each crate is used under the licence named in its section;
 the licence texts follow. The fonts have their own notices (OFL-*.txt, SymbolsNerdFont-*.txt).
+The language servers Ferrum can install are downloads, each the program its project published;
+their notices are ferrum-language-servers-NOTICES.txt.
 428 crates, then musl libc and the Rust standard library. A licence text over 4 KB that repeats an earlier one is
 not printed again; its section says where it is.
 

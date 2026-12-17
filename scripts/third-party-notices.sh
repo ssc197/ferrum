@@ -18,6 +18,9 @@
 # licence (with the crate's authors as the copyright holders). A text of over 4 KB that is byte for
 # byte the same as an earlier one (the Apache-2.0 text) is printed once and referred to afterwards.
 # The Rust standard library has a section of its own (MIT OR Apache-2.0).
+# Not here: the language servers Ferrum can install. They are not built from this workspace; their
+# notices (ferrum-language-servers-NOTICES.txt) are written by scripts/fetch-lsp-servers.sh from
+# scripts/lsp-servers.tsv, and the header of this file's output names that file.
 # Which crates: the normal (not build, not dev) dependencies of the roots, transitively, for every
 # platform; the workspace's own crates (the project's licence) are not listed.
 # The output depends only on Cargo.lock and the downloaded sources: stable order, no paths of this
@@ -313,7 +316,9 @@ else:
     w("Ferrum itself is distributed under its own licence (see the LICENSE file of the source repository).\n"
       "It contains, or (the remote server and the grammar libraries, which are components) is delivered\n"
       "with, the third-party software below. Each crate is used under the licence named in its section;\n"
-      "the licence texts follow. The fonts have their own notices (OFL-*.txt, SymbolsNerdFont-*.txt).\n")
+      "the licence texts follow. The fonts have their own notices (OFL-*.txt, SymbolsNerdFont-*.txt).\n"
+      "The language servers Ferrum can install are downloads, each the program its project published;\n"
+      "their notices are ferrum-language-servers-NOTICES.txt.\n")
 w(("%d crates, then " % len(crates)) + ("" if grammars else "musl libc and ") + "the Rust standard library. A licence text over 4 KB that repeats an earlier one is\n"
   "not printed again; its section says where it is.\n")
 printed = {}
