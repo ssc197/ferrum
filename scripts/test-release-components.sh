@@ -296,6 +296,46 @@ mv "$LP/comp/ferrum-lsp-ty-9.8.7-linux-x86_64" "$LP/comp/ferrum-lsp-ty-9.8.6-lin
 bash "$REPO/scripts/components-manifest.sh" 1.2.3 "$LP/comp" > "$LP/comp/components.tsv"
 expect_fail "is not the file of a server and version in scripts/lsp-servers.tsv" "${LIC[@]}" "$LP/comp"
 pass "check-licenses.sh --components: the language servers' list, versions and notices"
+# the two upload lists: the release of the version gets no language server; the shared release
+# gets only the files it does not hold yet, and a file it holds with another hash stops the run
+UL="$LP/upload"; mkdir "$UL"; cp "$LP/out"/* "$UL/"
+RV="$(sed -n 's/^version *= *"\(.*\)"/\1/p' "$REPO/crates/ferrum/Cargo.toml" | head -1)"
+printf 's' > "$UL/ferrum-server-$RV-x86_64"; printf 's' > "$UL/ferrum-server-$RV-aarch64"; printf 'f' > "$UL/SymbolsNerdFontMono-Regular.ttf"
+printf 'z' > "$UL/ferrum-components-$RV-linux-x86_64.zip"; printf 'x\n' > "$UL/components.tsv"; : > "$UL/.ferrum-components"
+LISTS=(bash "$REPO/scripts/release-components.sh" --upload-lists "$UL")
+per_release() { grep "^upload exactly these files to the release v$RV: " "$1" | sed 's/^[^:]*: //'; }
+shared() { grep '^upload exactly these files to the release language-servers ' "$1" | sed 's/^[^:]*: //'; }
+"${LISTS[@]}" > "$LP/ul1.out" 2>&1 || { cat "$LP/ul1.out" >&2; fail "release-components.sh --upload-lists"; }
+[ "$(per_release "$LP/ul1.out" | xargs -n1 | LC_ALL=C sort | xargs)" = "SymbolsNerdFontMono-Regular.ttf ferrum-components-$RV-linux-x86_64.zip ferrum-language-servers-NOTICES.txt ferrum-server-$RV-aarch64 ferrum-server-$RV-x86_64" ] \
+  || fail "the upload list of the version's release is not the servers, the font, the notices and the zip: $(per_release "$LP/ul1.out")"
+if per_release "$LP/ul1.out" | grep -q 'ferrum-lsp-'; then fail "the upload list of the version's release names a language server"; fi
+[ "$(shared "$LP/ul1.out" | wc -w)" = 15 ] || fail "with no list of the shared release, all 15 language server files are listed"
+grep -q 'no --shared-release-files list was given' "$LP/ul1.out" || fail "a run without the shared release's list does not say so"
+# the shared release holds all but two of them (and a file of an older version): only the two are listed
+( cd "$UL" && sha256sum ferrum-lsp-* ) | grep -v -e 'ferrum-lsp-ty-9.8.7-linux-x86_64$' -e 'ferrum-lsp-taplo-0.0.1-windows-x86_64.exe$' > "$LP/have.txt"
+printf '%s  ferrum-lsp-ty-9.8.6-linux-x86_64\n' "$(printf 'older' | sha256sum | cut -d' ' -f1)" >> "$LP/have.txt"
+"${LISTS[@]}" --shared-release-files "$LP/have.txt" > "$LP/ul2.out" 2>&1 || { cat "$LP/ul2.out" >&2; fail "release-components.sh --upload-lists with the shared release's list"; }
+[ "$(shared "$LP/ul2.out")" = "ferrum-lsp-taplo-0.0.1-windows-x86_64.exe ferrum-lsp-ty-9.8.7-linux-x86_64 " ] || fail "the shared release's upload list is not exactly the two files it lacks: $(shared "$LP/ul2.out")"
+if per_release "$LP/ul2.out" | grep -q 'ferrum-lsp-'; then fail "the upload list of the version's release names a language server"; fi
+if grep -q 'no --shared-release-files list was given' "$LP/ul2.out"; then fail "a run with the list says none was given"; fi
+# it holds every one: nothing to upload there
+( cd "$UL" && sha256sum ferrum-lsp-* ) > "$LP/have-all.txt"
+"${LISTS[@]}" --shared-release-files "$LP/have-all.txt" > "$LP/ul3.out" 2>&1 || { cat "$LP/ul3.out" >&2; fail "release-components.sh --upload-lists, everything published"; }
+grep -q '^upload nothing to the release language-servers' "$LP/ul3.out" || fail "a build whose language servers are all published does not say that nothing is uploaded"
+[ -z "$(shared "$LP/ul3.out")" ] || fail "a build whose language servers are all published lists one"
+[ -n "$(per_release "$LP/ul3.out")" ] || fail "the version's release lost its list"
+# the same name with another hash: an error that names the file, and no list at all
+sed "s/^[0-9a-f]\{64\}\(  ferrum-lsp-ty-9.8.7-linux-aarch64\)$/$(printf 'other' | sha256sum | cut -d' ' -f1)\1/" "$LP/have-all.txt" > "$LP/have-other.txt"
+if cmp -s "$LP/have-all.txt" "$LP/have-other.txt"; then fail "the stand-in list was not changed"; fi
+expect_fail "already holds ferrum-lsp-ty-9.8.7-linux-aarch64 with another hash" "${LISTS[@]}" --shared-release-files "$LP/have-other.txt"
+if grep -q 'upload exactly' "$T/xout"; then fail "a file that differs from the published one still printed an upload list"; fi
+printf 'not a line\n' > "$LP/have-bad.txt"
+expect_fail "bad line" "${LISTS[@]}" --shared-release-files "$LP/have-bad.txt"
+expect_fail "no file" "${LISTS[@]}" --shared-release-files "$LP/none.txt"
+echo 'server-aarch64: not built' > "$UL/.incomplete"
+expect_fail "development output" "${LISTS[@]}"
+rm "$UL/.incomplete"
+pass "release-components.sh: one upload list per release, only new files for the shared one, a changed published file is an error"
 
 # 3. check-built-manifest.sh against stub binaries. A stub writes the dump the real binary writes;
 #    like the real binary it carries the manifest text (here in a comment), as build.rs embeds it.

@@ -3,6 +3,8 @@
 #
 # Usage: scripts/release-components.sh [--out DIR] [--no-aarch64] [--no-language-servers] [--no-grammars]
 #                                      [--no-zip] [--target NAME] [--target-dir DIR]
+#                                      [--shared-release-files LIST]
+#        scripts/release-components.sh --upload-lists DIR [--shared-release-files LIST]
 #   --out DIR         output directory (default <repo>/dist/components). Replaced as a whole: it is
 #                     built beside DIR and moved into place only when everything succeeded. An
 #                     existing DIR is removed first only if it is empty or was written by this
@@ -24,6 +26,25 @@
 #                     .dll too). Not for a Linux release.
 #   --target NAME     the name in the zip and in the grammar files: ferrum-components-<version>-NAME.zip (default linux-x86_64)
 #   --target-dir DIR  cargo target directory, passed to scripts/build-server.sh
+#   --shared-release-files LIST
+#                     what the release of the language servers already holds: a file with one
+#                     "<sha256>  <file name>" line per file (the format of sha256sum). With gh:
+#                       gh release view language-servers --json assets \
+#                         --jq '.assets[] | "\(.digest | sub("^sha256:"; ""))  \(.name)"' > LIST
+#                     The language server files are compared with it by name: a file that is there
+#                     with the same hash is left out of the upload list, and a file that is there
+#                     with ANOTHER hash stops the run (a published file is never replaced: a new
+#                     build of a server gets a new version in scripts/lsp-servers.tsv). Without
+#                     LIST every language server file is listed, with a reminder to compare.
+#   --upload-lists DIR
+#                     build nothing: print the two upload lists for DIR, a complete output of this
+#                     script, and stop.
+#
+# Two releases receive the files. The language servers are published ONCE, in the release tagged
+# "language-servers" that every version of Ferrum downloads them from: their names carry the
+# server's own version, so an update of Ferrum finds the same file and downloads nothing again.
+# Everything else goes to the release of the version (v<version>). The run prints one upload list
+# for each; this script uploads nothing itself.
 #
 # The script asserts that the manifest holds exactly the ids it set out to build (EXPECTED_IDS
 # below): a release can not silently omit a component.
@@ -53,7 +74,7 @@
 #                                                                     several hundred MB): each is installed by itself,
 #                                                                     from the release or with Install from File...
 # The manifest is computed after the last write to every file, so its hashes are those of the files
-# in DIR; those files are the ones to upload to the release. Then it prints "server lines:" and the
+# in DIR; those files are the ones to upload (the run prints one list for each release). Then it prints "server lines:" and the
 # server lines of the manifest: the Windows and the Linux release are two runs of this script, and
 # their server lines must agree before anything is uploaded (build-server.sh is reproducible only
 # with the same commit and toolchain). After them it prints "language server lines:" with a SHA-256 of
@@ -74,6 +95,8 @@ LSP=1
 ZIP=1
 ZIP_TARGET=linux-x86_64
 TARGET_DIR=""
+SHARED_LIST=""
+LISTS_ONLY=""
 
 die() { echo "release-components: $*" >&2; exit 1; }
 need_arg() { [ "$1" -ge 2 ] || die "$2 needs a value"; }
@@ -90,15 +113,74 @@ while [ $# -gt 0 ]; do
     --target=*) ZIP_TARGET="${1#--target=}"; shift;;
     --target-dir) need_arg $# --target-dir; TARGET_DIR="$2"; shift 2;;
     --target-dir=*) TARGET_DIR="${1#--target-dir=}"; shift;;
+    --shared-release-files) need_arg $# --shared-release-files; SHARED_LIST="$2"; shift 2;;
+    --shared-release-files=*) SHARED_LIST="${1#--shared-release-files=}"; shift;;
+    --upload-lists) need_arg $# --upload-lists; LISTS_ONLY="$2"; shift 2;;
+    --upload-lists=*) LISTS_ONLY="${1#--upload-lists=}"; shift;;
     -h|--help) sed -n '2,/^set -euo pipefail/{/^set -euo pipefail/!p;}' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0;;
     *) die "unknown argument: $1 (see --help)";;
   esac
 done
-[ -n "$OUT" ] || die "--out is empty"
-[[ "$ZIP_TARGET" =~ ^[A-Za-z0-9._+-]+$ ]] || die "bad --target '$ZIP_TARGET'"
+[ -z "$SHARED_LIST" ] || [ -f "$SHARED_LIST" ] || die "--shared-release-files: no file $SHARED_LIST"
+
+# The tag of the release every language server file is published under: the editor's own constant.
+LSP_TAG="$(sed -n 's/^pub const LSP_RELEASE_TAG: &str = "\(.*\)";$/\1/p' "$REPO/crates/ferrum-components/src/rules.rs")"
+[[ "$LSP_TAG" =~ ^[a-z0-9-]+$ ]] || die "LSP_RELEASE_TAG not found in crates/ferrum-components/src/rules.rs"
+
+# shared_new_files DIR: the names of the language server files of DIR that the release of the
+# language servers does not hold yet, one per line. With no list (--shared-release-files) that is
+# every one of them. A file the release holds under the same name with another hash is an error:
+# nothing that was published is ever replaced.
+shared_new_files() {
+  local dir="$1" f name sha line
+  local -A have=()
+  if [ -n "$SHARED_LIST" ]; then
+    while IFS= read -r line || [ -n "$line" ]; do
+      line="${line%$'\r'}"
+      case "$line" in ""|"#"*) continue;; esac
+      [[ "$line" =~ ^([0-9a-f]{64})[[:space:]]+\*?([A-Za-z0-9._+-]+)$ ]] || die "--shared-release-files: bad line '$line' (expected '<sha256>  <file name>')"
+      sha="${BASH_REMATCH[1]}"; name="${BASH_REMATCH[2]}"
+      [ -z "${have[$name]:-}" ] || [ "${have[$name]}" = "$sha" ] || die "--shared-release-files: $name is listed twice, with two hashes"
+      have[$name]="$sha"
+    done < "$SHARED_LIST"
+  fi
+  for f in "$dir"/ferrum-lsp-*; do
+    [ -f "$f" ] || continue
+    name="$(basename "$f")"
+    if [ -n "${have[$name]:-}" ]; then
+      sha="$(sha256sum "$f" | cut -d' ' -f1)"
+      [ "$sha" = "${have[$name]}" ] || die "the release $LSP_TAG already holds $name with another hash (${have[$name]}; this build has $sha). A published file is never replaced: give the server a new version in scripts/lsp-servers.tsv, or find out why the file differs"
+      continue
+    fi
+    printf '%s\n' "$name"
+  done
+}
+
+# print_upload_lists DIR NEW: the upload list of each release. NEW: the output of shared_new_files.
+print_upload_lists() {
+  local dir="$1" new="$2"
+  echo "upload exactly these files to the release v$VERSION: $(cd "$dir" && ls ferrum-server-* SymbolsNerdFontMono-Regular.ttf ferrum-grammars-*.so ferrum-grammars-NOTICES.txt ferrum-language-servers-NOTICES.txt ferrum-components-*.zip 2>/dev/null | tr '\n' ' ')"
+  if [ -z "$new" ]; then
+    echo "upload nothing to the release $LSP_TAG: it already holds every language server file of this build"
+  else
+    echo "upload exactly these files to the release $LSP_TAG (shared by every version; never replace a file that is there): $(printf '%s\n' "$new" | tr '\n' ' ')"
+    [ -n "$SHARED_LIST" ] || echo "no --shared-release-files list was given, so that is every language server file: upload only those the release $LSP_TAG does not hold yet"
+  fi
+}
 
 VERSION="$(sed -n 's/^version *= *"\(.*\)"/\1/p' "$REPO/crates/ferrum/Cargo.toml" | head -1)"
 [ -n "$VERSION" ] || die "no version in crates/ferrum/Cargo.toml"
+if [ -n "$LISTS_ONLY" ]; then
+  [ -f "$LISTS_ONLY/.ferrum-components" ] && [ -s "$LISTS_ONLY/components.tsv" ] || die "--upload-lists: $LISTS_ONLY is not an output of this script"
+  [ ! -e "$LISTS_ONLY/.incomplete" ] || die "--upload-lists: $LISTS_ONLY is a development output (see its .incomplete): nothing of it is uploaded"
+  ls "$LISTS_ONLY"/ferrum-lsp-* >/dev/null 2>&1 || die "--upload-lists: $LISTS_ONLY holds no language server file"
+  NEW_SHARED="$(shared_new_files "$LISTS_ONLY")" || exit 1
+  print_upload_lists "$LISTS_ONLY" "$NEW_SHARED"
+  exit 0
+fi
+[ -n "$OUT" ] || die "--out is empty"
+[[ "$ZIP_TARGET" =~ ^[A-Za-z0-9._+-]+$ ]] || die "bad --target '$ZIP_TARGET'"
+
 FONT="$REPO/crates/ferrum-gfx/fonts/SymbolsNerdFontMono-Regular.ttf"
 [ -s "$FONT" ] || die "no symbols font at $FONT"
 
@@ -162,6 +244,8 @@ if [ "$LSP" = 1 ]; then
   echo "==> language servers (scripts/fetch-lsp-servers.sh)"
   bash "$REPO/scripts/fetch-lsp-servers.sh" --out "$NEW" || die "could not fetch the language servers (see above); nothing was written to $OUT"
   [ -s "$NEW/ferrum-language-servers-NOTICES.txt" ] || die "the language servers' notices are empty"
+  # Before the long builds: a file that differs from the published one of its name stops the run.
+  NEW_SHARED="$(shared_new_files "$NEW")" || die "the language server files do not agree with the release $LSP_TAG (see above); nothing was written to $OUT"
 fi
 
 # ---- the servers -----------------------------------------------------------------------------------
@@ -244,7 +328,7 @@ echo "components written to $OUT:"
 ls -l "$OUT"
 echo
 if [ "$COMPLETE" = 1 ]; then
-  echo "upload exactly these files to the release: $(cd "$OUT" && ls ferrum-server-* SymbolsNerdFontMono-Regular.ttf ferrum-grammars-*.so ferrum-grammars-NOTICES.txt ferrum-lsp-* ferrum-language-servers-NOTICES.txt ferrum-components-*.zip 2>/dev/null | tr '\n' ' ')"
+  print_upload_lists "$OUT" "$NEW_SHARED"
   echo "build the editor with: FERRUM_COMPONENTS_MANIFEST=$OUT/components.tsv"
 else
   [ "$AARCH64" = 1 ] || echo "WARNING: --no-aarch64: this is a DEVELOPMENT output (server-aarch64 is missing). Do not upload or release it; see $OUT/.incomplete" >&2
