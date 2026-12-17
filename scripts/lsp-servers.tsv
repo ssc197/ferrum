@@ -1,0 +1,66 @@
+# The language servers a release carries: where each one comes from, and the SHA-256 it must have.
+#
+# scripts/fetch-lsp-servers.sh downloads every `file` line from its project's own release, checks
+# the SHA-256 of the download, takes the one executable out and writes it, unchanged, as the
+# component file ferrum-lsp-<server>-<version>-<platform> (with .exe for Windows). The licence
+# texts of the `licence` lines go into ferrum-language-servers-NOTICES.txt. scripts/check-lsp-pins.sh
+# checks this file; scripts/release-components.sh runs both.
+#
+# To move a server to another version: change its `server` line's version, the URL and the SHA-256
+# of each of its `file` lines, and the URL and the SHA-256 of its `licence` lines. Nothing else in
+# the repository names a server's version. Take each SHA-256 from the downloaded file itself
+# (sha256sum) and compare it with the checksum the project publishes, where it publishes one.
+#
+# Fields are separated by ONE tab. Lines starting with # and empty lines are ignored.
+#
+#   server   <name>  <version>  <SPDX licence expression>  <project URL>
+#       one per server; <name> is a name of LSP_SERVERS (crates/ferrum-components/src/rules.rs),
+#       <version> the project's release name (letters, digits, . + _ -)
+#   file     <name>  <platform>  <kind>  <member>  <sha256>  <URL>
+#       one per server and platform (LSP_PLATFORMS of rules.rs) the project has a build for.
+#       <kind> says what the download is: raw (the executable itself), gz (the executable,
+#       gzip-compressed), tar.gz or zip (an archive); <member> is the executable's path inside a
+#       tar.gz or zip, and - for raw and gz. <sha256> is that of the download, not of the
+#       executable. <URL> is https, host github.com, a release asset of the server's project.
+#   absent   <name>  <platform>  <reason>
+#       the project has no usable build for this platform: the release has no such component and
+#       Ferrum does not offer the install there. Every server has a file or an absent line for
+#       every platform.
+#   licence  <name>  <title>  <sha256>  <URL>
+#       a licence text of the server (at least one per server), fetched and checked like a file;
+#       <title> is the heading it gets in the notices (the file's name upstream).
+#
+# Linux builds: a statically linked build is taken where the project has one (ty, taplo: they run
+# in every distribution). rust-analyzer and Marksman have none: their builds for glibc are taken
+# (rust-analyzer needs glibc 2.28 or later, Marksman glibc 2.17 or later and libstdc++). Their
+# builds named "musl" are not static: they start only where musl is the system's C library.
+# macOS: the arm64 build, or a universal one (Marksman).
+
+server	rust-analyzer	2026-12-14	MIT OR Apache-2.0	https://github.com/rust-lang/rust-analyzer
+file	rust-analyzer	linux-x86_64	gz	-	44c2436c03cc11c5d937bcb6724f7af28ee82912bc8dfd40d93d552b4f683584	https://github.com/rust-lang/rust-analyzer/releases/download/2026-12-14/rust-analyzer-x86_64-unknown-linux-gnu.gz
+file	rust-analyzer	linux-aarch64	gz	-	f09f3e77c07f928b9dc8d56589fb33104f8fe0a4c2a7ea8cf3984d33f3f34058	https://github.com/rust-lang/rust-analyzer/releases/download/2026-12-14/rust-analyzer-aarch64-unknown-linux-gnu.gz
+file	rust-analyzer	windows-x86_64	zip	rust-analyzer.exe	257bd90f70144fd737bd05bce8a465e4935b1dbf9765bfbc451147de65f6e7e5	https://github.com/rust-lang/rust-analyzer/releases/download/2026-12-14/rust-analyzer-x86_64-pc-windows-msvc.zip
+file	rust-analyzer	macos-aarch64	gz	-	ee92f8dc78d46b0e8929d18da8184f40f6e839c009a7bc1b64a3d4ad00ee9e4f	https://github.com/rust-lang/rust-analyzer/releases/download/2026-12-14/rust-analyzer-aarch64-apple-darwin.gz
+licence	rust-analyzer	LICENSE-MIT	23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3	https://github.com/rust-lang/rust-analyzer/raw/2026-12-14/LICENSE-MIT
+licence	rust-analyzer	LICENSE-APACHE	62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a	https://github.com/rust-lang/rust-analyzer/raw/2026-12-14/LICENSE-APACHE
+
+server	ty	1.5.0	MIT	https://github.com/astral-sh/ty
+file	ty	linux-x86_64	tar.gz	ty-x86_64-unknown-linux-musl/ty	5e399a0d6299b2781657aa3fe1602d3ec18d47a39a262dd31f00be56be0a0023	https://github.com/astral-sh/ty/releases/download/1.5.0/ty-x86_64-unknown-linux-musl.tar.gz
+file	ty	linux-aarch64	tar.gz	ty-aarch64-unknown-linux-musl/ty	d346323aa67b1d38c0f4479ba7d649058e3affa90287ea03a42788a93dc2e431	https://github.com/astral-sh/ty/releases/download/1.5.0/ty-aarch64-unknown-linux-musl.tar.gz
+file	ty	windows-x86_64	zip	ty.exe	6178f2e7631fff8021a6cdcb89a0720ea5139c73a90c765988e75d6fbba5da41	https://github.com/astral-sh/ty/releases/download/1.5.0/ty-x86_64-pc-windows-msvc.zip
+file	ty	macos-aarch64	tar.gz	ty-aarch64-apple-darwin/ty	96d7d389ffea673a1e5e2c4123a47eb59ea5726af0ffa120f9f7e3925afc2d0b	https://github.com/astral-sh/ty/releases/download/1.5.0/ty-aarch64-apple-darwin.tar.gz
+licence	ty	LICENSE	860e3d7a86b84e6a7012c7a635fc64df475cebc6cce34dfeb73a5982ec58176c	https://github.com/astral-sh/ty/raw/1.5.0/LICENSE
+
+server	marksman	2026-02-08	MIT	https://github.com/artempyanykh/marksman
+file	marksman	linux-x86_64	raw	-	be5098e8213219269c47fc0d916a66fa31ce0602ec967475c722260aabf26087	https://github.com/artempyanykh/marksman/releases/download/2026-02-08/marksman-linux-x64
+file	marksman	linux-aarch64	raw	-	db8e124527f7f8048e3e6c91821b9c52ef173d92c01e47d221bf1337afd962fb	https://github.com/artempyanykh/marksman/releases/download/2026-02-08/marksman-linux-arm64
+file	marksman	windows-x86_64	raw	-	a6d05beb08ebe41b0a9f09c98a438540421436fa5531424c22e0bb1d22529705	https://github.com/artempyanykh/marksman/releases/download/2026-02-08/marksman.exe
+file	marksman	macos-aarch64	raw	-	6a801c17b5ac0dba69787c5282b3b3bd416e66c96253fae098d311c6bbd1833b	https://github.com/artempyanykh/marksman/releases/download/2026-02-08/marksman-macos
+licence	marksman	LICENSE	f48413df41ebe5a5f77f997f1f8a0cf5236f24c6878a16e0073da81642aabf04	https://github.com/artempyanykh/marksman/raw/2026-02-08/LICENSE
+
+server	taplo	0.10.0	MIT	https://github.com/tamasfe/taplo
+file	taplo	linux-x86_64	gz	-	8fe196b894ccf9072f98d4e1013a180306e17d244830b03986ee5e8eabeb6156	https://github.com/tamasfe/taplo/releases/download/0.10.0/taplo-linux-x86_64.gz
+file	taplo	linux-aarch64	gz	-	033681d01eec8376c3fd38fa3703c79316f5e14bb013d859943b60a07bccdcc3	https://github.com/tamasfe/taplo/releases/download/0.10.0/taplo-linux-aarch64.gz
+file	taplo	windows-x86_64	zip	taplo.exe	1615eed140039bd58e7089109883b1c434de5d6de8f64a993e6e8c80ca57bdf9	https://github.com/tamasfe/taplo/releases/download/0.10.0/taplo-windows-x86_64.zip
+file	taplo	macos-aarch64	gz	-	713734314c3e71894b9e77513c5349835eefbd52908445a0d73b0c7dc469347d	https://github.com/tamasfe/taplo/releases/download/0.10.0/taplo-darwin-aarch64.gz
+licence	taplo	LICENSE	b23690ab205e06bf09725ef88e0b321175cbc2dd4d9f8ec7f7cd0577302c244d	https://github.com/tamasfe/taplo/raw/0.10.0/LICENSE
