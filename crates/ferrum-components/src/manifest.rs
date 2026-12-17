@@ -102,6 +102,27 @@ mod tests {
         assert_eq!(parse_tsv("").unwrap(), vec![]);
     }
 
+    /// Lines as `scripts/release-components.sh` writes them: the file is named for the server's
+    /// own version (`ferrum-lsp-<server>-<version>-<platform>`, `.exe` for Windows).
+    #[test]
+    fn language_server_lines_of_a_release_parse() {
+        let text = "\
+lsp-rust-analyzer-linux-x86_64\tferrum-lsp-rust-analyzer-2026-12-14-linux-x86_64\t44686456\t9772963b593090f89a8cdc28609793ad7b92254fe3eef9dd9e11286aee30b0c4
+lsp-ty-windows-x86_64\tferrum-lsp-ty-1.5.0-windows-x86_64.exe\t37712688\t134fb89ae313c11d29419e2376c3deebf85a73d48be8808a5af1a04daa3073fc
+lsp-marksman-macos-aarch64\tferrum-lsp-marksman-2026-02-08-macos-aarch64\t43856208\t6a801c17b5ac0dba69787c5282b3b3bd416e66c96253fae098d311c6bbd1833b
+lsp-taplo-linux-aarch64\tferrum-lsp-taplo-0.10.0-linux-aarch64\t10170648\t82df9d765856d0d94d2147cc0912016e4a2bfb96cbe947347b7cc04c7f4431ba
+";
+        let v = parse_tsv(text).unwrap();
+        assert_eq!(v.len(), 4);
+        assert_eq!(v[1].file, "ferrum-lsp-ty-1.5.0-windows-x86_64.exe");
+        assert_eq!(v[1].size, 37_712_688);
+        assert_eq!(v[3].sha256[..2], [0x82, 0xdf]);
+        for e in &v {
+            let (server, platform) = crate::lsp::parse_id(&e.id).unwrap();
+            assert!(e.file.starts_with(&format!("ferrum-lsp-{}-", server.name)) && e.file.contains(platform), "{e:?}");
+        }
+    }
+
     #[test]
     fn language_server_ids_are_accepted_for_known_servers_and_platforms() {
         let h = h();

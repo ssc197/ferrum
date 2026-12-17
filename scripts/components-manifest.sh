@@ -11,14 +11,25 @@
 #   symbols-font         SymbolsNerdFontMono-Regular.ttf
 #   grammars-<group>     ferrum-grammars-<group>-<version>-<target>.so (or .dll), group = web, systems,
 #                        scripting, data: found by that pattern; two matches for one group fail
+#   lsp-<server>-<platform>  ferrum-lsp-<server>-<server's version>-<platform> (with .exe for a
+#                        windows-* platform, and only there): the language servers, as
+#                        scripts/fetch-lsp-servers.sh writes them. The servers and the platforms are
+#                        LSP_SERVERS and LSP_PLATFORMS of rules.rs, read from that file; two matches
+#                        for one server and platform fail
 # The size and the hash are those of the file as it is now, so run this after the last write to
 # every file. The lines come out in the order above. A known file that is absent is skipped here:
 # the caller (release-components.sh) asserts the id set it expects. Fails (exit 1, reason on
-# stderr) when no known file is found, when a file is empty or when a line would break the rules the build applies. Reads only <dir>; the network
+# stderr) when no known file is found, when a file is empty or when a line would break the rules the build applies. Reads only <dir> and rules.rs; the network
 # is never used.
 set -euo pipefail
 
+REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
+RULES="$REPO/crates/ferrum-components/src/rules.rs"
 die() { echo "components-manifest: $*" >&2; exit 1; }
+# A list constant of rules.rs as words: rust_list LSP_SERVERS
+rust_list() {
+  sed -n "s/^pub const $1: \[&str; [0-9]*\] = \[\(.*\)\];\$/\1/p" "$RULES" | tr -d '",'
+}
 
 # Rules of rules.rs::check_file_name that a file found by the patterns below could still break.
 check_name() {
@@ -54,6 +65,22 @@ manifest() {
     done
     [ "${#matches[@]}" -le 1 ] || die "more than one file for grammars-$g in $dir: ${matches[*]}"
     [ "${#matches[@]}" -eq 0 ] || add "grammars-$g" "${matches[0]}"
+  done
+  # The language servers: named with the server's own version, so the pattern leaves it open.
+  local servers platforms s p ext
+  servers="$(rust_list LSP_SERVERS)"; platforms="$(rust_list LSP_PLATFORMS)"
+  { [ -n "$servers" ] && [ -n "$platforms" ]; } || die "LSP_SERVERS or LSP_PLATFORMS not found in $RULES"
+  for s in $servers; do
+    for p in $platforms; do
+      ext=""
+      case "$p" in windows-*) ext=".exe";; esac
+      matches=()
+      for m in "$dir"/ferrum-lsp-"$s"-*-"$p$ext"; do
+        [ -f "$m" ] && matches+=("$(basename "$m")")
+      done
+      [ "${#matches[@]}" -le 1 ] || die "more than one file for lsp-$s-$p in $dir: ${matches[*]}"
+      [ "${#matches[@]}" -eq 0 ] || add "lsp-$s-$p" "${matches[0]}"
+    done
   done
   [ "${#ids[@]}" -gt 0 ] || die "no component file for version $version in $dir"
   local n size sha
@@ -96,11 +123,23 @@ self_test() {
   [ "$(printf '%s\n' "$out" | cut -f1 | tr '\n' ' ')" = "server-x86_64 symbols-font grammars-web grammars-data " ] || die "self-test: wrong ids with grammars"
   printf 'web2' > "$d/ferrum-grammars-web-9.9.9-windows-x86_64.dll"
   (manifest 9.9.9 "$d") >/dev/null 2>&1 && die "self-test: two files for one group were accepted"
+  rm "$d/ferrum-grammars-web-9.9.9-windows-x86_64.dll"
+  # language servers: after the grammars, in the order of rules.rs; the name carries the server's
+  # own version; .exe belongs to Windows only; a second version of one server is refused
+  printf 'ty' > "$d/ferrum-lsp-ty-1.2.3-linux-x86_64"
+  printf 'ra exe' > "$d/ferrum-lsp-rust-analyzer-2026-01-05-windows-x86_64.exe"
+  printf 'not one' > "$d/ferrum-lsp-rust-analyzer-2026-01-05-linux-x86_64.exe"
+  printf 'not one' > "$d/ferrum-lsp-nope-1.0-linux-x86_64"
+  out="$(manifest 9.9.9 "$d")"
+  [ "$(printf '%s\n' "$out" | cut -f1 | tr '\n' ' ')" = "server-x86_64 symbols-font grammars-web grammars-data lsp-rust-analyzer-windows-x86_64 lsp-ty-linux-x86_64 " ] || die "self-test: wrong ids with language servers"
+  [ "$(printf '%s\n' "$out" | tail -1 | cut -f2,3)" = "ferrum-lsp-ty-1.2.3-linux-x86_64"$'\t'"2" ] || die "self-test: wrong language server line"
+  printf 'ty2' > "$d/ferrum-lsp-ty-1.2.4-linux-x86_64"
+  (manifest 9.9.9 "$d") >/dev/null 2>&1 && die "self-test: two versions of one language server were accepted"
   echo ok
 }
 
 case "${1:-}" in
   --self-test) [ $# -eq 1 ] || die "usage: components-manifest.sh --self-test"; self_test;;
-  -h|--help) sed -n '2,20p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//';;
+  -h|--help) sed -n '2,24p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//';;
   *) [ $# -eq 2 ] || die "usage: components-manifest.sh <version> <dir> | --self-test"; manifest "$1" "$2";;
 esac
