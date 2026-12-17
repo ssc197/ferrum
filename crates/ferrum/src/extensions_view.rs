@@ -62,6 +62,7 @@ fn component_description(id: &str) -> &'static str {
         "symbols-font" => "Icons from the Nerd Fonts symbols set for the file tree and tabs.",
         _ if id.starts_with("server-") => "Runs on a remote host so Ferrum can open and run code there.",
         _ if id.starts_with("grammars-") => "Syntax highlighting for more languages.",
+        _ if id.starts_with("lsp-") => "Completion, errors and navigation for a language.",
         _ => "An optional part of Ferrum.",
     }
 }

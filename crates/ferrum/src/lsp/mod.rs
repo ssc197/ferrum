@@ -209,7 +209,8 @@ fn apply_limits(m: &mut Mgr, set: &limits::LimitSet) {
 
 /// The program check run right before every server spawn (first start and restarts):
 /// resolve the command to an absolute path ([`ferrum_lsp::resolve_program`]: no relative
-/// path, no relative `PATH` entry) and refuse a program that lives in a folder the trust
+/// path, no relative `PATH` entry; a server that is not found there may be the one installed
+/// as a component) and refuse a program that lives in a folder the trust
 /// decision does not trust while being inside the server root, or in a folder recorded
 /// untrusted.
 pub fn check_command(cfg: &ferrum_lsp::ServerConfig, root: &Path) -> Result<PathBuf, ferrum_lsp::ProgramError> {
@@ -218,7 +219,17 @@ pub fn check_command(cfg: &ferrum_lsp::ServerConfig, root: &Path) -> Result<Path
         return Err(Refused(format!("the server root {} contains the untrusted folder {}", root.display(), bad.display())));
     }
     let path_env = cfg.env.get("PATH").map(std::ffi::OsString::from).or_else(|| std::env::var_os("PATH"));
-    let program = ferrum_lsp::resolve_program(&cfg.command, path_env.as_deref(), root)?;
+    let program = match ferrum_lsp::resolve_program(&cfg.command, path_env.as_deref(), root) {
+        // What the user set and what `PATH` holds come first. Only a program that is not found,
+        // asked for by the bare name of a server Ferrum can install, is taken from the installed
+        // components (size and SHA-256 checked), and only for a root whose code may run: a folder
+        // that is not trusted gets no server this way. The checks below apply to it as well.
+        Err(ferrum_lsp::ProgramError::NotFound(why)) => {
+            let installed = if crate::trust::code_allowed(root) { crate::components::language_servers::program(&cfg.command) } else { None };
+            installed.ok_or(ferrum_lsp::ProgramError::NotFound(why))?
+        }
+        found => found?,
+    };
     // `paths`: Windows compares case-insensitively and without the `\\?\` prefix that
     // `canonicalize` adds there (junctions / symlinks / 8.3 names resolved).
     use ferrum_platform::paths;
@@ -649,8 +660,11 @@ fn handle_manager_event(wb: &mut Workbench, cx: &mut Cx, ev: ManagerEvent) -> bo
                 s.log_line(format!("[{}] language server `{command}` is not installed", server.language_id));
                 s.notified_missing.insert(server.language_id.clone())
             };
-            if first {
-                let name = wb.docs.registry.by_id(&server.language_id).map(|l| l.name).unwrap_or("this language");
+            let name = wb.docs.registry.by_id(&server.language_id).map(|l| l.name).unwrap_or("this language");
+            // A server Ferrum can install here is offered instead (local folders that may start
+            // it only; a remote host's server is the host's).
+            let offered = supervision::installable(wb, &server) && crate::components::language_servers::missing(wb, name, &command);
+            if first && !offered {
                 let remote = wb.host.is_remote().then(|| wb.host.label());
                 let how = nav::install_hint(&server.language_id, remote.as_deref()).unwrap_or_else(|| "Install it".into());
                 wb.notify(Level::Info, &format!("No language server for {name}: `{command}` was not found. {how}, or set \"ferrum.lsp.servers\"."));

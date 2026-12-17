@@ -334,6 +334,34 @@ fn start_refused(wb: &Workbench, key: &ServerKey) -> Option<String> {
     crate::trust::untrusted_inside(local).map(|bad| format!("the server root {} contains the untrusted folder {}", key.root.display(), bad.display()))
 }
 
+/// May a server Ferrum installs be offered and started for `key`: a local server of a local
+/// window, in a trusted place that may start one. (A remote host's server runs on the host.)
+pub fn installable(wb: &Workbench, key: &ServerKey) -> bool {
+    // The recorded decision for the root is what the program check asks before it takes a
+    // server from the installed components: without it nothing is offered either.
+    !wb.host.is_remote() && key.root.as_local().is_some_and(crate::trust::code_allowed) && start_refused(wb, key).is_none()
+}
+
+/// The program of the server `command` was installed: start every local server that was not
+/// found under that command, so the documents that waited get it. The program check and the trust
+/// rules apply as to a first start; a server that still is not found says so again.
+pub fn start_installed(wb: &mut Workbench, command: &str) {
+    let rc = super::rc(wb);
+    let keys: Vec<ServerKey> = {
+        let s = rc.borrow();
+        let mut k: Vec<ServerKey> = s.servers.iter().filter(|(_, v)| v.status == SrvStatus::NotInstalled && v.command == command).map(|(k, _)| k.clone()).collect();
+        k.sort();
+        k
+    };
+    for key in keys.iter().filter(|k| installable(wb, k)) {
+        let mut s = rc.borrow_mut();
+        if s.manager.as_mut().is_some_and(|m| m.restart(key)) {
+            super::srv_entry(&mut s, key).status = SrvStatus::Starting;
+            s.log_line(format!("[{}] `{command}` was installed; starting it", key.language_id));
+        }
+    }
+}
+
 /// Restart one server through `LspManager::restart` (clears the memory-stopped state; the
 /// program check and trust rules apply to the new process as to the first).
 pub fn restart_server(wb: &mut Workbench, key: &ServerKey) {
@@ -458,16 +486,41 @@ pub fn status_menu(wb: &mut Workbench) {
             items.push(QuickItem { label: limits_line(&limits_of(&s, k)), ..Default::default() });
         }
     }
+    // A server that was not found and that Ferrum can install: one entry per server.
+    let missing: Vec<(ServerKey, String)> = {
+        let s = rc.borrow();
+        let mut m: Vec<(ServerKey, String)> = s.servers.iter().filter(|(_, v)| v.status == SrvStatus::NotInstalled).map(|(k, v)| (k.clone(), v.command.clone())).collect();
+        m.sort();
+        m
+    };
+    let mut offered: Vec<&str> = Vec::new();
+    for (k, command) in &missing {
+        if !installable(wb, k) {
+            continue;
+        }
+        if let Some((server, label)) = crate::components::language_servers::install_label(wb, command)
+            && !offered.contains(&server)
+        {
+            offered.push(server);
+            items.push(QuickItem { label, id: format!("{INSTALL}{server}"), ..Default::default() });
+        }
+    }
     items.push(QuickItem { label: "Restart Server".into(), id: "ferrum.lsp.restartServer".into(), ..Default::default() });
     items.push(QuickItem { label: "Show Log".into(), id: "ferrum.lsp.showLog".into(), ..Default::default() });
     items.push(QuickItem { label: "Show Resource Usage".into(), id: "ferrum.lsp.showResourceUsage".into(), ..Default::default() });
     items.push(QuickItem { label: "Show Problems".into(), id: "workbench.actions.view.problems".into(), ..Default::default() });
     open_pick(wb, "Language server", items, |wb, cx, it| {
-        if !it.id.is_empty() {
+        if let Some(server) = it.id.strip_prefix(INSTALL) {
+            crate::components::language_servers::install(wb, server);
+            cx.request_redraw();
+        } else if !it.id.is_empty() {
             wb.run_command(cx, &it.id, &Value::Null);
         }
     });
 }
+
+/// The payload of the status menu's "Install <server>" entry: this, then the server's name.
+const INSTALL: &str = "install:";
 
 /// "Configure Limit": open the user's settings.json at the memory limit key.
 pub fn configure_limit(wb: &mut Workbench, cx: &mut Cx) {

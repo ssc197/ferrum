@@ -31,6 +31,7 @@ pub mod font;
 mod grammar_native;
 pub mod grammar_prompt;
 pub mod grammars;
+pub mod language_servers;
 pub mod server;
 
 // `MANIFEST_TSV` and `BUILD_IDS`, written by `build.rs` (`embed_manifest`).
@@ -49,13 +50,14 @@ const NO_LIST: &str = "This build of Ferrum has no component list: nothing can b
 const OLD_VERSIONS: &str = "*old";
 
 /// What to do when a download is done: nothing more, resume a waiting connection, add the symbols
-/// font, or load the grammar group again.
+/// font, load the grammar group again, or start the language server the documents wait for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum After {
     Nothing,
     ResumeRemote,
     AddSymbolsFont,
     ReloadGrammars,
+    StartLanguageServer,
 }
 
 // ---------------------------------------------------------------- the manifest
@@ -142,7 +144,7 @@ pub fn title(id: &str) -> &'static str {
         "grammars-systems" => "Syntax highlighting: Systems",
         "grammars-scripting" => "Syntax highlighting: Scripting",
         "grammars-data" => "Syntax highlighting: Data and docs",
-        _ => "Component",
+        _ => ferrum_components::lsp::parse_id(id).map_or("Component", |(s, _)| s.long_title),
     }
 }
 
@@ -300,6 +302,8 @@ pub struct State {
     grammar_wakes: u64,
     /// The install prompts and notices of grammar groups (`grammar_prompt`).
     pub prompts: grammar_prompt::Prompts,
+    /// The install prompts of language servers (`language_servers`).
+    pub server_prompts: language_servers::Prompts,
 }
 
 fn fail(wb: &mut Workbench, id: &str, level: Level, text: &str) {
@@ -341,8 +345,9 @@ fn try_download(wb: &mut Workbench, id: &str, then: After) -> Result<(), String>
     let Some(e) = entry(id) else {
         return Err(if manifest().is_empty() { NO_LIST.to_string() } else { format!("This build of Ferrum has no download for {}.", title(id)) });
     };
-    // A grammar library built for another platform is never fetched: it could not be loaded.
-    if !grammars::for_this_platform(e) {
+    // A grammar library or a language server built for another platform is never fetched: it
+    // could not be loaded or run.
+    if !for_this_platform(e) {
         return Err(format!("{} is not available for this platform. Nothing was downloaded.", title(id)));
     }
     // Already running: nothing starts, but a follow-up asked for now is not lost.
@@ -485,7 +490,7 @@ fn in_use(e: &std::io::Error) -> bool {
 }
 
 pub fn remove(wb: &mut Workbench, id: &str) {
-    if !manifest::IDS.contains(&id) {
+    if !manifest::is_id(id) {
         return;
     }
     // A removal must not race the commit of a download of the same component.
@@ -633,6 +638,7 @@ fn then(wb: &mut Workbench, cx: &mut Cx, after: After, id: &str) {
                 grammars_arrived(wb, g, true);
             }
         }
+        After::StartLanguageServer => language_servers::arrived(wb, id),
     }
 }
 
@@ -746,8 +752,9 @@ pub fn rescan(wb: &mut Workbench) {
         s.again = true;
         return;
     }
+    // A language server has one entry per platform: only this platform's is a row.
     let entries: Vec<(Entry, Vec<(bool, PathBuf)>)> =
-        manifest().iter().filter(|e| !built_in(&e.id)).map(|e| (e.clone(), located(&e.id).into_iter().map(|(w, p)| (w == INSTALL_DIR, p)).collect())).collect();
+        manifest().iter().filter(|e| !built_in(&e.id) && language_servers::for_this_platform(&e.id)).map(|e| (e.clone(), located(&e.id).into_iter().map(|(w, p)| (w == INSTALL_DIR, p)).collect())).collect();
     let root = store().map(|s| s.root().to_path_buf());
     let (tx, rx) = crossbeam_channel::bounded(1);
     let waker = wb.waker.clone();
@@ -832,6 +839,8 @@ pub fn after_for(id: &str) -> After {
         After::AddSymbolsFont
     } else if id.starts_with("grammars-") {
         After::ReloadGrammars
+    } else if id.starts_with("lsp-") {
+        After::StartLanguageServer
     } else {
         After::Nothing
     }
@@ -871,9 +880,15 @@ pub fn state_text(wb: &Workbench, r: &RowState) -> String {
     }
 }
 
-/// False for a grammar group whose file in the component list is for another platform.
+/// False for a grammar group whose file in the component list is for another platform, and for
+/// a language server of another platform.
 pub fn available_here(id: &str) -> bool {
-    entry(id).is_none_or(grammars::for_this_platform)
+    entry(id).map_or_else(|| language_servers::for_this_platform(id), for_this_platform)
+}
+
+/// Can this platform use `e`'s file? Only grammar libraries and language servers are bound to one.
+pub fn for_this_platform(e: &Entry) -> bool {
+    grammars::for_this_platform(e) && language_servers::for_this_platform(&e.id)
 }
 
 /// Is `id` carried inside this executable: the grammar groups with `bundled-grammars`, the symbols
@@ -883,9 +898,9 @@ pub fn built_in(id: &str) -> bool {
 }
 
 /// Does this build offer `e` (a row, a download, an install from a file): a component it would use,
-/// so not one it carries inside, and no grammar library of another platform.
+/// so not one it carries inside, and no grammar library or language server of another platform.
 pub fn offered(e: &Entry) -> bool {
-    !built_in(&e.id) && grammars::for_this_platform(e)
+    !built_in(&e.id) && for_this_platform(e)
 }
 
 /// The button a row offers.
@@ -1274,6 +1289,7 @@ pub fn dump(wb: &Workbench) -> Value {
         "grammarFailed": g["grammarFailed"],
         "grammarDiscards": g["grammarDiscards"],
         "grammarPrompts": grammar_prompt::dump(wb),
+        "serverPrompts": language_servers::dump(wb),
         "grammarWakes": g["grammarWakes"],
         "grammarFromUi": wb.components.grammar_from_ui,
         "grammarMappings": mappings,
@@ -1312,6 +1328,7 @@ pub fn register(wb: &mut Workbench) {
                 Some("resumeRemote") => After::ResumeRemote,
                 Some("addSymbolsFont") => After::AddSymbolsFont,
                 Some("reloadGrammars") => After::ReloadGrammars,
+                Some("startLanguageServer") => After::StartLanguageServer,
                 Some(other) => {
                     log::warn!("ferrum.components.install: unknown \"then\": {other:?}");
                     After::Nothing
@@ -1328,6 +1345,9 @@ pub fn register(wb: &mut Workbench) {
     // The buttons of the prompt for a grammar group that is not installed.
     wb.commands.register(Command::new("ferrum.components.grammarsNotNow", "Not Now", |wb, _cx, a| grammar_prompt::not_now(wb, a)).category("Ferrum").hidden());
     wb.commands.register(Command::new("ferrum.components.grammarsDontAsk", "Don't Ask Again", |wb, _cx, a| grammar_prompt::dont_ask(wb, a)).category("Ferrum").hidden());
+    // The buttons of the prompt for a language server that is not installed.
+    wb.commands.register(Command::new("ferrum.components.serverNotNow", "Not Now", |wb, _cx, a| language_servers::not_now(wb, a)).category("Ferrum").hidden());
+    wb.commands.register(Command::new("ferrum.components.serverDontAsk", "Don't Ask Again", |wb, _cx, a| language_servers::dont_ask(wb, a)).category("Ferrum").hidden());
     wb.commands.register(
         Command::new("ferrum.components.cancel", "Cancel Component Download", |wb, cx, a| {
             if let Some(id) = id_arg(a) {

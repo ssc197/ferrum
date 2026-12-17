@@ -59,7 +59,7 @@
 @journal = ferrum:journal_* ferrum:signal_quit
 
 # Language servers.
-@lsp = ferrum-lsp:* ferrum:lsp ferrum:lsp_limits ferrum:lib:lsp
+@lsp = ferrum-lsp:* ferrum:lsp ferrum:lsp_limits ferrum:lsp_install ferrum:lib:lsp
 
 # Collaboration.
 @collab = ferrum-collab:* ferrum:collab ferrum:lib:collab
@@ -68,7 +68,7 @@
 @platform = ferrum-platform:* ferrum:cli_info ferrum:watcher_release ferrum:signal_quit ferrum:altgr_keys ferrum-term:*
 
 # Optional components and grammar packs.
-@components = ferrum-components:* ferrum-grammar-pack:* ferrum:components ferrum:components_font ferrum:components_grammars ferrum:forge_components ferrum:extensions_view ferrum:lib:components
+@components = ferrum-components:* ferrum-grammar-pack:* ferrum:components ferrum:components_font ferrum:components_grammars ferrum:lsp_install ferrum:forge_components ferrum:extensions_view ferrum:lib:components
 
 # The look: every suite that paints the window and so uses the shared widgets and the renderer.
 @ui = ferrum:forge_* ferrum:settings_ui ferrum:tooltips ferrum:title_bar_narrow ferrum:layout_controls ferrum:explorer_header ferrum:narrow_text ferrum:dialogs ferrum:brand_icons ferrum:extensions_view ferrum:chat_popups ferrum:chat_select ferrum:chat_links ferrum:chat_pickers ferrum:agent_mode_pane ferrum:agent_mode_nav ferrum:agent_mode_firstrun ferrum:toast_hover ferrum:vault_ui ferrum:vault_scale ferrum:lib:view_kit ferrum:lib:dropdown ferrum:lib:modal
