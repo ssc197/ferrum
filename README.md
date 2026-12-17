@@ -89,7 +89,7 @@ Every line describes code that is in the tree today.
 - Explorer, Quick Open, search and replace across a folder, Settings, four built-in themes, a terminal.
 - Source Control for git: status, staging, inline diff.
 - Language servers (LSP): diagnostics, completion, hover, signature help, go to definition, rename,
-  formatting, code actions. Any language with a language server works (for example rust-analyzer, pyright,
+  formatting, code actions. Any language with a language server works (for example rust-analyzer, ty or pyright,
   typescript-language-server, gopls, clangd, intelephense for PHP); you install the servers yourself.
   Highlighting covers the languages listed above; other languages get the language server's features without
   colours for now.

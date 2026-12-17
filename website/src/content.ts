@@ -182,7 +182,7 @@ export const FEATURES: FeatureGroup[] = [
       'Syntax highlighting (tree-sitter) for Bash, C, C++, CSS, Go, HTML, JavaScript, JSON, Markdown, Python, Rust, TOML, TSX, TypeScript and YAML.',
       'Explorer, Quick Open, search and replace across a folder, Settings, four built-in themes, a terminal.',
       'Source Control for git: status, staging, inline diff.',
-      'Language servers (LSP): diagnostics, completion, hover, signature help, go to definition, rename, formatting, code actions. Any language with a language server works (for example rust-analyzer, pyright, typescript-language-server, gopls, clangd, intelephense for PHP); you install the servers yourself. Other languages get the language server’s features without colours for now.',
+      'Language servers (LSP): diagnostics, completion, hover, signature help, go to definition, rename, formatting, code actions. Any language with a language server works (for example rust-analyzer, ty or pyright, typescript-language-server, gopls, clangd, intelephense for PHP); you install the servers yourself. Other languages get the language server’s features without colours for now.',
       'Crash recovery: unsaved changes are journaled and offered again after a crash. On by default.',
       'Workspace trust: an untrusted folder starts no language server and no agent.'
     ]

@@ -1075,7 +1075,9 @@ software presenter presented, `assert-presented` checks it equals a from-scratch
 `src/lsp/` (installed from `register_builtin_views`): sync, diagnostics + Problems panel
 (`workbench.panel.markers`), completion / snippets, hover, signature help, navigation +
 back/forward history, rename, formatting (incl. `editor.formatOnSave`, 750 ms bound), code
-actions. Servers come from `Language::lsp`, overridable with `ferrum.lsp.servers`
+actions. Servers come from `Language::lsp` (and `Language::lsp_alt`: a language's other default
+servers, carried as `ServerConfig::alternatives`; the manager starts the first whose program the
+command check finds, here or on the remote host), overridable with `ferrum.lsp.servers`
 (`{ "rust": { "command", "args", "initializationOptions", "env", "enabled" } }`) and
 `ferrum.lsp.enabled` (user layer only while the folder is untrusted — and then no server runs
 at all). State for tests is dumped under `/lsp`. `ferrum-fake-lsp`
