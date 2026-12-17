@@ -183,6 +183,7 @@ struct Forge {
     typed: String,
     hover_row: usize,
     /// A 600 x 330 quick-input-like popup at the top: `None`, or
+    /// drawn plain, or as a floating panel with its shadow.
     popup: Popup,
     /// Text typed into the popup's input.
     popup_text: String,

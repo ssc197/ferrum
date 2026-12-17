@@ -109,8 +109,7 @@
 /// no client variable, OSC 52 denied, stopped with the server on Linux together with its
 /// background jobs except those left by a shell that exited on its own, no frame while
 /// hidden). Nothing branches on this
-/// number
-/// A protocol 19 server does
+/// number (the client checks the capability, the server the field). A protocol 19 server does
 /// not list the capability and would read the record without `chat` (a plain terminal, with
 /// `FERRUM_REMOTE` and its own `FERRUM_` names): the client sends no `chat` to it and a
 /// terminal in a chat does not start in that window (reconnect to update). A protocol 19

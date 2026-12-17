@@ -396,9 +396,8 @@ fn the_vault_address_is_never_inherited() {
 /// The login environment capture ON (as on a real host): neither a `FERRUM_` name the server
 /// was started with nor one the rc file exports (also mixed case, also the Vault's address in
 /// three spellings, also `FERRUM_REMOTE`) reaches the chat shell; and the server adds no
-/// `FERRUM_REMOTE`. An ordinary rc variable does (control).
-/// `no_ferrum_name_of_the_login_environment_or_the_client_reaches_the_shell`; a client's
-/// variables are refused now: `a_chat_terminal_with_client_variables_is_refused`.)
+/// `FERRUM_REMOTE`. An ordinary rc variable does (control). (A client's
+/// variables are refused: `a_chat_terminal_with_client_variables_is_refused`.)
 #[test]
 fn no_ferrum_name_of_the_login_environment_reaches_the_shell() {
     let profile = "export ferrum_from_rc=zq7canary-rc\nexport Ferrum_Rc_Mixed=zq7canary-rc2\nexport FERRUM_RC_UPPER=zq7canary-rc3\nexport PLAIN_FROM_RC=yes\n\

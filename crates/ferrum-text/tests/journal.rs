@@ -260,6 +260,7 @@ fn lost_tail_on_frame_boundary_is_not_a_clean_close() {
     assert_eq!(r.status, RecoveryStatus::NothingToRecover, "a clean close restores nothing");
 }
 
+/// A record written twice is reported as a loss and its op is applied once.
 #[test]
 fn duplicated_record_is_reported_and_never_applied_twice() {
     let s = session("x\n", &[&ins(0, "a"), &ins(1, "b"), &ins(2, "c")]);
