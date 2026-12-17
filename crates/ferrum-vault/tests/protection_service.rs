@@ -962,7 +962,7 @@ fn the_service_is_silent_when_idle_after_a_switch() {
 
 // ------------------------------------------------------------------- Agent Mode and the sealed copy
 
-/// Vault in Agent Mode and the sealed copy survive both switches
+/// Vault in Agent Mode and the sealed copy survive both switches.
 #[test]
 fn agent_mode_survives_both_switches() {
     let mut f = Fx::key_store();

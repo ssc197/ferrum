@@ -655,7 +655,7 @@ fn a_grant_that_cannot_be_saved_sends_nothing() {
         std::fs::remove_file(&planted).unwrap();
         std::fs::create_dir(&planted).unwrap();
         std::fs::write(planted.join("x"), b"x").unwrap();
-    })); // (as above)
+    }));
     assert_eq!(err(f.decide(c.call, CardDecision::AllowReadsInFolder)), ("denied".into(), NOT_SAVED.into()));
     assert_eq!(f.copy(), copy, "the grant left the copy again");
     std::fs::remove_dir_all(&path).unwrap();

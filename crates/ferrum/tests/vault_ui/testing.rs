@@ -106,6 +106,7 @@ fn test_all_shows_progress_and_finishes() {
     assert!(first["text"] == "" || first["text"].is_null(), "no Cancel on the note: {first}");
     // the note went, the timer stopped, and nothing woke for 3 s
     let (a, b) = (state(&e, "a.json"), state(&e, "b.json"));
+    // (below the status row on Windows)
     assert_eq!(below_status(a["vault"]["tree"]["list"].as_array().unwrap())[0]["kind"], "Template", "the note went");
     assert_eq!(a["wakes"], b["wakes"], "woke after the run");
     assert_eq!(a["redraws"], b["redraws"]);

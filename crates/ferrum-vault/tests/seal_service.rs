@@ -1899,12 +1899,12 @@ fn a_failed_write_says_what_happened_and_never_restored() {
             assert!(m.contains(&n), "names {n}: {m}");
         }
         assert_eq!(r.f.discarded().len(), usize::from(written.is_some()), "{:?}", r.f.discarded()); // (a backup only of the file that was written)
-        for (f, b) in kept.iter().zip(&before) { // (as above)
-            assert_eq!(&std::fs::read(root.join(f)).unwrap(), b, "{f} is as it was"); // (as above)
+        for (f, b) in kept.iter().zip(&before) {
+            assert_eq!(&std::fs::read(root.join(f)).unwrap(), b, "{f} is as it was");
         }
-        if written.is_none() { // (as above)
-            assert!(m.ends_with("Nothing was changed."), "{m}"); // (as above)
-        } // (as above)
+        if written.is_none() {
+            assert!(m.ends_with("Nothing was changed."), "{m}");
+        }
         assert!(!r.f.notices().iter().any(|n| n.starts_with(RESTORED)), "{:?}", r.f.notices());
         // the next snapshot is true: what is on disk now
         let snap = r.f.last.clone().unwrap();

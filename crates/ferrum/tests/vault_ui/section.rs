@@ -106,6 +106,7 @@ fn the_section_lists_templates_projects_and_environments() {
     assert_eq!(list[0]["key"], "t:catalogs");
     assert_eq!(list[2]["key"], "i:catalogs/catalog/stage");
     assert_eq!((list[0]["indent"].as_u64(), list[1]["indent"].as_u64(), list[2]["indent"].as_u64()), (Some(0), Some(1), Some(2)));
+    // (counted with the status row on Windows)
     assert_eq!(t["rows"].as_u64(), Some(5 + status_rows() as u64), "no row of the Vault's own on top: the view's title is its header");
     assert_eq!((t["shown"].as_u64(), t["total"].as_u64()), (Some(3), Some(3)));
     assert!(list[0]["rect"].is_array() && list[0]["twistie"].is_array(), "painted rows carry their rects: {}", list[0]);
@@ -194,6 +195,7 @@ fn the_view_has_no_header_row_of_its_own() {
     assert_eq!(code, 0, "{out}");
     let t = tree(&e, "a.json");
     assert!(t["list"].as_array().unwrap().iter().all(|r| r["label"] != "Vault" && r["kind"] != "Header"), "{}", t["list"]);
+    // (counted with the status row on Windows)
     assert_eq!(below_status(t["list"].as_array().unwrap())[0]["kind"], "Template", "{}", t["list"]);
     assert!(t.get("sectionCollapsed").is_none(), "nothing collapses the whole view: {t}");
     // no connections: the hint is the one row
@@ -258,6 +260,7 @@ fn a_long_description_is_cut_not_overlapping() {
     );
     let (code, out) = run(&e, &s);
     assert_eq!(code, 0, "{out}");
+    // (counted with the status row on Windows)
     let row = below_status(tree(&e, "a.json")["list"].as_array().unwrap())[0].clone();
     assert_eq!(row["count"], serde_json::json!([1, 1]), "{row}");
     let r: Vec<f64> = row["rect"].as_array().expect("painted").iter().map(|v| v.as_f64().unwrap()).collect();
@@ -944,7 +947,7 @@ fn the_palette_has_exactly_the_vault_commands() {
     // Keys has no palette title: it needs a row to say whose keys (a row menu entry).
     let mut want: Vec<String> = [
         "Add Connection Template...",
-        "Add Key", // Add Key)
+        "Add Key",
         "Add Connection Instance...",
         "Import Connection Keys...",
         "Test Connections",
