@@ -822,17 +822,21 @@ pub fn drain_clicks(wb: &mut Workbench, cx: &mut Cx) -> bool {
 }
 
 /// "Install it in WSL with `…`": the install command of the usual server for `lang`
-/// (`remote`: the host's label).
+/// (`remote`: the host's label). A server that runs on Node.js says so.
 pub fn install_hint(lang: &str, remote: Option<&str>) -> Option<String> {
     let windows = remote.is_none() && cfg!(windows);
-    let cmd = match lang {
-        "typescript" | "javascript" | "typescriptreact" | "javascriptreact" => "npm install -g typescript-language-server typescript`",
-        "python" => "npm install -g pyright` (or `pip install python-lsp-server`)",
-        "rust" => "rustup component add rust-analyzer`",
-        "go" => "go install golang.org/x/tools/gopls@latest`",
-        "c" | "cpp" if windows => "winget install LLVM.LLVM`",
-        "c" | "cpp" if cfg!(target_os = "macos") && remote.is_none() => "brew install llvm`",
-        "c" | "cpp" => "sudo apt install clangd`",
+    const NODE: &str = " (needs Node.js)";
+    let (cmd, note) = match lang {
+        "typescript" | "javascript" | "typescriptreact" | "javascriptreact" => ("npm install -g typescript-language-server typescript", NODE),
+        "python" => ("uv tool install ty", " (or `pip install ty`)"),
+        "rust" => ("rustup component add rust-analyzer", ""),
+        "go" => ("go install golang.org/x/tools/gopls@latest", ""),
+        "c" | "cpp" if windows => ("winget install LLVM.LLVM", ""),
+        "c" | "cpp" if cfg!(target_os = "macos") && remote.is_none() => ("brew install llvm", ""),
+        "c" | "cpp" => ("sudo apt install clangd", ""),
+        "json" | "jsonc" | "html" | "css" => ("npm install -g vscode-langservers-extracted", NODE),
+        "yaml" => ("npm install -g yaml-language-server", NODE),
+        "shellscript" => ("npm install -g bash-language-server", NODE),
         _ => return None,
     };
     let place = match remote {
@@ -841,5 +845,56 @@ pub fn install_hint(lang: &str, remote: Option<&str>) -> Option<String> {
         None if windows => "in PowerShell".to_string(),
         None => "in a terminal".to_string(),
     };
-    Some(format!("Install it {place} with `{cmd}"))
+    Some(format!("Install it {place} with `{cmd}`{note}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::install_hint;
+
+    #[test]
+    fn the_python_hint_names_ty() {
+        assert_eq!(install_hint("python", Some("WSL: Ubuntu")).unwrap(), "Install it in WSL with `uv tool install ty` (or `pip install ty`)");
+        assert_eq!(install_hint("python", Some("devbox")).unwrap(), "Install it on devbox with `uv tool install ty` (or `pip install ty`)");
+        let here = if cfg!(windows) { "in PowerShell" } else { "in a terminal" };
+        assert_eq!(install_hint("python", None).unwrap(), format!("Install it {here} with `uv tool install ty` (or `pip install ty`)"));
+        assert!(!install_hint("python", None).unwrap().contains("Node"));
+    }
+
+    #[test]
+    fn a_server_that_runs_on_node_says_so() {
+        let node = [
+            ("typescript", "typescript-language-server typescript"),
+            ("javascript", "typescript-language-server typescript"),
+            ("typescriptreact", "typescript-language-server typescript"),
+            ("javascriptreact", "typescript-language-server typescript"),
+            ("json", "vscode-langservers-extracted"),
+            ("jsonc", "vscode-langservers-extracted"),
+            ("html", "vscode-langservers-extracted"),
+            ("css", "vscode-langservers-extracted"),
+            ("yaml", "yaml-language-server"),
+            ("shellscript", "bash-language-server"),
+        ];
+        for (lang, package) in node {
+            assert_eq!(install_hint(lang, Some("WSL: Ubuntu")).unwrap(), format!("Install it in WSL with `npm install -g {package}` (needs Node.js)"), "{lang}");
+            let here = if cfg!(windows) { "in PowerShell" } else { "in a terminal" };
+            assert_eq!(install_hint(lang, None).unwrap(), format!("Install it {here} with `npm install -g {package}` (needs Node.js)"), "{lang}");
+        }
+        // Every language whose default server is one of the Node servers has such a hint.
+        for l in ferrum_syntax::LanguageRegistry::builtin().languages() {
+            let Some(c) = &l.lsp else { continue };
+            let on_node = ["typescript-language-server", "vscode-json-language-server", "vscode-html-language-server", "vscode-css-language-server", "yaml-language-server", "bash-language-server"];
+            if on_node.contains(&c.command) {
+                assert!(install_hint(l.id, None).is_some_and(|h| h.ends_with("(needs Node.js)")), "{}", l.id);
+            }
+        }
+    }
+
+    #[test]
+    fn the_other_hints_keep_their_command_and_place() {
+        assert_eq!(install_hint("rust", Some("WSL: Ubuntu")).unwrap(), "Install it in WSL with `rustup component add rust-analyzer`");
+        assert_eq!(install_hint("go", Some("devbox")).unwrap(), "Install it on devbox with `go install golang.org/x/tools/gopls@latest`");
+        assert_eq!(install_hint("c", Some("devbox")).unwrap(), "Install it on devbox with `sudo apt install clangd`");
+        assert_eq!(install_hint("plaintext", None), None);
+    }
 }

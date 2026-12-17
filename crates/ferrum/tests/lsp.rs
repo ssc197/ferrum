@@ -1360,13 +1360,13 @@ fn ctrl_click_in_restricted_mode_and_missing_server_notice() {
     let (x, y) = point_of(&e, &f, 4, 3);
     let (code, err, st) = run(&e, &format!("settle\nctrlclick {x} {y}\nwait-for 3000 /active/cursors/0/line == 1\nwait-for 3000 /toasts contains \"Restricted Mode\""), &[&p(&e.ws), &p(&f)]);
     assert_eq!(code, 0, "{err}\n{}", st["toasts"]);
-    let e = env_with(json!({}), json!({ "ferrum.lsp.servers": { "rust": { "command": FAKE, "args": [] }, "python": { "command": "pyright-langserver", "args": ["--stdio"] } } }));
+    let e = env_with(json!({}), json!({ "ferrum.lsp.servers": { "rust": { "command": FAKE, "args": [] }, "python": { "command": "no-such-python-server" } } }));
     let f = e.ws.join("main.py");
     std::fs::write(&f, "x = 1\n").unwrap();
-    let (code, err, st) = run(&e, "settle\nwait-for 10000 /toasts contains \"pyright\"\nsettle", &[&p(&e.ws), &p(&f)]);
+    let (code, err, st) = run(&e, "settle\nwait-for 10000 /toasts contains \"no-such-python-server\"\nsettle", &[&p(&e.ws), &p(&f)]);
     assert_eq!(code, 0, "{err}\n{}", st["toasts"]);
     let msg = st["toasts"].to_string();
-    assert!(msg.contains("npm install -g pyright"), "{msg}");
+    assert!(msg.contains("uv tool install ty"), "{msg}");
 }
 
 /// `$/progress` shows in the status bar item; `window/logMessage` lands in the log.
