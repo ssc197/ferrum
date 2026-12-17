@@ -1512,4 +1512,49 @@ mod tests {
         assert_eq!(answered_end(&r, &Choice::AllowOnce), Some(End::Pending));
         assert_eq!(answered_end(&r, &Choice::Deny), None);
     }
+
+    #[test]
+    fn a_read_the_path_rules_make_ask_says_why_and_names_the_rule_it_offers() {
+        use ferrum_vault::service::PathOffer;
+        let mut f = facts();
+        (f.write, f.method, f.body, f.body_bytes) = (false, "GET".into(), None, 0);
+        f.path_rule = Some(PathRuleAsk::RuleAsks);
+        let c = card_of(&f, "Claude Code", "7");
+        assert!(c.facts.iter().any(|x| x == PATH_RULE_ASKS) && !c.facts.iter().any(|x| x == NO_PATH_RULE), "{:?}", c.facts);
+        assert_eq!((c.allow_path.clone(), c.reads_grant_label.clone()), (None, None));
+        assert_eq!(decision_of(&Choice::AllowPathAlways, &c), None, "not on a card that does not offer it");
+        f.path_rule = Some(PathRuleAsk::NoRuleAllows);
+        let c = card_of(&f, "Claude Code", "7");
+        assert!(c.facts.iter().any(|x| x == NO_PATH_RULE), "{:?}", c.facts);
+        assert!(!c.facts.iter().any(|x| x.starts_with("Always Allow adds") || x == ALSO_ALLOWS), "{:?}", c.facts);
+        assert_eq!(c.allow_path, None);
+        // the rule the service offers, whole, and what else it allows
+        f.allow_path = Some(PathOffer { method: "GET".into(), pattern: "/customers/*".into() });
+        let c = card_of(&f, "Claude Code", "7");
+        assert_eq!(c.allow_path, Some(("GET".into(), "/customers/*".into())));
+        let adds = format!("Always Allow adds this path rule to {}: allow GET /customers/*", f.template);
+        let at = c.facts.iter().position(|x| *x == adds).unwrap_or_else(|| panic!("{:?}", c.facts));
+        assert_eq!(c.facts[at + 1], ALSO_ALLOWS);
+        assert_eq!(c.facts[at - 1], NO_PATH_RULE);
+        assert_eq!(fact_place(&adds), FactPlace::Facts);
+        assert_eq!(decision_of(&Choice::AllowPathAlways, &c), Some(CardDecision::AllowPathAlways));
+        assert_eq!(answered_label(&c, &Choice::AllowPathAlways).as_deref(), Some("Allowing this path: sending\u{2026}"));
+        // a pattern without a wildcard allows that path only
+        f.allow_path = Some(PathOffer { method: "HEAD".into(), pattern: "/reports/daily".into() });
+        let c = card_of(&f, "Claude Code", "7");
+        assert!(c.facts.iter().any(|x| x.ends_with(": allow HEAD /reports/daily")) && !c.facts.iter().any(|x| x == ALSO_ALLOWS), "{:?}", c.facts);
+        // never rendered where it may not be offered, whatever the facts hold
+        let offered = f.clone();
+        let changes: [fn(&mut CardFacts); 6] = [|f: &mut CardFacts| f.write = true, |f: &mut CardFacts| f.deletes = true, |f: &mut CardFacts| f.protected = true, |f: &mut CardFacts| f.path_rule = Some(PathRuleAsk::RuleAsks), |f: &mut CardFacts| f.path_rule = None, |f: &mut CardFacts| {
+            f.budget = Some(ferrum_vault::service::Budget { used: 1, per_day: 1, more: 1 })
+        }];
+        for change in changes {
+            let mut f = offered.clone();
+            change(&mut f);
+            let c = card_of(&f, "Claude Code", "7");
+            assert_eq!(c.allow_path, None, "{f:?}");
+            assert!(!c.facts.iter().any(|x| x.starts_with("Always Allow adds") || x == ALSO_ALLOWS), "{:?}", c.facts);
+            assert_eq!(decision_of(&Choice::AllowPathAlways, &c), None);
+        }
+    }
 }
