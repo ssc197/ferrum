@@ -134,6 +134,7 @@ pub struct Metrics {
     pub editor_line_h: f32,
     pub editor_adv: f32,
     /// `ferrum.density` and the sizes it sets (zoomed), computed here
+    /// for the chrome.
     pub density: Density,
     pub row_h: f32,
     pub tab_h: f32,

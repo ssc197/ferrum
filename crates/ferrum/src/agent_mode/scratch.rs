@@ -658,7 +658,8 @@ fn root_display() -> Option<String> {
     root().ok().map(|r| r.to_string_lossy().into_owned())
 }
 
-/// Scripted tests only: `ferrum.agentMode.test.newChatNoProject`
+/// Scripted tests only: `ferrum.agentMode.test.newChatNoProject` (it reaches
+/// [`new_chat`] directly, without Agent Mode's menu).
 pub fn register_commands(wb: &mut Workbench) {
     wb.commands.register(crate::commands::Command::new("ferrum.agentMode.test.newChatNoProject", "New Chat Without a Project (test)", |wb, _cx, _| new_chat(wb)).test_only());
 }
