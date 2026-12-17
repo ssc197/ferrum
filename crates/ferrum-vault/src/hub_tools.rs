@@ -19,7 +19,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{Map, Value, json};
 
-use crate::engine::{Access, ReadPolicy, needs_approval};
+use crate::engine::{Access, ReadPolicy, needs_approval, path_rules};
 use crate::hub::{DescribeArgs, ListArgs, shown};
 use crate::model::{Connections, Folders, Instance, Reads, Template};
 use crate::openapi::{self, Reduced};
@@ -170,7 +170,7 @@ fn project_names<'a>(conns: &'a Connections, t: &'a Template) -> BTreeSet<&'a st
 
 fn summary(conns: &Connections, t: &Template) -> Value {
     let environments: Vec<Value> = t.environments.iter().map(|e| json!({"name": e.name, "protected": e.protected, "reads": reads(e.reads)})).collect();
-    json!({
+    let mut out = json!({
         "name": t.name,
         "description": t.description,
         "reference_format": reference_format(t),
@@ -179,7 +179,13 @@ fn summary(conns: &Connections, t: &Template) -> Value {
         "methods": t.methods,
         "has_notes": !t.notes.trim().is_empty(),
         "has_openapi": t.openapi.as_ref().is_some_and(|o| o.sha256.is_some()),
-    })
+    });
+    // A key with path rules: its reads run without asking on the paths `describe_connection`
+    // lists only. (No member for a key without rules.)
+    if !t.path_rules.is_empty() {
+        out["has_path_rules"] = Value::Bool(true);
+    }
+    out
 }
 
 /// The cursor's key: the template asked for, or `*` (every template on for the folder).
@@ -247,6 +253,10 @@ fn instance_row(t: &Template, i: &Instance, folders: &Folders, folder: &str, fac
     });
     if let (Some(w), Value::Object(m)) = (why, &mut row) {
         m.insert("why".into(), Value::String(w));
+    }
+    // A key with path rules: "allow" holds for the paths `describe_connection` lists only.
+    if allowed && !t.path_rules.is_empty() {
+        row["allowed_paths_only"] = Value::Bool(true);
     }
     row
 }
@@ -324,6 +334,9 @@ pub fn list(conns: &Connections, folders: &Folders, folder: Option<&str>, facts:
     Ok(json!({"instances": rows, "total": total, "next_cursor": next}))
 }
 
+/// What `describe_connection` says beside a key's allowed paths.
+pub const OTHER_PATHS_ASK: &str = "A read of a path that is not listed here waits for the user's approval. In a pattern, * stands for one path segment and ** for the rest of the path.";
+
 /// `describe_connection` for `folder`. `doc`: the template's stored document as the
 /// service's cache gives it (None: no document, or one that does not match the copy).
 pub fn describe(conns: &Connections, folders: &Folders, folder: Option<&str>, doc: Option<&Reduced>, a: &DescribeArgs) -> Result<Value, (String, String)> {
@@ -346,6 +359,15 @@ pub fn describe(conns: &Connections, folders: &Folders, folder: Option<&str>, do
             "limits": {"per_second": t.limits.per_second, "concurrent": t.limits.concurrent, "timeout_secs": t.limits.timeout_secs},
         },
     });
+    // A key with path rules: the paths its `allow` rules name, so the agent can stay on them,
+    // and that every other read asks. The Vault's tools do not list an `ask` or `block` rule
+    // (the rules are in the key's plain file, like its other settings). A key without rules
+    // has neither member.
+    if !t.path_rules.is_empty() {
+        let allowed: Vec<Value> = path_rules::allowed(&t.path_rules).into_iter().map(|r| json!({"method": r.method, "path": r.path})).collect();
+        out["rules"]["allowed_paths"] = Value::Array(allowed);
+        out["rules"]["other_paths"] = Value::String(OTHER_PATHS_ASK.into());
+    }
     let Value::Object(m) = &mut out else { unreachable!("an object literal") };
     let Some(doc) = doc else {
         m.insert("openapi".into(), Value::Null);

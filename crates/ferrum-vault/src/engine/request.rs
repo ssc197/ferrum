@@ -73,6 +73,15 @@ pub struct Prepared {
     pub max_response_bytes: usize,
 }
 
+impl Prepared {
+    /// The path under the key's base, without the query, as it will be sent: what the key's
+    /// path rules are matched against. (A path holds no `?`, so everything before the first
+    /// one of `path_and_query` is the path.)
+    pub fn path(&self) -> &str {
+        self.path_and_query.split('?').next().unwrap_or("")
+    }
+}
+
 /// 2: read or write. `GET` / `HEAD` read; a `POST` whose path matches a `read_posts` pattern
 /// (`*` = one segment) reads; everything else writes.
 pub fn classify(method: &str, path: &str, read_posts: &[String]) -> Access {
@@ -85,9 +94,7 @@ pub fn classify(method: &str, path: &str, read_posts: &[String]) -> Access {
 
 /// A `read_posts` pattern: segments compared exactly, `*` matches one non-empty segment.
 fn path_matches(pattern: &str, path: &str) -> bool {
-    let p: Vec<&str> = pattern.trim_start_matches('/').split('/').collect();
-    let s: Vec<&str> = path.trim_start_matches('/').split('/').collect();
-    p.len() == s.len() && p.iter().zip(&s).all(|(a, b)| (*a == "*" && !b.is_empty()) || a == b)
+    super::path_rules::read_post_matches(pattern, path)
 }
 
 /// Headers the agent may set, besides the template's `agent_headers`.

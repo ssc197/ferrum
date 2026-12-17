@@ -439,6 +439,7 @@ impl TemplateForm {
             log_query_values: false,
             allow_in_routines: false,
             vars: Vec::new(),
+            path_rules: Vec::new(),
             extra: Map::new(),
         };
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);

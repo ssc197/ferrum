@@ -25,6 +25,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+use crate::engine::path_rules::PathRule;
 use crate::model::{Connections, FolderState, Folders, Instance, LastTest, Limits, MAX_FOLDERS, OpenApiRef, Reads, Reference, Template};
 use crate::openapi::sha256_hex;
 use crate::secret::Bound;
@@ -608,13 +609,28 @@ fn label_of(member: &str) -> &str {
         "log_query_values" => "log query values",
         "allow_in_routines" => "routines",
         "vars" => "variables",
+        "path_rules" => "path rules",
         m => m,
     }
 }
 
 /// Members shown one row per item (an object's keys, a list's positions from 1), each
 /// item whole: what decides where a key goes or what an agent may send is never cut.
-const ITEMISED: [&str; 8] = ["auth", "extra_secret_headers", "methods", "read_posts", "fixed_headers", "agent_headers", "test", "vars"];
+const ITEMISED: [&str; 9] = ["auth", "extra_secret_headers", "methods", "read_posts", "fixed_headers", "agent_headers", "test", "vars", "path_rules"];
+
+/// The copy's side of a path rule that only the files hold while the copy has none for the
+/// key: the rules are not applied, and until the user confirms every read of the key asks.
+pub const RULES_DROPPED: &str = "(dropped from the confirmed settings: every read asks until you confirm)";
+
+/// One path rule as shown: `GET /customers/* -> allow`, whole and escaped (anything that is
+/// not a rule of that shape as its JSON).
+fn rule_item(v: Option<&Value>) -> String {
+    let text = |m: &str| v.and_then(|v| v.get(m)).and_then(Value::as_str);
+    match (v, text("method"), text("path"), text("then")) {
+        (Some(Value::Object(o)), Some(method), Some(path), Some(then)) if o.len() == 3 => escape(&format!("{method} {path} -> {then}")),
+        _ => item(v),
+    }
+}
 
 /// Members whose text is only shown to people (cut past 200 characters, saying so).
 const PROSE: [&str; 2] = ["description", "notes"];
@@ -891,8 +907,16 @@ fn template_rows(out: &mut Out, name: &str, copy: Option<&Template>, file: Optio
                 if copy.is_some() && cv == fv {
                     continue;
                 }
-                let was = if copy.is_none() { NOT_CONFIRMED.to_string() } else { item(cv) };
-                out.push(format!("{name}: {label} {sub}"), was, item(fv), changed, serde_json::json!([cv, fv]));
+                let rules = k == "path_rules";
+                let shown = |v: Option<&Value>| if rules { rule_item(v) } else { item(v) };
+                let was = if copy.is_none() {
+                    NOT_CONFIRMED.to_string()
+                } else if rules && ci.is_empty() {
+                    RULES_DROPPED.to_string()
+                } else {
+                    shown(cv)
+                };
+                out.push(format!("{name}: {label} {sub}"), was, shown(fv), changed, serde_json::json!([cv, fv]));
             }
             continue;
         }
@@ -1200,11 +1224,19 @@ fn file_instances(files: &Connections) -> BTreeMap<String, &Instance> {
 
 /// The copy's template `name` as calls use it: the copy's members, and the files' `limits`
 /// (not sealed: the worst an edit does is more or fewer requests to the same sealed
-/// address; the defaults when the files lack the template).
+/// address; the defaults when the files lack the template). A key whose path rules only the
+/// files hold gets the one rule that matches nothing (`PathRule::matches_nothing`).
 pub fn template_for_calls(sealed: &Sealed, files: &Connections, name: &str) -> Option<Template> {
     let mut t = sealed.templates.get(name)?.clone();
     t.name = name.to_string();
     t.limits = files.template(name).map(|f| f.limits).unwrap_or_default();
+    // Path rules come from the copy only: the files can add, change or remove none. Rules that
+    // only the files hold (the copy was written without them) are not applied either; they
+    // say the key had rules, so until the user confirms it is judged as a key whose rules
+    // allow nothing, and every read of it asks.
+    if t.path_rules.is_empty() && files.template(name).is_some_and(|f| !f.path_rules.is_empty()) {
+        t.path_rules = vec![PathRule::matches_nothing()];
+    }
     Some(t)
 }
 
