@@ -232,6 +232,8 @@ struct Slot {
     stopping: Option<Arc<AtomicBool>>,
     /// The running program is one the embedder installed ([`LspManager::set_own_programs`]).
     own: bool,
+    /// The program the command check answered for the last start.
+    program: Option<PathBuf>,
 }
 
 pub struct LspManager {
@@ -385,6 +387,38 @@ impl LspManager {
         true
     }
 
+    /// Stop every server whose program `is` accepts (asked with the path the command check
+    /// answered for its last start) and keep it stopped until [`restart`](Self::restart): the
+    /// file of a program that is to be removed must not be running, and must not be started
+    /// again while it goes. Never blocks: each process ends on a detached thread (graceful,
+    /// then killed with its whole tree). Returns, for each such server, its key and a flag that
+    /// is set once its process tree is gone (at once for one that was not running). Servers
+    /// started from any other program are not touched.
+    pub fn stop_programs(&mut self, is: &dyn Fn(&Path) -> bool) -> Vec<(ServerKey, Arc<AtomicBool>)> {
+        let timeout = self.options.shutdown_timeout;
+        let mut stopped = Vec::new();
+        for (key, slot) in self.servers.iter_mut() {
+            if !slot.program.as_deref().is_some_and(is) {
+                continue;
+            }
+            // Running, or between a crash (or a requested restart) and its next start.
+            if slot.client.is_none() && slot.restart_at.is_none() {
+                continue;
+            }
+            if let Some(id) = slot.sup_id.take() {
+                self.sup.unregister(id);
+            }
+            if let Some(c) = slot.client.take() {
+                slot.stopping = Some(detach_stop(c, timeout, self.waker.clone()));
+            }
+            let gone = slot.stopping.get_or_insert_with(|| Arc::new(AtomicBool::new(true))).clone();
+            slot.status = ServerStatus::Backoff;
+            slot.restart_at = None;
+            stopped.push((key.clone(), gone));
+        }
+        stopped
+    }
+
     /// Validate / resolve every server command right before it is spawned (see
     /// [`CommandCheck`]). Without a check the command is spawned as configured.
     pub fn set_command_check(&mut self, check: CommandCheck) {
@@ -487,6 +521,7 @@ impl LspManager {
                     mem_kills: Vec::new(),
                     stopping: None,
                     own: false,
+                    program: None,
                 },
             );
             self.start_slot(&key, false);
@@ -786,10 +821,12 @@ impl LspManager {
         slot.stopping = None;
         let mut config = slot.config.clone();
         slot.own = false;
+        slot.program = None;
         if let Some(check) = &self.command_check {
             match check_first(check, &mut config, &key.root) {
                 Ok(program) => {
                     slot.own = self.own_programs.as_ref().is_some_and(|own| own(&program));
+                    slot.program = Some(program.clone());
                     config.command = program.to_string_lossy().into_owned();
                 }
                 Err(crate::ProgramError::NotFound(why)) => {

@@ -420,11 +420,30 @@ pub fn cancel(wb: &mut Workbench, id: &str) {
     }
 }
 
+/// How long a removal waits for the language servers it stopped to end. A server that does not
+/// answer is killed after two steps of the manager's shutdown time (1.5 s each), so this is
+/// reached only when something is badly wrong; the removal is tried then all the same.
+const STOP_WAIT: std::time::Duration = std::time::Duration::from_secs(8);
+
+/// Wait, at most [`STOP_WAIT`], until every flag is set (each: the process tree of a stopped
+/// language server is gone). On the removal thread, never on the UI thread.
+fn wait_stopped(gone: &[std::sync::Arc<std::sync::atomic::AtomicBool>]) {
+    let deadline = std::time::Instant::now() + STOP_WAIT;
+    while gone.iter().any(|g| !g.load(std::sync::atomic::Ordering::SeqCst)) && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
 /// Remove this version's copy of `id` (a thread: `remove_dir_all`), or with `None` the stored
 /// versions other than this one's. A grammar group that is in use (Windows: a loaded library, error 32
 /// or 5) is recorded for the next start; every other failure is reported with its message.
+///
+/// A language server: the servers running from Ferrum's copy are stopped first (a running
+/// program cannot be deleted on Windows) and the thread waits for them to end before it removes
+/// the file, with every other stored copy of that server.
 fn remove_on_thread(wb: &mut Workbench, id: Option<&str>) {
     let Some(store) = store() else { return fail(wb, id.unwrap_or(OLD_VERSIONS), Level::Error, NO_STORE) };
+    let stopped = id.map(|id| language_servers::stop_for_removal(wb, id)).unwrap_or_default();
     let removals = wb.components.removals.get_or_insert_with(|| {
         let (tx, rx) = crossbeam_channel::unbounded();
         Removals { tx, rx, pending: 0 }
@@ -432,12 +451,18 @@ fn remove_on_thread(wb: &mut Workbench, id: Option<&str>) {
     let tx = removals.tx.clone();
     let waker = wb.waker.clone();
     let id = id.map(str::to_string);
+    let asked = id.clone();
     let root = store.root().to_path_buf();
     let injected = script_mode();
     let spawned = std::thread::Builder::new().name("ferrum-components-remove".into()).spawn(move || {
         wait_for_retry();
+        wait_stopped(&stopped);
         let store = Store::new(root);
         let (key, result) = match &id {
+            Some(id) if id.starts_with("lsp-") => {
+                let r = store.versions_of(id).iter().try_for_each(|v| remove_one(&store, id, v, injected));
+                (id.clone(), r.map_or_else(|e| Removed::Failed(e.to_string()), |()| Removed::Done(1)))
+            }
             Some(id) => match remove_one(&store, id, VERSION, injected) {
                 Ok(()) => (id.clone(), Removed::Done(1)),
                 Err(e) if id.starts_with("grammars-") && in_use(&e) => match append_pending(store.root(), id, VERSION) {
@@ -447,7 +472,7 @@ fn remove_on_thread(wb: &mut Workbench, id: Option<&str>) {
                 Err(e) => (id.clone(), Removed::Failed(e.to_string())),
             },
             None => {
-                let found = store.other_versions(VERSION);
+                let found = store.other_versions(VERSION, manifest());
                 let r = found.iter().try_for_each(|(i, v, _)| remove_one(&store, i, v, injected)).map(|()| found.len()).map_err(|e| e.to_string());
                 (OLD_VERSIONS.to_string(), r.map_or_else(Removed::Failed, Removed::Done))
             }
@@ -462,6 +487,10 @@ fn remove_on_thread(wb: &mut Workbench, id: Option<&str>) {
                 wb.components.removals = None;
             }
             wb.notify(Level::Error, &format!("Ferrum could not start the removal: {e}."));
+            // Nothing was removed: the servers stopped for it start again.
+            if let Some(id) = &asked {
+                language_servers::removal_ended(wb, id);
+            }
         }
     }
 }
@@ -720,6 +749,9 @@ fn drain_removals(wb: &mut Workbench) -> bool {
         if id == OLD_VERSIONS {
             wb.components.old_running = false;
         }
+        // The servers stopped for the removal look for their program again: gone, they are
+        // "not installed" (and can be installed from the status menu); still there, they run.
+        language_servers::removal_ended(wb, &id);
         match result {
             Removed::Failed(e) if id == OLD_VERSIONS => wb.notify(Level::Error, &format!("Could not remove the components of older versions: {e}.")),
             Removed::Failed(e) => wb.notify(Level::Error, &format!("Could not remove {}: {e}.", title(&id))),
@@ -823,7 +855,7 @@ fn scan(entries: Vec<(Entry, Vec<(bool, PathBuf)>)>, root: Option<PathBuf>) -> S
             RowState { id: e.id, state, bytes: e.size, in_install, in_store }
         })
         .collect();
-    let old_versions_bytes = root.map(|r| Store::new(r).other_versions(VERSION).iter().map(|(_, _, b)| b).sum()).unwrap_or(0);
+    let old_versions_bytes = root.map(|r| Store::new(r).other_versions(VERSION, manifest()).iter().map(|(_, _, b)| b).sum()).unwrap_or(0);
     Scanned { rows, old_versions_bytes }
 }
 
@@ -1531,7 +1563,7 @@ mod tests {
         assert!(!root.join(PENDING).exists() && !root.join("grammars-web").exists());
         // The record is skipped by the listing of other versions.
         append_pending(&root, "grammars-web", "0.0.7").unwrap();
-        assert!(store.other_versions(VERSION).is_empty());
+        assert!(store.other_versions(VERSION, &[]).is_empty());
     }
 
     #[test]

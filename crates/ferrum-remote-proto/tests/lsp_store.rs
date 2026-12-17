@@ -7,7 +7,7 @@ use ferrum_remote_proto::wire::{Bytes, Wire, from_slice, to_vec};
 use ferrum_remote_proto::{RemotePath, record};
 
 fn file() -> msg::LspFileW {
-    msg::LspFileW { id: "lsp-taplo-linux-x86_64".into(), file: "taplo-0.1.2-linux-x86_64".into(), size: 4_321, sha256: Bytes(vec![7; 32]) }
+    msg::LspFileW { id: "lsp-taplo-linux-x86_64".into(), file: "ferrum-lsp-taplo-0.1.2-linux-x86_64".into(), size: 4_321, sha256: Bytes(vec![7; 32]) }
 }
 
 #[test]

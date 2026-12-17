@@ -8,9 +8,15 @@
 //! only when the client said that root is trusted; one under a folder the client marked
 //! untrusted never runs. A command that is not on `PATH` may be started from the host's store
 //! of language servers (`lspstore`), under the rules given there.
+//!
+//! Before the store removes a server, it asks every language server channel of the connection
+//! ([`StoreLink`]) to stop the servers that run from the stored program and waits for them to
+//! end; when the removal is over they look for their program again and report it missing.
 
 use crate::conv::{key_in, np, server_config, server_key};
-use crate::host::{Cx, Outbox, Service};
+use crate::host::{Cx, Host, Outbox, Service, Waker};
+use crossbeam_channel::{Receiver, Sender};
+use std::sync::atomic::AtomicBool;
 use crate::lspstore::StoreFile;
 use ferrum_lsp::lsp_types::TextDocumentContentChangeEvent;
 use ferrum_lsp::manager::{LimitAction, ManagerEvent, ServerStatus, StopReason, SupervisionEvent};
@@ -85,8 +91,30 @@ pub fn check_command(trust: &RwLock<Trust>, files: &Installable, cfg: &ServerCon
     Ok(program)
 }
 
+/// What a store channel asks of a language server channel of its connection.
+pub enum StoreAsk {
+    /// Stop the servers that run from a program under `dir` and keep them stopped. The answer
+    /// has one flag per stopped server, set when its process tree is gone.
+    Stop { dir: PathBuf, answer: Sender<Vec<Arc<AtomicBool>>> },
+    /// The removal has ended: the stopped servers look for their program again.
+    Resume,
+}
+
+/// A language server channel, as the store channels of its connection reach it: what is sent
+/// on `tx` is taken on the channel's own thread at its next wake.
+pub struct StoreLink {
+    pub chan: u32,
+    pub tx: Sender<StoreAsk>,
+    pub waker: Waker,
+}
+
 pub struct LspSvc {
     m: LspManager,
+    /// What the store channels ask ([`StoreLink`]), and the servers stopped for a removal.
+    asks: Receiver<StoreAsk>,
+    held: Vec<ServerKey>,
+    host: Arc<Host>,
+    chan: u32,
     trust: Arc<RwLock<Trust>>,
     files: Arc<Installable>,
     /// Client request id -> (server, language-client id) and back.
@@ -111,7 +139,31 @@ impl LspSvc {
         m.set_command_check(Arc::new(move |cfg: &ServerConfig, root: &Path| check_command(&t2, &f2, cfg, root)));
         // A stored program that this host cannot execute is said once and not started again.
         m.set_own_programs(Arc::new(crate::lspstore::is_own));
-        LspSvc { m, trust, files, reqs: HashMap::new(), back: HashMap::new(), out: Outbox::default(), status: Vec::new(), refused: Default::default() }
+        let (tx, asks) = crossbeam_channel::unbounded();
+        cx.host.lsp_links.lock().unwrap_or_else(|e| e.into_inner()).push(StoreLink { chan: cx.chan, tx, waker: cx.waker.clone() });
+        LspSvc { m, asks, held: Vec::new(), host: cx.host.clone(), chan: cx.chan, trust, files, reqs: HashMap::new(), back: HashMap::new(), out: Outbox::default(), status: Vec::new(), refused: Default::default() }
+    }
+
+    /// What the store channels asked since the last wake.
+    fn answer_store(&mut self) {
+        let asks: Vec<StoreAsk> = self.asks.try_iter().collect();
+        for ask in asks {
+            match ask {
+                StoreAsk::Stop { dir, answer } => {
+                    let (keys, gone): (Vec<_>, Vec<_>) = self.m.stop_programs(&|program| program.starts_with(&dir)).into_iter().unzip();
+                    if !keys.is_empty() {
+                        log::info!("stopped {} language server(s) running from {}: it is being removed", keys.len(), dir.display());
+                    }
+                    self.held.extend(keys);
+                    let _ = answer.send(gone);
+                }
+                StoreAsk::Resume => {
+                    for key in std::mem::take(&mut self.held) {
+                        self.m.restart(&key);
+                    }
+                }
+            }
+        }
     }
 
     /// The client marked a folder containing `root` trusted (and none inside it untrusted).
@@ -431,6 +483,7 @@ impl Service for LspSvc {
     }
 
     fn on_wake(&mut self, cx: &Cx) {
+        self.answer_store();
         for e in self.m.poll() {
             self.manager_event(e);
         }
@@ -456,5 +509,12 @@ impl Service for LspSvc {
 
     fn shutdown(&mut self, _cx: &Cx) {
         self.m.shutdown_blocking(Duration::from_millis(1500));
+    }
+}
+
+impl Drop for LspSvc {
+    /// The channel is gone: the store channels no longer ask it anything.
+    fn drop(&mut self) {
+        self.host.lsp_links.lock().unwrap_or_else(|e| e.into_inner()).retain(|l| l.chan != self.chan);
     }
 }

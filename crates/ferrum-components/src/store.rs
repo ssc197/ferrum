@@ -1,6 +1,11 @@
 //! The component store: `<root>/<id>/<version>/<file>`, filled only through an owner-only
 //! partial file that is size- and SHA-256-checked before an atomic rename, and read back
 //! only through a size + SHA-256 check.
+//!
+//! `<version>` is Ferrum's, except for a language server: that is kept under the server's own
+//! version ([`Entry::store_version`]), so an update of Ferrum that names the same server file
+//! finds it installed. Only one copy of a language server is kept: when a file of it has been
+//! checked and is in place, the directories of its other versions are removed.
 
 use crate::hash::Sha256;
 use crate::manifest::Entry;
@@ -120,8 +125,10 @@ impl Store {
         &self.root
     }
 
+    /// Where the file of `e` is kept by the Ferrum of `version` (a language server: under its
+    /// own version, whatever `version` is).
     pub fn path_of(&self, e: &Entry, version: &str) -> PathBuf {
-        self.root.join(&e.id).join(version).join(&e.file)
+        self.root.join(&e.id).join(e.store_version(version)).join(&e.file)
     }
 
     pub fn begin(&self) -> io::Result<Partial> {
@@ -146,7 +153,9 @@ impl Store {
     }
 
     /// Check size, then hash, then publish the partial at `path_of(e, version)` by rename.
-    /// A target that already verifies is kept and the partial is dropped.
+    /// A target that already verifies is kept and the partial is dropped. With a language
+    /// server's file checked and in place, the stored copies of its other versions are removed
+    /// ([`Store::remove_other_copies`]).
     pub fn commit(&self, mut p: Partial, e: &Entry, version: &str) -> Result<PathBuf, StoreError> {
         if p.written != e.size {
             return Err(StoreError::Size { found: p.written, expected: e.size });
@@ -155,7 +164,7 @@ impl Store {
         if digest != e.sha256 {
             return Err(StoreError::Mismatch);
         }
-        plain_component(&e.id).and_then(|_| plain_component(version)).and_then(|_| plain_component(&e.file)).map_err(io_err)?;
+        plain_component(&e.id).and_then(|_| plain_component(e.store_version(version))).and_then(|_| plain_component(&e.file)).map_err(io_err)?;
         let file = p.file.take().ok_or_else(|| StoreError::Io("partial file is closed".into()))?;
         file.sync_all().map_err(io_err)?;
         drop(file);
@@ -172,13 +181,61 @@ impl Store {
         if read_verified(&target, e).is_ok() {
             if program {
                 make_read_only(&target, true).map_err(io_err)?;
+                self.remove_other_copies(e, version);
             }
             return Ok(target);
         }
         replace_file(&p.path, &target).map_err(io_err)?;
         p.committed = true;
         sync_dir(&dir);
+        if program {
+            self.remove_other_copies(e, version);
+        }
         Ok(target)
+    }
+
+    /// Remove the stored copies of the language server `e` other than the one `path_of(e,
+    /// version)` names: older versions of the server, and copies kept under a version of
+    /// Ferrum. Called once that one has passed its check, never before. Returns how many
+    /// directories went; one that cannot be removed (on Windows: its program is running) stays
+    /// and is listed by [`Store::other_versions`].
+    pub fn remove_other_copies(&self, e: &Entry, version: &str) -> usize {
+        if crate::rules::lsp_id(&e.id).is_none() {
+            return 0;
+        }
+        let kept = e.store_version(version);
+        let mut gone = 0;
+        for v in self.versions_of(&e.id).into_iter().filter(|v| v != kept) {
+            match self.remove(&e.id, &v) {
+                Ok(()) => gone += 1,
+                Err(err) => log::warn!("an older copy of {} ({v}) was not removed: {err}", e.id),
+            }
+        }
+        gone
+    }
+
+    /// The versions `id` is stored under: the plain directories of `<root>/<id>` whose name has
+    /// the shape of a version (a language server's own version included). Empty for anything
+    /// that is not a component id, and under a root that is a link.
+    pub fn versions_of(&self, id: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        if !crate::manifest::is_id(id) || !self.root_is_plain() {
+            return out;
+        }
+        let dir = self.root.join(id);
+        if !std::fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir()) {
+            return out;
+        }
+        let lsp = crate::rules::lsp_id(id).is_some();
+        let Ok(vs) = std::fs::read_dir(&dir) else { return out };
+        for v in vs.flatten() {
+            let vn = v.file_name().to_string_lossy().into_owned();
+            let shaped = is_version(&vn) || (lsp && crate::rules::lsp_version(&vn));
+            if shaped && plain_component(&vn).is_ok() && v.file_type().is_ok_and(|t| t.is_dir()) {
+                out.push(vn);
+            }
+        }
+        out
     }
 
     /// The root is a plain directory (never a link): anything under a symlinked root could be
@@ -224,12 +281,15 @@ impl Store {
         Ok(())
     }
 
-    /// `(id, version, bytes)` of every stored version other than `version`. Only what this store
-    /// could have written is listed: the first level must be a component id (`manifest::is_id`)
-    /// and a plain directory, the second a plain directory whose name has the shape of a version
-    /// (see [`is_version`]). Anything else under the root is somebody else's data and is never
-    /// listed, so it can never be removed.
-    pub fn other_versions(&self, version: &str) -> Vec<(String, String, u64)> {
+    /// `(id, version, bytes)` of every stored copy this Ferrum (`version`, with the component
+    /// list `entries`) does not use: for a language server every version but the one its entry
+    /// names (all of them when the list has no entry for it), for every other component every
+    /// version but `version`. Only what this store could have written is listed: the first
+    /// level must be a component id (`manifest::is_id`) and a plain directory, the second a
+    /// plain directory whose name has the shape of a version (see [`is_version`];
+    /// [`Store::versions_of`]). Anything else under the root is somebody else's data and is
+    /// never listed, so it can never be removed.
+    pub fn other_versions(&self, version: &str, entries: &[Entry]) -> Vec<(String, String, u64)> {
         let mut out = Vec::new();
         if !self.root_is_plain() {
             return out;
@@ -237,16 +297,12 @@ impl Store {
         let Ok(ids) = std::fs::read_dir(&self.root) else { return out };
         for id in ids.flatten() {
             let idn = id.file_name().to_string_lossy().into_owned();
-            if !crate::manifest::is_id(&idn) || !id.file_type().is_ok_and(|t| t.is_dir()) {
-                continue;
-            }
-            let Ok(vs) = std::fs::read_dir(id.path()) else { continue };
-            for v in vs.flatten() {
-                let vn = v.file_name().to_string_lossy().into_owned();
-                if vn == version || !is_version(&vn) || plain_component(&vn).is_err() || !v.file_type().is_ok_and(|t| t.is_dir()) {
-                    continue;
+            let current = if crate::rules::lsp_id(&idn).is_some() { entries.iter().find(|e| e.id == idn).map(|e| e.store_version(version)) } else { Some(version) };
+            for vn in self.versions_of(&idn) {
+                if Some(vn.as_str()) != current {
+                    let bytes = dir_bytes(&id.path().join(&vn));
+                    out.push((idn.clone(), vn, bytes));
                 }
-                out.push((idn.clone(), vn, dir_bytes(&v.path())));
             }
         }
         out

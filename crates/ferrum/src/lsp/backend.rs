@@ -312,6 +312,16 @@ impl Mgr {
         }
     }
 
+    /// Stop the servers of this computer that run from a program `is` accepts and keep them
+    /// stopped until [`restart`](Self::restart) ([`LspManager::stop_programs`]). A server on a
+    /// host is its Ferrum server's to stop: nothing here.
+    pub fn stop_programs(&mut self, is: &dyn Fn(&std::path::Path) -> bool) -> Vec<(ServerKey, Arc<std::sync::atomic::AtomicBool>)> {
+        match self {
+            Mgr::Local(m) => m.stop_programs(is).into_iter().map(|(k, gone)| (ServerKey::local(&k), gone)).collect(),
+            Mgr::Remote(_) => Vec::new(),
+        }
+    }
+
     pub fn set_configs_scoped(&mut self, base: Vec<ServerConfig>, scoped: Vec<(HostPath, Vec<ServerConfig>)>) {
         match self {
             Mgr::Local(m) => m.set_configs_scoped(base, scoped.into_iter().filter_map(|(p, c)| Some((p.as_local()?.to_path_buf(), c))).collect()),

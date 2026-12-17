@@ -18,7 +18,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
 
-const VER: &str = env!("CARGO_PKG_VERSION");
+/// The server's own version, as its file is named: its folder in the store, whatever the
+/// version of Ferrum.
+const SV: &str = "2026-12-14";
 const FAKE: &str = env!("CARGO_BIN_EXE_ferrum-fake-lsp");
 /// Rust's default server: the command is the bare name `rust-analyzer`.
 const SERVER: &str = "rust-analyzer";
@@ -63,11 +65,11 @@ fn id_for(arch: &str) -> String {
 
 /// The component's file name, as a release names it.
 fn file_for(arch: &str) -> String {
-    format!("{SERVER}-{VER}-linux-{arch}")
+    format!("ferrum-lsp-{SERVER}-{SV}-linux-{arch}")
 }
 
 fn url_path(arch: &str) -> String {
-    format!("/v{VER}/{}", file_for(arch))
+    format!("/language-servers/{}", file_for(arch))
 }
 
 fn sha(data: &[u8]) -> [u8; 32] {
@@ -156,7 +158,7 @@ impl Env {
 
     /// Where this computer's store keeps the host's file.
     fn local_copy(&self) -> PathBuf {
-        self.comps.join(self.id()).join(VER).join(file_for(self.arch))
+        self.comps.join(self.id()).join(SV).join(file_for(self.arch))
     }
 
     /// Where the host keeps it.
@@ -419,16 +421,17 @@ fn the_list_shows_the_hosts_states_installs_and_removes() {
     let e = env();
     // `ty` is the host user's own program.
     std::os::unix::fs::symlink(FAKE, e.bin.join("ty")).unwrap();
-    let (first, installed, removing) = (e.root.join("first.json"), e.root.join("installed.json"), e.root.join("removing.json"));
+    let (first, installed, removing, removed) = (e.root.join("first.json"), e.root.join("installed.json"), e.root.join("removing.json"), e.root.join("removed.json"));
     let st = e.run(&format!(
         "settle\n{MISSING}\n{PROMPTED}\nsettle\nclick-toast Not Now\nsettle\n{LIST}\ndump-state {}\n{}\n{READY}\n{SENT}\nsettle\n\
-         {LIST}\ndump-state {}\n{}\ndump-state {}\n{}\nwait-for 10000 /notifications contains \"Removed rust-analyzer\"\n{SENT}\nsettle\n{LIST}",
+         {LIST}\ndump-state {}\n{}\ndump-state {}\n{}\nwait-for 10000 /notifications contains \"Removed rust-analyzer\"\n{SENT}\nwait-for 15000 /lsp/servers/0/status == \"NotInstalled\"\nsettle\ndump-state {}\n{LIST}",
         first.display(),
         pick("Rust"),
         installed.display(),
         pick("Rust"),
         removing.display(),
         pick("Remove"),
+        removed.display(),
     ));
     let a = read(&first);
     assert_eq!(a["quickInput"]["placeholder"], format!("Language servers in {PLACE}"));
@@ -439,7 +442,7 @@ fn the_list_shows_the_hosts_states_installs_and_removes() {
     assert_eq!(row(&a, "Taplo"), "Not available for this host");
     // Picked: installed to the host and started for the open document.
     let b = read(&installed);
-    assert_eq!(row(&b, "rust-analyzer"), "Installed (Ferrum's copy)");
+    assert_eq!(row(&b, "rust-analyzer"), format!("Installed (Ferrum's copy, {})", size_text(&e.data)));
     assert_eq!(b["lsp"]["servers"][0]["status"], "Ready", "{}", b["lsp"]);
     assert_eq!(e.server.hits(&e.url()), 1);
     // Picked again: Remove or Keep, with the place.
@@ -451,6 +454,14 @@ fn the_list_shows_the_hosts_states_installs_and_removes() {
     assert!(e.host_has_nothing());
     assert!(e.local_copy().is_file());
     assert_eq!(row(&st, "rust-analyzer"), format!("Not installed ({})", size_text(&e.data)));
+    // The server that ran from the host's copy was stopped before the file went, and the prompt
+    // does not offer it again in this session.
+    let d = read(&removed);
+    assert_eq!(d["lsp"]["servers"][0]["status"], "NotInstalled", "{}", d["lsp"]);
+    assert!(prompts(&d).is_empty(), "{}", d["toasts"]);
+    assert_eq!(*shown(&d), 1, "only the first prompt of the session: {}", d["components"]);
+    let got = e.received();
+    assert_eq!((got.iter().filter(|m| *m == "initialize").count(), got.iter().filter(|m| *m == "shutdown").count()), (1, 1), "{got:?}");
 }
 
 /// A host whose platform has no entry in the list, and a host whose Ferrum server does not keep
@@ -530,7 +541,7 @@ fn a_server_the_host_cannot_run_is_said_once() {
 fn install_from_file_takes_the_hosts_file_and_install_sends_it() {
     let e = env();
     // The list also names the Windows file; nothing in this window can use it.
-    let windows = format!("{SERVER}-{VER}-windows-x86_64.exe");
+    let windows = format!("ferrum-lsp-{SERVER}-{SV}-windows-x86_64.exe");
     let mut list = std::fs::read_to_string(&e.manifest).unwrap();
     list.push_str(&line(&format!("lsp-{SERVER}-windows-x86_64"), &windows, b"a Windows program"));
     std::fs::write(&e.manifest, list).unwrap();

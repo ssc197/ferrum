@@ -186,15 +186,22 @@ is downloaded or contacted at start-up, and Ferrum never checks for updates.
   (`"ferrum.components.source": "D:\\ferrum-components"` or `"/srv/ferrum-components"`). The next
   time you press **Install** or accept a prompt, Ferrum copies the file from that folder instead of
   the release page. A relative path is refused, and the setting is read from user settings only. It
-  can also be an `https` URL of a mirror that keeps the release's layout (`<url>/v<version>/<file>`).
+  can also be an `https` URL of a mirror that keeps the releases' layout: `<url>/v<version>/<file>`,
+  and `<url>/language-servers/<file>` for a language server.
 
 The zip holds no language server. A language server Ferrum can install (rust-analyzer, ty,
-Marksman, Taplo) is one file of the release page, named
-`ferrum-lsp-<server>-<its version>-<platform>` (`.exe` for Windows): download the one for your
-platform (`linux-x86_64`, `linux-aarch64`, `windows-x86_64` or `macos-aarch64`), copy it over and
-use **Install from File...**, or put it into the folder of `ferrum.components.source`. Each server
-is the program its project published; their licences are in
-`ferrum-language-servers-NOTICES.txt`, which comes with Ferrum.
+Marksman, Taplo) is one file of the release named `language-servers`, which every version of
+Ferrum shares. The file is named `ferrum-lsp-<server>-<its version>-<platform>` (`.exe` for
+Windows): download the one for your platform (`linux-x86_64`, `linux-aarch64`, `windows-x86_64`
+or `macos-aarch64`), copy it over and use **Install from File...**, or put it into the folder of
+`ferrum.components.source`. Each server is the program its project published; their licences are
+in `ferrum-language-servers-NOTICES.txt`, which comes with Ferrum.
+
+An installed language server is kept by its own version, so an update of Ferrum does not download
+it again. When a version of Ferrum comes with a newer version of a server, Ferrum offers to
+install it, and removes the older copy once the newer one is installed and checked. **Language
+Servers...** shows the size of each installed server and removes one whenever you ask: a server
+that is running is stopped first.
 
 A file that is not what Ferrum expects is refused and nothing is installed from it: "<file> did
 not match the expected checksum. Nothing was installed.", "This file is not a component of Ferrum

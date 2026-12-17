@@ -527,3 +527,72 @@ fn a_refused_redirect_shows_only_scheme_and_host() {
     let msg = redirect_target(gh, "https://evil.example:8443/zq7canary?k=1", 0).unwrap_err().message();
     assert!(msg.contains("to https://evil.example:8443)"), "{msg}");
 }
+
+fn request_of(server: &FakeRelease, entry: &Entry, version: &str, store: &Path) -> Request {
+    Request { entry: entry.clone(), version: version.into(), source: Source::Mirror(server.origin()), store: store.to_path_buf(), stall: Duration::from_millis(500) }
+}
+
+/// A language server is fetched from the one release every version of Ferrum shares and kept
+/// under the server's own version; any other component comes from the release of the version.
+/// A later version of Ferrum that names the same file has it already.
+#[test]
+fn a_language_server_comes_from_the_shared_release_and_outlives_a_version() {
+    const FILE: &str = "ferrum-lsp-taplo-0.10.0-linux-x86_64";
+    let (shared, versioned) = (format!("/language-servers/{FILE}"), format!("/v0.1.0/{FILE}"));
+    let bytes = body(50_000);
+    let mut lsp = entry_for(&bytes);
+    (lsp.id, lsp.file) = ("lsp-taplo-linux-x86_64".into(), FILE.into());
+    let font = entry_for(&bytes);
+    let server = FakeRelease::start(vec![(shared.clone(), bytes.clone()), (PATH.into(), bytes.clone())]).unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("components");
+    let store = Store::new(root.clone());
+
+    let (_, last) = run(request_of(&server, &lsp, "0.1.0", &root));
+    let at = root.join("lsp-taplo-linux-x86_64").join("0.10.0").join(FILE);
+    assert_eq!(last, Event::Done { id: lsp.id.clone(), path: at.clone() });
+    assert_eq!((server.hits(&shared), server.hits(&versioned)), (1, 0));
+    let (_, last) = run(request_of(&server, &font, "0.1.0", &root));
+    assert_eq!(last, Event::Done { id: "font".into(), path: root.join("font").join("0.1.0").join("font.bin") });
+    assert_eq!(server.hits(PATH), 1);
+
+    // The next version of Ferrum: the server's file is where it looks, checked, with no request.
+    assert_eq!(store.path_of(&lsp, "0.2.0"), at);
+    assert!(ferrum_components::store::open_verified(&store.path_of(&lsp, "0.2.0"), &lsp).is_ok());
+    assert!(!store.path_of(&font, "0.2.0").exists(), "every other component is the version's own");
+    assert_eq!((server.hits(&shared), server.hits("/v0.2.0/font.bin"), server.hits(&format!("/v0.2.0/{FILE}"))), (1, 0, 0));
+}
+
+/// A newer file of a server that arrives short, or with other bytes, leaves the older copy where
+/// it is; once the whole file has arrived and passed its check, the older copy is gone.
+#[test]
+fn an_older_copy_of_a_language_server_goes_only_when_the_newer_one_is_checked() {
+    const OLD: &str = "ferrum-lsp-taplo-0.10.0-linux-x86_64";
+    const NEW: &str = "ferrum-lsp-taplo-0.11.0-linux-x86_64";
+    let (old_bytes, new_bytes) = (body(40_000), body(60_000));
+    let mut old = entry_for(&old_bytes);
+    (old.id, old.file) = ("lsp-taplo-linux-x86_64".into(), OLD.into());
+    let mut new = entry_for(&new_bytes);
+    (new.id, new.file) = ("lsp-taplo-linux-x86_64".into(), NEW.into());
+    let new_path = format!("/language-servers/{NEW}");
+    let server = FakeRelease::start(vec![(format!("/language-servers/{OLD}"), old_bytes.clone()), (new_path.clone(), new_bytes.clone())]).unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("components");
+    let (_, last) = run(request_of(&server, &old, "0.1.0", &root));
+    let old_at = root.join("lsp-taplo-linux-x86_64").join("0.10.0").join(OLD);
+    assert_eq!(last, Event::Done { id: old.id.clone(), path: old_at.clone() });
+
+    for fault in [Fault::Truncate(1000), Fault::DropAfter(1000), Fault::Tamper, Fault::Status(404)] {
+        server.set_fault(&new_path, Some(fault.clone()));
+        let (_, last) = run(request_of(&server, &new, "0.2.0", &root));
+        assert!(matches!(last, Event::Failed { .. }), "{fault:?}: {last:?}");
+        assert_eq!(std::fs::read(&old_at).unwrap(), old_bytes, "{fault:?}: the older copy is whole");
+        assert!(!root.join("lsp-taplo-linux-x86_64").join("0.11.0").join(NEW).exists(), "{fault:?}");
+    }
+    server.set_fault(&new_path, None);
+    let (_, last) = run(request_of(&server, &new, "0.2.0", &root));
+    let new_at = root.join("lsp-taplo-linux-x86_64").join("0.11.0").join(NEW);
+    assert_eq!(last, Event::Done { id: new.id.clone(), path: new_at.clone() });
+    assert_eq!(std::fs::read(&new_at).unwrap(), new_bytes);
+    assert!(!old_at.exists() && !old_at.parent().unwrap().exists(), "the older copy is gone");
+}

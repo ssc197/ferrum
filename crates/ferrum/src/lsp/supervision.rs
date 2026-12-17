@@ -370,6 +370,36 @@ pub fn start_installed(wb: &mut Workbench, command: &str) {
     }
 }
 
+/// Stop the servers of this computer that run from a program `is` accepts (the path their
+/// start was checked with) and keep them stopped until [`resume`]. Each comes with a flag that
+/// is set when its process tree is gone. Never blocks.
+pub fn stop_programs(wb: &mut Workbench, is: &dyn Fn(&std::path::Path) -> bool) -> Vec<(ServerKey, std::sync::Arc<std::sync::atomic::AtomicBool>)> {
+    let rc = super::rc(wb);
+    let mut s = rc.borrow_mut();
+    let stopped = s.manager.as_mut().map(|m| m.stop_programs(is)).unwrap_or_default();
+    for (key, _) in &stopped {
+        let e = super::srv_entry(&mut s, key);
+        e.warned = None;
+        e.cpu_hint = None;
+        e.progress.clear();
+        e.usage = None;
+        s.log_line(format!("[{}] stopped: its installed program is being removed", key.language_id));
+    }
+    stopped
+}
+
+/// The servers stopped by [`stop_programs`] look for their program again: one whose program is
+/// gone is "not installed" from here on, one whose program is still there runs again.
+pub fn resume(wb: &mut Workbench, keys: &[ServerKey]) {
+    let rc = super::rc(wb);
+    let mut s = rc.borrow_mut();
+    for key in keys {
+        if s.manager.as_mut().is_some_and(|m| m.restart(key)) {
+            super::srv_entry(&mut s, key).status = SrvStatus::Starting;
+        }
+    }
+}
+
 /// Restart one server through `LspManager::restart` (clears the memory-stopped state; the
 /// program check and trust rules apply to the new process as to the first).
 pub fn restart_server(wb: &mut Workbench, key: &ServerKey) {
