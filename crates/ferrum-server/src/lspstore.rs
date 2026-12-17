@@ -14,13 +14,15 @@
 //! whose size and SHA-256 equal the request is given mode 0500 and renamed into place (a link
 //! at the destination is replaced, never followed). Everything else is deleted, also when the
 //! channel closes or the connection drops. The directories are made 0700 and must be the
-//! user's own plain directories.
+//! user's own plain directories. Once a file is in place the server's older copies (other
+//! hashes) are removed, and so is what a transfer that never ended left behind.
 //!
 //! **Running.** [`program`] is what the spawn check asks for a command that is not on `PATH`:
 //! the stored file, only if its size and SHA-256 equal what the editor's component list says
 //! (hashed the first time in this run and again whenever its size, time, identity or mode
 //! differ), its owner may run it, nobody else may write it, and every directory above it up to
-//! the store's root is the user's own and plain.
+//! `.ferrum-server` is the user's own and plain. The list of what the host has says "installed"
+//! only for a copy that passes this same check.
 
 use crate::host::{Cx, Host, Service};
 use ferrum_agent::sha256::Sha256;
@@ -30,7 +32,7 @@ use std::io::{Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime};
 
 /// The line rules of the component list: the very file the editor's build checks its list with.
@@ -189,20 +191,79 @@ fn part_name() -> String {
     format!(".part-{}-{}-{nanos:08x}", std::process::id(), N.fetch_add(1, Ordering::Relaxed))
 }
 
-fn remove_stale_parts(dir: &Path) {
-    let Ok(rd) = std::fs::read_dir(dir) else { return };
+/// Delete what transfers that never ended left in the directories of one server
+/// (`server_dir`: `root/<server>`): private files older than [`STALE_PART`], in every `<hash>`
+/// directory that is a plain directory. Nothing behind a link is looked at.
+fn remove_stale_parts(server_dir: &Path, older_than: Duration) {
+    let Ok(dirs) = std::fs::read_dir(server_dir) else { return };
+    for dir in dirs.flatten() {
+        if !std::fs::symlink_metadata(dir.path()).is_ok_and(|m| m.is_dir()) {
+            continue;
+        }
+        let Ok(files) = std::fs::read_dir(dir.path()) else { continue };
+        for e in files.flatten() {
+            // `DirEntry::metadata` does not follow a link.
+            let old = e.metadata().ok().filter(|m| m.is_file()).and_then(|m| m.modified().ok()).and_then(|t| t.elapsed().ok()).is_some_and(|age| age > older_than);
+            if old && e.file_name().to_string_lossy().starts_with(".part-") {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
+        // A directory that held nothing else goes too (not the one about to be written: it
+        // is made again right after).
+        let _ = std::fs::remove_dir(dir.path());
+    }
+}
+
+/// Remove `path` itself: a directory with what is in it, anything else (a link too) as the one
+/// name it is. Nothing behind a link is touched.
+fn remove_plain(path: &Path) -> std::io::Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+        Ok(m) if m.is_dir() => std::fs::remove_dir_all(path),
+        Ok(_) => std::fs::remove_file(path),
+    }
+}
+
+/// The server's older copies: everything in `root/<server>` but the directory of `keep`.
+fn remove_other_copies(root: &Path, keep: &StoreFile) {
+    let kept = dir_of(root, keep);
+    let Ok(rd) = std::fs::read_dir(root.join(keep.server)) else { return };
     for e in rd.flatten() {
-        let old = e.metadata().ok().and_then(|m| m.modified().ok()).and_then(|t| t.elapsed().ok()).is_some_and(|age| age > STALE_PART);
-        if old && e.file_name().to_string_lossy().starts_with(".part-") {
-            let _ = std::fs::remove_file(e.path());
+        let path = e.path();
+        if path == kept {
+            continue;
+        }
+        match remove_plain(&path) {
+            Ok(()) => verified_list().retain(|(p, _, _)| !p.starts_with(&path)),
+            Err(err) => log::warn!("an older copy of {} was not removed ({}): {err}", keep.server, path.display()),
+        }
+    }
+}
+
+/// Why bytes were not taken.
+#[derive(Debug, PartialEq, Eq)]
+pub enum WriteError {
+    /// More bytes than the request named.
+    TooLarge(String),
+    Io(String),
+}
+
+impl WriteError {
+    /// The wire code and the text of the refusal.
+    pub fn answer(self) -> (u16, String) {
+        match self {
+            WriteError::TooLarge(why) => (code::TOO_LARGE, why),
+            WriteError::Io(why) => (code::IO, why),
         }
     }
 }
 
 impl Transfer {
     pub fn begin(root: &Path, file: StoreFile) -> Result<Transfer, String> {
+        // What a killed transfer of this server left, whichever copy it was for.
+        remove_stale_parts(&root.join(file.server), STALE_PART);
         let dir = ensure_dirs(root, &file)?;
-        remove_stale_parts(&dir);
         let part = dir.join(part_name());
         // Created exclusively: an existing name, a link included, is an error and is not opened.
         let out = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&part).map_err(|e| format!("cannot create a file in {}: {e}", dir.display()))?;
@@ -210,12 +271,12 @@ impl Transfer {
     }
 
     /// Append `data`. More bytes than the request named are refused before any is written.
-    pub fn write(&mut self, data: &[u8]) -> Result<(), String> {
+    pub fn write(&mut self, data: &[u8]) -> Result<(), WriteError> {
         if self.written + data.len() as u64 > self.file.size {
-            return Err(format!("more than the {} bytes the file has", self.file.size));
+            return Err(WriteError::TooLarge(format!("more than the {} bytes the file has", self.file.size)));
         }
-        let (Some(out), Some(h)) = (self.out.as_mut(), self.hasher.as_mut()) else { return Err("the transfer has ended".into()) };
-        out.write_all(data).map_err(|e| e.to_string())?;
+        let (Some(out), Some(h)) = (self.out.as_mut(), self.hasher.as_mut()) else { return Err(WriteError::Io("the transfer has ended".into())) };
+        out.write_all(data).map_err(|e| WriteError::Io(format!("the file could not be written: {e}")))?;
         h.update(data);
         self.written += data.len() as u64;
         Ok(())
@@ -242,6 +303,8 @@ impl Transfer {
             let _ = dir.sync_all();
         }
         forget(&target);
+        // The copies this one replaces (another version's, other hashes) are not kept.
+        remove_other_copies(&self.root, &self.file);
         Ok(target)
     }
 }
@@ -349,8 +412,7 @@ pub fn program_in(root: &Path, f: &StoreFile) -> Option<PathBuf> {
     if std::fs::symlink_metadata(&path).is_err() {
         return None;
     }
-    let dirs = [root.to_path_buf(), root.join(f.server), dir_of(root, f)];
-    let answer = dirs.iter().try_for_each(|d| plain_private(d)).and_then(|()| usable(&path, f));
+    let answer = store_dirs(root).iter().chain(&[root.join(f.server), dir_of(root, f)]).try_for_each(|d| plain_private(d)).and_then(|()| usable(&path, f));
     match answer {
         Ok(true) => Some(path),
         Ok(false) => None,
@@ -361,6 +423,12 @@ pub fn program_in(root: &Path, f: &StoreFile) -> Option<PathBuf> {
     }
 }
 
+/// `.ferrum-server` and the store's root in it: what must be the user's own, plain and private
+/// before anything below is run or removed.
+fn store_dirs(root: &Path) -> Vec<PathBuf> {
+    root.parent().map(Path::to_path_buf).into_iter().chain([root.to_path_buf()]).collect()
+}
+
 /// Remove every stored copy of `server` (a catalogue name). A link in the place of its
 /// directory is removed itself; nothing behind a link is touched.
 pub fn remove(root: &Path, server: &str) -> Result<(), String> {
@@ -369,36 +437,40 @@ pub fn remove(root: &Path, server: &str) -> Result<(), String> {
     }
     match std::fs::symlink_metadata(root) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        _ => plain_private(root)?,
+        _ => store_dirs(root).iter().try_for_each(|d| plain_private(d))?,
     }
     let dir = root.join(server);
-    let gone = match std::fs::symlink_metadata(&dir) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(e),
-        Ok(m) if m.is_dir() => std::fs::remove_dir_all(&dir),
-        Ok(_) => std::fs::remove_file(&dir),
-    };
+    let gone = remove_plain(&dir);
     verified_list().retain(|(p, _, _)| !p.starts_with(&dir));
     gone.map_err(|e| format!("{}: {e}", dir.display()))
 }
 
+/// Does the store hold a copy of `server` that would be started: one of `files` that passes
+/// the check of [`program_in`] (hashed unless it was in this run and has not changed since)?
+pub fn installed(root: Option<&Path>, files: &[StoreFile], server: &str) -> bool {
+    root.is_some_and(|root| files.iter().filter(|f| f.server == server).any(|f| program_in(root, f).is_some()))
+}
+
 /// One row per server of the catalogue: its program on the login `PATH`, and whether the store
-/// holds a file of the size `files` names for it (nothing is read or hashed for the list).
+/// holds a copy of it that would be started ([`installed`]). Runs on the store channel's own
+/// thread.
 pub fn rows(root: Option<&Path>, files: &[StoreFile]) -> Vec<msg::LspStoreRowW> {
     let path = std::ffi::OsString::from(crate::loginenv::linux_only_path(&crate::loginenv::path(), &crate::env::automount_root()));
     rules::LSP_SERVERS
         .iter()
         .map(|server| {
             let on_path = ferrum_lsp::resolve_program(server, Some(path.as_os_str()), Path::new("/")).ok().map(|p| p.display().to_string());
-            let installed = root.is_some_and(|root| {
-                files.iter().filter(|f| f.server == *server).any(|f| std::fs::symlink_metadata(path_of(root, f)).is_ok_and(|m| m.is_file() && m.len() == f.size))
-            });
-            msg::LspStoreRowW { server: server.to_string(), on_path, installed }
+            msg::LspStoreRowW { server: server.to_string(), on_path, installed: installed(root, files, server) }
         })
         .collect()
 }
 
 // ---------------------------------------------------------------- the channel
+
+/// The server of the transfer that runs on this connection.
+fn running(host: &Host) -> MutexGuard<'_, Option<&'static str>> {
+    host.lsp_transfer.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 pub struct StoreSvc {
     host: Arc<Host>,
@@ -416,7 +488,7 @@ impl StoreSvc {
     /// connection may start another.
     fn abandon(&mut self) {
         if self.transfer.take().is_some() {
-            self.host.lsp_transfer.store(false, Ordering::SeqCst);
+            *running(&self.host) = None;
         }
     }
 
@@ -426,13 +498,17 @@ impl StoreSvc {
             Err(why) => return cx.error(p.id, code::INVALID, why),
         };
         let Some(root) = self.root.clone() else { return cx.error(p.id, code::IO, "the host has no home folder") };
-        if self.host.lsp_transfer.swap(true, Ordering::SeqCst) {
-            return cx.error(p.id, code::BUSY, "another language server is being sent on this connection");
+        {
+            let mut now = running(&self.host);
+            if now.is_some() {
+                return cx.error(p.id, code::BUSY, "another language server is being sent on this connection");
+            }
+            *now = Some(file.server);
         }
         match Transfer::begin(&root, file) {
             Ok(t) => self.transfer = Some((p.id, t)),
             Err(why) => {
-                self.host.lsp_transfer.store(false, Ordering::SeqCst);
+                *running(&self.host) = None;
                 cx.error(p.id, code::IO, why);
             }
         }
@@ -451,15 +527,16 @@ impl Service for StoreSvc {
             Msg::LspStoreData(d) => {
                 let Some((id, t)) = self.transfer.as_mut().filter(|(id, _)| *id == d.id) else { return };
                 let id = *id;
-                if let Err(why) = t.write(&d.data.0) {
+                if let Err(refusal) = t.write(&d.data.0) {
                     self.abandon();
-                    cx.error(id, code::TOO_LARGE, why);
+                    let (code, why) = refusal.answer();
+                    cx.error(id, code, why);
                 }
             }
             Msg::LspStoreCommit(c) => {
                 let Some((id, t)) = self.transfer.take_if(|(id, _)| *id == c.id) else { return };
                 let done = t.commit();
-                self.host.lsp_transfer.store(false, Ordering::SeqCst);
+                *running(&self.host) = None;
                 match done {
                     Ok(path) => {
                         log::info!("language server stored at {}", path.display());
@@ -476,7 +553,8 @@ impl Service for StoreSvc {
             }
             Msg::LspStoreRemove(r) => {
                 let answer = server_of(&r.file_id).and_then(|server| {
-                    if self.transfer.as_ref().is_some_and(|(_, t)| t.file.server == server) {
+                    // Whichever channel of the connection receives it.
+                    if *running(&self.host) == Some(server) {
                         return Err("it is being sent".to_string());
                     }
                     match &self.root {
@@ -592,7 +670,7 @@ mod tests {
         assert!(!root.join("ty").exists());
         let mut t = Transfer::begin(&root, g.clone()).unwrap();
         t.write(DATA).unwrap();
-        assert!(t.write(b"x").is_err());
+        assert!(matches!(t.write(b"x"), Err(WriteError::TooLarge(_))));
         drop(t);
         assert!(!root.join("ty").exists());
         let mut t = Transfer::begin(&root, g.clone()).unwrap();
@@ -671,5 +749,138 @@ mod tests {
         assert!(!root.join("marksman").exists());
         assert!(remove(&root, "marksman").is_ok(), "nothing to remove is no error");
         assert!(remove(&root, "../x").is_err());
+    }
+
+    fn put(root: &Path, f: &StoreFile, data: &[u8]) -> PathBuf {
+        let mut t = Transfer::begin(root, f.clone()).unwrap();
+        t.write(data).unwrap();
+        t.commit().unwrap()
+    }
+
+    /// A newer file of a server replaces the older copies: other hash directories go, a link
+    /// among them as the link it is, and another server's copies stay.
+    #[test]
+    fn a_stored_file_replaces_the_servers_older_copies() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("lsp");
+        const NEWER: &[u8] = b"#!/bin/sh\nexit 0 # newer\n";
+        let old = checked(&wire("taplo", "taplo-1.0", DATA)).unwrap();
+        let new = checked(&wire("taplo", "taplo-1.1", NEWER)).unwrap();
+        let other = checked(&wire("ty", "ty-1.0", DATA)).unwrap();
+        let old_at = put(&root, &old, DATA);
+        let other_at = put(&root, &other, DATA);
+        assert_eq!(program_in(&root, &old), Some(old_at.clone()));
+        let elsewhere = d.path().join("elsewhere");
+        std::fs::create_dir(&elsewhere).unwrap();
+        std::fs::write(elsewhere.join("keep"), b"the user's").unwrap();
+        std::os::unix::fs::symlink(&elsewhere, root.join("taplo").join("0000000000000000")).unwrap();
+        std::fs::write(root.join("taplo").join("stray"), b"x").unwrap();
+        let new_at = put(&root, &new, NEWER);
+        let left: Vec<_> = std::fs::read_dir(root.join("taplo")).unwrap().map(|e| e.unwrap().path()).collect();
+        assert_eq!(left, vec![new_at.parent().unwrap().to_path_buf()], "only the new copy's directory");
+        assert!(!old_at.exists());
+        assert_eq!(program_in(&root, &old), None, "the older copy is forgotten too");
+        assert_eq!(program_in(&root, &new), Some(new_at));
+        assert_eq!(std::fs::read(elsewhere.join("keep")).unwrap(), b"the user's", "nothing behind the link was touched");
+        assert!(other_at.is_file(), "another server's copy stays");
+    }
+
+    /// What a transfer that never ended left behind goes with the next transfer of that server,
+    /// whichever copy it was for; a young private file (a transfer that may still run) stays.
+    #[test]
+    fn leftovers_of_killed_transfers_are_removed_by_the_next_one() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("lsp");
+        let f = checked(&wire("taplo", "taplo-1.0", DATA)).unwrap();
+        let aged = |p: &Path, age: Duration| {
+            std::fs::write(p, b"half a file").unwrap();
+            File::options().write(true).open(p).unwrap().set_modified(SystemTime::now() - age).unwrap();
+        };
+        let (same, other) = (dir_of(&root, &f), root.join("taplo").join("1111111111111111"));
+        std::fs::create_dir_all(&same).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        aged(&same.join(".part-1-0-old"), STALE_PART * 2);
+        aged(&other.join(".part-1-1-old"), STALE_PART * 2);
+        aged(&other.join(".part-2-0-young"), Duration::from_secs(5));
+        // Another server's leftovers are not this transfer's to look at.
+        std::fs::create_dir_all(root.join("ty").join("2222222222222222")).unwrap();
+        aged(&root.join("ty").join("2222222222222222").join(".part-9-9-old"), STALE_PART * 2);
+        let t = Transfer::begin(&root, f.clone()).unwrap();
+        assert!(!same.join(".part-1-0-old").exists() && !other.join(".part-1-1-old").exists());
+        assert!(other.join(".part-2-0-young").exists(), "a transfer that may still run keeps its file");
+        assert!(root.join("ty").join("2222222222222222").join(".part-9-9-old").exists());
+        assert_eq!(std::fs::read_dir(&same).unwrap().count(), 1, "only this transfer's own private file");
+        drop(t);
+        // With no age to wait for, everything private goes and the emptied directories with it.
+        remove_stale_parts(&root.join("taplo"), Duration::ZERO);
+        assert!(!other.exists());
+    }
+
+    /// `.ferrum-server` itself must be the user's own plain private directory: a stored program
+    /// below one that others may write, or below a link, is not started and not listed.
+    #[test]
+    fn the_directory_above_the_store_must_be_private_and_plain() {
+        let d = tempfile::tempdir().unwrap();
+        let base = d.path().join("base");
+        let root = base.join("lsp");
+        let f = checked(&wire("taplo", "taplo-1.0", DATA)).unwrap();
+        let at = put(&root, &f, DATA);
+        let files = std::slice::from_ref(&f);
+        assert_eq!(program_in(&root, &f), Some(at.clone()));
+        assert!(installed(Some(&root), files, "taplo") && !installed(Some(&root), files, "ty") && !installed(None, files, "taplo"));
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o770)).unwrap();
+        assert_eq!(program_in(&root, &f), None, "writable by the group");
+        assert!(!installed(Some(&root), files, "taplo"));
+        assert!(remove(&root, "taplo").is_err() && at.is_file(), "nothing is removed below it either");
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(program_in(&root, &f), Some(at.clone()));
+        // The same store reached through a link in the place of `.ferrum-server`.
+        let link = d.path().join("link");
+        std::os::unix::fs::symlink(&base, &link).unwrap();
+        assert_eq!(program_in(&link.join("lsp"), &f), None, "a link above the store");
+        assert!(remove(&link.join("lsp"), "taplo").is_err() && at.is_file());
+    }
+
+    /// The list says "installed" only for a copy that would be started.
+    #[test]
+    fn only_a_copy_that_passes_the_check_is_listed_as_installed() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("lsp");
+        let f = checked(&wire("taplo", "taplo-1.0", DATA)).unwrap();
+        let at = put(&root, &f, DATA);
+        let files = std::slice::from_ref(&f);
+        assert!(installed(Some(&root), files, "taplo"));
+        let chmod = |m: u32| std::fs::set_permissions(&at, std::fs::Permissions::from_mode(m)).unwrap();
+        // Same size, other bytes.
+        chmod(0o700);
+        std::fs::write(&at, b"#!/bin/sh\nexit 1\n").unwrap();
+        chmod(0o500);
+        assert!(!installed(Some(&root), files, "taplo"));
+        chmod(0o700);
+        std::fs::write(&at, DATA).unwrap();
+        chmod(0o520);
+        assert!(!installed(Some(&root), files, "taplo"), "writable by the group");
+        chmod(0o500);
+        assert!(installed(Some(&root), files, "taplo"));
+    }
+
+    /// A failed write is an input/output error with its reason; only bytes past the size are
+    /// "too large".
+    #[test]
+    fn a_write_error_is_not_reported_as_too_large() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("lsp");
+        let f = checked(&wire("taplo", "taplo-1.0", DATA)).unwrap();
+        let mut t = Transfer::begin(&root, f.clone()).unwrap();
+        // The private file as a handle that cannot be written.
+        t.out = Some(File::open(&t.part).unwrap());
+        let refusal = t.write(&DATA[..4]).unwrap_err();
+        assert!(matches!(&refusal, WriteError::Io(why) if why.starts_with("the file could not be written: ")), "{refusal:?}");
+        assert_eq!(refusal.answer().0, code::IO);
+        let mut t = Transfer::begin(&root, f).unwrap();
+        t.write(DATA).unwrap();
+        let (c, why) = t.write(b"x").unwrap_err().answer();
+        assert_eq!(c, code::TOO_LARGE);
+        assert!(why.contains("more than"), "{why}");
     }
 }

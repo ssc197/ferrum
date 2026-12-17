@@ -336,9 +336,21 @@ fn one_transfer_at_a_time_and_a_closed_channel_leaves_nothing() {
     a.send(Msg::LspStorePut(LspStorePut { id: 3, file: file("ty") }));
     assert_eq!(answer(&a, "busy on the same channel"), Err(code::BUSY));
     assert!(h.nothing_of("ty"));
-    // Other requests are served meanwhile.
+    // Other requests are served meanwhile; the server that is being sent cannot be removed
+    // from under its transfer, on whichever channel of the connection the removal arrives.
     b.send(Msg::LspStoreRemove(LspStoreRemove { id: 4, file_id: format!("lsp-ty-{}", platform()) }));
     assert_eq!(answer(&b, "a removal of another server"), Ok(4));
+    for c in [&b, &a] {
+        c.send(Msg::LspStoreRemove(LspStoreRemove { id: 40, file_id: format!("lsp-taplo-{}", platform()) }));
+        let refused = h.e.wait("the refused removal", 30, || {
+            c.drain().into_iter().find_map(|m| match m {
+                Msg::Error(e) if e.id == 40 => Some((e.code, e.message)),
+                _ => None,
+            })
+        });
+        assert_eq!(refused, (code::REFUSED, "it is being sent".to_string()));
+    }
+    assert!(part.is_file(), "the transfer's file is untouched");
     // The channel of the running transfer closes: what it received is deleted, and the
     // connection may send again.
     drop(a);
@@ -397,6 +409,19 @@ fn a_stored_program_starts_only_when_it_matches_and_the_folder_is_trusted() {
     std::fs::set_permissions(&at, std::fs::Permissions::from_mode(0o500)).unwrap();
     let (mut l, key) = h.lsp("taplo", &[], named(&f), true);
     assert_eq!(h.outcome(&mut l, &key), Err("not installed: taplo".into()));
+    // And the list does not call it installed: only a copy that would be started is.
+    assert!(at.is_file() && !h.rows(&mut store, std::slice::from_ref(&f)).iter().any(|r| r.installed));
+    // Sent again, the good bytes replace it; a newer file of the server replaces that copy.
+    assert!(matches!(h.put(&mut store, &f), StoreEvent::Done { .. }));
+    assert!(h.rows(&mut store, std::slice::from_ref(&f)).iter().any(|r| r.server == "taplo" && r.installed));
+    let raw = RelayChannel::open(&h.e.conn, Msg::OpenLspStore(OpenLspStore {}), h.e.waker.clone(), None);
+    let newer = HostFile { id: f.id.clone(), file: "taplo-newer".into(), size: 4, sha256: sha(b"abcd") };
+    raw.send(Msg::LspStorePut(LspStorePut { id: 9, file: wire(&newer) }));
+    raw.send(Msg::LspStoreData(LspStoreData { id: 9, data: Bytes(b"abcd".to_vec()) }));
+    raw.send(Msg::LspStoreCommit(LspStoreCommit { id: 9 }));
+    h.e.wait("the newer file", 30, || raw.drain().into_iter().find_map(|m| matches!(m, Msg::LspStoreDone(_)).then_some(())));
+    assert!(h.stored(&newer).is_file() && !at.exists(), "the older copy is removed");
+    assert_eq!(std::fs::read_dir(h.store_root().join("taplo")).unwrap().count(), 1);
     h.e.finish();
 }
 
