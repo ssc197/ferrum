@@ -144,6 +144,12 @@ record! {
         language_ids: Vec<String>,
         allow_utf8: bool,
     }
+    ext {
+        /// Other command lines for the same languages (`command`, `args`), in order (protocol
+        /// 21): the first whose program is found on the host is started, `command` first. A
+        /// server that does not read them starts `command` only.
+        alternatives: Vec<(String, Vec<String>)> = Vec::new(),
+    }
 }
 record! { pub struct LspServerStatusW { server: ServerKeyW, status: u8, reason: u8 } }
 /// The most bytes of program text one terminal event carries to the UI: a title, or a

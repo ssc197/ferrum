@@ -315,3 +315,78 @@ fn command_check_refuses_or_resolves_before_spawning() {
     assert!(mt.m.client(&key).is_some());
     assert!(std::path::Path::new(&real).is_absolute());
 }
+
+/// A config with alternatives: the first command line whose program the check finds is the one
+/// that runs, a refusal ends the search, and when none is found the first one is reported.
+#[test]
+fn alternatives_are_checked_in_order_and_the_first_found_runs() {
+    use ferrum_lsp::ProgramError::{NotFound, Refused};
+    type Seen = std::sync::Arc<std::sync::Mutex<Vec<(String, Vec<String>, usize)>>>;
+    let config = || ServerConfig {
+        command: "first".into(),
+        args: vec!["serve".into()],
+        alternatives: vec![("second".into(), vec!["--stdio".into()]), ("third".into(), vec![])],
+        language_ids: vec!["fake".into()],
+        ..Default::default()
+    };
+    let with = |found: &'static [&'static str], refused: &'static str| {
+        let mut mt = Mt::new(vec![config()], fast());
+        let seen: Seen = Default::default();
+        let s2 = seen.clone();
+        mt.m.set_command_check(std::sync::Arc::new(move |cfg, _| {
+            s2.lock().unwrap().push((cfg.command.clone(), cfg.args.clone(), cfg.alternatives.len()));
+            if cfg.command == refused {
+                Err(Refused("not allowed here".into()))
+            } else if found.contains(&cfg.command.as_str()) {
+                Ok(std::path::PathBuf::from(fake_bin()))
+            } else {
+                Err(NotFound(format!("`{}` was not found", cfg.command)))
+            }
+        }));
+        let key = mt.m.did_open(&root(), &uri("/tmp/a.fake"), "fake", 1, "").unwrap();
+        (mt, seen, key)
+    };
+    let checked = |seen: &Seen| seen.lock().unwrap().iter().map(|(c, _, _)| c.clone()).collect::<Vec<_>>();
+
+    // The first is found: nothing else is asked.
+    let (mut mt, seen, key) = with(&["first", "second"], "");
+    mt.wait(|e| matches!(e, ManagerEvent::Lsp { event: LspEvent::Initialized { .. }, .. }).then_some(()));
+    assert!(mt.m.client(&key).is_some());
+    assert_eq!(checked(&seen), ["first"]);
+
+    // Only a later one is found: it runs, with its own arguments and the ones after it.
+    let (mut mt, seen, key) = with(&["second", "third"], "");
+    mt.wait(|e| matches!(e, ManagerEvent::Lsp { event: LspEvent::Initialized { .. }, .. }).then_some(()));
+    assert!(mt.m.client(&key).is_some());
+    assert_eq!(*seen.lock().unwrap(), [("first".to_string(), vec!["serve".to_string()], 2), ("second".to_string(), vec!["--stdio".to_string()], 1)]);
+
+    // None is found: the first one is the one reported, once.
+    let (mut mt, seen, key) = with(&[], "");
+    let command = mt.wait(|e| match e {
+        ManagerEvent::ServerNotInstalled { command, .. } => Some(command.clone()),
+        _ => None,
+    });
+    assert_eq!(command, "first");
+    assert_eq!(mt.m.status(&key), Some(ServerStatus::NotInstalled));
+    assert!(mt.m.client(&key).is_none());
+    assert_eq!(checked(&seen), ["first", "second", "third"]);
+    mt.drain_now();
+    assert!(!mt.buf.iter().any(|e| matches!(e, ManagerEvent::ServerNotInstalled { .. })), "{:?}", mt.buf);
+
+    // A refusal ends the search: the one after it is not started in its place.
+    let (mut mt, seen, key) = with(&["third"], "second");
+    let reason = mt.wait(|e| match e {
+        ManagerEvent::ServerRefused { reason, .. } => Some(reason.clone()),
+        _ => None,
+    });
+    assert_eq!(reason, "not allowed here");
+    assert!(mt.m.client(&key).is_none());
+    assert_eq!(checked(&seen), ["first", "second"]);
+
+    // A later start asks again from the first: what was found before is not remembered.
+    let (mut mt, seen, key) = with(&["second"], "");
+    mt.wait(|e| matches!(e, ManagerEvent::Lsp { event: LspEvent::Initialized { .. }, .. }).then_some(()));
+    assert!(mt.m.restart(&key));
+    mt.wait(|e| matches!(e, ManagerEvent::ServerStarted { restart: true, .. }).then_some(()));
+    assert_eq!(checked(&seen), ["first", "second", "first", "second"]);
+}

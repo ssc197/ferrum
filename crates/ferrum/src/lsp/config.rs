@@ -20,11 +20,18 @@ pub fn enabled(settings: &Settings) -> bool {
 struct Entry {
     command: String,
     args: Vec<String>,
+    /// The language's other default servers; none once the user named a command or arguments.
+    alternatives: Vec<(String, Vec<String>)>,
     env: Vec<(String, String)>,
     init: Option<Value>,
 }
 
 /// Build the server table. Languages sharing one command line share one server.
+///
+/// A language with several default servers (Python: `ty server`, then `pyright-langserver
+/// --stdio`) carries the later ones as the config's alternatives: where the server is started
+/// (this machine, or the remote host) the first whose program is on `PATH` runs. A `command` or
+/// `args` of `ferrum.lsp.servers` is the user's choice and leaves no alternative.
 ///
 /// `ferrum.lsp.servers`: `{ "rust": { "command": "...", "args": [...],
 /// "initializationOptions": {...}, "env": {...}, "enabled": false } }`.
@@ -77,6 +84,7 @@ fn build_configs(servers: Value, registry: &LanguageRegistry) -> Vec<ServerConfi
                 Entry {
                     command: cmd.command.to_string(),
                     args: cmd.args.iter().map(|s| s.to_string()).collect(),
+                    alternatives: lang.lsp_alt.iter().map(|c| (c.command.to_string(), c.args.iter().map(|s| s.to_string()).collect())).collect(),
                     env: Vec::new(),
                     init: None,
                 },
@@ -96,6 +104,7 @@ fn build_configs(servers: Value, registry: &LanguageRegistry) -> Vec<ServerConfi
             let mut e = existing.map(|i| per_lang[i].1.clone()).unwrap_or(Entry {
                 command: String::new(),
                 args: Vec::new(),
+                alternatives: Vec::new(),
                 env: Vec::new(),
                 init: None,
             });
@@ -104,9 +113,11 @@ fn build_configs(servers: Value, registry: &LanguageRegistry) -> Vec<ServerConfi
                     e.args.clear();
                 }
                 e.command = c.to_string();
+                e.alternatives.clear();
             }
             if let Some(a) = o.get("args").and_then(Value::as_array) {
                 e.args = a.iter().filter_map(|x| x.as_str().map(str::to_owned)).collect();
+                e.alternatives.clear();
             }
             if let Some(Value::Object(env)) = o.get("env") {
                 e.env = env.iter().map(|(k, v)| (k.clone(), v.as_str().map(str::to_owned).unwrap_or_else(|| v.to_string()))).collect();
@@ -127,7 +138,7 @@ fn build_configs(servers: Value, registry: &LanguageRegistry) -> Vec<ServerConfi
     let mut out: Vec<ServerConfig> = Vec::new();
     let mut idx: HashMap<String, usize> = HashMap::new();
     for (lang, e) in per_lang {
-        let key = format!("{}\u{0}{}\u{0}{:?}\u{0}{:?}", e.command, e.args.join("\u{1}"), e.env, e.init);
+        let key = format!("{}\u{0}{}\u{0}{:?}\u{0}{:?}\u{0}{:?}", e.command, e.args.join("\u{1}"), e.env, e.init, e.alternatives);
         match idx.get(&key) {
             Some(&i) => out[i].language_ids.push(lang),
             None => {
@@ -139,6 +150,7 @@ fn build_configs(servers: Value, registry: &LanguageRegistry) -> Vec<ServerConfi
                     initialization_options: e.init,
                     language_ids: vec![lang],
                     allow_utf8_positions: false,
+                    alternatives: e.alternatives,
                 });
             }
         }
@@ -331,6 +343,37 @@ mod tests {
         assert_eq!(rust(m.configs_for(&ws.join("crate"))).command, "ws-ra");
         assert_eq!(rust(m.configs_for(d.path())).command, "user-ra");
         assert_eq!(rust(m.configs_for(&d.path().join("elsewhere"))).command, "user-ra");
+    }
+
+    /// Python has two default servers: the table carries the second as an alternative of the
+    /// first. A command or arguments the user names leave no alternative; other keys keep it.
+    #[test]
+    fn a_language_with_several_defaults_carries_the_others_until_the_user_chooses() {
+        let reg = LanguageRegistry::builtin();
+        let python = |servers: Value| build_configs(servers, &reg).into_iter().find(|c| c.language_ids.iter().any(|l| l == "python"));
+        let others = vec![("pyright-langserver".to_string(), vec!["--stdio".to_string()])];
+        let c = python(Value::Null).unwrap();
+        assert_eq!((c.command.as_str(), c.args.clone(), c.alternatives.clone()), ("ty", vec!["server".to_string()], others.clone()));
+        assert_eq!(c.language_ids, vec!["python".to_string()]);
+        // Keys that do not choose a program keep the defaults in order.
+        let c = python(json!({ "python": { "env": { "A": "b" }, "initializationOptions": { "x": 1 } } })).unwrap();
+        assert_eq!((c.command.as_str(), c.alternatives.clone()), ("ty", others));
+        assert_eq!(c.env.get("A").map(String::as_str), Some("b"));
+        // The user's command, even the first default's own name, is the only one.
+        for (servers, command, args) in [
+            (json!({ "python": { "command": "pyright-langserver", "args": ["--stdio"] } }), "pyright-langserver", vec!["--stdio"]),
+            (json!({ "python": { "command": "pylsp" } }), "pylsp", vec![]),
+            (json!({ "python": { "command": "ty" } }), "ty", vec!["server"]),
+            (json!({ "python": { "args": ["server", "--verbose"] } }), "ty", vec!["server", "--verbose"]),
+        ] {
+            let c = python(servers.clone()).unwrap();
+            assert_eq!((c.command.as_str(), c.args.iter().map(String::as_str).collect::<Vec<_>>()), (command, args), "{servers}");
+            assert!(c.alternatives.is_empty(), "{servers}");
+        }
+        assert!(python(json!({ "python": { "enabled": false } })).is_none());
+        // A language with one default has none.
+        let rust = build_configs(Value::Null, &reg).into_iter().find(|c| c.language_ids.iter().any(|l| l == "rust")).unwrap();
+        assert!(rust.alternatives.is_empty());
     }
 
     struct Rng(u64);

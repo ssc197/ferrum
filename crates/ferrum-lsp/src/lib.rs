@@ -58,6 +58,11 @@ pub struct ServerConfig {
     /// Offer `utf-8` positions in addition to `utf-16`. Off by default so
     /// callers can stick to UTF-16 columns; check [`LspClient::position_encoding`].
     pub allow_utf8_positions: bool,
+    /// Other command lines for the same languages (`command`, `args`), in order. With a command
+    /// check ([`LspManager::set_command_check`]) the first command line whose program is found is
+    /// the one started, `command` first; when none is found, `command` is the one reported as
+    /// not installed. Without a check they are not used.
+    pub alternatives: Vec<(String, Vec<String>)>,
 }
 
 /// Id of a client → server request.

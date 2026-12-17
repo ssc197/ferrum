@@ -66,6 +66,7 @@ fn config_out(c: &ServerConfig) -> msg::ServerConfigW {
         init_options_json: c.initialization_options.as_ref().map(|v| v.to_string()),
         language_ids: c.language_ids.clone(),
         allow_utf8: c.allow_utf8_positions,
+        alternatives: c.alternatives.clone(),
     }
 }
 

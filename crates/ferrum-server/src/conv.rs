@@ -210,6 +210,7 @@ pub fn server_config(c: &ServerConfigW) -> ferrum_lsp::ServerConfig {
         initialization_options: c.init_options_json.as_deref().and_then(|j| serde_json::from_str(j).ok()),
         language_ids: c.language_ids.clone(),
         allow_utf8_positions: c.allow_utf8,
+        alternatives: c.alternatives.clone(),
     }
 }
 

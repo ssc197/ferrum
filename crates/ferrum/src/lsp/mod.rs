@@ -224,8 +224,11 @@ pub fn check_command(cfg: &ferrum_lsp::ServerConfig, root: &Path) -> Result<Path
         // asked for by the bare name of a server Ferrum can install, is taken from the installed
         // components (size and SHA-256 checked), and only for a root whose code may run: a folder
         // that is not trusted gets no server this way. The checks below apply to it as well.
+        // A language with several default servers: one of the later ones on `PATH` is the
+        // user's own and comes before an installed copy of this one (the manager asks for it next).
         Err(ferrum_lsp::ProgramError::NotFound(why)) => {
-            let installed = if crate::trust::code_allowed(root) { crate::components::language_servers::program(&cfg.command) } else { None };
+            let other_on_path = cfg.alternatives.iter().any(|(command, _)| ferrum_lsp::resolve_program(command, path_env.as_deref(), root).is_ok());
+            let installed = if !other_on_path && crate::trust::code_allowed(root) { crate::components::language_servers::program(&cfg.command) } else { None };
             installed.ok_or(ferrum_lsp::ProgramError::NotFound(why))?
         }
         found => found?,

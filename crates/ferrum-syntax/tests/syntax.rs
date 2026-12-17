@@ -236,10 +236,10 @@ fn registry_detection() {
     assert_eq!(r.by_alias("JS").unwrap().id, "javascript");
     let rust = r.by_id("rust").unwrap();
     assert_eq!(rust.lsp.unwrap().command, "rust-analyzer");
-    assert_eq!(
-        r.by_id("python").unwrap().lsp.unwrap().command,
-        "pyright-langserver"
-    );
+    let python = r.by_id("python").unwrap();
+    assert_eq!((python.lsp.unwrap().command, python.lsp.unwrap().args), ("ty", &["server"][..]));
+    assert_eq!(python.lsp_alt.iter().map(|c| (c.command, c.args)).collect::<Vec<_>>(), vec![("pyright-langserver", &["--stdio"][..])]);
+    assert!(rust.lsp_alt.is_empty());
     assert_eq!(rust.line_comment, Some("//"));
 }
 

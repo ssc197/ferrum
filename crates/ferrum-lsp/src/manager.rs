@@ -153,6 +153,32 @@ pub enum ManagerEvent {
 /// configuration and the server root.
 pub type CommandCheck = std::sync::Arc<dyn Fn(&ServerConfig, &Path) -> Result<PathBuf, crate::ProgramError> + Send + Sync>;
 
+/// Check `config`'s command line, then each of its alternatives in order: the first whose
+/// program is found is the one to start, and `config` is left with its command and arguments.
+/// A refusal ends the search (the rules that refused one command line hold for the others).
+/// When none is found the answer is the first command line's.
+fn check_first(check: &CommandCheck, config: &mut ServerConfig, root: &Path) -> Result<PathBuf, crate::ProgramError> {
+    let first = match check(config, root) {
+        Err(crate::ProgramError::NotFound(why)) if !config.alternatives.is_empty() => why,
+        answer => return answer,
+    };
+    for (i, (command, args)) in config.alternatives.iter().enumerate() {
+        let mut other = config.clone();
+        other.command = command.clone();
+        other.args = args.clone();
+        other.alternatives = config.alternatives[i + 1..].to_vec();
+        match check(&other, root) {
+            Err(crate::ProgramError::NotFound(_)) => continue,
+            Err(refused) => return Err(refused),
+            Ok(program) => {
+                *config = other;
+                return Ok(program);
+            }
+        }
+    }
+    Err(crate::ProgramError::NotFound(first))
+}
+
 struct Slot {
     config: ServerConfig,
     client: Option<LspClient>,
@@ -692,7 +718,7 @@ impl LspManager {
         slot.stopping = None;
         let mut config = slot.config.clone();
         if let Some(check) = &self.command_check {
-            match check(&config, &key.root) {
+            match check_first(check, &mut config, &key.root) {
                 Ok(program) => config.command = program.to_string_lossy().into_owned(),
                 Err(crate::ProgramError::NotFound(why)) => {
                     slot.status = ServerStatus::NotInstalled;

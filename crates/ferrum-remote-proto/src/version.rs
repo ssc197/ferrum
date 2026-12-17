@@ -115,7 +115,12 @@
 /// `FERRUM_REMOTE` and its own `FERRUM_` names): the client sends no `chat` to it and a
 /// terminal in a chat does not start in that window (reconnect to update). A protocol 19
 /// client never sends the field: its terminals are as before.
-pub const PROTOCOL_VERSION: u16 = 20;
+/// 21 = several default language servers (additive, no capability):
+/// `ServerConfigW.alternatives`, trailing: the other command lines of a language's server, tried
+/// in order when the first one's program is not found on the host. A protocol 20 server does not
+/// read the field and starts the first command line only (not found: reported as before); a
+/// protocol 20 client never sends it. Nothing branches on this number.
+pub const PROTOCOL_VERSION: u16 = 21;
 pub const MIN_COMPATIBLE: u16 = 1;
 
 /// What a server of this version implements (sent in `Welcome.caps`; the client hides

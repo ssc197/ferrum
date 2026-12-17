@@ -294,6 +294,39 @@ fn login_shell_environment_is_the_base_for_tools() {
             _ => None,
         })
     });
+    // A server with several command lines: the first whose program is on that PATH runs, and
+    // when none is there the first one is the one reported.
+    let several = |language: &str, others: &[&str]| ferrum_lsp::ServerConfig {
+        command: format!("no-such-server-for-{language}"),
+        args: vec!["serve".into()],
+        alternatives: others.iter().map(|c| (c.to_string(), vec!["--stdio".to_string()])).collect(),
+        language_ids: vec![language.into()],
+        ..Default::default()
+    };
+    let mut l2 = RemoteLsp::new(&e.conn, e.waker.clone());
+    l2.set_configs(vec![several("second", &["no-such-server-either", "my-lang-server"]), several("third", &["no-such-server-either"])]);
+    l2.set_trust(std::slice::from_ref(&e.tmp), &[]);
+    let uri: ferrum_lsp::lsp_types::Uri = e.path("b.second").to_file_uri().parse().unwrap();
+    l2.did_open(&e.tmp, &uri, "second", 1, "x");
+    e.wait("the later command line on the login PATH", 30, || {
+        l2.poll().into_iter().find_map(|ev| match ev {
+            RemoteManagerEvent::Lsp { event: ferrum_lsp::LspEvent::Initialized { .. }, .. } => Some(()),
+            RemoteManagerEvent::ServerNotInstalled { command, .. } => panic!("not found: {command}"),
+            RemoteManagerEvent::ServerRefused { reason, .. } => panic!("refused: {reason}"),
+            _ => None,
+        })
+    });
+    let uri: ferrum_lsp::lsp_types::Uri = e.path("c.third").to_file_uri().parse().unwrap();
+    l2.did_open(&e.tmp, &uri, "third", 1, "x");
+    let missing = e.wait("none of the command lines is there", 30, || {
+        l2.poll().into_iter().find_map(|ev| match ev {
+            RemoteManagerEvent::ServerNotInstalled { command, .. } => Some(command),
+            RemoteManagerEvent::Lsp { server, event: ferrum_lsp::LspEvent::Initialized { .. } } if server.language_id == "third" => panic!("a server started"),
+            _ => None,
+        })
+    });
+    assert_eq!(missing, "no-such-server-for-third");
+    drop(l2);
     drop((t, l));
     e.finish();
 }

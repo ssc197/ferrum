@@ -51,6 +51,9 @@ pub struct Language {
     pub auto_close: &'static [AutoClosePair],
     pub indent: IndentConfig,
     pub lsp: Option<LspCommand>,
+    /// The other default servers, in order: one of them is run when its program is on `PATH`
+    /// and no earlier default's is.
+    pub lsp_alt: &'static [LspCommand],
     pub(crate) kind: GrammarKind,
     cell: OnceLock<Grammar>,
 }
@@ -118,6 +121,7 @@ impl Language {
                 insert_spaces: true,
             },
             lsp: None,
+            lsp_alt: &[],
             kind,
             cell: OnceLock::new(),
         }
@@ -163,6 +167,10 @@ impl Language {
     }
     const fn server(mut self, command: &'static str, args: &'static [&'static str]) -> Self {
         self.lsp = Some(LspCommand { command, args });
+        self
+    }
+    const fn server_alt(mut self, others: &'static [LspCommand]) -> Self {
+        self.lsp_alt = others;
         self
     }
 }
@@ -277,7 +285,8 @@ static LANGUAGES: [Language; 19] = [
         .line("#")
         .block("\"\"\"", "\"\"\"")
         .auto(AC_CLIKE)
-        .server("pyright-langserver", &["--stdio"]),
+        .server("ty", &["server"])
+        .server_alt(&[LspCommand { command: "pyright-langserver", args: &["--stdio"] }]),
     Language::new("go", "Go", G::Go)
         .ext(&["go"])
         .alias(&["golang"])
