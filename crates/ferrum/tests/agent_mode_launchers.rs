@@ -461,7 +461,14 @@ fn the_windows_script_has_the_grammar_switch_the_licence_gate_and_stages_the_lay
     assert!(ps.contains("ferrum.wxs installs ferrum-grammars-$g-$Version-windows-x86_64.dll but components.tsv names"));
     assert!(ps.contains("has not the SHA-256 components.tsv lists"));
     assert!(ps.contains("THIRD-PARTY-NOTICES.txt") && ps.contains("$need += @($grammarGroups | ForEach-Object { \"components/grammars-$_/$($grammarStaged[$_])\" })"));
-    assert!(ps.contains("$need += @(\"THIRD-PARTY-NOTICES.txt\", \"ferrum-grammars-NOTICES.txt\")"));
+    assert!(ps.contains("$need += @(\"THIRD-PARTY-NOTICES.txt\", \"ferrum-grammars-NOTICES.txt\", \"ferrum-language-servers-NOTICES.txt\")"));
+    // the language servers: their lines are required and summed up for the comparison with the other builds; no server
+    // file is in the offline zip or the portable zip; their notices are staged for the MSI and the zip
+    assert!(ps.contains("components.tsv has no language server line (lsp-*)") && ps.contains("language server lines: {0} lines, SHA-256 of the lines {1}"));
+    assert!(ps.contains("-and -not $_.StartsWith(\"lsp-\") } | ForEach-Object { ($_ -split \"`t\")[1].Trim() })"));
+    assert!(ps.contains("the components zip holds a language server") && ps.contains("the zip holds a language server: they are downloads"));
+    assert!(ps.contains("Copy-Item -LiteralPath $lspNotices -Destination $bin"));
+    assert!(at("language server lines: {0} lines") < at("Step \"the offline components zip\""));
     assert!(ps.contains("-d\", \"LicenseFile=") && ps.contains("@wixArgs"));
     // the DLLs are staged after their hash was proven, and before the MSI is built
     assert!(at("has not the SHA-256 components.tsv lists") < at("wix build packaging\\windows\\ferrum.wxs"));
