@@ -3,7 +3,8 @@
 
 use crate::hash::from_hex;
 
-/// The component ids.
+/// The component ids with a fixed name. A language server's id is `lsp-<server>-<platform>`
+/// ([`crate::lsp`]); [`is_id`] knows both kinds.
 pub const IDS: [&str; 7] = [
     "server-x86_64",
     "server-aarch64",
@@ -13,6 +14,12 @@ pub const IDS: [&str; 7] = [
     "grammars-scripting",
     "grammars-data",
 ];
+
+/// Is `id` a component id: one of [`IDS`], or a language server of the catalogue for a known
+/// platform?
+pub fn is_id(id: &str) -> bool {
+    IDS.contains(&id) || crate::rules::lsp_id(id).is_some()
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Entry {
@@ -96,6 +103,47 @@ mod tests {
     }
 
     #[test]
+    fn language_server_ids_are_accepted_for_known_servers_and_platforms() {
+        let h = h();
+        for (id, file) in [
+            ("lsp-rust-analyzer-linux-x86_64", "rust-analyzer-1.0-linux-x86_64"),
+            ("lsp-rust-analyzer-windows-x86_64", "rust-analyzer-1.0-windows-x86_64.exe"),
+            ("lsp-marksman-linux-aarch64", "marksman"),
+            ("lsp-taplo-macos-aarch64", "taplo"),
+            ("lsp-taplo-windows-x86_64", "taplo.EXE"),
+        ] {
+            let v = parse_tsv(&line(id, file, "9", &h)).unwrap_or_else(|e| panic!("{id}: {e}"));
+            assert_eq!((v[0].id.as_str(), v[0].file.as_str()), (id, file));
+            assert!(is_id(id));
+        }
+        for id in [
+            "lsp-",
+            "lsp-rust-analyzer",
+            "lsp-rust-analyzer-",
+            "lsp-rust-analyzer-linux",
+            "lsp-rust-analyzer-linux-sparc64",
+            "lsp-rust-analyzer-macos-x86_64",
+            "lsp-nope-linux-x86_64",
+            "lsp--linux-x86_64",
+            "lsp-rust-analyzerlinux-x86_64",
+            "lsp-rust-analyzer-linux-x86_64-",
+            "LSP-taplo-linux-x86_64",
+            "lsp-taplo-linux-x86_64/..",
+        ] {
+            assert!(parse_tsv(&line(id, "f", "9", &h)).is_err(), "{id}");
+            assert!(!is_id(id), "{id}");
+        }
+        // The file is a program: `.exe` on Windows and only there.
+        assert!(parse_tsv(&line("lsp-taplo-windows-x86_64", "taplo", "9", &h)).is_err());
+        assert!(parse_tsv(&line("lsp-taplo-windows-x86_64", ".exe", "9", &h)).is_err());
+        assert!(parse_tsv(&line("lsp-taplo-linux-x86_64", "taplo.exe", "9", &h)).is_err());
+        assert!(parse_tsv(&line("lsp-taplo-linux-x86_64", "../taplo", "9", &h)).is_err());
+        // Every fixed id is an id; nothing else is.
+        assert!(IDS.iter().all(|i| is_id(i)));
+        assert!(!is_id("nope") && !is_id(""));
+    }
+
+    #[test]
     fn refuses_wrong_field_count() {
         let h = h();
         assert!(parse_tsv("symbols-font\tf\t1\n").is_err());
@@ -164,6 +212,8 @@ mod tests {
             format!("symbols-font\tf\t1\t{}", &h[..63]),
             "symbols-font\tf\t1".to_string(),
             format!("nope\tf\t1\t{h}"),
+            format!("lsp-nope-linux-x86_64\tf\t1\t{h}"),
+            format!("lsp-taplo-windows-x86_64\ttaplo\t1\t{h}"),
         ];
         for b in bad {
             assert!(crate::rules::check_line(&b, &IDS).is_err(), "rules accept {b:?}");

@@ -21,6 +21,27 @@ fn partial_count(s: &Store) -> usize {
 
 const GOOD: &[u8] = b"hello components";
 
+/// A language server is run from the store: its file is committed as a program its owner may run
+/// and nobody may write. A copy stored before without that right gets it on the next commit.
+#[cfg(unix)]
+#[test]
+fn a_language_server_is_committed_as_a_program() {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    let d = tempfile::tempdir().unwrap();
+    let s = Store::new(d.path().join("c"));
+    let e = entry("lsp-taplo-linux-x86_64", GOOD);
+    let path = s.commit(partial_with(&s, GOOD), &e, "1.0.0").unwrap();
+    assert_eq!(mode(&path), 0o500);
+    assert_eq!(mode(path.parent().unwrap()), 0o700);
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o400)).unwrap();
+    assert_eq!(s.commit(partial_with(&s, GOOD), &e, "1.0.0").unwrap(), path);
+    assert_eq!(mode(&path), 0o500);
+    assert_eq!(partial_count(&s), 0);
+    // Its other versions are listed like any component's.
+    assert_eq!(s.other_versions("2.0.0").len(), 1);
+}
+
 #[test]
 fn commit_moves_a_matching_partial_into_place() {
     let d = tempfile::tempdir().unwrap();

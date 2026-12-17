@@ -115,7 +115,8 @@ fn embed_server() {
     }
 }
 
-/// The component ids: the ids a manifest line may carry. The unit test
+/// The component ids with a fixed name: the ids a manifest line may carry besides a language
+/// server's (`lsp-<server>-<platform>`, which `rules::check_line` itself knows). The unit test
 /// `build_ids_match_the_crate` compares this list with `ferrum_components::manifest::IDS`.
 const BUILD_IDS: [&str; 7] =
     ["server-x86_64", "server-aarch64", "symbols-font", "grammars-web", "grammars-systems", "grammars-scripting", "grammars-data"];
@@ -150,7 +151,7 @@ fn embed_manifest() {
 }
 
 /// Every line must pass `ferrum_components::rules::check_line` (this very file, included above):
-/// 4 tab fields, an id of `BUILD_IDS`, a plain file name, a canonical size, 64 hex digits. The
+/// 4 tab fields, an id of `BUILD_IDS` or a language server's, a plain file name, a canonical size, 64 hex digits. The
 /// run-time parser (`manifest::parse_tsv`) applies the same function, and also refuses a
 /// duplicate id, which is checked here too.
 fn check_manifest(text: &str) {

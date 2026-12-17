@@ -159,7 +159,9 @@ impl Store {
         let file = p.file.take().ok_or_else(|| StoreError::Io("partial file is closed".into()))?;
         file.sync_all().map_err(io_err)?;
         drop(file);
-        make_read_only(&p.path).map_err(io_err)?;
+        // A language server is run from the store: its file is a program.
+        let program = crate::rules::lsp_id(&e.id).is_some();
+        make_read_only(&p.path, program).map_err(io_err)?;
 
         let target = self.path_of(e, version);
         let dir = target.parent().map(Path::to_path_buf).unwrap_or_default();
@@ -168,6 +170,9 @@ impl Store {
         ensure_private_dir(&dir).map_err(io_err)?;
 
         if read_verified(&target, e).is_ok() {
+            if program {
+                make_read_only(&target, true).map_err(io_err)?;
+            }
             return Ok(target);
         }
         replace_file(&p.path, &target).map_err(io_err)?;
@@ -220,7 +225,7 @@ impl Store {
     }
 
     /// `(id, version, bytes)` of every stored version other than `version`. Only what this store
-    /// could have written is listed: the first level must be a component id (`manifest::IDS`)
+    /// could have written is listed: the first level must be a component id (`manifest::is_id`)
     /// and a plain directory, the second a plain directory whose name has the shape of a version
     /// (see [`is_version`]). Anything else under the root is somebody else's data and is never
     /// listed, so it can never be removed.
@@ -232,7 +237,7 @@ impl Store {
         let Ok(ids) = std::fs::read_dir(&self.root) else { return out };
         for id in ids.flatten() {
             let idn = id.file_name().to_string_lossy().into_owned();
-            if !crate::manifest::IDS.contains(&idn.as_str()) || !id.file_type().is_ok_and(|t| t.is_dir()) {
+            if !crate::manifest::is_id(&idn) || !id.file_type().is_ok_and(|t| t.is_dir()) {
                 continue;
             }
             let Ok(vs) = std::fs::read_dir(id.path()) else { continue };
@@ -272,14 +277,15 @@ fn dir_bytes(dir: &Path) -> u64 {
     n
 }
 
+/// Nobody may write the file; only its owner may read it and, when it is a `program`, run it.
 #[cfg(unix)]
-fn make_read_only(path: &Path) -> io::Result<()> {
+fn make_read_only(path: &Path, program: bool) -> io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o400))
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(if program { 0o500 } else { 0o400 }))
 }
 
 #[cfg(windows)]
-fn make_read_only(path: &Path) -> io::Result<()> {
+fn make_read_only(path: &Path, _program: bool) -> io::Result<()> {
     let mut p = std::fs::metadata(path)?.permissions();
     p.set_readonly(true);
     std::fs::set_permissions(path, p)

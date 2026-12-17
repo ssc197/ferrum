@@ -6,6 +6,7 @@ pub mod fake_release;
 pub mod fetch;
 pub mod hash;
 pub mod install;
+pub mod lsp;
 pub mod manifest;
 pub mod rules;
 pub mod source;

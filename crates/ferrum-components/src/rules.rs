@@ -10,16 +10,48 @@ pub struct Fields<'a> {
     pub hex: &'a str,
 }
 
-/// Check `<id>\t<file>\t<size>\t<sha256 hex>` against `ids`.
+/// The language servers a component may carry, by the command that starts them.
+pub const LSP_SERVERS: [&str; 3] = ["rust-analyzer", "marksman", "taplo"];
+
+/// The platforms a language server component is built for.
+pub const LSP_PLATFORMS: [&str; 4] = ["linux-x86_64", "linux-aarch64", "windows-x86_64", "macos-aarch64"];
+
+/// `(server, platform)` of a language server id, `lsp-<server>-<platform>`; `None` for any other
+/// id, a server that is not in [`LSP_SERVERS`] or a platform that is not in [`LSP_PLATFORMS`].
+pub fn lsp_id(id: &str) -> Option<(&'static str, &'static str)> {
+    let rest = id.strip_prefix("lsp-")?;
+    LSP_PLATFORMS.iter().find_map(|p| {
+        let server = rest.strip_suffix(p)?.strip_suffix('-')?;
+        LSP_SERVERS.iter().find(|s| **s == server).map(|s| (*s, *p))
+    })
+}
+
+/// A language server's file is a program: on Windows its name must end in `.exe` (nothing else is
+/// started there by its path alone), and nowhere else may it.
+fn check_lsp_file(platform: &str, file: &str) -> Result<(), String> {
+    let exe = file.len() > 4 && file[file.len() - 4..].eq_ignore_ascii_case(".exe");
+    match (platform.starts_with("windows-"), exe) {
+        (true, false) => Err(format!("bad file name {file:?}: a Windows language server must end in .exe")),
+        (false, true) => Err(format!("bad file name {file:?}: only a Windows language server ends in .exe")),
+        _ => Ok(()),
+    }
+}
+
+/// Check `<id>\t<file>\t<size>\t<sha256 hex>` against `ids` and the language server ids
+/// ([`lsp_id`]).
 pub fn check_line<'a>(line: &'a str, ids: &[&str]) -> Result<Fields<'a>, String> {
     let fields: Vec<&str> = line.split('\t').collect();
     let [id, file, size, hex] = fields[..] else {
         return Err(format!("expected 4 tab-separated fields, found {}", fields.len()));
     };
-    if !ids.contains(&id) {
+    let lsp = lsp_id(id);
+    if !ids.contains(&id) && lsp.is_none() {
         return Err(format!("unknown id {id:?}"));
     }
     check_file_name(file)?;
+    if let Some((_, platform)) = lsp {
+        check_lsp_file(platform, file)?;
+    }
     // Digits only: no sign, no spaces, no leading zero (the one canonical spelling).
     if !size.bytes().all(|b| b.is_ascii_digit()) || (size.len() > 1 && size.starts_with('0')) {
         return Err(format!("bad size {size:?}"));
