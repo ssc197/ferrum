@@ -452,3 +452,42 @@ fn a_stored_program_the_host_cannot_run_is_said_once() {
     }
     h.e.finish();
 }
+
+/// Cancelling a transfer: before anything was sent nothing reaches the host; in the middle the
+/// host is told and deletes what it has. Progress counts what was handed to the connection.
+#[test]
+fn a_cancelled_transfer_leaves_nothing_on_the_host() {
+    use std::io::Write;
+    let h = host();
+    let mut store = h.store();
+    // Cancelled at once.
+    let id = store.put(host_file("taplo"), Box::new(|| std::fs::File::open(FAKE).map_err(|e| e.to_string())));
+    store.cancel(id);
+    assert!(matches!(h.end(&mut store, id), StoreEvent::Failed { why: StoreFailure::Cancelled, .. }));
+    // In the middle: the file is a pipe that has given half of its bytes.
+    let data = vec![7u8; 400_000];
+    let f = HostFile { id: format!("lsp-ty-{}", platform()), file: "ty-1".into(), size: data.len() as u64, sha256: sha(&data) };
+    let (reader, mut writer) = std::io::pipe().unwrap();
+    let source = std::fs::File::from(std::os::fd::OwnedFd::from(reader));
+    let id = store.put(f.clone(), Box::new(move || Ok(source)));
+    let half = data[..200_000].to_vec();
+    let feeder = std::thread::spawn(move || {
+        writer.write_all(&half).unwrap();
+        writer
+    });
+    h.e.wait("half of the file to be on its way", 30, || {
+        store.poll();
+        store.progress(id).filter(|(sent, total)| *sent >= 150_000 && *total == 400_000)
+    });
+    h.e.wait("the host's private file", 30, || h.store_root().join("ty").exists().then_some(()));
+    store.cancel(id);
+    // The thread sees the cancel at its next piece: let the pipe give one.
+    let mut writer = feeder.join().unwrap();
+    let _ = writer.write_all(&data[200_000..260_000]);
+    assert!(matches!(h.end(&mut store, id), StoreEvent::Failed { why: StoreFailure::Cancelled, .. }));
+    assert_eq!(store.progress(id), None);
+    h.e.wait("the host to delete what it had", 30, || h.nothing_of("ty").then_some(()));
+    // The connection is free for the next transfer.
+    assert!(matches!(h.put(&mut store, &host_file("taplo")), StoreEvent::Done { .. }));
+    h.e.finish();
+}
