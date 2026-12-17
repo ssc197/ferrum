@@ -334,15 +334,23 @@ fn start_refused(wb: &Workbench, key: &ServerKey) -> Option<String> {
     crate::trust::untrusted_inside(local).map(|bad| format!("the server root {} contains the untrusted folder {}", key.root.display(), bad.display()))
 }
 
-/// May a server Ferrum installs be offered and started for `key`: a local server of a local
-/// window, in a trusted place that may start one. (A remote host's server runs on the host.)
+/// May a server Ferrum installs be offered and started for `key`: in a trusted place that may
+/// start one, on this computer, or on the connected host when its Ferrum server keeps language
+/// servers and its platform is one they are built for.
 pub fn installable(wb: &Workbench, key: &ServerKey) -> bool {
-    // The recorded decision for the root is what the program check asks before it takes a
-    // server from the installed components: without it nothing is offered either.
-    !wb.host.is_remote() && key.root.as_local().is_some_and(crate::trust::code_allowed) && start_refused(wb, key).is_none()
+    if start_refused(wb, key).is_some() {
+        return false;
+    }
+    match &key.root {
+        // The recorded decision for the root is what the program check asks before it takes a
+        // server from the installed components: without it nothing is offered either.
+        crate::host::HostPath::Local(root) => !wb.host.is_remote() && crate::trust::code_allowed(root),
+        // The host applies the same rule to the roots this window marked trusted.
+        crate::host::HostPath::Remote(_) => crate::components::language_servers::host_platform(wb).is_some(),
+    }
 }
 
-/// The program of the server `command` was installed: start every local server that was not
+/// The program of the server `command` was installed: start every server that was not
 /// found under that command, so the documents that waited get it. The program check and the trust
 /// rules apply as to a first start; a server that still is not found says so again.
 pub fn start_installed(wb: &mut Workbench, command: &str) {

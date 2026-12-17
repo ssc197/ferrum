@@ -122,6 +122,11 @@ fn new_manager(wb: &Workbench, tables: &config::ServerTables, settings: &config:
     if wb.host.is_remote() {
         let conn = wb.host.conn()?;
         let mut m = Mgr::remote(ferrum_remote::RemoteLsp::new(conn, wb.waker.clone()), wb.host.generation());
+        // What the host may start from its store of language servers: the files of this
+        // build's component list for the host's platform (none for a host that keeps none).
+        if let Some(r) = m.remote_mut() {
+            r.lsp.set_host_files(crate::components::language_servers::host_files(wb));
+        }
         send_remote_trust(wb, &mut m);
         m.set_configs_scoped(tables.base.clone(), tables.scoped.clone());
         m.set_settings_scoped(settings.base.clone(), settings.scoped.clone());
@@ -664,8 +669,8 @@ fn handle_manager_event(wb: &mut Workbench, cx: &mut Cx, ev: ManagerEvent) -> bo
                 s.notified_missing.insert(server.language_id.clone())
             };
             let name = wb.docs.registry.by_id(&server.language_id).map(|l| l.name).unwrap_or("this language");
-            // A server Ferrum can install here is offered instead (local folders that may start
-            // it only; a remote host's server is the host's).
+            // A server Ferrum can install is offered instead: on this computer, or on the host
+            // the window is connected to (folders that may start it only).
             let offered = supervision::installable(wb, &server) && crate::components::language_servers::missing(wb, name, &command);
             if first && !offered {
                 let remote = wb.host.is_remote().then(|| wb.host.label());
@@ -685,6 +690,16 @@ fn handle_manager_event(wb: &mut Workbench, cx: &mut Cx, ev: ManagerEvent) -> bo
             if first {
                 wb.notify(Level::Warning, &format!("Language server `{command}` was not started: {reason}."));
             }
+        }
+        ManagerEvent::ServerCannotRun { server, command, reason } => {
+            {
+                let mut s = rc.borrow_mut();
+                let e = srv_entry(&mut s, &server);
+                e.status = SrvStatus::NotInstalled;
+                e.command = command.clone();
+                s.log_line(format!("[{}] the installed `{command}` cannot run: {reason}", server.language_id));
+            }
+            crate::components::language_servers::cannot_run(wb, &command, &reason);
         }
         ManagerEvent::ServerRestarting { server, attempt, delay } => {
             let mut s = rc.borrow_mut();

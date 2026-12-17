@@ -51,6 +51,8 @@ pub enum ManagerEvent {
     ServerRestarting { server: ServerKey, attempt: u32, delay: Duration },
     ServerFailed { server: ServerKey, reason: String },
     ServerRefused { server: ServerKey, command: String, reason: String },
+    /// An installed copy of the server cannot be executed where it was started.
+    ServerCannotRun { server: ServerKey, command: String, reason: String },
 }
 
 /// `ferrum_lsp::SupervisionEvent` with host keys.
@@ -86,6 +88,7 @@ fn manager_event_local(e: ferrum_lsp::ManagerEvent) -> ManagerEvent {
         M::ServerRestarting { server, attempt, delay } => ManagerEvent::ServerRestarting { server: ServerKey::local(&server), attempt, delay },
         M::ServerFailed { server, reason } => ManagerEvent::ServerFailed { server: ServerKey::local(&server), reason },
         M::ServerRefused { server, command, reason } => ManagerEvent::ServerRefused { server: ServerKey::local(&server), command, reason },
+        M::ServerCannotRun { server, command, reason } => ManagerEvent::ServerCannotRun { server: ServerKey::local(&server), command, reason },
     }
 }
 
@@ -98,6 +101,7 @@ fn manager_event_remote(e: RemoteManagerEvent) -> ManagerEvent {
         M::ServerRestarting { server, attempt, delay } => ManagerEvent::ServerRestarting { server: ServerKey::remote(&server), attempt, delay },
         M::ServerFailed { server, reason } => ManagerEvent::ServerFailed { server: ServerKey::remote(&server), reason },
         M::ServerRefused { server, command, reason } => ManagerEvent::ServerRefused { server: ServerKey::remote(&server), command, reason },
+        M::ServerCannotRun { server, command, reason } => ManagerEvent::ServerCannotRun { server: ServerKey::remote(&server), command, reason },
     }
 }
 

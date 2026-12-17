@@ -50,7 +50,8 @@ const NO_LIST: &str = "This build of Ferrum has no component list: nothing can b
 const OLD_VERSIONS: &str = "*old";
 
 /// What to do when a download is done: nothing more, resume a waiting connection, add the symbols
-/// font, load the grammar group again, or start the language server the documents wait for.
+/// font, load the grammar group again, start the language server the documents wait for, or send
+/// it to the host the window is connected to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum After {
     Nothing,
@@ -58,6 +59,8 @@ pub enum After {
     AddSymbolsFont,
     ReloadGrammars,
     StartLanguageServer,
+    /// A language server for the connected host: send it there and start it on the host.
+    SendToHost,
 }
 
 // ---------------------------------------------------------------- the manifest
@@ -304,6 +307,8 @@ pub struct State {
     pub prompts: grammar_prompt::Prompts,
     /// The install prompts of language servers (`language_servers`).
     pub server_prompts: language_servers::Prompts,
+    /// The connected host's language servers: a transfer, a question, a removal under way.
+    pub host: language_servers::HostState,
 }
 
 fn fail(wb: &mut Workbench, id: &str, level: Level, text: &str) {
@@ -346,8 +351,9 @@ fn try_download(wb: &mut Workbench, id: &str, then: After) -> Result<(), String>
         return Err(if manifest().is_empty() { NO_LIST.to_string() } else { format!("This build of Ferrum has no download for {}.", title(id)) });
     };
     // A grammar library or a language server built for another platform is never fetched: it
-    // could not be loaded or run.
-    if !for_this_platform(e) {
+    // could not be loaded or run. The one exception is a language server for the platform of the
+    // host this window is connected to: it is fetched here to be sent there.
+    if !for_this_platform(e) && !language_servers::for_host(wb, id) {
         return Err(format!("{} is not available for this platform. Nothing was downloaded.", title(id)));
     }
     // Already running: nothing starts, but a follow-up asked for now is not lost.
@@ -408,6 +414,9 @@ pub fn retry(id: &str) {
 pub fn cancel(wb: &mut Workbench, id: &str) {
     if let Some(a) = wb.components.jobs.iter().find(|j| j.id == id) {
         a.job.cancel();
+    } else {
+        // No download of it runs: the status item was a transfer to the host.
+        language_servers::cancel_send(wb, id);
     }
 }
 
@@ -532,7 +541,15 @@ pub fn uninstall(wb: &mut Workbench, id: &str) {
 
 fn refresh_status(wb: &mut Workbench) {
     let Some(first) = wb.components.jobs.first() else {
-        wb.status.remove("status.components");
+        // No download: a language server on its way to the host is shown the same way.
+        match language_servers::sending_status(wb) {
+            Some((text, id)) => {
+                let mut item = StatusItem::new("status.components", text).left(40).command("ferrum.components.cancel").tooltip("Click to cancel");
+                item.args = json!({ "id": id });
+                wb.status.set(item);
+            }
+            None => wb.status.remove("status.components"),
+        }
         return;
     };
     let (done, total) = first.progress.unwrap_or((0, 0));
@@ -564,6 +581,8 @@ pub fn on_wake(wb: &mut Workbench, cx: &mut Cx) -> bool {
     } else {
         !loaded.is_empty() || prompted
     };
+    // The host's answers about its language servers (only while its channel is open).
+    let loaded = language_servers::drain_host(wb) | loaded;
     let c = &wb.components;
     if c.jobs.is_empty() && c.removals.is_none() && c.font.is_none() && c.scan.is_none() && c.installs.is_none() {
         return loaded;
@@ -639,6 +658,7 @@ fn then(wb: &mut Workbench, cx: &mut Cx, after: After, id: &str) {
             }
         }
         After::StartLanguageServer => language_servers::arrived(wb, id),
+        After::SendToHost => language_servers::downloaded_for_host(wb, id),
     }
 }
 
@@ -932,6 +952,9 @@ pub fn install_from(wb: &mut Workbench, path: PathBuf, folder: bool) {
         return wb.notify(Level::Error, NO_LIST);
     }
     let Some(store) = store() else { return wb.notify(Level::Error, NO_STORE) };
+    // What this window can use: this platform's files, and the language servers of the host it
+    // is connected to (kept here to be sent there).
+    let host = language_servers::host_platform(wb);
     let installs = wb.components.installs.get_or_insert_with(|| {
         let (tx, rx) = crossbeam_channel::unbounded();
         Installs { tx, rx, pending: 0 }
@@ -940,7 +963,7 @@ pub fn install_from(wb: &mut Workbench, path: PathBuf, folder: bool) {
     let waker = wb.waker.clone();
     let spawned = std::thread::Builder::new().name("ferrum-components-install".into()).spawn(move || {
         wait_for_retry();
-        let _ = tx.send(install_checked(&path, folder, &store));
+        let _ = tx.send(install_checked(&path, folder, &store, host));
         waker();
     });
     match spawned {
@@ -956,7 +979,7 @@ pub fn install_from(wb: &mut Workbench, path: PathBuf, folder: bool) {
 
 /// On the install thread: what was picked must be what the command asks for; the file system is
 /// first touched here.
-fn install_checked(path: &Path, folder: bool, store: &Store) -> Result<Outcome, String> {
+fn install_checked(path: &Path, folder: bool, store: &Store, host: Option<&'static str>) -> Result<Outcome, String> {
     let shown = crate::pathfmt::escape(&path.to_string_lossy());
     if let Some(why) = crate::dialogs::path_text_refusal(&path.to_string_lossy(), cfg!(windows)) {
         return Err(format!("'{shown}' cannot be used: {why}."));
@@ -969,7 +992,8 @@ fn install_checked(path: &Path, folder: bool, store: &Store) -> Result<Outcome, 
     }
     // A grammar library for another platform is not offered (it could not be loaded), nor what this
     // executable carries inside (nothing would read it).
-    let usable: Vec<Entry> = manifest().iter().filter(|e| offered(e)).cloned().collect();
+    let for_host = |e: &Entry| host.is_some() && ferrum_components::lsp::parse_id(&e.id).map(|(_, platform)| platform) == host;
+    let usable: Vec<Entry> = manifest().iter().filter(|e| offered(e) || for_host(e)).cloned().collect();
     install::install_from_path(path, &usable, VERSION, store).map_err(|e: InstallError| e.message(VERSION))
 }
 
@@ -1290,6 +1314,7 @@ pub fn dump(wb: &Workbench) -> Value {
         "grammarDiscards": g["grammarDiscards"],
         "grammarPrompts": grammar_prompt::dump(wb),
         "serverPrompts": language_servers::dump(wb),
+        "host": language_servers::dump_host(wb),
         "grammarWakes": g["grammarWakes"],
         "grammarFromUi": wb.components.grammar_from_ui,
         "grammarMappings": mappings,
@@ -1329,6 +1354,7 @@ pub fn register(wb: &mut Workbench) {
                 Some("addSymbolsFont") => After::AddSymbolsFont,
                 Some("reloadGrammars") => After::ReloadGrammars,
                 Some("startLanguageServer") => After::StartLanguageServer,
+                Some("sendToHost") => After::SendToHost,
                 Some(other) => {
                     log::warn!("ferrum.components.install: unknown \"then\": {other:?}");
                     After::Nothing
@@ -1348,6 +1374,14 @@ pub fn register(wb: &mut Workbench) {
     // The buttons of the prompt for a language server that is not installed.
     wb.commands.register(Command::new("ferrum.components.serverNotNow", "Not Now", |wb, _cx, a| language_servers::not_now(wb, a)).category("Ferrum").hidden());
     wb.commands.register(Command::new("ferrum.components.serverDontAsk", "Don't Ask Again", |wb, _cx, a| language_servers::dont_ask(wb, a)).category("Ferrum").hidden());
+    wb.commands.register(
+        Command::new("ferrum.components.serverInstall", "Install Language Server", |wb, cx, a| {
+            language_servers::install_command(wb, a);
+            cx.request_redraw();
+        })
+        .category("Ferrum")
+        .hidden(),
+    );
     wb.commands.register(
         Command::new("ferrum.components.cancel", "Cancel Component Download", |wb, cx, a| {
             if let Some(id) = id_arg(a) {

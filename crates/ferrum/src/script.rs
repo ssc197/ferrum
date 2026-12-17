@@ -1577,6 +1577,8 @@ impl Workbench {
                 // An invite link in the box (the join prompt) is a secret.
                 "text": if q.text().contains("ferrum://") && q.text().contains("k=") { "<redacted>".to_string() } else { q.text().to_string() },
                 "message": q.message,
+                // what the empty box says the list is
+                "placeholder": q.input.placeholder,
                 "items": q.items.iter().take(30).map(|i| i.label.clone()).collect::<Vec<_>>(),
                 "ids": q.items.iter().take(30).map(|i| i.id.clone()).collect::<Vec<_>>(),
                 "descriptions": q.items.iter().take(30).map(|i| i.description.clone()).collect::<Vec<_>>(),
