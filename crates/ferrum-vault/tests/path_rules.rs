@@ -250,7 +250,7 @@ fn an_ask_or_block_rule_matches_every_spelling_of_its_path() {
         assert!(matches_widely("/**", p), "{p}");
         assert!(matches_widely("/REPORTS/Export", p), "a pattern is folded like the path: {p}");
     }
-    for p in ["/reports/exports", "/reports/export-old", "/reports/export_2", "/reports/exporter.json", "/reports/x/export", "/reports", "/export"] {
+    for p in ["/reports/exports", "/reports/export2", "/reports/exportold", "/reports/exporter.json", "/reports/x/export", "/reports", "/export"] {
         assert!(!matches_widely("/reports/export", p), "another path: {p}");
     }
 }
@@ -275,7 +275,7 @@ fn an_ask_or_block_rule_covers_everything_under_its_path() {
         assert!(matches_widely("/reports", p), "{p}");
     }
     // the rule's last segment ends where the path's does: a sibling is another path
-    for p in ["/reports/exports", "/reports/exportx", "/reports/exports/2024", "/reports/export-old/x", "/reports", "/report/export/x", "/x/reports/export"] {
+    for p in ["/reports/exports", "/reports/exportx", "/reports/exports/2024", "/reports/exportold/x", "/reports", "/report/export/x", "/x/reports/export"] {
         assert!(!matches_widely("/reports/export", p), "{p}");
     }
     assert!(matches_widely("/admin", "/admin/users/7"));
@@ -294,6 +294,66 @@ fn an_ask_or_block_rule_covers_everything_under_its_path() {
     let rules = [allow("/reports/**"), PathRule::new("GET", "/reports/export", Then::Block), allow("/reports/exports")];
     assert_eq!(get(&rules, "/reports/export/2024"), Verdict::Block);
     assert_eq!(get(&rules, "/reports/exports"), Verdict::Allow, "an allow on another literal still works");
+}
+
+#[test]
+fn a_literal_of_an_ask_or_block_rule_covers_lenient_spellings_of_it() {
+    // the literal, then anything that is not a letter or a digit
+    for p in ["/reports/export.json", "/reports/export-x", "/reports/export_0", "/reports/export%20", "/reports/export~", "/reports/export!x", "/reports/export:1", "/reports/EXPORT-old"] {
+        assert!(matches_widely("/reports/export", p), "{p}");
+    }
+    for p in ["/reports/exports", "/reports/exportx", "/reports/export2", "/reports/expor", "/reports/xexport"] {
+        assert!(!matches_widely("/reports/export", p), "{p}");
+    }
+    // a number is the same number with zeros in front, and with anything but a digit behind
+    for p in ["/users/1", "/users/01", "/users/0001", "/users/1-x", "/users/1abc", "/users/1_0", "/users/1e0", "/users/1.0", "/users/%31", "/users/0%31"] {
+        assert!(matches_widely("/users/1", p), "{p}");
+        assert!(matches_widely("/users/01", p), "a literal with zeros in front: {p}");
+    }
+    for p in ["/users/10", "/users/12", "/users/21", "/users/011", "/users/2", "/users/0x1", "/users/a1", "/users/0", "/users/x"] {
+        assert!(!matches_widely("/users/1", p), "{p}");
+    }
+    for p in ["/n/0", "/n/00", "/n/0abc", "/n/0-1"] {
+        assert!(matches_widely("/n/0", p), "{p}");
+    }
+    for p in ["/n/01", "/n/10", "/n/1", "/n/a0"] {
+        assert!(!matches_widely("/n/0", p), "{p}");
+    }
+    let rules = [allow("/users/*"), block("/users/1")];
+    for p in ["/users/01", "/users/0001", "/users/1-x", "/users/1abc", "/users/1_0", "/users/1e0"] {
+        assert_eq!(get(&rules, p), Verdict::Block, "{p}");
+    }
+    assert_eq!(get(&rules, "/users/10"), Verdict::Allow);
+    assert_eq!(get(&rules, "/users/2"), Verdict::Allow);
+    let rules = [allow("/accounts/**"), ask("/accounts/42/keys")];
+    assert_eq!(get(&rules, "/accounts/042/keys"), Verdict::Ask);
+    assert_eq!(get(&rules, "/accounts/42-a/keys"), Verdict::Ask);
+    assert_eq!(get(&rules, "/accounts/420/keys"), Verdict::Allow);
+    // an allow rule is for the segment as written
+    for p in ["/users/01", "/users/1-x", "/users/1abc"] {
+        assert!(!matches_narrowly("/users/1", p), "{p}");
+    }
+}
+
+#[test]
+fn a_literal_with_an_extension_covers_its_stem_in_any_format() {
+    for p in ["/reports/export", "/reports/export.json", "/reports/export.csv", "/reports/export.csv.gz", "/reports/EXPORT.CSV", "/reports/export-old.csv", "/reports/export/2024"] {
+        assert!(matches_widely("/reports/export.csv", p), "{p}");
+    }
+    for p in ["/reports/exports", "/reports/exports.csv", "/reports/exportx.csv", "/reports/csv"] {
+        assert!(!matches_widely("/reports/export.csv", p), "{p}");
+    }
+    // the stem ends at the first dot; a number as a stem is read as a number
+    assert!(matches_widely("/a/data.tar.gz", "/a/data") && matches_widely("/a/data.tar.gz", "/a/data.zip") && !matches_widely("/a/data.tar.gz", "/a/datax.tar.gz"));
+    assert!(matches_widely("/a/7.json", "/a/07") && matches_widely("/a/7.json", "/a/7.xml") && !matches_widely("/a/7.json", "/a/70.json"));
+    // a name that starts with a dot is compared whole
+    assert!(matches_widely("/.well-known", "/.well-known") && matches_widely("/.well-known", "/.well-known/x") && matches_widely("/.well-known", "/.well-known.json"));
+    assert!(!matches_widely("/.well-known", "/.well") && !matches_widely("/.well-known", "/x") && !matches_widely("/.well-known", "/.other"));
+    let rules = [allow("/reports/*"), block("/reports/export.csv")];
+    assert_eq!(get(&rules, "/reports/export"), Verdict::Block);
+    assert_eq!(get(&rules, "/reports/export.json"), Verdict::Block);
+    assert_eq!(get(&rules, "/reports/exports.csv"), Verdict::Allow);
+    assert!(!matches_narrowly("/reports/export.csv", "/reports/export") && !matches_narrowly("/reports/export.csv", "/reports/export.json"));
 }
 
 #[test]
@@ -504,10 +564,11 @@ impl Rng {
     }
 }
 
-const SEGMENTS: [&str; 28] = [
+const SEGMENTS: [&str; 46] = [
+    "1", "01", "0001", "10", "1-x", "1abc", "1e0", "0", "00", "07", "70", "7.xml", "export.csv", "exports.csv", "export-old", "exportx", "v1.0", "v10",
     "a", "b", "A", "admin", "Admin", "keys", "export", "export.json", "7", "0123", "v1", "%61", "a%20", "a%2Fb", "7%2Fkeys", "a;x=1", ";x", "a.", ".a", "*", "**", "a~", "a!", "x-y_z", "export%20", "KEYS", "a%2fkeys", "b:c",
 ];
-const PATTERN_SEGMENTS: [&str; 12] = ["a", "b", "admin", "keys", "export", "7", "v1", "*", "*", "A", "a%2Fb", "x-y_z"];
+const PATTERN_SEGMENTS: [&str; 19] = ["1", "0", "07", "export.csv", "7.json", ".a", "v1.0", "a", "b", "admin", "keys", "export", "7", "v1", "*", "*", "A", "a%2Fb", "x-y_z"];
 
 fn random_path(rng: &mut Rng) -> String {
     let n = 1 + rng.below(4);
@@ -586,7 +647,26 @@ fn widely(pattern: &str, path: &str) -> bool {
         }
         v
     }
-    let literal = |a: &str, b: &str| a == b || (b.starts_with(a) && (b[a.len()..].starts_with('.') || b.contains('%')));
+    // one literal against one segment: the same text; the literal and then no letter or
+    // digit; a segment with an escape left that starts with it; the same number
+    fn one(a: &str, b: &str) -> bool {
+        if a == b {
+            return true;
+        }
+        if let Some(tail) = b.strip_prefix(a) {
+            let next = tail.chars().next();
+            if next.is_none_or(|c| !c.is_ascii_alphanumeric()) || b.contains('%') {
+                return true;
+            }
+        }
+        if !a.is_empty() && a.chars().all(|c| c.is_ascii_digit()) {
+            let run: String = b.chars().take_while(char::is_ascii_digit).collect();
+            return !run.is_empty() && run.trim_start_matches('0') == a.trim_start_matches('0');
+        }
+        false
+    }
+    // a literal with an extension: its stem too
+    let literal = |a: &str, b: &str| one(a, b) || a.find('.').is_some_and(|dot| dot > 0 && one(&a[..dot], b));
     let covers = |p: &[String], s: &[String], empty_ok: bool| s.len() >= p.len() && p.iter().zip(s).all(|(a, b)| if a == "*" { empty_ok || !b.is_empty() } else { literal(a, b) }) && (empty_ok || s[p.len()..].iter().all(|b| !b.is_empty()));
     let mut p: Vec<String> = pattern[1..].split('/').map(str::to_string).collect();
     if p.last().is_some_and(|x| x.is_empty()) {

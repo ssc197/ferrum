@@ -12,8 +12,9 @@
 //!   no `allow` rule, and a read that no rule allows asks;
 //! * an `ask` or `block` rule matches WIDELY: also the path with its escapes decoded, its
 //!   `;parameters` and trailing `/` dropped and its letters without case, a segment followed
-//!   by an extension, an encoded slash read as a separator, and every path under its own. One
-//!   that names a read method covers every request that only reads.
+//!   by an extension or by anything that is not a letter or a digit, a number with zeros in
+//!   front, a name in another format, an encoded slash read as a separator, and every path
+//!   under its own. One that names a read method covers every request that only reads.
 //!
 //! The path is the request's path under the key's base, without the query, as it will be sent.
 
@@ -299,6 +300,32 @@ pub struct Wide<'a> {
     split: Option<Vec<String>>,
 }
 
+/// Does the literal segment `a` of an `ask` or `block` rule cover the path segment `b`? A
+/// service may read more than one spelling as the same name, so the literal also covers:
+///
+/// * itself followed by anything that does not start with a letter or a digit (`export`:
+///   `export.json`, `export-x`, `export_0`, `export%20`; not `exports`), and a segment that
+///   still holds an escape and starts with it;
+/// * when it is a number, the same number with zeros in front and anything but a digit
+///   behind (`1`: `01`, `0001`, `1abc`, `1e0`; not `10`, `011`);
+/// * when it has an extension, its stem (the text before the first `.`) read the same two
+///   ways (`export.csv`: `export`, `export.json`; not `exports.csv`). A name that starts
+///   with a `.` has no stem.
+fn literal_covers(a: &str, b: &str) -> bool {
+    stem_covers(a, b) || a.split_once('.').is_some_and(|(stem, _)| !stem.is_empty() && stem_covers(stem, b))
+}
+
+fn stem_covers(a: &str, b: &str) -> bool {
+    if b.strip_prefix(a).is_some_and(|tail| !tail.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric) || b.contains('%')) {
+        return true;
+    }
+    if a.is_empty() || !a.bytes().all(|c| c.is_ascii_digit()) {
+        return false;
+    }
+    let digits = b.bytes().take_while(u8::is_ascii_digit).count();
+    digits > 0 && b[..digits].trim_start_matches('0') == a.trim_start_matches('0')
+}
+
 impl<'a> Wide<'a> {
     pub fn of(path: &'a str) -> Wide<'a> {
         let exact = segments(path);
@@ -313,13 +340,11 @@ impl<'a> Wide<'a> {
         Wide { exact, folded, split }
     }
 
-    /// Does the `ask` or `block` pattern match any reading? A literal segment also matches a
-    /// segment that is the literal followed by `.` and anything (`export` and `export.json`),
-    /// or that still holds an escape and starts with the literal; `*` matches any one
-    /// segment. The pattern covers everything under its path too, as if it ended in `**`
+    /// Does the `ask` or `block` pattern match any reading? A literal segment also matches
+    /// the lenient spellings of it (see `literal_covers`); `*` matches any one segment. The pattern covers everything under its path too, as if it ended in `**`
     /// (`/reports/export` matches `/reports/export/2024`, and not `/reports/exports`).
     pub fn matches(&self, pattern: &str) -> bool {
-        let literal = |a: &str, b: &str| a == b || b.strip_prefix(a).is_some_and(|tail| tail.starts_with('.') || b.contains('%'));
+        let literal = |a: &str, b: &str| literal_covers(a, b);
         let shape = Shape { one: &|_| true, literal: &literal, rest: Some(0) };
         let mut p = segments(pattern);
         if p.last() == Some(&"") {

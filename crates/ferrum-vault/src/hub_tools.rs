@@ -360,8 +360,9 @@ pub fn describe(conns: &Connections, folders: &Folders, folder: Option<&str>, do
         },
     });
     // A key with path rules: the paths its `allow` rules name, so the agent can stay on them,
-    // and that every other read asks. Never an `ask` or `block` rule: those would say which
-    // spellings to try around. A key without rules has neither member.
+    // and that every other read asks. The Vault's tools do not list an `ask` or `block` rule
+    // (the rules are in the key's plain file, like its other settings). A key without rules
+    // has neither member.
     if !t.path_rules.is_empty() {
         let allowed: Vec<Value> = path_rules::allowed(&t.path_rules).into_iter().map(|r| json!({"method": r.method, "path": r.path})).collect();
         out["rules"]["allowed_paths"] = Value::Array(allowed);

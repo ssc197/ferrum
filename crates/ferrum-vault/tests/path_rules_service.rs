@@ -568,6 +568,42 @@ fn an_ask_or_block_rule_covers_everything_under_its_path() {
 }
 
 #[test]
+fn a_block_on_a_number_covers_the_other_spellings_of_the_number() {
+    let mut f = Fx::catalogs(rules(&[("GET", "/users/*", "allow"), ("*", "/users/1", "block")]));
+    ok(f.fetch(get(STAGE, "/users/10")));
+    ok(f.fetch(get(STAGE, "/users/2")));
+    assert_eq!(f.sent(), 2);
+    for path in ["/users/1", "/users/01", "/users/0001", "/users/1-x", "/users/1abc", "/users/1_0", "/users/1e0"] {
+        assert_eq!(err(f.fetch(get(STAGE, path))), blocked(STAGE), "{path}");
+    }
+    assert_eq!(f.sent(), 2, "none of them ran");
+}
+
+#[test]
+fn an_ask_on_a_number_inside_a_path_covers_the_other_spellings_of_the_number() {
+    let mut f = Fx::catalogs(rules(&[("GET", "/accounts/**", "allow"), ("GET", "/accounts/42/keys", "ask")]));
+    ok(f.fetch(get(STAGE, "/accounts/420/keys")));
+    ok(f.fetch(get(STAGE, "/accounts/42")));
+    assert_eq!(f.sent(), 2);
+    for path in ["/accounts/42/keys", "/accounts/042/keys", "/accounts/42-a/keys"] {
+        assert_eq!(card(f.fetch(get(STAGE, path))).path_rule, Some(PathRuleAsk::RuleAsks), "{path}");
+    }
+    assert_eq!(f.sent(), 2, "none of them ran");
+}
+
+#[test]
+fn a_block_on_a_file_covers_the_same_name_in_any_format() {
+    let mut f = Fx::catalogs(rules(&[("GET", "/reports/*", "allow"), ("*", "/reports/export.csv", "block")]));
+    ok(f.fetch(get(STAGE, "/reports/exports.csv")));
+    ok(f.fetch(get(STAGE, "/reports/daily.csv")));
+    assert_eq!(f.sent(), 2);
+    for path in ["/reports/export.csv", "/reports/export", "/reports/export.json", "/reports/EXPORT.CSV", "/reports/export.csv.gz"] {
+        assert_eq!(err(f.fetch(get(STAGE, path))), blocked(STAGE), "{path}");
+    }
+    assert_eq!(f.sent(), 2, "none of them ran");
+}
+
+#[test]
 fn an_ask_or_block_rule_of_a_read_method_covers_every_read_of_the_path() {
     let mut f = Fx::with(|o| {
         let mut v = catalogs(o);
