@@ -361,7 +361,11 @@ impl Workbench {
             drop(t);
         }
         self.workspace = None;
+        // Language servers asked for, being fetched for or being sent to the old host: while
+        // it is still the window's host, so what is said names it.
+        crate::components::language_servers::host_switched(self);
         crate::host::shutdown(&mut self.host);
+        crate::lsp::host_left(self);
         self.docs.detach_remote("the window left the remote host");
         self.docs.remote_ident = None;
         self.docs.collab = None;

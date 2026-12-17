@@ -560,3 +560,72 @@ fn install_from_file_takes_the_hosts_file_and_install_sends_it() {
     assert_eq!(std::fs::read(e.host_copy()).unwrap(), e.data);
     assert_eq!(e.server.hits(&e.url()), 0, "nothing was downloaded");
 }
+
+/// Nothing asked on one host is acted on at another. Install is clicked in a window on host A;
+/// while the download runs the window moves to host B, which has the same platform. The file
+/// arrives: it stays on this computer, nothing is sent to B and nothing starts there. B asks
+/// its own question. A prompt that was on screen for A is gone after the move.
+#[test]
+fn a_host_switch_drops_what_was_asked_on_the_old_host() {
+    let e = env();
+    // Host B's folder, trusted, with a Rust file.
+    let ws_b = e.root.join("ws-b");
+    std::fs::create_dir_all(&ws_b).unwrap();
+    std::fs::write(ws_b.join("main.rs"), "fn main() {}\n").unwrap();
+    let store = e.cfg.join("workspace-trust.json");
+    ferrum::trust::record_key_to(&store, &format!("test+Other:{}", ws_b.display()), ferrum::trust::identity_full(&ws_b), true, None).unwrap();
+    let to_b = format!(
+        "cmd workbench.test.openRecent {{\"id\": \"\\u0000test+Other:{}\"}}\nwait-for 30000 /remote/label == \"WSL: Other\"\nwait-for 30000 /remote/state == \"connected\"\nwait-for 20000 /workspace != null\nsettle",
+        ws_b.display()
+    );
+    let open_b = format!("cmd workbench.test.open {{\"path\": \"{}\"}}\nwait-for 10000 /active/loaded == true", ws_b.join("main.rs").display());
+
+    // The download stops after its first bytes until the file `release` exists.
+    let release = e.root.join("release");
+    e.server.set_fault(&e.url(), Some(Fault::HoldUntil { after: 1000, release: release.clone() }));
+    let (moved, asked_b) = (e.root.join("moved.json"), e.root.join("asked-b.json"));
+    let st = e.run(&format!(
+        "settle\n{MISSING}\n{PROMPTED}\nsettle\nclick-toast Install\nwait-for 15000 /components/host/wanted contains \"{id}\"\nwait-for 15000 /components/jobs/{id}/done > 0\n\
+         {to_b}\ndump-state {}\n{open_b}\n{MISSING}\n{PROMPTED}\nsettle\ndump-state {}\n\
+         write-file {} go\nwait-for 20000 /components/installed/{id} == \"downloaded\"\nwait 800\nsettle",
+        moved.display(),
+        asked_b.display(),
+        release.display(),
+        id = e.id(),
+    ));
+    // After the move: the download still runs, but it is no longer for any host.
+    let m = read(&moved);
+    assert_eq!(m["remote"]["label"], "WSL: Other");
+    assert_eq!(m["components"]["host"]["wanted"], json!([]), "{}", m["components"]["host"]);
+    assert!(prompts(&m).is_empty(), "{}", m["toasts"]);
+    // B asks its own question, naming itself.
+    let b = read(&asked_b);
+    let p = prompts(&b);
+    assert_eq!(p.len(), 1, "{}", b["toasts"]);
+    assert_eq!(p[0].0, format!("Rust language support (rust-analyzer) is not installed in WSL: Other ({}).", size_text(&e.data)));
+    // The file arrived: kept here, sent nowhere, started nowhere.
+    assert_eq!(std::fs::read(e.local_copy()).unwrap(), e.data);
+    assert!(e.host_has_nothing(), "the file was sent to a host nobody clicked Install for");
+    assert_eq!(st["components"]["host"]["sending"], Value::Null);
+    assert_eq!(st["components"]["host"]["channel"], false);
+    assert_eq!(st["lsp"]["servers"][0]["status"], "NotInstalled", "{}", st["lsp"]);
+    assert!(status_has(&st, "rust-analyzer: not installed"), "{}", st["status"]);
+    assert_eq!(prompts(&st).len(), 1, "B's question is still there: {}", st["toasts"]);
+    assert!(e.received().is_empty(), "a server was started");
+    assert_eq!(e.server.hits(&e.url()), 1);
+    // B's own Install now finds the file on this computer and sends it: no second download.
+    let st = e.run(&format!("{to_b}\n{open_b}\n{MISSING}\n{PROMPTED}\nsettle\nclick-toast Install\n{READY}\n{SENT}\nsettle"));
+    assert_eq!(st["remote"]["label"], "WSL: Other");
+    assert_eq!(st["lsp"]["servers"][0]["status"], "Ready", "{}", st["lsp"]);
+    assert_eq!(e.server.hits(&e.url()), 1);
+
+    // A prompt on screen for A, not clicked: gone with the move, and its host is not B's.
+    let e = env();
+    std::fs::create_dir_all(e.root.join("ws-b")).unwrap();
+    let to_b = to_b.replace(&ws_b.display().to_string(), &e.root.join("ws-b").display().to_string());
+    let st = e.run(&format!("settle\n{MISSING}\n{PROMPTED}\nsettle\n{to_b}\nwait 300\nsettle"));
+    assert_eq!(st["remote"]["label"], "WSL: Other");
+    assert!(prompts(&st).is_empty(), "{}", st["toasts"]);
+    assert!(e.host_has_nothing() && !e.local_copy().exists());
+    assert_eq!(e.server.hits(&e.url()), 0);
+}

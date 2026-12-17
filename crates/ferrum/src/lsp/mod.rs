@@ -391,6 +391,18 @@ pub fn stop_all(wb: &mut Workbench, why: &str) {
     }
 }
 
+/// The window left its remote host. The manager made for that host's connection goes with it:
+/// the next host's first connection has the same generation number as the old host's first, so
+/// the number alone would take the old manager (whose connection is closed) for the new one's
+/// and no server would ever start there.
+pub fn host_left(wb: &Workbench) {
+    let rc = rc(wb);
+    let mut s = rc.borrow_mut();
+    if s.manager.as_ref().is_some_and(Mgr::is_remote) {
+        s.manager = None;
+    }
+}
+
 /// Hand the manager to the caller (application exit shuts it down concurrently with the
 /// shells, see `Workbench::shutdown_services`).
 pub fn take_manager(wb: &Workbench) -> Option<Mgr> {

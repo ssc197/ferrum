@@ -106,7 +106,7 @@ fn host_file(e: &Entry) -> HostFile {
 /// download or its transfer to the host is running, or the host cannot run it).
 pub fn install_label(wb: &Workbench, command: &str) -> Option<(&'static str, String)> {
     let (server, entry) = component_in(wb, command)?;
-    if super::store().is_none() || super::is_downloading(wb, &entry.id) || is_sending(wb, &entry.id) || wb.components.host.unrunnable.contains(&server.name) {
+    if super::store().is_none() || on_its_way(wb, &entry.id) || wb.components.host.unrunnable.contains(&server.name) {
         return None;
     }
     Some((server.name, format!("Install {} ({})", server.title, super::megabytes(entry.size))))
@@ -119,7 +119,7 @@ pub fn install(wb: &mut Workbench, server: &str) {
     if !wb.host.is_remote() {
         return super::download(wb, &entry.id, After::StartLanguageServer);
     }
-    if is_sending(wb, &entry.id) || super::is_downloading(wb, &entry.id) {
+    if on_its_way(wb, &entry.id) {
         return;
     }
     if wb.components.host.sending.is_some() {
@@ -128,7 +128,17 @@ pub fn install(wb: &mut Workbench, server: &str) {
     // A copy of the right size on this computer (installed for another distribution or host
     // earlier, or from a file) is not fetched again: it is checked when it is sent.
     let here = super::located(&entry.id).iter().any(|(_, p)| std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.len() == entry.size));
-    if here { send(wb, entry) } else { super::download(wb, &entry.id, After::SendToHost) }
+    if here { send(wb, entry) } else { download_for_host(wb, entry) }
+}
+
+/// Fetch `entry` to send it to the host the window is connected to NOW: the host is noted with
+/// the download, and a file that arrives when the window is on another host (or on a later
+/// connection) stays on this computer.
+fn download_for_host(wb: &mut Workbench, entry: &'static Entry) {
+    let Some(host) = host_id(wb) else { return };
+    wb.components.host.wanted.retain(|(id, _)| *id != entry.id);
+    wb.components.host.wanted.push((entry.id.clone(), host));
+    super::download(wb, &entry.id, After::SendToHost);
 }
 
 // ---------------------------------------------------------------- the installed program
@@ -251,7 +261,7 @@ pub fn missing(wb: &mut Workbench, language: &str, command: &str) -> bool {
         return true;
     }
     wb.components.server_prompts.asked.push(server.name);
-    if dont_show(wb, server.name) || super::is_downloading(wb, &entry.id) || is_sending(wb, &entry.id) {
+    if dont_show(wb, server.name) || on_its_way(wb, &entry.id) {
         return true;
     }
     let args = json!({ "server": server.name });
@@ -321,22 +331,81 @@ pub fn install_command(wb: &mut Workbench, a: &Value) {
 
 // ---------------------------------------------------------------- the connected host
 
+/// Which host a click was for: the window's authority (`wsl+Ubuntu`) and the connection it was
+/// made on.
+type HostId = (String, u64);
+
+fn host_id(wb: &Workbench) -> Option<HostId> {
+    wb.host.conn()?;
+    wb.host.remote().map(|r| (r.key_prefix(), r.generation))
+}
+
 /// What this window does with its host's store of language servers. Nothing here exists in a
 /// local window, and the channel is open only while a transfer, a question or a removal waits
-/// for its answer.
+/// for its answer. All of it is about ONE host: it is dropped when the window leaves the host
+/// ([`host_switched`]).
 #[derive(Default)]
 pub struct HostState {
     /// The store channel and the connection generation it was opened on.
     store: Option<(u64, RemoteLspStore)>,
+    /// The host the channel was opened on, as the messages about it name it ("WSL: Ubuntu").
+    place: String,
     /// The transfer under way: its request and the component.
     sending: Option<(u64, &'static Entry)>,
     /// The question whose answer opens the list.
     listing: Option<u64>,
     removing: Vec<(u64, &'static Server)>,
+    /// Downloads started to send a component to a host, with the host the click was for.
+    wanted: Vec<(String, HostId)>,
     /// Components fetched again because the copy on this computer did not pass its check.
     refetched: Vec<String>,
-    /// Servers the host could not execute (this session): not offered again.
+    /// Servers this host could not execute: not offered again while the window is on it.
     unrunnable: Vec<&'static str>,
+}
+
+impl HostState {
+    /// The channel is gone with answers outstanding (`why`): nothing waits any more, and each
+    /// transfer and removal that was under way is said once, with the host it was for.
+    fn lost(&mut self, why: &str) -> Vec<String> {
+        let mut said = Vec::new();
+        if let Some((_, entry)) = self.sending.take() {
+            said.push(format!("{} was not installed in {}: {why}.", super::title(&entry.id), self.place));
+        }
+        for (_, server) in self.removing.drain(..) {
+            said.push(format!("{} could not be removed from {}: {why}.", server.title, self.place));
+        }
+        self.listing = None;
+        said
+    }
+}
+
+/// The window leaves its host (another host, a local folder): everything about the old host's
+/// language servers ends here. A transfer under way stops and is reported with the host it was
+/// for, a download that was to be sent there is no longer (its file stays on this computer),
+/// the servers that host could not run and the prompts already shown are forgotten, and the
+/// install prompts on screen go: nothing asked on one host is ever acted on at another.
+pub fn host_switched(wb: &mut Workbench) {
+    // Taken out whole: the channel closes with it, and the host deletes what it received.
+    let mut old = std::mem::take(&mut wb.components.host);
+    for text in old.lost("the window left that host") {
+        wb.notify(Level::Warning, &text);
+    }
+    wb.components.server_prompts.asked.clear();
+    for s in lsp::SERVERS {
+        wb.toasts.dismiss_key(&key(s.name));
+    }
+    super::refresh_status(wb);
+}
+
+/// Is the component already on its way to where this window's servers run: being downloaded
+/// for this computer, or being downloaded for or sent to the host the window is on now? (A
+/// download that was started for another host is not: here it is offered like any other.)
+fn on_its_way(wb: &Workbench, id: &str) -> bool {
+    if !wb.host.is_remote() {
+        return super::is_downloading(wb, id);
+    }
+    let here = host_id(wb);
+    is_sending(wb, id) || (super::is_downloading(wb, id) && here.is_some() && wb.components.host.wanted.iter().any(|(w, host)| w == id && Some(host) == here.as_ref()))
 }
 
 fn is_sending(wb: &Workbench, id: &str) -> bool {
@@ -354,7 +423,7 @@ fn send_percent(wb: &Workbench, id: &str) -> Option<u8> {
 pub fn sending_status(wb: &Workbench) -> Option<(String, String)> {
     let (_, e) = wb.components.host.sending?;
     let (server, _) = lsp::parse_id(&e.id)?;
-    Some((format!("Sending {} to {} {}%", server.title, wb.host.label(), send_percent(wb, &e.id).unwrap_or(0)), e.id.clone()))
+    Some((format!("Sending {} to {} {}%", server.title, wb.components.host.place, send_percent(wb, &e.id).unwrap_or(0)), e.id.clone()))
 }
 
 /// Cancel the transfer of `id` to the host, if one runs: what the host received is deleted there.
@@ -366,11 +435,25 @@ pub fn cancel_send(wb: &mut Workbench, id: &str) {
     }
 }
 
-/// The store channel of the current connection, opened when first needed.
+/// The store channel of the current connection, opened when first needed. A channel of an
+/// earlier connection, or one that died, is first heard out: whatever still waited on it is
+/// ended and said once, so nothing can stay "Sending..." on a channel nobody reads.
 fn host_store(wb: &mut Workbench) -> Option<&mut RemoteLspStore> {
     let generation = wb.host.generation();
-    if wb.components.host.store.as_ref().is_none_or(|(g, s)| *g != generation || s.dead().is_some()) {
+    if wb.components.host.store.as_ref().is_some_and(|(g, s)| *g != generation || s.dead().is_some())
+        && let Some((_, mut old)) = wb.components.host.store.take()
+    {
+        let events = old.poll();
+        drop(old);
+        apply(wb, events);
+        for text in wb.components.host.lost("the connection was lost") {
+            wb.notify(Level::Error, &text);
+        }
+        super::refresh_status(wb);
+    }
+    if wb.components.host.store.is_none() {
         let opened = RemoteLspStore::open(wb.host.conn()?, wb.waker.clone())?;
+        wb.components.host.place = wb.host.label();
         wb.components.host.store = Some((generation, opened));
     }
     wb.components.host.store.as_mut().map(|(_, s)| s)
@@ -400,10 +483,13 @@ fn send(wb: &mut Workbench, entry: &'static Entry) {
     super::refresh_status(wb);
 }
 
-/// The download that was started to send `id` to the host is in the store: send it, if the
-/// window is still connected to a host of that platform.
+/// A download that was started to send `id` to a host is in the store. It is sent only to the
+/// host the click was for, on the connection it was made on: when the window has moved on, the
+/// file stays on this computer and nothing is sent or started anywhere.
 pub fn downloaded_for_host(wb: &mut Workbench, id: &str) {
-    if !for_host(wb, id) {
+    let wanted = wb.components.host.wanted.iter().position(|(w, _)| w == id).map(|i| wb.components.host.wanted.remove(i).1);
+    if wanted.is_none() || wanted != host_id(wb) || !for_host(wb, id) {
+        log::info!("language server {id}: downloaded for a host this window is no longer connected to; it stays on this computer");
         return;
     }
     let Some(entry) = super::entry(id) else { return };
@@ -420,10 +506,23 @@ pub fn drain_host(wb: &mut Workbench) -> bool {
     let Some((_, store)) = wb.components.host.store.as_mut() else { return false };
     let events = store.poll();
     // A transfer's percentage moves with every wake.
-    let mut changed = wb.components.host.sending.is_some();
-    let label = wb.host.label();
+    let changed = wb.components.host.sending.is_some() || !events.is_empty();
+    apply(wb, events);
+    // Nothing waits for the host any more: the channel closes.
+    let h = &wb.components.host;
+    if h.sending.is_none() && h.listing.is_none() && h.removing.is_empty() {
+        wb.components.host.store = None;
+    }
+    if changed {
+        super::refresh_status(wb);
+    }
+    changed
+}
+
+/// What the host answered, each to what waited for it.
+fn apply(wb: &mut Workbench, events: Vec<StoreEvent>) {
+    let label = wb.components.host.place.clone();
     for ev in events {
-        changed = true;
         let (id, answer) = match ev {
             StoreEvent::State { id, rows } => {
                 if wb.components.host.listing == Some(id) {
@@ -451,22 +550,13 @@ pub fn drain_host(wb: &mut Workbench) -> bool {
             sent(wb, entry, answer);
         }
     }
-    // Nothing waits for the host any more: the channel closes.
-    let h = &wb.components.host;
-    if h.sending.is_none() && h.listing.is_none() && h.removing.is_empty() {
-        wb.components.host.store = None;
-    }
-    if changed {
-        super::refresh_status(wb);
-    }
-    changed
 }
 
 /// The transfer of `entry` ended: the servers that waited are started on the host, or the user
 /// is told why the file is not there.
 fn sent(wb: &mut Workbench, entry: &'static Entry, answer: Result<(), (StoreFailure, String)>) {
     let Some((server, _)) = lsp::parse_id(&entry.id) else { return };
-    let label = wb.host.label();
+    let label = wb.components.host.place.clone();
     match answer {
         Ok(()) => {
             log::info!("language server {} installed in {label}", entry.id);
@@ -478,7 +568,7 @@ fn sent(wb: &mut Workbench, entry: &'static Entry, answer: Result<(), (StoreFail
         Err((StoreFailure::Local, why)) if !wb.components.host.refetched.contains(&entry.id) => {
             log::warn!("language server {}: the copy on this computer was not sent ({why}); downloading it again", entry.id);
             wb.components.host.refetched.push(entry.id.clone());
-            super::download(wb, &entry.id, After::SendToHost);
+            download_for_host(wb, entry);
         }
         Err((StoreFailure::Local, why)) => super::fail(wb, &entry.id, Level::Error, &format!("{} was not sent to {label}: {why}.", server.title)),
         Err((StoreFailure::Host, why)) => super::fail(wb, &entry.id, Level::Error, &format!("{} could not be installed in {label}: {why}. Nothing was left there.", server.title)),
@@ -486,7 +576,8 @@ fn sent(wb: &mut Workbench, entry: &'static Entry, answer: Result<(), (StoreFail
 }
 
 /// The host could not execute the program it started from its store (`reason`: one line of what
-/// the system said). Said once per server and session; the server is not offered again.
+/// the system said). Said once per server while the window is on that host; the server is not
+/// offered again there.
 pub fn cannot_run(wb: &mut Workbench, command: &str, reason: &str) {
     let name = std::path::Path::new(command).file_name().and_then(|n| n.to_str()).unwrap_or(command);
     let Some(server) = lsp::server(name) else { return };
@@ -604,16 +695,19 @@ pub fn manage(wb: &mut Workbench) {
 /// "Language Servers..." in a window on a host: ask the host what it has; the list opens with
 /// its answer ([`show_host_list`]).
 fn manage_host(wb: &mut Workbench) {
+    let label = wb.host.label();
+    let files: Vec<HostFile> = host_files(wb).into_iter().map(|(_, f)| f).collect();
+    // First the channel (a question left on one that died is ended there), then the question.
+    if host_store(wb).is_none() {
+        let why = if wb.host.conn().is_none() { "it is not connected" } else { "its Ferrum server does not take language servers (reconnect to update it)" };
+        return wb.notify(Level::Info, &format!("Language servers cannot be installed in {label} from here: {why}."));
+    }
     if wb.components.host.listing.is_some() {
         return;
     }
-    let label = wb.host.label();
-    let files: Vec<HostFile> = host_files(wb).into_iter().map(|(_, f)| f).collect();
-    let Some(store) = host_store(wb) else {
-        let why = if wb.host.conn().is_none() { "it is not connected" } else { "its Ferrum server does not take language servers (reconnect to update it)" };
-        return wb.notify(Level::Info, &format!("Language servers cannot be installed in {label} from here: {why}."));
-    };
-    wb.components.host.listing = Some(store.query(&files));
+    if let Some((_, store)) = wb.components.host.store.as_mut() {
+        wb.components.host.listing = Some(store.query(&files));
+    }
 }
 
 /// Every server of the catalogue with its state on the host. Choosing one that is not
@@ -671,6 +765,7 @@ pub fn dump_host(wb: &Workbench) -> Value {
     json!({
         "platform": host_platform(wb),
         "sending": h.sending.map(|(_, e)| e.id.clone()),
+        "wanted": h.wanted.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>(),
         "percent": h.sending.and_then(|(_, e)| send_percent(wb, &e.id)),
         "channel": h.store.is_some(),
         "cannotRun": h.unrunnable,
@@ -718,6 +813,23 @@ mod tests {
         assert_eq!(row(Some("/usr/bin/ty"), true, false, None), "On PATH (/usr/bin/ty)");
         assert_eq!(row(Some("/usr/bin/ty"), true, true, None), "On PATH (/usr/bin/ty), Installed (Ferrum's copy)");
         assert_eq!(row(Some("/usr/bin/ty"), true, false, Some(7)), "On PATH (/usr/bin/ty), Downloading 7%");
+    }
+
+    /// A channel that is gone with answers outstanding: everything that waited ends, each
+    /// transfer and removal is said once with the host it was for, and nothing is said twice.
+    #[test]
+    fn a_lost_channel_ends_what_waited_and_says_it_once() {
+        static ENTRY: std::sync::OnceLock<Entry> = std::sync::OnceLock::new();
+        let e = ENTRY.get_or_init(|| Entry { id: "lsp-ty-linux-x86_64".into(), file: "ty".into(), size: 1, sha256: [0; 32] });
+        let mut h = HostState { place: "WSL: Ubuntu".into(), sending: Some((7, e)), listing: Some(8), removing: vec![(9, lsp::server("taplo").unwrap())], ..Default::default() };
+        assert_eq!(
+            h.lost("the connection was lost"),
+            ["ty (Python language server) was not installed in WSL: Ubuntu: the connection was lost.", "Taplo could not be removed from WSL: Ubuntu: the connection was lost."]
+        );
+        assert!(h.sending.is_none() && h.listing.is_none() && h.removing.is_empty());
+        assert!(h.lost("the connection was lost").is_empty());
+        // Nothing under way: nothing to say.
+        assert!(HostState::default().lost("x").is_empty());
     }
 
     #[test]
