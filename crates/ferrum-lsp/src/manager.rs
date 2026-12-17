@@ -174,6 +174,16 @@ pub fn loader_message(lines: &[String]) -> Option<&str> {
     lines.iter().map(String::as_str).find(|l| SIGNS.iter().any(|s| l.contains(s)))
 }
 
+/// Does this spawn error say that the system cannot execute the file at all: no loader for it
+/// (`ENOENT` for a file that exists), not a program of this system (`ENOEXEC`), or no permission
+/// to run anything from where it lies (`EACCES`)? Every other error (`EAGAIN`, `ENOMEM`,
+/// `EMFILE`, `ETXTBSY`, ...) may pass and is not one.
+pub fn cannot_execute(err: &std::io::Error) -> bool {
+    /// `ENOEXEC` on Linux and macOS.
+    const ENOEXEC: i32 = 8;
+    matches!(err.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied) || (cfg!(unix) && err.raw_os_error() == Some(ENOEXEC))
+}
+
 /// Decides, right before every spawn (first start and restarts), which program a server
 /// runs: `Ok(absolute path)` to spawn it; `Err(NotFound)` reports the server as not
 /// installed, `Err(Refused)` refuses it ([`ManagerEvent::ServerRefused`]). Gets the
@@ -817,8 +827,10 @@ impl LspManager {
                 self.pending_events.push(ManagerEvent::ServerStarted { server: key.clone(), restart, documents });
             }
             // The file is there (it was just checked) and the system cannot execute it: no
-            // loader for it, another architecture, a file system that runs nothing.
-            Err(e) if slot.own && key.root.is_dir() => {
+            // loader for it, another architecture, a file system that runs nothing. Any other
+            // spawn failure (no memory, too many processes or files, a file still being
+            // written) may pass: it is handled below like every failed start.
+            Err(e) if slot.own && key.root.is_dir() && e.chain().any(|c| c.downcast_ref::<std::io::Error>().is_some_and(cannot_execute)) => {
                 let reason = e.chain().last().map(|c| c.to_string()).unwrap_or_else(|| format!("{e:#}"));
                 let mut evs = Vec::new();
                 self.cannot_run(key, reason, &mut evs);

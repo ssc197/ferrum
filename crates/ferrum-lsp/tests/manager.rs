@@ -470,3 +470,56 @@ fn the_loader_message_is_the_line_that_names_what_is_missing() {
     assert_eq!(loader_message(&l(&["thread 'main' panicked at src/main.rs:3", "error: unknown option"])), None);
     assert_eq!(loader_message(&[]), None);
 }
+
+/// Only "this file cannot be executed here" counts as cannot-run; what may pass stays a failed
+/// start that is tried again.
+#[cfg(unix)]
+#[test]
+fn only_errors_that_cannot_pass_count_as_cannot_execute() {
+    use ferrum_lsp::manager::cannot_execute;
+    let os = std::io::Error::from_raw_os_error;
+    // ENOENT (a missing loader), ENOEXEC, EACCES.
+    for code in [2, 8, 13] {
+        assert!(cannot_execute(&os(code)), "{:?}", os(code));
+    }
+    // EAGAIN, ENOMEM, EMFILE, ENFILE, ETXTBSY, EIO, EINTR.
+    for code in [11, 12, 24, 23, 26, 5, 4] {
+        assert!(!cannot_execute(&os(code)), "{:?}", os(code));
+    }
+    assert!(!cannot_execute(&std::io::Error::other("something else")));
+}
+
+/// An installed program whose spawn fails with an error that may pass (here: a file that is
+/// open for writing, `ETXTBSY`) takes the ordinary path: restarts with backoff, no "cannot run".
+#[cfg(target_os = "linux")]
+#[test]
+fn a_spawn_error_that_may_pass_stays_retryable_for_an_installed_program() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let program = dir.path().join("busy");
+    std::fs::copy(fake_bin(), &program).unwrap();
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+    // Held open for writing while the manager tries to start it.
+    let writer = std::fs::OpenOptions::new().write(true).open(&program).unwrap();
+    let cfg = ServerConfig { command: "srv".into(), language_ids: vec!["fake".into()], ..Default::default() };
+    let mut mt = Mt::new(vec![cfg], fast());
+    let p = program.clone();
+    mt.m.set_command_check(std::sync::Arc::new(move |_, _| Ok(p.clone())));
+    mt.m.set_own_programs(std::sync::Arc::new(|_| true));
+    let key = mt.m.did_open(&root(), &uri("/tmp/a.fake"), "fake", 1, "").unwrap();
+    // (A kernel that lets a file that is open for writing run starts it at once: then there
+    // is nothing to retry, and nothing to say either.)
+    let retried = mt.wait(|e| match e {
+        ManagerEvent::ServerRestarting { .. } => Some(true),
+        ManagerEvent::Lsp { event: LspEvent::Initialized { .. }, .. } => Some(false),
+        ManagerEvent::ServerCannotRun { reason, .. } => panic!("reported as cannot run: {reason}"),
+        _ => None,
+    });
+    if retried {
+        assert_eq!(mt.m.status(&key), Some(ServerStatus::Backoff));
+        // The writer lets go: the next try starts it.
+        drop(writer);
+        mt.wait(|e| matches!(e, ManagerEvent::Lsp { event: LspEvent::Initialized { .. }, .. }).then_some(()));
+    }
+    assert!(!mt.buf.iter().any(|e| matches!(e, ManagerEvent::ServerCannotRun { .. })), "{:?}", mt.buf);
+}
