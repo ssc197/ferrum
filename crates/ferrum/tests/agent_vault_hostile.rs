@@ -743,7 +743,7 @@ fn the_agent_cannot_lift_a_spent_budget_by_editing_the_files() {
     assert!(!err && v["status"] == 200, "the first read ran: {v}");
     let a = state(&e, "a.json");
     assert_eq!(card(&a, 0)["connection"]["reference"], "catalogs/catalog/stage", "{}", card(&a, 0));
-    assert!(card(&a, 0).to_string().contains("Its limit is 1."), "the card is the budget's: {}", card(&a, 0));
+    assert!(card(&a, 0).to_string().contains("catalogs made 1 call in the last 24 hours. Its limit is 1 call."), "the card is the budget's: {}", card(&a, 0));
     assert_eq!(srv.requests().len(), 1, "nothing is sent past the budget");
 }
 
