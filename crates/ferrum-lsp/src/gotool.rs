@@ -28,7 +28,7 @@ fn config_dir(var: &dyn Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
 /// `name` in the text of Go's settings file (`NAME=value` lines; the last one wins, as Go
 /// reads it).
 fn in_settings(text: &str, name: &str) -> Option<OsString> {
-    text.lines().filter_map(|l| l.trim().strip_prefix(name)?.strip_prefix('=')).last().filter(|v| !v.is_empty()).map(OsString::from)
+    text.lines().filter_map(|l| l.trim().strip_prefix(name)?.strip_prefix('=')).next_back().filter(|v| !v.is_empty()).map(OsString::from)
 }
 
 /// The directory `go install` writes to, for the environment `var` answers from. `None`: it

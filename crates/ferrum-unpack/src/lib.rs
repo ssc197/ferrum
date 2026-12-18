@@ -147,10 +147,13 @@ fn hex(h: &[u8; 32]) -> String {
 /// What a tree holds: its entries sorted by path, `None` for a directory and the size and the
 /// SHA-256 for a file.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Listing(Vec<(String, Option<(u64, [u8; 32])>)>);
+pub struct Listing(Vec<Listed>);
+
+/// One entry of a listing: its path, and for a file its size and SHA-256.
+type Listed = (String, Option<(u64, [u8; 32])>);
 
 impl Listing {
-    fn sorted(mut entries: Vec<(String, Option<(u64, [u8; 32])>)>) -> Listing {
+    fn sorted(mut entries: Vec<Listed>) -> Listing {
         entries.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
         Listing(entries)
     }
@@ -549,7 +552,7 @@ fn fill<D: Digest>(archive: impl Read, root: &Path, executables: &[&str], limits
     let counted = Counted { inner: archive, read: 0 };
     let mut tar = Tar { gz: flate2::bufread::GzDecoder::new(BufReader::with_capacity(64 * 1024, counted)), unpacked: 0, budget, max_ratio: limits.max_ratio };
     let mut seen = Seen::default();
-    let mut entries: Vec<(String, Option<(u64, [u8; 32])>)> = Vec::new();
+    let mut entries: Vec<Listed> = Vec::new();
     let mut total = 0u64;
     let mut buf = vec![0u8; 64 * 1024];
     let mut ended = false;

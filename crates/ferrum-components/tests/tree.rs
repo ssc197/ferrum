@@ -148,7 +148,7 @@ fn an_archive_for_elsewhere_is_kept_as_a_file() {
     let (foreign, archive) = tree_server("clangd", other(), "23.1.0", &[("bin/clangd", b"elf"), ("lib/a.h", b"x")]);
     let at = s.commit(partial_with(&s, &archive), &foreign, "0.1.0").unwrap();
     assert_eq!(at, s.path_of(&foreign, "0.1.0"));
-    assert_eq!(names(at.parent().unwrap()), [foreign.file.clone()]);
+    assert_eq!(names(at.parent().unwrap()), std::slice::from_ref(&foreign.file));
     assert!(open_verified(&at, &foreign).is_ok());
     // For this platform, kept on request, next to an installed tree of the same version.
     let (e, archive) = clangd("23.1.0", b"#!/bin/sh\nexit 0\n");
