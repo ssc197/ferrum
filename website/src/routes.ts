@@ -122,7 +122,7 @@ export const ROUTES: Route[] = [
     path: 'download/',
     title: 'Download Ferrum for Windows, macOS and Linux',
     description:
-      'Download Ferrum 0.1.2: an MSI or portable zip for Windows 10/11, a DMG or zip for macOS on Apple silicon, a .deb or tar.gz for Linux. Checksums, first-start notes and building from source.',
+      'Download Ferrum 0.1.3: an MSI or portable zip for Windows 10/11, a DMG or zip for macOS on Apple silicon, a .deb or tar.gz for Linux. Checksums, first-start notes and building from source.',
     crumb: 'Download',
     related: ['changelog', 'faq', 'performance']
   },
@@ -130,7 +130,7 @@ export const ROUTES: Route[] = [
     id: 'changelog',
     path: 'changelog/',
     title: 'Changelog: what is new in each Ferrum release',
-    description: 'What changed in Ferrum 0.1.2, 0.1.1 and 0.1.0: chat box wrapping, the Vault’s daily budget per key, Windows Hello unlock and more.',
+    description: 'What changed in Ferrum 0.1.3, 0.1.2, 0.1.1 and 0.1.0: language servers installed on request, Vault path rules, the daily budget per key, Windows Hello unlock and more.',
     crumb: 'Changelog',
     related: ['download', 'vault', 'faq']
   },

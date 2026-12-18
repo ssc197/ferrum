@@ -16,7 +16,7 @@ export const LINKS = {
   contributing: 'https://github.com/ssc197/ferrum/blob/main/CONTRIBUTING.md'
 };
 
-export const VERSION = '0.1.2';
+export const VERSION = '0.1.3';
 
 export type Tile = { title: string; body: string };
 
@@ -311,6 +311,19 @@ export const FEATURES: FeatureGroup[] = [
 export type Release = { version: string; date: string; url: string; items: string[]; note?: string };
 
 export const CHANGELOG: Release[] = [
+  {
+    version: '0.1.3',
+    date: '2026-12-18',
+    url: 'https://github.com/ssc197/ferrum/releases/tag/v0.1.3',
+    items: [
+      '**Language servers install on request.** Open a file whose language has no server on this machine and Ferrum offers to install one: rust-analyzer (Rust), ty (Python), marksman (Markdown), taplo (TOML), clangd (C and C++) and the native TypeScript server (as another choice beside `typescript-language-server`). Each is downloaded once, checked against its size and SHA-256, kept across updates of Ferrum, and works in WSL, SSH and container folders too. **Language Servers...** lists what is installed with its size, and removes it. For Go, **Install gopls with Go** builds gopls with your own Go as a task you can watch and cancel. Nothing is installed without asking, and never in a folder you have not trusted.',
+      '**Vault: path rules per key.** A key can list paths with **allow**, **ask** or **block**. An agent’s read of an allowed path runs without a card, a blocked path is refused, and everything else asks as before; the card can add the path it shows as a rule. Rules only ever narrow what runs without asking: a write still asks. A key without rules behaves as before.',
+      '**Vault: the daily budget cannot be lifted from outside.** A key’s “Calls per 24 hours” and its count are now kept inside the encrypted vault file. Editing or deleting the settings files next to it no longer raises a budget or resets its count; lowering it there still applies at once and waits for your confirmation.',
+      '**Vault: the vault file is saved in one step.** A save that is interrupted leaves the previous file or the new one, and a vault file left under a temporary name by an interrupted save is put back at the next start.',
+      '**Chat history lists every Claude Code session of a folder**, including those started in a terminal.',
+      '**Agent chat follows a theme change** without a restart.'
+    ]
+  },
   {
     version: '0.1.2',
     date: '2026-12-13',
