@@ -860,7 +860,7 @@ mod tests {
     #[test]
     fn the_list_names_each_state() {
         static ENTRY: std::sync::OnceLock<Entry> = std::sync::OnceLock::new();
-        let e = ENTRY.get_or_init(|| Entry { id: "lsp-ty-linux-x86_64".into(), file: "ty".into(), size: 12_340_000, sha256: [0; 32] });
+        let e = ENTRY.get_or_init(|| Entry { id: "lsp-ty-linux-x86_64".into(), file: "ty".into(), size: 12_340_000, sha256: [0; 32], tree: None });
         let size = |installed: bool| installed.then_some(e.size);
         let row = |on_path: Option<&str>, entry: bool, installed: bool, downloading: Option<u8>| Listed { on_path: on_path.map(PathBuf::from), entry: entry.then_some(e), installed: size(installed), downloading, sending: None, host: false }.text();
         let on_host = |on_path: Option<&str>, entry: bool, installed: bool, sending: Option<u8>| Listed { on_path: on_path.map(PathBuf::from), entry: entry.then_some(e), installed: size(installed), downloading: None, sending, host: true }.text();
@@ -888,7 +888,7 @@ mod tests {
     #[test]
     fn a_lost_channel_ends_what_waited_and_says_it_once() {
         static ENTRY: std::sync::OnceLock<Entry> = std::sync::OnceLock::new();
-        let e = ENTRY.get_or_init(|| Entry { id: "lsp-ty-linux-x86_64".into(), file: "ty".into(), size: 1, sha256: [0; 32] });
+        let e = ENTRY.get_or_init(|| Entry { id: "lsp-ty-linux-x86_64".into(), file: "ty".into(), size: 1, sha256: [0; 32], tree: None });
         let mut h = HostState { place: "WSL: Ubuntu".into(), sending: Some((7, e)), listing: Some(8), removing: vec![(9, lsp::server("taplo").unwrap())], ..Default::default() };
         assert_eq!(
             h.lost("the connection was lost"),
@@ -917,7 +917,7 @@ mod tests {
         let data = b"#!/bin/sh\nexit 0\n";
         let mut h = Sha256::new();
         h.update(data);
-        let e = Entry { id: "lsp-taplo-linux-x86_64".into(), file: "srv".into(), size: data.len() as u64, sha256: h.finish() };
+        let e = Entry { id: "lsp-taplo-linux-x86_64".into(), file: "srv".into(), size: data.len() as u64, sha256: h.finish(), tree: None };
         let chmod = |m: u32| std::fs::set_permissions(&path, std::fs::Permissions::from_mode(m)).unwrap();
         assert_eq!(verified(&path, &e), Err(VerifyError::Missing));
         std::fs::write(&path, data).unwrap();

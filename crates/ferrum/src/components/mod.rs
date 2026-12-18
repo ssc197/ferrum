@@ -368,7 +368,7 @@ fn try_download(wb: &mut Workbench, id: &str, then: After) -> Result<(), String>
         .unwrap_or_default();
     let source = source::parse_source(&setting, RELEASE_BASE)?;
     let (tx, rx) = crossbeam_channel::unbounded();
-    let req = Request { entry: e.clone(), version: VERSION.to_string(), source, store: store.root().to_path_buf(), stall: fetch::STALL };
+    let req = Request { entry: e.clone(), version: VERSION.to_string(), source, store: store.root().to_path_buf(), stall: fetch::STALL, keep_archive: then == After::SendToHost || !for_this_platform(e) };
     match fetch::start_after(req, tx, wb.waker.clone(), wait_for_retry) {
         Ok(job) => {
             wb.components.last_error = wb.components.last_error.take().filter(|(i, _)| i != id);
@@ -1454,7 +1454,7 @@ mod tests {
     use super::*;
 
     fn entry_of(id: &str, file: &str) -> Entry {
-        Entry { id: id.into(), file: file.into(), size: 1, sha256: [0; 32] }
+        Entry { id: id.into(), file: file.into(), size: 1, sha256: [0; 32], tree: None }
     }
 
     /// What the executable carries inside is never offered; the same id is offered by a build
@@ -1721,7 +1721,7 @@ mod tests {
         let mut h = ferrum_components::hash::Sha256::new();
         h.update(b"abcd");
         let digest = h.finish();
-        let e = |id: &str| Entry { id: id.into(), file: "f".into(), size: 4, sha256: digest };
+        let e = |id: &str| Entry { id: id.into(), file: "f".into(), size: 4, sha256: digest, tree: None };
         let (good, bad) = (d.path().join("good"), d.path().join("bad"));
         std::fs::write(&good, b"abcd").unwrap();
         std::fs::write(&bad, b"abce").unwrap();

@@ -207,3 +207,26 @@ fn finish(mut conn: TcpStream) -> io::Result<()> {
     conn.flush()?;
     conn.shutdown(Shutdown::Write)
 }
+
+/// A several-file language server for tests: the archive of `files` (`(path, bytes)`, as the
+/// release scripts would build it) and the entry that names it, its size, its SHA-256 and the
+/// digest of its files.
+pub fn tree_server(server: &str, platform: &str, version: &str, files: &[(&str, &[u8])]) -> (crate::manifest::Entry, Vec<u8>) {
+    use crate::hash::Sha256;
+    let sha = |data: &[u8]| {
+        let mut h = Sha256::new();
+        h.update(data);
+        h.finish()
+    };
+    let entries: Vec<ferrum_unpack::fixture::Entry> = files.iter().map(|(path, data)| ferrum_unpack::fixture::file(path, data)).collect();
+    let archive = ferrum_unpack::fixture::tar_gz(&entries);
+    let tree = sha(ferrum_unpack::fixture::listing_text(&entries, &sha).as_bytes());
+    let entry = crate::manifest::Entry {
+        id: format!("lsp-{server}-{platform}"),
+        file: format!("ferrum-lsp-{server}-{version}-{platform}.tar.gz"),
+        size: archive.len() as u64,
+        sha256: sha(&archive),
+        tree: Some(tree),
+    };
+    (entry, archive)
+}

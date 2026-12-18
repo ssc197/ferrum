@@ -31,6 +31,9 @@ pub struct Request {
     pub source: Source,
     pub store: PathBuf,
     pub stall: Duration,
+    /// The archive of a several-file component is kept as the file it is and not unpacked
+    /// (`Store::commit_archive`): it was asked for to be sent to another computer.
+    pub keep_archive: bool,
 }
 
 /// Exactly one terminal event (`Done` or `Failed`) is sent per job. A `Progress` can still
@@ -54,6 +57,8 @@ pub enum FetchError {
     Stalled,
     Cancelled,
     Store(String),
+    /// The archive of a several-file component is not one that may be unpacked.
+    Unpack(String),
     NotInFolder(PathBuf),
 }
 
@@ -69,6 +74,7 @@ impl FetchError {
             FetchError::Stalled => "The download stopped receiving data. Nothing was installed.".into(),
             FetchError::Cancelled => "The download was cancelled.".into(),
             FetchError::Store(why) => format!("Ferrum could not save the download: {why}. Nothing was installed."),
+            FetchError::Unpack(why) => format!("The download could not be unpacked: {why}. Nothing was installed."),
             FetchError::NotInFolder(p) => format!("{} was not found in the components folder. Nothing was installed.", p.display()),
         }
     }
@@ -231,8 +237,10 @@ fn run(req: &Request, sh: &Shared) -> Result<PathBuf, FetchError> {
     if !sh.finishing() {
         return Err(FetchError::Cancelled);
     }
-    store.commit(partial, &req.entry, &req.version).map_err(|e| match e {
+    let committed = if req.keep_archive && req.entry.tree.is_some() { store.commit_archive(partial, &req.entry, &req.version) } else { store.commit(partial, &req.entry, &req.version) };
+    committed.map_err(|e| match e {
         StoreError::Mismatch => FetchError::Mismatch,
+        StoreError::Unpack(why) => FetchError::Unpack(why),
         StoreError::Size { found, expected } if found > expected => FetchError::TooLarge,
         StoreError::Size { found, expected } => FetchError::Truncated { got: found, expected },
         StoreError::Io(m) => FetchError::Store(m),

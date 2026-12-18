@@ -10,7 +10,7 @@ const V: &str = "1.2.3";
 fn entry(id: &str, file: &str, data: &[u8]) -> Entry {
     let mut h = Sha256::new();
     h.update(data);
-    Entry { id: id.into(), file: file.into(), size: data.len() as u64, sha256: h.finish() }
+    Entry { id: id.into(), file: file.into(), size: data.len() as u64, sha256: h.finish(), tree: None }
 }
 
 fn manifest() -> (Vec<Entry>, Vec<u8>, Vec<u8>) {

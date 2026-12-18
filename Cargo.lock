@@ -1015,6 +1015,7 @@ version = "0.1.2"
 dependencies = [
  "crossbeam-channel",
  "ferrum-platform",
+ "ferrum-unpack",
  "getrandom 0.3.4",
  "log",
  "ring",

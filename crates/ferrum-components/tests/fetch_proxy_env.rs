@@ -29,7 +29,7 @@ fn loopback_ignores_the_proxy_environment() {
     let body = vec![7u8; 5000];
     let mut h = Sha256::new();
     h.update(&body);
-    let entry = Entry { id: "font".into(), file: "font.bin".into(), size: body.len() as u64, sha256: h.finish() };
+    let entry = Entry { id: "font".into(), file: "font.bin".into(), size: body.len() as u64, sha256: h.finish(), tree: None };
     let server = FakeRelease::start(vec![("/v0.1.0/font.bin".into(), body)]).unwrap();
     let tmp = tempfile::tempdir().unwrap();
     let (tx, rx) = crossbeam_channel::unbounded();
@@ -39,6 +39,7 @@ fn loopback_ignores_the_proxy_environment() {
         source: Source::Mirror(server.origin()),
         store: tmp.path().join("components"),
         stall: Duration::from_millis(500),
+        keep_archive: false,
     };
     let _job = start(req, tx, Arc::new(|| {})).unwrap();
     loop {

@@ -216,7 +216,7 @@ mod tests {
     fn entry_of(bytes: &[u8]) -> Entry {
         let mut h = Sha256::new();
         h.update(bytes);
-        Entry { id: "server-x86_64".into(), file: "ferrum-server".into(), size: bytes.len() as u64, sha256: h.finish() }
+        Entry { id: "server-x86_64".into(), file: "ferrum-server".into(), size: bytes.len() as u64, sha256: h.finish(), tree: None }
     }
 
     fn file(dir: &tempfile::TempDir, name: &str, bytes: &[u8]) -> PathBuf {

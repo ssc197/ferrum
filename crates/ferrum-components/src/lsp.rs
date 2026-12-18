@@ -1,7 +1,11 @@
 //! The language servers Ferrum can install: a server is a component whose id is
-//! `lsp-<server>-<platform>` and whose one file is the server's program. The names and the
-//! platforms are part of the manifest's line rules ([`crate::rules`]); this is what the editor
-//! shows for each and how it finds the id for the machine it runs on.
+//! `lsp-<server>-<platform>` and whose one file is the server's program, or, for a server of
+//! several files, the archive its tree is unpacked from ([`Server::program_in_tree`]). The names
+//! and the platforms are part of the manifest's line rules ([`crate::rules`]); this is what the
+//! editor shows for each and how it finds the id for the machine it runs on.
+//!
+//! gopls is no component: the Go project publishes no program of it. It is built by the user's
+//! own Go ([`GOPLS_PACKAGE`] at [`GOPLS_VERSION`]) when the user asks for that.
 
 use crate::rules::{LSP_PLATFORMS, LSP_SERVERS};
 
@@ -14,14 +18,37 @@ pub struct Server {
     pub title: &'static str,
     /// Its name in a list: "rust-analyzer (Rust language server)".
     pub long_title: &'static str,
+    /// The arguments it is started with as a language server.
+    pub args: &'static [&'static str],
+}
+
+impl Server {
+    /// The program inside the unpacked tree of a several-file server for `platform`, with `/`
+    /// between the names (`bin/clangd`, `bin/clangd.exe`). `None`: the server is one file, which
+    /// is its program.
+    pub fn program_in_tree(&self, platform: &str) -> Option<&'static str> {
+        crate::rules::lsp_tree(self.name, platform)
+    }
+}
+
+/// The Go package of gopls, and the version "Install gopls with Go" builds
+/// (`go install <package>@<version>`).
+pub const GOPLS_PACKAGE: &str = "golang.org/x/tools/gopls";
+pub const GOPLS_VERSION: &str = "v0.25.0";
+
+/// The arguments of `go` that build the pinned gopls into the user's Go bin directory.
+pub fn gopls_install_args() -> Vec<String> {
+    vec!["install".to_string(), format!("{GOPLS_PACKAGE}@{GOPLS_VERSION}")]
 }
 
 /// The catalogue, in the order of [`LSP_SERVERS`].
-pub const SERVERS: [Server; 4] = [
-    Server { name: "rust-analyzer", title: "rust-analyzer", long_title: "rust-analyzer (Rust language server)" },
-    Server { name: "ty", title: "ty", long_title: "ty (Python language server)" },
-    Server { name: "marksman", title: "Marksman", long_title: "Marksman (Markdown language server)" },
-    Server { name: "taplo", title: "Taplo", long_title: "Taplo (TOML language server)" },
+pub const SERVERS: [Server; 6] = [
+    Server { name: "rust-analyzer", title: "rust-analyzer", long_title: "rust-analyzer (Rust language server)", args: &[] },
+    Server { name: "ty", title: "ty", long_title: "ty (Python language server)", args: &["server"] },
+    Server { name: "marksman", title: "Marksman", long_title: "Marksman (Markdown language server)", args: &["server"] },
+    Server { name: "taplo", title: "Taplo", long_title: "Taplo (TOML language server)", args: &["lsp", "stdio"] },
+    Server { name: "clangd", title: "clangd", long_title: "clangd (C and C++ language server)", args: &[] },
+    Server { name: "tsgo", title: "tsgo", long_title: "tsgo (TypeScript 7 native language server)", args: &["--lsp", "--stdio"] },
 ];
 
 /// The catalogue's row for a command. Only the bare name is one: a path, or the name with an
@@ -101,6 +128,32 @@ mod tests {
             Some(p) => assert_eq!(id_here("taplo"), Some(format!("lsp-taplo-{p}"))),
             None => assert_eq!(id_here("taplo"), None),
         }
+    }
+
+    /// The servers of several files name their program inside the tree, per platform; the
+    /// others have none.
+    #[test]
+    fn a_server_of_several_files_names_its_program_in_the_tree() {
+        let of = |name: &str, platform: &str| server(name).unwrap().program_in_tree(platform);
+        assert_eq!(of("clangd", "linux-x86_64"), Some("bin/clangd"));
+        assert_eq!(of("clangd", "macos-aarch64"), Some("bin/clangd"));
+        assert_eq!(of("clangd", "windows-x86_64"), Some("bin/clangd.exe"));
+        assert_eq!(of("tsgo", "linux-aarch64"), Some("lib/tsc"));
+        assert_eq!(of("tsgo", "windows-x86_64"), Some("lib/tsc.exe"));
+        for one_file in ["rust-analyzer", "ty", "marksman", "taplo"] {
+            assert_eq!(of(one_file, "linux-x86_64"), None, "{one_file}");
+        }
+        assert_eq!((server("clangd").unwrap().args, server("tsgo").unwrap().args), (&[][..], &["--lsp", "--stdio"][..]));
+        // Every server of the line rules' table is in the catalogue.
+        for (name, _, _) in crate::rules::LSP_TREES {
+            assert!(server(name).is_some(), "{name}");
+        }
+    }
+
+    #[test]
+    fn gopls_is_built_from_a_pinned_version() {
+        assert_eq!(gopls_install_args(), ["install", "golang.org/x/tools/gopls@v0.25.0"]);
+        assert!(server("gopls").is_none(), "gopls is no component");
     }
 
     #[test]

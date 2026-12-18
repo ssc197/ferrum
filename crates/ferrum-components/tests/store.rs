@@ -6,7 +6,7 @@ use std::io::Read;
 fn entry(id: &str, bytes: &[u8]) -> Entry {
     let mut h = Sha256::new();
     h.update(bytes);
-    Entry { id: id.into(), file: format!("{id}.bin"), size: bytes.len() as u64, sha256: h.finish() }
+    Entry { id: id.into(), file: format!("{id}.bin"), size: bytes.len() as u64, sha256: h.finish(), tree: None }
 }
 
 fn partial_with(s: &Store, bytes: &[u8]) -> ferrum_components::store::Partial {

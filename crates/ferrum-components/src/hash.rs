@@ -21,6 +21,20 @@ impl Sha256 {
     }
 }
 
+impl ferrum_unpack::Digest for Sha256 {
+    fn new() -> Self {
+        Sha256::new()
+    }
+
+    fn update(&mut self, data: &[u8]) {
+        Sha256::update(self, data);
+    }
+
+    fn finish(self) -> [u8; 32] {
+        Sha256::finish(self)
+    }
+}
+
 impl Default for Sha256 {
     fn default() -> Self {
         Self::new()

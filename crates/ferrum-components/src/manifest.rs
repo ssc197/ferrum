@@ -27,9 +27,24 @@ pub struct Entry {
     pub file: String,
     pub size: u64,
     pub sha256: [u8; 32],
+    /// A language server of several files: the digest of its unpacked tree
+    /// (`ferrum_unpack::Listing::digest`). `file` is then the archive the tree is unpacked from,
+    /// and `size` and `sha256` are the archive's. `None`: the component is the one file.
+    pub tree: Option<[u8; 32]>,
 }
 
 impl Entry {
+    /// A component of one file.
+    pub fn file(id: &str, file: &str, size: u64, sha256: [u8; 32]) -> Entry {
+        Entry { id: id.into(), file: file.into(), size, sha256, tree: None }
+    }
+
+    /// The program of a several-file language server inside its tree (`/` between the names).
+    pub fn tree_program(&self) -> Option<&'static str> {
+        let (server, platform) = crate::rules::lsp_id(&self.id)?;
+        self.tree.and(crate::rules::lsp_tree(server, platform))
+    }
+
     /// A language server's own version, which its file name carries
     /// (`ferrum-lsp-<server>-<version>-<platform>`); `None` for every other component.
     pub fn server_version(&self) -> Option<&str> {
@@ -66,7 +81,11 @@ pub fn parse_tsv(text: &str) -> Result<Vec<Entry>, String> {
 fn parse_line(line: &str) -> Result<Entry, String> {
     let f = crate::rules::check_line(line, &IDS)?;
     let sha256 = from_hex(f.hex).ok_or_else(|| "sha256 must be 64 hex digits".to_string())?;
-    Ok(Entry { id: f.id.into(), file: f.file.into(), size: f.size, sha256 })
+    let tree = match f.tree {
+        Some(hex) => Some(from_hex(hex).ok_or_else(|| "the digest of the files must be 64 hex digits".to_string())?),
+        None => None,
+    };
+    Ok(Entry { id: f.id.into(), file: f.file.into(), size: f.size, sha256, tree })
 }
 
 #[cfg(test)]
@@ -91,7 +110,8 @@ mod tests {
                 id: "symbols-font".into(),
                 file: "SymbolsNerdFontMono-Regular.ttf".into(),
                 size: 2_610_012,
-                sha256: [0xab; 32]
+                sha256: [0xab; 32],
+                tree: None
             }]
         );
     }
@@ -141,8 +161,39 @@ lsp-taplo-linux-aarch64\tferrum-lsp-taplo-0.10.0-linux-aarch64\t10170648\t82df9d
         let versions: Vec<&str> = v.iter().map(|e| e.store_version("0.3.0")).collect();
         assert_eq!(versions, ["2026-12-14", "1.5.0", "2026-02-08", "0.10.0"]);
         assert_eq!(v[1].server_version(), Some("1.5.0"));
-        let font = Entry { id: "symbols-font".into(), file: "ferrum-lsp-ty-1.5.0-linux-x86_64".into(), size: 1, sha256: [0; 32] };
+        let font = Entry { id: "symbols-font".into(), file: "ferrum-lsp-ty-1.5.0-linux-x86_64".into(), size: 1, sha256: [0; 32], tree: None };
         assert_eq!((font.server_version(), font.store_version("0.3.0")), (None, "0.3.0"));
+    }
+
+    /// A language server of several files: its file is an archive on every platform, and its
+    /// line carries the digest of the unpacked files; a one-file server's line may carry none.
+    #[test]
+    fn a_several_file_server_is_an_archive_with_the_digest_of_its_files() {
+        let (h, t) = (h(), "cd".repeat(32));
+        let v = parse_tsv(&format!(
+            "lsp-clangd-linux-x86_64\tferrum-lsp-clangd-23.1.0-linux-x86_64.tar.gz\t5\t{h}\t{t}\nlsp-tsgo-windows-x86_64\tferrum-lsp-tsgo-7.1.2-windows-x86_64.tar.gz\t6\t{h}\t{t}\n"
+        ))
+        .unwrap();
+        assert_eq!((v[0].tree, v[0].sha256), (Some([0xcd; 32]), [0xab; 32]));
+        assert_eq!((v[0].server_version(), v[0].store_version("0.3.0")), (Some("23.1.0"), "23.1.0"));
+        assert_eq!((v[0].tree_program(), v[1].tree_program()), (Some("bin/clangd"), Some("lib/tsc.exe")));
+        assert_eq!(Entry::file("lsp-taplo-linux-x86_64", "ferrum-lsp-taplo-1-linux-x86_64", 1, [0; 32]).tree_program(), None);
+        for (what, line) in [
+            ("no digest of the files", format!("lsp-clangd-linux-x86_64\tferrum-lsp-clangd-23.1.0-linux-x86_64.tar.gz\t5\t{h}")),
+            ("a short digest", format!("lsp-clangd-linux-x86_64\tferrum-lsp-clangd-23.1.0-linux-x86_64.tar.gz\t5\t{h}\tabcd")),
+            ("a digest that is not hex", format!("lsp-clangd-linux-x86_64\tferrum-lsp-clangd-23.1.0-linux-x86_64.tar.gz\t5\t{h}\t{}", "zz".repeat(32))),
+            ("a sixth field", format!("lsp-clangd-linux-x86_64\tferrum-lsp-clangd-23.1.0-linux-x86_64.tar.gz\t5\t{h}\t{t}\tx")),
+            ("a bare program", format!("lsp-clangd-linux-x86_64\tferrum-lsp-clangd-23.1.0-linux-x86_64\t5\t{h}\t{t}")),
+            ("an exe", format!("lsp-clangd-windows-x86_64\tferrum-lsp-clangd-23.1.0-windows-x86_64.exe\t5\t{h}\t{t}")),
+            ("another archive", format!("lsp-clangd-linux-x86_64\tferrum-lsp-clangd-23.1.0-linux-x86_64.zip\t5\t{h}\t{t}")),
+            ("another platform's name", format!("lsp-clangd-linux-x86_64\tferrum-lsp-clangd-23.1.0-linux-aarch64.tar.gz\t5\t{h}\t{t}")),
+            ("no version", format!("lsp-clangd-linux-x86_64\tferrum-lsp-clangd--linux-x86_64.tar.gz\t5\t{h}\t{t}")),
+            ("a one-file server with a digest of files", format!("lsp-taplo-linux-x86_64\tferrum-lsp-taplo-0.10.0-linux-x86_64\t5\t{h}\t{t}")),
+            ("a one-file server as an archive", format!("lsp-taplo-linux-x86_64\tferrum-lsp-taplo-0.10.0-linux-x86_64.tar.gz\t5\t{h}")),
+            ("a font with a digest of files", format!("symbols-font\tfont.ttf\t5\t{h}\t{t}")),
+        ] {
+            assert!(parse_tsv(&line).is_err(), "{what}");
+        }
     }
 
     #[test]

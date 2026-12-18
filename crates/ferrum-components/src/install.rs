@@ -107,6 +107,7 @@ fn store_one(f: &mut File, e: &Entry, version: &str, store: &Store, shown: &str)
     match store.commit(p, e, version) {
         Ok(_) => Ok(()),
         Err(StoreError::Mismatch | StoreError::Size { .. }) => Err(InstallError::Mismatch(shown.to_string())),
+        Err(StoreError::Unpack(why)) => Err(InstallError::Io(format!("{shown} could not be unpacked: {why}"))),
         Err(StoreError::Io(m)) => Err(InstallError::Io(m)),
     }
 }
