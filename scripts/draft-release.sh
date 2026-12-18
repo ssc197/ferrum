@@ -2,7 +2,8 @@
 # Collect the files of a release, write SHA256SUMS.txt and put them into a DRAFT release on GitHub.
 #
 # Usage: scripts/draft-release.sh --components DIR --windows-components DIR --packages DIR...
-#                                 --out DIR [--repo OWNER/NAME] [--commit SHA] [--dry-run]
+#                                 --out DIR [--repo OWNER/NAME] [--commit SHA] [--notes-dir DIR]
+#                                 [--dry-run]
 #   --components DIR    the complete output of scripts/release-components.sh (Linux): the servers,
 #                       the font, the grammar libraries, the notices, the offline zip and every
 #                       language server file
@@ -17,10 +18,15 @@
 #   --repo OWNER/NAME   the repository (default: $GITHUB_REPOSITORY)
 #   --commit SHA        the commit the packages were built from (default: HEAD of this checkout).
 #                       A new draft is created for it; an existing tag v<version> must name it.
+#   --notes-dir DIR     where the release notes are kept (default <repo>/packaging/release-notes):
+#                       <version>.md, what is new in this version, and frame.md, the parts every
+#                       release has (scripts/release-notes.sh puts them together)
 #   --dry-run           do everything that only reads (the checks below, the two releases' state,
 #                       the lists) and print what would be uploaded; upload and create nothing.
 #
 # What is checked before anything is uploaded:
+#   - the notes of this version exist (scripts/release-notes.sh): a release is never drafted
+#     without them. This is the first check, before any file is looked at;
 #   - both components directories hold the files their lists describe
 #     (scripts/check-components-dir.sh), and the Windows list has the same server, font and
 #     language server lines as the Linux one;
@@ -35,7 +41,8 @@
 #     reports; when it reports none the file is downloaded and hashed;
 #   - the release v<version>: when it is already PUBLISHED the run stops and touches nothing.
 #     When a draft exists, its files are replaced by this build's (a draft holding a file this
-#     build does not have stops the run). Otherwise a new draft is created.
+#     build does not have stops the run) and its notes are left as they are: they may have been
+#     edited on GitHub. Otherwise a new draft is created, with the notes of this version.
 # Then the new language server files are uploaded to their release, and after that the draft is
 # written. A draft is never published here: look it over on GitHub and publish it by hand.
 # Needs gh (signed in, or GH_TOKEN, with write access to the repository's contents), python3,
@@ -52,6 +59,7 @@ PACKAGES=()
 OUT=""
 GH_REPO_NAME="${GITHUB_REPOSITORY:-}"
 COMMIT=""
+NOTES_DIR="$REPO/packaging/release-notes"
 DRY=0
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -61,6 +69,7 @@ while [ $# -gt 0 ]; do
     --out) need_arg $# "$1"; OUT="$2"; shift 2;;
     --repo) need_arg $# "$1"; GH_REPO_NAME="$2"; shift 2;;
     --commit) need_arg $# "$1"; COMMIT="$2"; shift 2;;
+    --notes-dir) need_arg $# "$1"; NOTES_DIR="$2"; shift 2;;
     --dry-run) DRY=1; shift;;
     -h|--help) sed -n '2,/^set -euo pipefail/{/^set -euo pipefail/!p;}' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0;;
     *) die "unknown argument: $1 (see --help)";;
@@ -91,6 +100,10 @@ mkdir -p "$OUT"
 OUT="$(cd "$OUT" && pwd -P)"
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/ferrum-draft-release.XXXXXX")"
 trap 'rm -rf "$WORK"' EXIT
+
+# ---- the notes: first, so that a release without them stops before anything else -----------------------
+bash "$REPO/scripts/release-notes.sh" --version "$VERSION" --dir "$NOTES_DIR" --out "$WORK/notes.md" \
+  || die "the release $TAG has no notes (see above). Nothing was read or uploaded."
 
 # gh_api OUTFILE ARGS...: 0 = written, 4 = the thing does not exist (HTTP 404), 1 = any other failure.
 gh_api() {
@@ -300,6 +313,12 @@ if [ "${#NEW_SHARED[@]}" -gt 0 ]; then
 else
   echo "release $LSP_TAG: nothing to upload, it holds every language server file of this build"
 fi
+if [ "$HAVE_DRAFT" = 1 ]; then
+  echo "notes: the draft keeps the notes it has"
+else
+  echo "notes of the new draft:"
+  sed 's/^/  | /' "$WORK/notes.md"
+fi
 if [ "$DRY" = 1 ]; then
   echo
   echo "--dry-run: nothing was uploaded and no release was created. The files are in $OUT"
@@ -320,7 +339,7 @@ if [ "$HAVE_DRAFT" = 1 ]; then
 else
   echo "==> creating the draft release $TAG"
   gh release create "$TAG" --repo "$GH_REPO_NAME" --draft --target "$COMMIT" --title "Ferrum $VERSION" \
-    --notes "Built from commit $COMMIT. Check a download against SHA256SUMS.txt." -- "${RELEASE_FILES[@]}" \
+    --notes-file "$WORK/notes.md" -- "${RELEASE_FILES[@]}" \
     || die "creating the draft release $TAG failed (see above)"
 fi
 echo "the draft release $TAG holds ${#RELEASE_FILES[@]} files. It is NOT published: look it over on GitHub and publish it by hand."

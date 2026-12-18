@@ -52,7 +52,10 @@ case "$1 ${2:-}" in
       case "$1" in --pattern) name="$2"; shift 2;; --dir) dir="$2"; shift 2;; *) shift;; esac
     done
     cp "$FAKE_GH/dl/$name" "$dir/$name";;
-  "release upload"|"release create") [ ! -f "$FAKE_GH/fail-writes" ] || { echo "stand-in gh: write refused" >&2; exit 1; };;
+  "release upload"|"release create")
+    [ ! -f "$FAKE_GH/fail-writes" ] || { echo "stand-in gh: write refused" >&2; exit 1; }
+    # the notes a draft is created with are kept, to be looked at
+    prev=""; for a in "$@"; do if [ "$prev" = --notes-file ]; then cp "$a" "$FAKE_GH/notes"; fi; prev="$a"; done;;
   *) echo "stand-in gh: unexpected $*" >&2; exit 2;;
 esac
 GH
@@ -102,8 +105,12 @@ N=0
 RUN() { # [extra arguments]: one run into a new --out directory
   N=$((N + 1)); O="$T/out$N"
   bash "$REPO/scripts/draft-release.sh" --repo example/ferrum --commit "$COMMIT" --components "$C" --windows-components "$W" \
-    --packages "$P/linux" --packages "$P/windows" --packages "$P/macos" --out "$O" "$@"
+    --packages "$P/linux" --packages "$P/windows" --packages "$P/macos" --out "$O" --notes-dir "$NOTES" "$@"
 }
+# the stand-in notes: a frame with both marks, and what is new in this version
+NOTES="$T/notes"; mkdir "$NOTES"
+printf 'Ferrum {{VERSION}}\n\n{{WHATS_NEW}}\n\nfile ferrum-{{VERSION}}-x86_64.tar.gz\n' > "$NOTES/frame.md"
+printf -- '- a new thing\n- $HOME and `code` stay as written\n\n' > "$NOTES/$V.md"
 writes() { grep -c -E '^release (upload|create) ' "$FAKE_GH/log" || true; }
 
 # 1. --dry-run: the lists and SHA256SUMS.txt, and not one call that writes
@@ -133,6 +140,9 @@ case "$CR" in *"$O/SHA256SUMS.txt"*"ferrum-lsp-"*|*"ferrum-lsp-"*"$O/SHA256SUMS.
 case "$CR" in *"$O/ferrum-$V-macos-arm64.dmg"*) ;; *) fail "the draft lacks the macOS disk image";; esac
 if grep -q -- '--prerelease\|--latest\|release edit' "$FAKE_GH/log"; then fail "the run did more than create a draft"; fi
 grep -q 'It is NOT published' "$T/run.out" || fail "the run does not say that the draft is not published"
+case "$CR" in *" --notes-file "*) ;; *) fail "the draft was created without its notes";; esac
+printf 'Ferrum %s\n\n- a new thing\n- $HOME and `code` stay as written\n\nfile ferrum-%s-x86_64.tar.gz\n' "$V" "$V" > "$T/notes.want"
+cmp -s "$T/notes.want" "$FAKE_GH/notes" || { diff "$T/notes.want" "$FAKE_GH/notes" >&2 || true; fail "the draft's notes are not the frame with this version and what is new in it"; }
 pass "a first run: the language servers first and never replaced, then a draft of the commit; nothing is published"
 
 # 3. the shared release holds two of the three: one with its SHA-256 reported, one without (downloaded
@@ -190,6 +200,8 @@ printf '[{"id": 5, "tag_name": "v%s", "draft": true, "assets": [{"name": "SHA256
 RUN > "$T/run.out" 2>&1 || { cat "$T/run.out" >&2; fail "a run into an existing draft"; }
 if grep -q '^release create ' "$FAKE_GH/log"; then fail "a second draft was created beside the existing one"; fi
 grep -q "^release upload v$V --repo example/ferrum --clobber -- " "$FAKE_GH/log" || fail "the files of the existing draft were not replaced"
+if grep -q -e '^release edit' -e '--notes' "$FAKE_GH/log"; then fail "the notes of an existing draft were touched"; fi
+grep -q '^notes: the draft keeps the notes it has$' "$T/run.out" || fail "the run does not say that an existing draft keeps its notes"
 printf '[{"id": 5, "tag_name": "v%s", "draft": true, "assets": [{"name": "ferrum-0.0.1-x86_64.tar.gz"}]}]' "$V" > "$FAKE_GH/releases.json"
 : > "$FAKE_GH/log"
 expect_fail "holds files this build does not have: ferrum-0.0.1-x86_64.tar.gz" RUN
@@ -245,4 +257,30 @@ fresh_gh; : > "$FAKE_GH/fail-writes"
 expect_fail "the upload to the release language-servers failed" RUN
 if grep -q '^release create ' "$FAKE_GH/log"; then fail "the draft was created although the language servers could not be uploaded"; fi
 pass "a failed upload of the language servers stops the run before the draft"
+
+# 10. the notes: a version without them stops the run before anything is read; an existing draft keeps its own
+fresh_gh
+mv "$NOTES/$V.md" "$NOTES/kept.md"
+expect_fail "$NOTES/$V.md is missing" RUN
+[ ! -s "$FAKE_GH/log" ] || fail "a run without notes called gh"
+: > "$NOTES/$V.md"
+expect_fail "holds no text" RUN
+printf 'new {{VERSION}}\n' > "$NOTES/$V.md"
+expect_fail "those marks belong to the frame only" RUN
+mv "$NOTES/kept.md" "$NOTES/$V.md"
+printf 'no mark here\n' > "$NOTES/frame.md"
+expect_fail "must hold the line {{WHATS_NEW}} exactly once" RUN
+printf 'Ferrum {{VERSION}}\n\n{{WHATS_NEW}}\n\nfile ferrum-{{VERSION}}-x86_64.tar.gz\n' > "$NOTES/frame.md"
+[ ! -s "$FAKE_GH/log" ] || fail "a run with unusable notes called gh"
+expect_fail "is not a version" bash "$REPO/scripts/release-notes.sh" --version 1.2 --dir "$NOTES"
+bash "$REPO/scripts/release-notes.sh" --version "$V" --dir "$NOTES" > "$T/notes.printed" || fail "release-notes.sh"
+cmp -s "$T/notes.want" "$T/notes.printed" || fail "release-notes.sh prints other notes than the draft was given"
+# the notes kept in the repository: every <version>.md goes through the frame, and no mark is left
+for f in "$REPO"/packaging/release-notes/[0-9]*.md; do
+  [ -e "$f" ] || continue
+  v="$(basename "$f" .md)"
+  bash "$REPO/scripts/release-notes.sh" --version "$v" > "$T/real.notes" || fail "the notes of $v in packaging/release-notes"
+  grep -q "ferrum-$v-windows-x86_64.msi" "$T/real.notes" || fail "the notes of $v do not name its Windows installer"
+done
+pass "notes: required before anything is read, put together from the frame, marks only in the frame"
 echo "all checks passed"
