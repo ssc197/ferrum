@@ -724,6 +724,29 @@ fn the_agent_cannot_allow_reads_by_editing_the_files() {
     assert!(srv.requests().is_empty(), "nothing is sent before the click");
 }
 
+/// A key with a budget of one call a day. The agent spends it, then writes a larger budget
+/// into `connections.json` and an empty count into `usage.json`: its next read still waits on
+/// the budget's card, and nothing more is sent.
+#[test]
+fn the_agent_cannot_lift_a_spent_budget_by_editing_the_files() {
+    let srv = server();
+    let mut t = catalogs_h(&srv.origin());
+    t.limits.per_day = Some(1);
+    let e = claude_and_vault_with(json!({}), &[t], &["catalogs"]);
+    let raise = agent_edits(&e, &vault_file(&e, "connections.json"), |c| {
+        c["templates"][0]["limits"]["per_day"] = json!(100000);
+    });
+    let reset = agent_edits(&e, &vault_file(&e, "usage.json"), |u| *u = json!({"keys": {}}));
+    plays(&e, json!({"turns": [[fetch("stage", "GET", "/prompts", None, 41), raise, reset, nowait(fetch("stage", "GET", "/prompts", None, 42)), {"wait_interrupt": []}]], "unique_rids": true}));
+    go(&e, &format!("{}{OPEN_CLAUDE}{}wait-for 20000 /vault/hub/waiting == 1\nwait-for 20000 /agent/cards >= 1\nsettle\n{}{STOP}{}", unlock_lines(), submit("go"), dump(&e, "a.json"), turn_done(0)));
+    let (v, err) = answer_to(&e, 41);
+    assert!(!err && v["status"] == 200, "the first read ran: {v}");
+    let a = state(&e, "a.json");
+    assert_eq!(card(&a, 0)["connection"]["reference"], "catalogs/catalog/stage", "{}", card(&a, 0));
+    assert!(card(&a, 0).to_string().contains("Its limit is 1."), "the card is the budget's: {}", card(&a, 0));
+    assert_eq!(srv.requests().len(), 1, "nothing is sent past the budget");
+}
+
 /// `protected: false` written for prod: the prod card still says protected, and a prod write
 /// still needs the typed name.
 #[test]

@@ -551,3 +551,31 @@ fn a_vault_of_a_newer_format_is_newer_not_damaged_and_is_left_as_it_is() {
         assert!(matches!(VaultFile::probe(d.path()), Err(VaultFileError::Damaged(_))), "{bytes:?}");
     }
 }
+
+/// The count of the keys' budgets lives in the vault: kept by every other write, a new copy
+/// and a rekey, shared by two handles, and not in the file's readable bytes.
+#[test]
+fn the_count_of_the_budgets_is_kept_by_every_write() {
+    let d = tempfile::tempdir().unwrap();
+    let ks = MemoryKeyStore::new();
+    let mut v = VaultFile::create(d.path(), NewKey::KeyStore(&ks)).unwrap();
+    assert!(v.usage().keys.is_empty());
+    let g = v.generation();
+    v.edit_usage(|_| {}).unwrap();
+    assert_eq!(v.generation(), g, "nothing changed: no write");
+    v.edit_usage(|u| u.count("zq-budget-key", 7)).unwrap();
+    // another window counts on what this one wrote, and this one on that
+    let mut other = VaultFile::open(d.path(), Unlock::KeyStore(&ks)).unwrap();
+    other.edit_usage(|u| u.allow_more("zq-budget-key", 3, 7)).unwrap();
+    v.edit_usage(|u| u.count("zq-budget-key", 7)).unwrap();
+    let spent = ferrum_vault::usage::Spent { used: 2, allowed: 4 };
+    assert_eq!(v.usage().spent("zq-budget-key", 1, 7), spent);
+    v.apply(vec![set("conn:loremapi/catalog/stage#public_key", CANARY)]).unwrap();
+    v.set_sealed(ferrum_vault::seal::Sealed::default()).unwrap();
+    v.rekey(NewKey::Passphrase(&sv("second passphrase"), fast())).unwrap();
+    drop(v);
+    let v = VaultFile::open(d.path(), Unlock::Passphrase(&sv("second passphrase"))).unwrap();
+    assert_eq!(v.usage().spent("zq-budget-key", 1, 7), spent);
+    let raw = std::fs::read(d.path().join("vault.bin")).unwrap();
+    assert!(!raw.windows(13).any(|w| w == b"zq-budget-key"));
+}

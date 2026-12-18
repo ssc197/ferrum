@@ -2409,3 +2409,22 @@ fn a_call_of_a_key_without_a_budget_writes_nothing_to_the_vault() {
     ok(f.fetch(get(STAGE, "/prompts")));
     assert_ne!(std::fs::read(f.file("vault.bin")).unwrap(), before);
 }
+
+#[test]
+fn a_call_the_vault_could_not_count_counts_all_the_same() {
+    let mut f = Fx::with(false, catalogs_budget);
+    let root = f.cfg.join(ferrum_vault::store::DIR_NAME);
+    test_fail_vault_writes(&root, true);
+    spend(&mut f);
+    std::fs::remove_file(f.file(ferrum_vault::usage::USAGE_FILE)).unwrap();
+    let c = card(f.fetch(get(STAGE, "/prompts")));
+    assert_eq!(c.budget, Some(Budget { used: 2, per_day: 2, more: 2 }));
+    // the next counted call writes them all, with what Allow More added
+    test_fail_vault_writes(&root, false);
+    ok(f.decide(c.call, CardDecision::AllowOnce));
+    std::fs::remove_file(f.file(ferrum_vault::usage::USAGE_FILE)).unwrap();
+    f.restart();
+    f.run(Command::Unlock { passphrase: sv(PASS) }).unwrap();
+    ok(f.fetch(get(STAGE, "/prompts")));
+    assert_eq!(card(f.fetch(get(STAGE, "/prompts"))).budget, Some(Budget { used: 4, per_day: 2, more: 2 }));
+}

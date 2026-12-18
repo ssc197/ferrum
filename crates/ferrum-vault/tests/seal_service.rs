@@ -507,6 +507,44 @@ fn limits_edited_in_the_file_are_not_drift() {
     assert_eq!(eff.template("catalogs").unwrap().limits.per_second, 1, "limits come from the files");
 }
 
+#[test]
+fn a_daily_budget_edited_in_the_file_is_reviewed_then_confirmed_or_restored() {
+    let budget = |f: &Fx| (f.copy().templates["catalogs"].limits.per_day, f.files().template("catalogs").unwrap().limits.per_day);
+    let mut r = rig_with(|t| t.limits.per_day = Some(5));
+    assert_eq!(budget(&r.f), (Some(5), Some(5)));
+    r.f.edit_files(|c| c.template_mut("catalogs").unwrap().limits.per_day = Some(5000));
+    let d = r.f.drift();
+    let b = row(&d, "catalogs: calls per 24 hours");
+    assert_eq!((b.was.as_str(), b.now.as_str(), b.changed), ("5", "5000", true));
+    assert_eq!(r.f.effective().0.template("catalogs").unwrap().limits.per_day, Some(5), "agents keep the confirmed budget");
+    // Restore writes the confirmed budget back
+    r.f.restore_shown().unwrap();
+    assert_eq!(budget(&r.f), (Some(5), Some(5)));
+    assert!(r.f.drift().is_empty());
+    // removed in the file: a row too; Confirm is the user's own change of the budget
+    r.f.edit_files(|c| c.template_mut("catalogs").unwrap().limits.per_day = None);
+    let d = r.f.drift();
+    let b = row(&d, "catalogs: calls per 24 hours");
+    assert_eq!((b.was.as_str(), b.now.as_str(), b.changed), ("5", seal::NONE, true));
+    assert_eq!(r.f.effective().0.template("catalogs").unwrap().limits.per_day, Some(5));
+    r.f.confirm_shown();
+    assert_eq!(budget(&r.f), (None, None));
+    assert!(r.f.drift().is_empty());
+}
+
+#[test]
+fn a_daily_budget_only_the_file_holds_applies_and_enters_the_copy() {
+    let mut r = rig();
+    r.f.edit_files(|c| c.template_mut("catalogs").unwrap().limits.per_day = Some(9));
+    assert_eq!(r.f.effective().0.template("catalogs").unwrap().limits.per_day, Some(9), "it applies to agents as it is");
+    assert!(r.f.drift().is_empty(), "no row: the stricter direction needs no answer");
+    assert_eq!(r.f.copy().templates["catalogs"].limits.per_day, Some(9), "taken by the user's next action");
+    // from then on the file cannot take it away again
+    r.f.edit_files(|c| c.template_mut("catalogs").unwrap().limits.per_day = None);
+    assert_eq!(r.f.effective().0.template("catalogs").unwrap().limits.per_day, Some(9));
+    assert_eq!(row(&r.f.drift(), "catalogs: calls per 24 hours").was, "9");
+}
+
 /// A passphrase vault of before the sealed copy existed (no copy, no id) holding `secrets`, at generation 4.
 fn copyless_passphrase_vault(dir: &Path, secrets: &str) {
     use chacha20poly1305::aead::{AeadInPlace, KeyInit};
