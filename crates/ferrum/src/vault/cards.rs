@@ -60,6 +60,11 @@ pub const NO_PATH_RULE: &str = "No path rule allows this read";
 pub const PATH_RULE_ASKS: &str = "A path rule asks for this path";
 /// The rule "Always Allow <method> <pattern>" adds, whole (the button may be narrower than it).
 pub const ADDS_PATH_RULE: &str = "Always Allow adds this path rule to {key}: allow {method} {pattern}";
+/// Before the key's name in it when the key has more than one environment, more than one
+/// project, or both: a key's rules are for all of them.
+pub const EVERY_ENVIRONMENT: &str = "every environment of ";
+pub const EVERY_PROJECT: &str = "every project of ";
+pub const EVERY_ENVIRONMENT_AND_PROJECT: &str = "every environment and project of ";
 /// Under it when the pattern holds a `*`.
 pub const ALSO_ALLOWS: &str = "Also allows every other path of this shape.";
 
@@ -183,7 +188,15 @@ pub fn card_of(facts: &CardFacts, agent_name: &str, rpc_id: &str) -> ConnectionC
     // the rule the card offers to add, as the service made it: shown whole, and what else it allows
     let allow_path = facts.allow_path.as_ref().filter(|_| facts.path_rule == Some(PathRuleAsk::NoRuleAllows) && !facts.write && !facts.deletes && !facts.protected && facts.budget.is_none());
     if let Some(o) = allow_path {
-        shown.push(ADDS_PATH_RULE.replace("{key}", &one_line(&facts.template)).replace("{method}", &one_line(&o.method)).replace("{pattern}", &one_line(&o.pattern)));
+        // how far the rule reaches is the service's word (its own count of the key's
+        // environments and projects), never read from the files here
+        let key = match (o.environments, o.projects) {
+            (false, false) => one_line(&facts.template),
+            (true, false) => format!("{EVERY_ENVIRONMENT}{}", one_line(&facts.template)),
+            (false, true) => format!("{EVERY_PROJECT}{}", one_line(&facts.template)),
+            (true, true) => format!("{EVERY_ENVIRONMENT_AND_PROJECT}{}", one_line(&facts.template)),
+        };
+        shown.push(ADDS_PATH_RULE.replace("{key}", &key).replace("{method}", &one_line(&o.method)).replace("{pattern}", &one_line(&o.pattern)));
         if o.wildcard() {
             shown.push(ALSO_ALLOWS.to_string());
         }
@@ -1529,7 +1542,7 @@ mod tests {
         assert!(!c.facts.iter().any(|x| x.starts_with("Always Allow adds") || x == ALSO_ALLOWS), "{:?}", c.facts);
         assert_eq!(c.allow_path, None);
         // the rule the service offers, whole, and what else it allows
-        f.allow_path = Some(PathOffer { method: "GET".into(), pattern: "/customers/*".into() });
+        f.allow_path = Some(PathOffer { method: "GET".into(), pattern: "/customers/*".into(), environments: false, projects: false });
         let c = card_of(&f, "Claude Code", "7");
         assert_eq!(c.allow_path, Some(("GET".into(), "/customers/*".into())));
         let adds = format!("Always Allow adds this path rule to {}: allow GET /customers/*", f.template);
@@ -1540,9 +1553,19 @@ mod tests {
         assert_eq!(decision_of(&Choice::AllowPathAlways, &c), Some(CardDecision::AllowPathAlways));
         assert_eq!(answered_label(&c, &Choice::AllowPathAlways).as_deref(), Some("Allowing this path: sending\u{2026}"));
         // a pattern without a wildcard allows that path only
-        f.allow_path = Some(PathOffer { method: "HEAD".into(), pattern: "/reports/daily".into() });
+        f.allow_path = Some(PathOffer { method: "HEAD".into(), pattern: "/reports/daily".into(), environments: false, projects: false });
         let c = card_of(&f, "Claude Code", "7");
         assert!(c.facts.iter().any(|x| x.ends_with(": allow HEAD /reports/daily")) && !c.facts.iter().any(|x| x == ALSO_ALLOWS), "{:?}", c.facts);
+        // a key with more than one environment or project: the line says the rule is for all of them
+        for (environments, projects, to) in [(true, false, "every environment of catalogs"), (false, true, "every project of catalogs"), (true, true, "every environment and project of catalogs")] {
+            f.allow_path = Some(PathOffer { method: "GET".into(), pattern: "/customers/*".into(), environments, projects });
+            let c = card_of(&f, "Claude Code", "7");
+            let adds = format!("Always Allow adds this path rule to {to}: allow GET /customers/*");
+            assert!(c.facts.iter().any(|x| *x == adds), "{adds}: {:?}", c.facts);
+            assert_eq!(c.facts.iter().filter(|x| x.starts_with("Always Allow adds")).count(), 1);
+            assert_eq!(c.allow_path, Some(("GET".into(), "/customers/*".into())), "the button is the same");
+        }
+        f.allow_path = Some(PathOffer { method: "HEAD".into(), pattern: "/reports/daily".into(), environments: false, projects: false });
         // never rendered where it may not be offered, whatever the facts hold
         let offered = f.clone();
         let changes: [fn(&mut CardFacts); 6] = [|f: &mut CardFacts| f.write = true, |f: &mut CardFacts| f.deletes = true, |f: &mut CardFacts| f.protected = true, |f: &mut CardFacts| f.path_rule = Some(PathRuleAsk::RuleAsks), |f: &mut CardFacts| f.path_rule = None, |f: &mut CardFacts| {

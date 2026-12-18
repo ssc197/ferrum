@@ -840,16 +840,23 @@ pub struct CardFacts {
     pub budget: Option<Budget>,
 }
 
-/// The `allow` path rule a card offers to add, as its button names it.
+/// The `allow` path rule a card offers to add, as its button names it, and how far it reaches:
+/// a key's rules are for every environment and every project of the key.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PathOffer {
     pub method: String,
     pub pattern: String,
+    /// The key has more than one environment: the rule is for each of them.
+    pub environments: bool,
+    /// The key has more than one project: the rule is for each of them.
+    pub projects: bool,
 }
 
 impl PathOffer {
-    fn of(rule: &PathRule) -> PathOffer {
-        PathOffer { method: rule.method.clone(), pattern: rule.path.clone() }
+    /// `rule` offered for the key `t`, whose instances are `model`'s.
+    fn of(rule: &PathRule, t: &Template, model: &Connections) -> PathOffer {
+        let projects: BTreeSet<Option<&str>> = model.instances_of(&t.name).map(|i| i.project.as_deref()).collect();
+        PathOffer { method: rule.method.clone(), pattern: rule.path.clone(), environments: t.environments.len() > 1, projects: projects.len() > 1 }
     }
 
     /// The pattern holds a wildcard: the rule allows other paths than the one asked for.
@@ -1728,9 +1735,9 @@ struct Waiting {
     more: Option<u32>,
     /// The key's path rules made the read ask (the card said so, and offered no grant).
     path_rule: Option<PathRuleAsk>,
-    /// The `allow` rule the card offered to add (its button named it): the only one
-    /// "Always allow" of this card may add.
-    offer: Option<PathRule>,
+    /// The `allow` rule the card offered to add (its button named it), with the offer as the
+    /// card showed it: the only one "Always allow" of this card may add.
+    offer: Option<(PathRule, PathOffer)>,
 }
 
 /// What of a target says how the credentials go out and is not in [`Prepared`].
@@ -5670,7 +5677,11 @@ impl State {
             // this read asks, and the key has rules already.
             let only_reason = asks_by_rule == Some(PathRuleAsk::NoRuleAllows) && budget.is_none() && !first_of_proposed && today;
             let offer = path_offer(t, &prepared, &a.request, only_reason);
-            facts.allow_path = offer.as_ref().map(PathOffer::of);
+            let offer = offer.map(|rule| {
+                let shown = PathOffer::of(&rule, t, model);
+                (rule, shown)
+            });
+            facts.allow_path = offer.as_ref().map(|(_, shown)| shown.clone());
             let credentials = credentials(&target);
             let waiting = Waiting { chat: call.chat.clone(), who: call.who.clone(), window: call.window, folder: folder.to_string(), reference: r, request: a.request.clone(), target, approved: prepared, credentials, more: budget.map(|b| b.more), path_rule: asks_by_rule, offer };
             self.cards.insert(id, waiting);
@@ -5902,7 +5913,9 @@ impl State {
             let only_reason = self.spent_budget(&t.name, t.limits.per_day).is_none() && !t.proposed.as_ref().is_some_and(|m| !m.used) && read_by_rule(&prepared, &folders, &w.folder, &w.reference);
             let now = path_offer(t, &prepared, &w.request, only_reason);
             let added = match now {
-                Some(rule) if Some(&rule) == w.offer.as_ref() => self.add_path_rule(sealed.as_ref(), &w.reference.template, rule),
+                // (and reaching as far as the card said: an environment or a project added
+                // since is not what was approved)
+                Some(rule) if w.offer.as_ref().is_some_and(|(offered, shown)| *offered == rule && *shown == PathOffer::of(&rule, t, &model)) => self.add_path_rule(sealed.as_ref(), &w.reference.template, rule),
                 _ => false,
             };
             words = format!("{}; {})", words.trim_end_matches(')'), if added { PATH_RULE_ADDED } else { NO_PATH_RULE_ADDED });

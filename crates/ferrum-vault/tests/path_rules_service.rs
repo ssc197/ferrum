@@ -988,8 +988,9 @@ fn the_tool_and_the_local_address_decide_alike() {
 const BASE: [(&str, &str, &str); 1] = [("GET", "/base", "allow")];
 const NOT_OFFERED: &str = "a path rule cannot be added for this request; nothing was sent";
 
+/// An offer on a card of `catalogs`: several environments, one project.
 fn offer(method: &str, pattern: &str) -> Option<PathOffer> {
-    Some(PathOffer { method: method.into(), pattern: pattern.into() })
+    Some(PathOffer { method: method.into(), pattern: pattern.into(), environments: true, projects: false })
 }
 
 fn allow_rule(method: &str, pattern: &str) -> PathRule {
@@ -1063,6 +1064,70 @@ fn a_card_offers_the_path_itself_next_to_a_rule_that_asks_or_blocks() {
         }
         assert_eq!(f.sent(), 2);
     }
+}
+
+/// A key's rules are for all of it: the offer says when the key has more than one
+/// environment or more than one project, and the rule added from one environment's card lets
+/// the same read run in every other environment where reads run, and nowhere else.
+#[test]
+fn an_added_rule_reaches_every_environment_and_project_of_the_key() {
+    // one environment, no projects: the rule is for that one
+    let mut f = Fx::with(|o| {
+        let mut v = orders(o);
+        v["path_rules"] = rules(&BASE);
+        v
+    });
+    let c = card(f.fetch(get("orders/default", "/customers/7")));
+    assert_eq!(c.allow_path, Some(PathOffer { method: "GET".into(), pattern: "/customers/*".into(), environments: false, projects: false }));
+    drop(f);
+    // stage and qa let reads run, tst asks, prod is protected
+    let mut f = Fx::with(|o| {
+        let mut v = catalogs(o);
+        v["environments"] = json!([{"name": "stage", "reads": "allow"}, {"name": "tst"}, {"name": "prod", "protected": true}, {"name": "qa", "reads": "allow"}]);
+        v["path_rules"] = rules(&BASE);
+        v
+    });
+    const QA: &str = "catalogs/catalog/qa";
+    assert_eq!(card(f.fetch(get(QA, "/customers/8"))).allow_path, offer("GET", "/customers/*"));
+    let c = card(f.fetch(get(STAGE, "/customers/7")));
+    assert_eq!(c.allow_path, offer("GET", "/customers/*"), "more than one environment, one project");
+    assert_eq!(ok(f.decide(c.call, CardDecision::AllowPathAlways))["status"], 200);
+    assert_eq!(f.sent(), 1);
+    // the other environment where reads run: no card now
+    assert_eq!(ok(f.fetch(get(QA, "/customers/8")))["status"], 200);
+    assert_eq!(f.sent(), 2);
+    assert!(f.server.requests()[1].target.ends_with("/catalog/qa/customers/8"), "{:?}", f.server.requests()[1].target);
+    // an environment that asks for reads, and a protected one, ask as before
+    let c = card(f.fetch(get(TST, "/customers/8")));
+    assert_eq!((c.path_rule, c.protected, c.allow_path), (None, false, None), "the rule allows it, the reads setting asks");
+    let c = card(f.fetch(get(PROD, "/customers/8")));
+    assert_eq!((c.protected, c.allow_path), (true, None));
+    assert_eq!(f.sent(), 2);
+    // a second project: the offer names that too, and the rule reaches it
+    let i = Instance::new(&Reference::parse("catalogs/other/stage").unwrap());
+    let secrets = keys(1).iter().map(|(k, v)| (k.clone(), sv(v))).collect();
+    f.run(Command::SaveInstance { based_on: None, instance: i, secrets, keep_previous: false, seen: None, test_first: false }).unwrap();
+    let c = card(f.fetch(get(STAGE, "/orders/7")));
+    assert_eq!(c.allow_path, Some(PathOffer { method: "GET".into(), pattern: "/orders/*".into(), environments: true, projects: true }));
+    assert_eq!(kind(f.fetch(get("catalogs/other/stage", "/customers/9"))), "ran 200", "the other project's read runs without a card");
+    assert!(f.server.requests().last().unwrap().target.ends_with("/other/stage/customers/9"), "{:?}", f.server.requests().last());
+}
+
+/// The reach the card named is part of what the click adds: a project added while the card
+/// waits leaves the request an Allow Once.
+#[test]
+fn a_project_added_before_the_click_adds_no_rule() {
+    let mut f = Fx::catalogs(rules(&BASE));
+    let c = card(f.fetch(get(STAGE, "/customers/7")));
+    assert_eq!(c.allow_path, offer("GET", "/customers/*"));
+    let i = Instance::new(&Reference::parse("catalogs/other/stage").unwrap());
+    let secrets = keys(1).iter().map(|(k, v)| (k.clone(), sv(v))).collect();
+    f.run(Command::SaveInstance { based_on: None, instance: i, secrets, keep_previous: false, seen: None, test_first: false }).unwrap();
+    assert_eq!(ok(f.decide(c.call, CardDecision::AllowPathAlways))["status"], 200);
+    assert_eq!(f.sent(), 1);
+    assert_eq!(f.sealed_rules(), vec![allow_rule("GET", "/base")]);
+    assert_eq!(file_rules(&f), vec![allow_rule("GET", "/base")]);
+    assert!(f.log().iter().any(|l| l.contains("no path rule added")), "{:?}", f.log());
 }
 
 #[test]
