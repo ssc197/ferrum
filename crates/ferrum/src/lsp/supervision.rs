@@ -320,7 +320,7 @@ pub fn status_hovered(wb: &mut Workbench) {
 // ---------------------------------------------------------------------------- commands
 
 /// Why a server must not be (re)started from here (the same rules as the first start).
-fn start_refused(wb: &Workbench, key: &ServerKey) -> Option<String> {
+pub(crate) fn start_refused(wb: &Workbench, key: &ServerKey) -> Option<String> {
     let root_ok = match (&wb.workspace, &key.root) {
         (Some(ws), r) if ws.root == *r => wb.is_trusted(),
         (_, crate::host::HostPath::Local(r)) => crate::trust::code_allowed(r),
@@ -350,17 +350,33 @@ pub fn installable(wb: &Workbench, key: &ServerKey) -> bool {
     }
 }
 
+/// The command lines that may serve `key`, whose server was not found under `command`: that
+/// command, then the other default servers of the language when `command` is the first of
+/// them (a command the user set has no other).
+pub fn command_lines(wb: &Workbench, key: &ServerKey, command: &str) -> Vec<String> {
+    let tables = super::config::server_tables(wb);
+    let serves = |c: &&ferrum_lsp::ServerConfig| c.command == command && c.language_ids.contains(&key.language_id);
+    let config = tables.scoped.iter().flat_map(|(_, configs)| configs.iter()).find(serves).or_else(|| tables.base.iter().find(serves));
+    std::iter::once(command.to_string()).chain(config.into_iter().flat_map(|c| c.alternatives.iter().map(|(other, _)| other.clone()))).collect()
+}
+
+/// The first of [`command_lines`] that Ferrum can install where this window's servers run.
+pub fn installable_command(wb: &Workbench, key: &ServerKey, command: &str) -> Option<String> {
+    command_lines(wb, key, command).into_iter().find(|c| crate::components::language_servers::component_in(wb, c).is_some())
+}
+
 /// The program of the server `command` was installed: start every server that was not
-/// found under that command, so the documents that waited get it. The program check and the trust
+/// found under that command (or under a command line that has it as another default server), so
+/// the documents that waited get it. The program check and the trust
 /// rules apply as to a first start; a server that still is not found says so again.
 pub fn start_installed(wb: &mut Workbench, command: &str) {
     let rc = super::rc(wb);
-    let keys: Vec<ServerKey> = {
+    let missing: Vec<(ServerKey, String)> = {
         let s = rc.borrow();
-        let mut k: Vec<ServerKey> = s.servers.iter().filter(|(_, v)| v.status == SrvStatus::NotInstalled && v.command == command).map(|(k, _)| k.clone()).collect();
-        k.sort();
-        k
+        s.servers.iter().filter(|(_, v)| v.status == SrvStatus::NotInstalled).map(|(k, v)| (k.clone(), v.command.clone())).collect()
     };
+    let mut keys: Vec<ServerKey> = missing.into_iter().filter(|(k, first)| first == command || command_lines(wb, k, first).iter().any(|c| c == command)).map(|(k, _)| k).collect();
+    keys.sort();
     for key in keys.iter().filter(|k| installable(wb, k)) {
         let mut s = rc.borrow_mut();
         if s.manager.as_mut().is_some_and(|m| m.restart(key)) {
@@ -536,12 +552,18 @@ pub fn status_menu(wb: &mut Workbench) {
         if !installable(wb, k) {
             continue;
         }
-        if let Some((server, label)) = crate::components::language_servers::install_label(wb, command)
+        // The server that was not found, or another default server of the language.
+        let Some(command) = installable_command(wb, k, command) else { continue };
+        if let Some((server, label)) = crate::components::language_servers::install_label(wb, &command)
             && !offered.contains(&server)
         {
             offered.push(server);
             items.push(QuickItem { label, id: format!("{INSTALL}{server}"), ..Default::default() });
         }
+    }
+    // gopls is built by the user's Go.
+    if let Some((label, command)) = super::gopls::menu_item(wb) {
+        items.push(QuickItem { label: label.into(), id: command.into(), ..Default::default() });
     }
     items.push(QuickItem { label: "Restart Server".into(), id: "ferrum.lsp.restartServer".into(), ..Default::default() });
     items.push(QuickItem { label: "Show Log".into(), id: "ferrum.lsp.showLog".into(), ..Default::default() });

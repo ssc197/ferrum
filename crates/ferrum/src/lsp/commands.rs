@@ -71,6 +71,11 @@ pub fn register(wb: &mut Workbench) {
     r.register(c("ferrum.lsp.showLog", "Show Language Server Log", |wb, cx, _| show_log(wb, cx)).category("Developer"));
     r.register(c("ferrum.lsp.manageServers", "Language Servers...", |wb, _, _| crate::components::language_servers::manage(wb)).category("Extensions"));
     r.register(c("ferrum.lsp.statusMenu", "Language Server Status", |wb, _, _| super::supervision::status_menu(wb)).hidden());
+    // gopls is built by the user's Go, in a terminal tab, on the user's choice only.
+    r.register(c("ferrum.lsp.gopls.install", super::gopls::LABEL, |wb, cx, _| super::gopls::install(wb, cx)).category("Language Server").hidden());
+    r.register(c("ferrum.lsp.gopls.cancel", "Cancel Building gopls", |wb, cx, _| super::gopls::cancel(wb, cx)).category("Language Server").hidden());
+    r.register(c("ferrum.lsp.gopls.notNow", "Not Now", |wb, _, _| super::gopls::not_now(wb)).hidden());
+    r.register(c("ferrum.lsp.gopls.dontAsk", "Don't Ask Again", |wb, _, _| super::gopls::dont_ask(wb)).hidden());
 }
 
 pub fn show_log(wb: &mut Workbench, cx: &mut Cx) {

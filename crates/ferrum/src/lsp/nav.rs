@@ -826,11 +826,19 @@ pub fn drain_clicks(wb: &mut Workbench, cx: &mut Cx) -> bool {
 pub fn install_hint(lang: &str, remote: Option<&str>) -> Option<String> {
     let windows = remote.is_none() && cfg!(windows);
     const NODE: &str = " (needs Node.js)";
+    // gopls is built by Go itself: with Go installed, Ferrum offers to do that.
+    if lang == "go" {
+        let place = match remote {
+            Some(h) if h.starts_with("WSL") => " in WSL".to_string(),
+            Some(h) => format!(" on {h}"),
+            None => String::new(),
+        };
+        return Some(format!("Install Go{place} (https://go.dev/dl/): Ferrum then offers to build gopls with it"));
+    }
     let (cmd, note) = match lang {
         "typescript" | "javascript" | "typescriptreact" | "javascriptreact" => ("npm install -g typescript-language-server typescript", NODE),
         "python" => ("uv tool install ty", " (or `pip install ty`)"),
         "rust" => ("rustup component add rust-analyzer", ""),
-        "go" => ("go install golang.org/x/tools/gopls@latest", ""),
         "c" | "cpp" if windows => ("winget install LLVM.LLVM", ""),
         "c" | "cpp" if cfg!(target_os = "macos") && remote.is_none() => ("brew install llvm", ""),
         "c" | "cpp" => ("sudo apt install clangd", ""),
@@ -893,7 +901,9 @@ mod tests {
     #[test]
     fn the_other_hints_keep_their_command_and_place() {
         assert_eq!(install_hint("rust", Some("WSL: Ubuntu")).unwrap(), "Install it in WSL with `rustup component add rust-analyzer`");
-        assert_eq!(install_hint("go", Some("devbox")).unwrap(), "Install it on devbox with `go install golang.org/x/tools/gopls@latest`");
+        assert_eq!(install_hint("go", Some("devbox")).unwrap(), "Install Go on devbox (https://go.dev/dl/): Ferrum then offers to build gopls with it");
+        assert_eq!(install_hint("go", Some("WSL: Ubuntu")).unwrap(), "Install Go in WSL (https://go.dev/dl/): Ferrum then offers to build gopls with it");
+        assert_eq!(install_hint("go", None).unwrap(), "Install Go (https://go.dev/dl/): Ferrum then offers to build gopls with it");
         assert_eq!(install_hint("c", Some("devbox")).unwrap(), "Install it on devbox with `sudo apt install clangd`");
         assert_eq!(install_hint("plaintext", None), None);
     }

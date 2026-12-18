@@ -28,6 +28,7 @@ pub mod config;
 pub mod diagnostics;
 pub mod edits;
 pub mod folding;
+pub mod gopls;
 pub mod hover;
 pub mod limits;
 pub mod markdown;
@@ -234,7 +235,10 @@ pub fn check_command(cfg: &ferrum_lsp::ServerConfig, root: &Path) -> Result<Path
         Err(ferrum_lsp::ProgramError::NotFound(why)) => {
             let other_on_path = cfg.alternatives.iter().any(|(command, _)| ferrum_lsp::resolve_program(command, path_env.as_deref(), root).is_ok());
             let installed = if !other_on_path && crate::trust::code_allowed(root) { crate::components::language_servers::program(&cfg.command) } else { None };
-            installed.ok_or(ferrum_lsp::ProgramError::NotFound(why))?
+            // gopls is built by the user's Go into Go's own directory, which is often not on
+            // `PATH`: the user's program all the same.
+            let in_go = (cfg.command == gopls::COMMAND).then(|| ferrum_lsp::gotool::find(gopls::COMMAND, &|name| cfg.env.get(name).map(std::ffi::OsString::from))).flatten();
+            in_go.or(installed).ok_or(ferrum_lsp::ProgramError::NotFound(why))?
         }
         found => found?,
     };
@@ -683,7 +687,13 @@ fn handle_manager_event(wb: &mut Workbench, cx: &mut Cx, ev: ManagerEvent) -> bo
             let name = wb.docs.registry.by_id(&server.language_id).map(|l| l.name).unwrap_or("this language");
             // A server Ferrum can install is offered instead: on this computer, or on the host
             // the window is connected to (folders that may start it only).
-            let offered = supervision::installable(wb, &server) && crate::components::language_servers::missing(wb, name, &command);
+            // gopls is built by the user's Go, where there is one.
+            let offered = if command == gopls::COMMAND {
+                gopls::missing(wb, &server, name)
+            } else {
+                let installable = supervision::installable(wb, &server).then(|| supervision::installable_command(wb, &server, &command)).flatten();
+                installable.is_some_and(|c| crate::components::language_servers::missing(wb, name, &c))
+            };
             if first && !offered {
                 let remote = wb.host.is_remote().then(|| wb.host.label());
                 let how = nav::install_hint(&server.language_id, remote.as_deref()).unwrap_or_else(|| "Install it".into());
@@ -1185,6 +1195,7 @@ pub fn dump_state(wb: &Workbench) -> Value {
                 "language": k.language_id,
                 "status": format!("{:?}", v.status),
                 "name": v.name,
+                "command": v.command,
                 "limits": s.manager.as_ref().map(|m| limits::describe(&m.limits_for_server(k))),
                 "progress": v.progress.values().map(|p| json!({"title": p.title, "percentage": p.percentage})).collect::<Vec<_>>(),
             })
@@ -1203,6 +1214,7 @@ pub fn dump_state(wb: &Workbench) -> Value {
         "manager": s.manager.is_some(),
         "docs": docs,
         "servers": servers,
+        "gopls": gopls::dump(wb),
         "diagnostics": { "errors": e, "warnings": w, "infos": i, "files": s.files.len() },
         "completion": completion::dump(&s),
         "hover": hover::dump(&s),

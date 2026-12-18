@@ -113,7 +113,7 @@ fn choose_logged(
                 // variable naming nothing is logged but nothing was found.
                 match err {
                     VerifyError::Missing => {}
-                    VerifyError::Size { .. } | VerifyError::Mismatch => found = Found::Refused,
+                    VerifyError::Size { .. } | VerifyError::Mismatch | VerifyError::Tree(_) => found = Found::Refused,
                     VerifyError::NotAFile | VerifyError::Denied | VerifyError::Io(_) => {
                         if found == Found::Nothing {
                             found = Found::Unusable;

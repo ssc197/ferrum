@@ -29,6 +29,16 @@
 //! stopped or touched by it. A removed server is not offered again by the prompt in this
 //! session; the status menu and the list still offer the install.
 //!
+//! **A server of several files** (clangd with its headers, the native TypeScript server with its
+//! library files) is one archive in the component list. The download is checked like every
+//! file, then unpacked into the store (`ferrum_unpack`, with its bounds) and the archive is
+//! not kept. What runs is the program inside the unpacked tree, and only while the whole tree
+//! is the one the list names: the digest of its files (every path, size and SHA-256, and
+//! nothing else in it) is part of the list. The tree is read and hashed whole the first time
+//! it is asked for in a run, and again whenever the metadata of any entry differs from what it
+//! was then ([`verified_tree`]); between two checks, a change that leaves every entry's size,
+//! times, identity and mode as they were is not seen, as for a server of one file.
+//!
 //! **A WSL, SSH or container window.** Its language servers run on the host, so everything
 //! above is about the host there: the entry is the one for the host's platform (told by the
 //! host's Ferrum server when it connects), the prompt names the place, and Install downloads
@@ -46,7 +56,7 @@ use crate::notify::{Level, ToastAction};
 use crate::workbench::Workbench;
 use ferrum_components::lsp::{self, Server};
 use ferrum_components::manifest::Entry;
-use ferrum_components::store::{VerifyError, open_verified};
+use ferrum_components::store::{VerifyError, open_verified, verify_tree};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -99,6 +109,10 @@ pub fn component_in(wb: &Workbench, command: &str) -> Option<(&'static Server, &
     }
     let server = lsp::server(command)?;
     let entry = super::entry(&lsp::id_for(server.name, host_platform(wb)?)?)?;
+    // A server of several files is unpacked by the host: only one that says it does that.
+    if entry.tree.is_some() && !wb.host.conn().is_some_and(|c| c.server_has(ferrum_remote::version::CAP_LSP_TREES)) {
+        return None;
+    }
     Some((server, entry))
 }
 
@@ -110,7 +124,7 @@ pub fn host_files(wb: &Workbench) -> Vec<(String, HostFile)> {
 }
 
 fn host_file(e: &Entry) -> HostFile {
-    HostFile { id: e.id.clone(), file: e.file.clone(), size: e.size, sha256: e.sha256 }
+    HostFile { id: e.id.clone(), file: e.file.clone(), size: e.size, sha256: e.sha256, tree: e.tree }
 }
 
 /// "Install rust-analyzer (35.2 MB)": what a menu offers for a missing server that can be
@@ -139,7 +153,7 @@ pub fn install(wb: &mut Workbench, server: &str) {
     }
     // A copy of the right size on this computer (installed for another distribution or host
     // earlier, or from a file) is not fetched again: it is checked when it is sent.
-    let here = super::located(&entry.id).iter().any(|(_, p)| std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.len() == entry.size));
+    let here = sendable(entry).iter().any(|p| std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.len() == entry.size));
     if here { send(wb, entry) } else { download_for_host(wb, entry) }
 }
 
@@ -151,6 +165,15 @@ fn download_for_host(wb: &mut Workbench, entry: &'static Entry) {
     wb.components.host.wanted.retain(|(id, _)| *id != entry.id);
     wb.components.host.wanted.push((entry.id.clone(), host));
     super::download(wb, &entry.id, After::SendToHost);
+}
+
+/// Where the file that is sent to a host may lie on this computer: the component's file, or
+/// for a server of several files its archive (kept in the store only to be sent).
+fn sendable(entry: &Entry) -> Vec<PathBuf> {
+    match entry.tree {
+        Some(_) => super::store().map(|s| s.path_of(entry, super::VERSION)).into_iter().collect(),
+        None => super::located(&entry.id).into_iter().map(|(_, p)| p).collect(),
+    }
 }
 
 // ---------------------------------------------------------------- the installed program
@@ -205,6 +228,48 @@ fn verified(path: &Path, e: &Entry) -> Result<(), VerifyError> {
     Ok(())
 }
 
+/// The trees that passed their check in this run, as they looked then.
+static VERIFIED_TREES: Mutex<Vec<(PathBuf, [u8; 32], ferrum_unpack::TreeStamp)>> = Mutex::new(Vec::new());
+
+/// Is the tree at `dir` the unpacked tree of `e`? Read and hashed whole the first time, and again
+/// whenever any entry of it (a file, a directory, the listing) differs in size, times, identity
+/// or mode from what was hashed; a tree that holds a link, or anything that is no file, is
+/// never one.
+fn verified_tree(dir: &Path, e: &Entry) -> Result<(), VerifyError> {
+    let Some(digest) = e.tree else { return Err(VerifyError::NotAFile) };
+    let limits = &ferrum_unpack::LIMITS;
+    let mut seen = VERIFIED_TREES.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(now) = ferrum_unpack::stamp(dir, limits)
+        && seen.iter().any(|(p, d, s)| p == dir && *d == digest && *s == now)
+    {
+        return Ok(());
+    }
+    seen.retain(|(p, _, _)| p != dir);
+    let read = verify_tree(dir, e)?;
+    // Unchanged while it was read: what was hashed is what the stamp describes.
+    if ferrum_unpack::stamp(dir, limits).as_ref() == Some(&read) {
+        seen.push((dir.to_path_buf(), digest, read));
+    }
+    Ok(())
+}
+
+/// The program of the several-file server `e` in the store: the one inside its unpacked tree,
+/// when the whole tree verifies.
+fn tree_program(e: &Entry) -> Option<PathBuf> {
+    let dir = super::store()?.tree_of(e, super::VERSION);
+    let program = e.tree_program()?.split('/').fold(dir.clone(), |p, name| p.join(name));
+    let refusal = match verified_tree(&dir, e) {
+        Ok(()) => match runnable(&program) {
+            Ok(()) => return Some(program),
+            Err(why) => why.to_string(),
+        },
+        Err(VerifyError::Missing) => return None,
+        Err(err) => err.message(),
+    };
+    log::warn!("language server {} in the store ({}) is not used: {refusal}", e.id, dir.display());
+    None
+}
+
 /// May the file be started: on Unix its owner may run it and neither its group nor others may
 /// write it (the store commits a server so; a copy that anyone else could replace between the
 /// check and the start is not run).
@@ -230,6 +295,9 @@ fn runnable(path: &Path) -> Result<(), &'static str> {
 /// file is logged.
 pub fn program(command: &str) -> Option<PathBuf> {
     let (_, e) = component(command)?;
+    if e.tree.is_some() {
+        return tree_program(e);
+    }
     for (place, path) in super::located(&e.id) {
         let refusal = match verified(&path, e) {
             Ok(()) => match runnable(&path) {
@@ -446,6 +514,7 @@ pub fn host_switched(wb: &mut Workbench) {
         wb.notify(Level::Warning, &text);
     }
     wb.components.server_prompts.asked.clear();
+    crate::lsp::gopls::host_gone(wb);
     for s in lsp::SERVERS {
         wb.toasts.dismiss_key(&key(s.name));
     }
@@ -504,6 +573,7 @@ fn host_store(wb: &mut Workbench) -> Option<&mut RemoteLspStore> {
         for text in wb.components.host.lost("the connection was lost") {
             wb.notify(Level::Error, &text);
         }
+        crate::lsp::gopls::host_gone(wb);
         super::refresh_status(wb);
     }
     if wb.components.host.store.is_none() {
@@ -514,10 +584,17 @@ fn host_store(wb: &mut Workbench) -> Option<&mut RemoteLspStore> {
     wb.components.host.store.as_mut().map(|(_, s)| s)
 }
 
+/// Ask the host what it has (its language servers, its `go` and its gopls); the answer comes
+/// as a [`StoreEvent::State`] with the request this returns. `None`: the host cannot be asked.
+pub fn ask_host(wb: &mut Workbench) -> Option<u64> {
+    let files: Vec<HostFile> = host_files(wb).into_iter().map(|(_, f)| f).collect();
+    Some(host_store(wb)?.query(&files))
+}
+
 /// Send the copy of `entry` on this computer to the host. It is opened and checked (size and
 /// SHA-256) on the transfer's thread, and a copy that does not pass is not sent.
 fn send(wb: &mut Workbench, entry: &'static Entry) {
-    let candidates: Vec<PathBuf> = super::located(&entry.id).into_iter().map(|(_, p)| p).collect();
+    let candidates = sendable(entry);
     let open = Box::new(move || {
         let mut refusal = "the file is not on this computer".to_string();
         for path in &candidates {
@@ -565,7 +642,7 @@ pub fn drain_host(wb: &mut Workbench) -> bool {
     apply(wb, events);
     // Nothing waits for the host any more: the channel closes.
     let h = &wb.components.host;
-    if h.sending.is_none() && h.listing.is_none() && h.removing.is_empty() {
+    if h.sending.is_none() && h.listing.is_none() && h.removing.is_empty() && !crate::lsp::gopls::asking(wb) {
         wb.components.host.store = None;
     }
     if changed {
@@ -579,7 +656,8 @@ fn apply(wb: &mut Workbench, events: Vec<StoreEvent>) {
     let label = wb.components.host.place.clone();
     for ev in events {
         let (id, answer) = match ev {
-            StoreEvent::State { id, rows } => {
+            StoreEvent::State { id, rows, go, gopls } => {
+                crate::lsp::gopls::host_answered(wb, id, go, gopls);
                 if wb.components.host.listing == Some(id) {
                     wb.components.host.listing = None;
                     show_host_list(wb, rows);
@@ -615,6 +693,12 @@ fn sent(wb: &mut Workbench, entry: &'static Entry, answer: Result<(), (StoreFail
     match answer {
         Ok(()) => {
             log::info!("language server {} installed in {label}", entry.id);
+            // The archive of a server of several files was kept only to be sent.
+            if entry.tree.is_some() {
+                for archive in sendable(entry) {
+                    remove_sent_archive(&archive);
+                }
+            }
             wb.toasts.dismiss_key(&key(server.name));
             crate::lsp::supervision::start_installed(wb, server.name);
         }
@@ -627,6 +711,24 @@ fn sent(wb: &mut Workbench, entry: &'static Entry, answer: Result<(), (StoreFail
         }
         Err((StoreFailure::Local, why)) => super::fail(wb, &entry.id, Level::Error, &format!("{} was not sent to {label}: {why}.", server.title)),
         Err((StoreFailure::Host, why)) => super::fail(wb, &entry.id, Level::Error, &format!("{} could not be installed in {label}: {why}. Nothing was left there.", server.title)),
+    }
+}
+
+/// Delete the archive that was sent, and its directory when nothing else is in it (an unpacked
+/// tree of the same server for this computer stays).
+fn remove_sent_archive(archive: &Path) {
+    #[cfg(windows)]
+    if let Ok(m) = std::fs::metadata(archive) {
+        let mut perm = m.permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        perm.set_readonly(false);
+        let _ = std::fs::set_permissions(archive, perm);
+    }
+    if std::fs::symlink_metadata(archive).is_ok_and(|m| m.is_file()) {
+        let _ = std::fs::remove_file(archive);
+    }
+    for dir in archive.ancestors().skip(1).take(2) {
+        let _ = std::fs::remove_dir(dir);
     }
 }
 
@@ -671,7 +773,11 @@ fn listed(wb: &Workbench, server: &Server) -> Listed {
     let cwd = std::env::current_dir().unwrap_or_default();
     let on_path = ferrum_lsp::resolve_program(server.name, std::env::var_os("PATH").as_deref(), &cwd).ok();
     let entry = component(server.name).map(|(_, e)| e);
-    let installed = entry.and_then(|e| super::located(&e.id).iter().find_map(|(_, p)| std::fs::metadata(p).ok().filter(|m| m.is_file() && m.len() == e.size).map(|m| m.len())));
+    let installed = entry.and_then(|e| match e.tree {
+        // The unpacked tree: the bytes of its files, as its listing has them.
+        Some(_) => super::store().and_then(|s| ferrum_unpack::listed_bytes(&s.tree_of(e, super::VERSION))),
+        None => super::located(&e.id).iter().find_map(|(_, p)| std::fs::metadata(p).ok().filter(|m| m.is_file() && m.len() == e.size).map(|m| m.len())),
+    });
     let downloading = entry.and_then(|e| super::download_percent(wb, &e.id));
     Listed { on_path, entry, installed, downloading, sending: None, host: false }
 }
@@ -682,8 +788,9 @@ fn listed_on_host(wb: &Workbench, server: &Server, row: Option<&HostRow>) -> Lis
     Listed {
         on_path: row.and_then(|r| r.on_path.as_ref()).map(PathBuf::from),
         entry,
-        // The host says "installed" only of a copy that equals the entry: it has its size.
-        installed: entry.filter(|_| row.is_some_and(|r| r.installed)).map(|e| e.size),
+        // The host says "installed" only of a copy that equals the entry, with the bytes it
+        // takes there (a host that does not say them: the file's size).
+        installed: entry.filter(|_| row.is_some_and(|r| r.installed)).map(|e| row.map(|r| r.bytes).filter(|b| *b > 0).unwrap_or(e.size)),
         downloading: entry.and_then(|e| super::download_percent(wb, &e.id)),
         sending: entry.and_then(|e| send_percent(wb, &e.id)),
         host: true,
@@ -725,11 +832,17 @@ pub fn manage(wb: &mut Workbench) {
     if wb.host.is_remote() {
         return manage_host(wb);
     }
-    let items: Vec<QuickItem> = lsp::SERVERS
+    let mut items: Vec<QuickItem> = lsp::SERVERS
         .iter()
         .map(|s| QuickItem { label: s.long_title.to_string(), description: listed(wb, s).text(), id: s.name.to_string(), ..Default::default() })
         .collect();
+    let gopls = crate::lsp::gopls::local_program().map(|p| p.display().to_string());
+    items.push(gopls_item(wb, gopls.as_deref()));
     crate::quick_input::open_pick(wb, "Language servers on this computer", items, |wb, cx, it| {
+        if it.id == GOPLS_INSTALL {
+            wb.run_command(cx, "ferrum.lsp.gopls.install", &Value::Null);
+            return;
+        }
         let Some(server) = lsp::server(&it.id) else { return };
         let l = listed(wb, server);
         let Some(entry) = l.entry else { return };
@@ -752,6 +865,16 @@ pub fn manage(wb: &mut Workbench) {
             cx.request_redraw();
         }
     });
+}
+
+/// The id of the list's gopls row while choosing it builds gopls.
+const GOPLS_INSTALL: &str = "gopls:install";
+
+/// The list's row for gopls, which is no component: where the user's Go put it (`found`), or
+/// that the user's Go can build it. Ferrum never removes it.
+fn gopls_item(wb: &Workbench, found: Option<&str>) -> crate::quick_input::QuickItem {
+    let (description, install) = crate::lsp::gopls::row(wb, found);
+    crate::quick_input::QuickItem { label: "gopls (Go language server)".into(), description, id: if install { GOPLS_INSTALL.into() } else { String::new() }, ..Default::default() }
 }
 
 /// "Language Servers..." in a window on a host: ask the host what it has; the list opens with
@@ -778,12 +901,18 @@ fn manage_host(wb: &mut Workbench) {
 fn show_host_list(wb: &mut Workbench, rows: Vec<HostRow>) {
     use crate::quick_input::QuickItem;
     let row = |rows: &[HostRow], s: &Server| rows.iter().find(|r| r.server == s.name).cloned();
-    let items: Vec<QuickItem> = lsp::SERVERS
+    let mut items: Vec<QuickItem> = lsp::SERVERS
         .iter()
         .map(|s| QuickItem { label: s.long_title.to_string(), description: listed_on_host(wb, s, row(&rows, s).as_ref()).text(), id: s.name.to_string(), ..Default::default() })
         .collect();
+    let gopls = crate::lsp::gopls::host_program(wb);
+    items.push(gopls_item(wb, gopls.as_deref()));
     let label = wb.host.label();
     crate::quick_input::open_pick(wb, &format!("Language servers in {label}"), items, move |wb, cx, it| {
+        if it.id == GOPLS_INSTALL {
+            wb.run_command(cx, "ferrum.lsp.gopls.install", &Value::Null);
+            return;
+        }
         let Some(server) = lsp::server(&it.id) else { return };
         let l = listed_on_host(wb, server, row(&rows, server).as_ref());
         let Some(entry) = l.entry else { return };

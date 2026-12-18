@@ -201,6 +201,11 @@ pub const INSTALL_DIR: &str = "install directory";
 pub const STORE: &str = "store";
 
 fn candidates_in(install: Option<&Path>, store: Option<&Store>, e: &Entry) -> Vec<PathBuf> {
+    // A language server of several files for this platform is its unpacked tree in the store,
+    // and nowhere else (an install directory carries no tree).
+    if e.tree.is_some() && language_servers::for_this_platform(&e.id) {
+        return store.map(|s| s.tree_of(e, VERSION)).into_iter().collect();
+    }
     let mut v = Vec::new();
     if let Some(dir) = install {
         v.push(dir.join("components").join(&e.id).join(&e.file));
@@ -309,6 +314,8 @@ pub struct State {
     pub server_prompts: language_servers::Prompts,
     /// The connected host's language servers: a transfer, a question, a removal under way.
     pub host: language_servers::HostState,
+    /// gopls, which the user's Go builds (`crate::lsp::gopls`).
+    pub gopls: crate::lsp::gopls::State,
 }
 
 fn fail(wb: &mut Workbench, id: &str, level: Level, text: &str) {
@@ -827,14 +834,16 @@ pub fn rescan(wb: &mut Workbench) {
 /// none verifies.
 fn scan(entries: Vec<(Entry, Vec<(bool, PathBuf)>)>, root: Option<PathBuf>) -> Scanned {
     debug_assert_eq!(std::thread::current().name(), Some("ferrum-components-scan"));
-    use ferrum_components::store::{VerifyError, open_verified};
+    use ferrum_components::store::{VerifyError, open_verified, verify_tree};
     let rows = entries
         .into_iter()
         .map(|(e, paths)| {
             let (mut ok, mut present, mut in_install, mut in_store) = (false, false, false, false);
             for (install, p) in &paths {
-                match open_verified(p, &e) {
-                    Ok(_) => ok = true,
+                // An unpacked tree is read whole, like a file.
+                let checked = if e.tree.is_some() && language_servers::for_this_platform(&e.id) { verify_tree(p, &e).map(|_| ()) } else { open_verified(p, &e).map(|_| ()) };
+                match checked {
+                    Ok(()) => ok = true,
                     Err(VerifyError::Missing) => continue,
                     Err(_) => {}
                 }
