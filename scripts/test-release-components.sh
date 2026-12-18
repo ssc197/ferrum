@@ -180,10 +180,24 @@ pins_fail "is not one this check allows" 's/^\(server	ty	[^	]*\)	MIT	/\1	GPL-3.0
 pins_fail "bad version" 's/^\(server	ty\)	[^	]*	/\1	1.5 0	/'
 pins_fail "an empty field" '/^file	ty	linux-x86_64/s/	tar\.gz	/		/'
 pins_fail "carriage return" '/^server	ty/s/$/\r/'
+# a server of several files: its directory, its members, its archives
+pins_fail "its download is a tar.gz or a zip" '/^file	clangd	linux-x86_64/s/	zip	/	gz	/'
+pins_fail "the directory inside the archive" '/^file	clangd	linux-x86_64/s|	clangd_[0-9.]*	|	../up	|'
+pins_fail "bad member" '/^member	clangd	LICENSE.TXT/s|LICENSE.TXT|/etc/passwd|'
+pins_fail "bad member" '/^member	tsgo	lib\//s|lib/|lib/../..|'
+pins_fail "is there twice" '/^member	tsgo	lib\//s|lib/|LICENSE|'
+pins_fail "it has no member line" 's/^member	tsgo	LICENSE$/member	ty	LICENSE/'
+pins_fail "no archive line for clangd on windows-x86_64" '/^archive	clangd	windows-x86_64/d'
+pins_fail "64 lower-case hex digits" '/^archive	tsgo	linux-x86_64/s/	[0-9a-f]\{64\}$/	ABC/'
+pins_fail "before (or without) its file line" 's/^archive	clangd	linux-x86_64/archive	clangd	linux-aarch64/'
+pins_fail "before (or without) its file line" 's/^archive	tsgo	linux-x86_64/archive	ty	linux-x86_64/'
+pins_fail "has no member line of that path" '/^licence	clangd/s|member:LICENSE.TXT|member:bin/clangd|'
+pins_fail "is not one this check allows" 's/^\(server	clangd	[^	]*\)	Apache-2.0 WITH LLVM-exception	/\1	Apache-2.0 WITH Other-exception	/'
 pass "check-lsp-pins.sh refuses each kind of broken list, and says why"
 
 # A stand-in list and its cache: 15 files in every kind (and one absent), tiny executables with the
-# first bytes of their platform's format.
+# first bytes of their platform's format; and two servers of several files, one from a zip and
+# one from a tar.gz, whose downloads hold more than is taken.
 LP="$T/lsp"; mkdir "$LP" "$LP/src" "$LP/cache"
 python3 -I - "$LP" <<'PYL'
 import gzip, hashlib, io, os, sys, tarfile, zipfile
@@ -237,13 +251,70 @@ for name, version in VERSIONS.items():
         url = "%s/raw/%s/%s" % (project, version, title)
         text = ("The %s of %s.\r\nSecond line, no line end at the end" % (title, name)).encode()
         lines.append("\t".join(["licence", name, title, put(url, text), url]))
+# The servers of several files: a directory with the program, a text, a directory of files the
+# program needs, and things that stay out (a file beside them, a directory, a link in the tar.gz).
+TREES = {"clangd": ("5.4.3", "zip", "clangd_5.4.3", "bin/clangd", ["LICENSE.TXT", "lib/clang/5/include/"]), "tsgo": ("3.2.1", "tar.gz", "package", "lib/tsc", ["LICENSE", "lib/"])}
+for name, (version, kind, top, program, members) in TREES.items():
+    project = "https://github.com/example/" + name
+    lines.append("\t".join(["server", name, version, "Apache-2.0 WITH LLVM-exception" if name == "clangd" else "Apache-2.0", project]))
+    built = []
+    for platform, magic in MAGIC.items():
+        if name == "clangd" and platform == "linux-aarch64":
+            lines.append("\t".join(["absent", name, platform, "no build for the test"]))
+            continue
+        win = platform.startswith("windows")
+        exe = (UNIVERSAL if (name, platform) == ("clangd", "macos-aarch64") else magic) + ("%s for %s\n" % (name, platform)).encode()
+        licence = ("The licence of %s.\n" % name).encode()
+        files = {program + (".exe" if win else ""): exe, members[0]: licence}
+        if name == "clangd":
+            files.update({"lib/clang/5/include/stddef.h": b"#define NULL 0\n", "lib/clang/5/include/sub/Deep-File_1+.h": b"/* deep */\n" * 100,
+                          "lib/clang/5/include/empty.h": b"", "lib/clang/5/lib/runtime.a": b"left out", "README.md": b"left out"})
+        else:
+            files.update({"lib/lib.d.ts": b"declare var x: number;\n", "lib/lib.es5.d.ts": b"// es5\n" * 700, "package.json": b"{}", "README.md": b"left out"})
+        os.makedirs(os.path.join(root, "src", name + "-" + platform))
+        for path, data in files.items():
+            full = os.path.join(root, "src", name + "-" + platform, path)
+            os.makedirs(os.path.dirname(full), exist_ok=True)
+            open(full, "wb").write(data)
+        b = io.BytesIO()
+        if kind == "zip":
+            with zipfile.ZipFile(b, "w") as z:
+                for path in sorted(files, reverse=True):
+                    z.writestr(top + "/" + path, files[path])
+        else:
+            with tarfile.open(fileobj=b, mode="w:gz") as t:
+                for path in sorted(files, reverse=True):
+                    i = tarfile.TarInfo(top + "/" + path); i.size = len(files[path]); i.mtime = 1700000000; i.uid = 1000; i.uname = "someone"
+                    t.addfile(i, io.BytesIO(files[path]))
+                i = tarfile.TarInfo(top + "/link"); i.type = tarfile.SYMTYPE; i.linkname = "/etc/passwd"
+                t.addfile(i)
+        ext = "tgz" if kind == "tar.gz" else kind
+        url = "%s/releases/download/v%s/%s-%s.%s" % (project, version, name, platform, ext)
+        lines.append("\t".join(["file", name, platform, kind, top, put(url, b.getvalue()), url]))
+        built.append(platform)
+    for m in members:
+        lines.append("\t".join(["member", name, m]))
+    for platform in built:
+        lines.append("\t".join(["archive", name, platform, "0" * 64]))
+    lines.append("\t".join(["licence", name, members[0], hashlib.sha256(licence).hexdigest(), "member:" + members[0]]))
 open(os.path.join(root, "pins.tsv"), "w", newline="\n").write("# a stand-in list\n\n" + "\n".join(lines) + "\n")
 PYL
 export FERRUM_TEST_LSP_PINS="$LP/pins.tsv" FERRUM_LSP_CACHE="$LP/cache" FERRUM_LSP_OFFLINE=1
 FETCH=(bash "$REPO/scripts/fetch-lsp-servers.sh")
-"${PINS_CHECK[@]}" | grep -qx 'ok: 4 servers, 15 files, 1 absent' || fail "check-lsp-pins.sh on the stand-in list"
+"${PINS_CHECK[@]}" | grep -qx 'ok: 6 servers, 22 files, 2 absent' || fail "check-lsp-pins.sh on the stand-in list"
+# The archives of the servers of several files are not yet those of the list: the run says so and
+# leaves nothing; --archive-lines prints the lines of what it built, and still leaves nothing.
+expect_fail "the archive that was built has the SHA-256" "${FETCH[@]}" --out "$LP/out0"
+[ -z "$(ls "$LP/out0" 2>/dev/null)" ] || fail "a fetch whose archive is not the list's left files behind"
+expect_fail "is not the one of its archive line" "${FETCH[@]}" --out "$LP/out0" --archive-lines
+[ -z "$(ls "$LP/out0" 2>/dev/null)" ] || fail "--archive-lines left files behind"
+[ "$(grep -c '^archive	' "$T/xout")" = 7 ] || fail "--archive-lines did not print the 7 archive lines"
+{ grep -v '^archive	' "$LP/pins.tsv"; grep '^archive	' "$T/xout"; } > "$LP/pins.new"
+# the archive lines belong after their file lines: the licence line of each server is its last
+awk -F'\t' 'FNR == NR { if ($1 == "archive") a[$2] = a[$2] $0 "\n"; next } $1 == "archive" { next } $1 == "licence" && ($2 in a) { printf "%s", a[$2]; delete a[$2] } { print }' "$LP/pins.new" "$LP/pins.new" > "$LP/pins.tsv"
+"${PINS_CHECK[@]}" | grep -qx 'ok: 6 servers, 22 files, 2 absent' || fail "check-lsp-pins.sh on the stand-in list with its archive lines"
 "${FETCH[@]}" --out "$LP/out" > "$LP/fetch.log" 2>&1 || { cat "$LP/fetch.log" >&2; fail "fetch-lsp-servers.sh from the cache"; }
-[ "$(cd "$LP/out" && ls | wc -l)" = 16 ] || fail "fetch-lsp-servers.sh should write 15 files and the notices"
+[ "$(cd "$LP/out" && ls | wc -l)" = 23 ] || fail "fetch-lsp-servers.sh should write 22 files and the notices"
 for s in rust-analyzer:2026-01-05 ty:9.8.7 marksman:2026-02-03 taplo:0.0.1; do
   for p in linux-x86_64 linux-aarch64 windows-x86_64 macos-aarch64; do
     [ "$s $p" != "taplo:0.0.1 macos-aarch64" ] || continue
@@ -261,10 +332,69 @@ if grep -q $'\r' "$N" || grep -q "$HOME\|$REPO\|$T" "$N"; then fail "the languag
 diff -r "$LP/out" "$LP/out2" > /dev/null || fail "two fetches wrote different files"
 expect_fail "already holds" "${FETCH[@]}" --out "$LP/out2"
 pass "fetch-lsp-servers.sh: every kind of download from the cache, unchanged executables, notices, the same twice"
+# A server of several files: one archive per platform, holding the program and the members and
+# nothing else, each file unchanged; a plain ustar archive without time, owner or link.
+python3 -I - "$LP" <<'PYT'
+import gzip, os, sys, tarfile
+root = sys.argv[1]
+WANT = {
+    "clangd": ("5.4.3", ["linux-x86_64", "windows-x86_64", "macos-aarch64"], "bin/clangd", ["LICENSE.TXT", "bin", "lib", "lib/clang", "lib/clang/5", "lib/clang/5/include", "lib/clang/5/include/empty.h", "lib/clang/5/include/stddef.h", "lib/clang/5/include/sub", "lib/clang/5/include/sub/Deep-File_1+.h"]),
+    "tsgo": ("3.2.1", ["linux-x86_64", "linux-aarch64", "windows-x86_64", "macos-aarch64"], "lib/tsc", ["LICENSE", "lib", "lib/lib.d.ts", "lib/lib.es5.d.ts"]),
+}
+for name, (version, platforms, program, others) in WANT.items():
+    for platform in platforms:
+        exe = program + (".exe" if platform.startswith("windows") else "")
+        path = os.path.join(root, "out", "ferrum-lsp-%s-%s-%s.tar.gz" % (name, version, platform))
+        raw = open(path, "rb").read()
+        assert raw[3] == 0 and raw[4:8] == b"\0\0\0\0", "%s: the gzip header carries a name or a time" % path
+        plain = gzip.decompress(raw)
+        assert plain[-1024:] == b"\0" * 1024 and len(plain) % 512 == 0, path
+        with tarfile.open(path) as t:
+            members = t.getmembers()
+        names = [m.name for m in members]
+        want = others + [exe]
+        assert sorted(names) == sorted(want), "%s holds %s, not %s" % (path, sorted(names), sorted(want))
+        assert names == sorted(names, key=lambda n: n.encode()), "%s is not sorted by path: %s" % (path, names)
+        for m in members:
+            assert m.isdir() or m.isreg(), "%s: %s is no file and no directory" % (path, m.name)
+            assert (m.mtime, m.uid, m.gid, m.uname, m.gname, m.linkname) == (0, 0, 0, "", "", ""), "%s: %s carries a time, an owner or a link" % (path, m.name)
+            if m.isreg():
+                with tarfile.open(path) as t:
+                    data = t.extractfile(m.name).read()
+                src = open(os.path.join(root, "src", name + "-" + platform, m.name), "rb").read()
+                assert data == src, "%s: %s is not the file of the download, byte for byte" % (path, m.name)
+PYT
+[ $? = 0 ] || fail "the archive of a server of several files is not what the list says"
+N="$LP/out/ferrum-language-servers-NOTICES.txt"
+grep -qx 'Licence: Apache-2.0 WITH LLVM-exception' "$N" && grep -qx -- '---- clangd: LICENSE.TXT ----' "$N" && grep -qx 'The licence of clangd.' "$N" \
+  && grep -qx '  ferrum-lsp-tsgo-3.2.1-windows-x86_64.tar.gz' "$N" && grep -qx 'The licence of tsgo.' "$N" || fail "the notices lack a server of several files, its licence or the text its download carries"
+# a member that is not in the download, a name the unpacker refuses, a link among the members,
+# and a licence text that is not the one of the list
+sed 's/^member	clangd	LICENSE.TXT$/member	clangd	NOPE.TXT/; /^licence	clangd/d' "$LP/pins.tsv" > "$LP/pins-nomember.tsv"
+printf 'licence\tclangd\tLICENSE\t%s\thttps://github.com/example/clangd/raw/5.4.3/LICENSE\n' "$(printf 'x' | sha256sum | cut -d' ' -f1)" >> "$LP/pins-nomember.tsv"
+FERRUM_TEST_LSP_PINS="$LP/pins-nomember.tsv" expect_fail "a member is not in" "${FETCH[@]}" --out "$LP/out6"
+[ -z "$(ls "$LP/out6" 2>/dev/null)" ] || fail "a failed fetch left files behind"
+sed 's/^member	tsgo	LICENSE$/member	tsgo	link/; /^licence	tsgo/d' "$LP/pins.tsv" > "$LP/pins-link.tsv"
+printf 'licence\ttsgo\tLICENSE\t%s\thttps://github.com/example/tsgo/raw/3.2.1/LICENSE\n' "$(printf 'x' | sha256sum | cut -d' ' -f1)" >> "$LP/pins-link.tsv"
+FERRUM_TEST_LSP_PINS="$LP/pins-link.tsv" expect_fail "no file 'package/link' in" "${FETCH[@]}" --out "$LP/out7"
+[ -z "$(ls "$LP/out7" 2>/dev/null)" ] || fail "a failed fetch left files behind"
+sed "/^licence	tsgo/s/	[0-9a-f]\{64\}	/	$(printf 'other' | sha256sum | cut -d' ' -f1)	/" "$LP/pins.tsv" > "$LP/pins-text.tsv"
+FERRUM_TEST_LSP_PINS="$LP/pins-text.tsv" expect_fail "SHA-256 MISMATCH for the member LICENSE" "${FETCH[@]}" --out "$LP/out8"
+[ -z "$(ls "$LP/out8" 2>/dev/null)" ] || fail "a failed fetch left files behind"
+pass "fetch-lsp-servers.sh: a server of several files is one archive of its program and members, the same bytes twice, and a bad member or text fails"
 # the manifest lists them after everything else, and the lines pass the rules (name, .exe)
 bash "$REPO/scripts/components-manifest.sh" 1.2.3 "$LP/out" > "$LP/out.tsv"
 [ "$(cut -f1 "$LP/out.tsv" | tr '\n' ' ')" = "$("${PINS_CHECK[@]}" --ids | tr '\n' ' ')" ] || fail "the manifest's language server ids are not those of the list, in its order"
 [ "$(awk -F'\t' '$1 == "lsp-ty-windows-x86_64" {print $2}' "$LP/out.tsv")" = "ferrum-lsp-ty-9.8.7-windows-x86_64.exe" ] || fail "lsp-ty-windows-x86_64 line"
+# a server of several files: its archive on every platform, and the digest of its tree as a fifth field
+[ "$(awk -F'\t' '$1 == "lsp-clangd-windows-x86_64" {print $2, NF}' "$LP/out.tsv")" = "ferrum-lsp-clangd-5.4.3-windows-x86_64.tar.gz 5" ] || fail "lsp-clangd-windows-x86_64 line"
+[ "$(awk -F'\t' '$1 ~ /^lsp-(clangd|tsgo)-/ && $5 ~ /^[0-9a-f]+$/ && length($5) == 64' "$LP/out.tsv" | wc -l)" = 7 ] || fail "a server of several files has no tree digest"
+[ "$(awk -F'\t' '$1 !~ /^lsp-(clangd|tsgo)-/ && NF == 4' "$LP/out.tsv" | wc -l)" = 15 ] || fail "a server of one file has a line of another shape"
+TSD="$LP/src/tsgo-linux-x86_64"
+WANT_TREE="$(printf 'LICENSE\t%s\t%s\nlib/\nlib/lib.d.ts\t%s\t%s\nlib/lib.es5.d.ts\t%s\t%s\nlib/tsc\t%s\t%s\n' \
+  "$(wc -c < "$TSD/LICENSE" | tr -d ' ')" "$(sha256sum "$TSD/LICENSE" | cut -d' ' -f1)" "$(wc -c < "$TSD/lib/lib.d.ts" | tr -d ' ')" "$(sha256sum "$TSD/lib/lib.d.ts" | cut -d' ' -f1)" \
+  "$(wc -c < "$TSD/lib/lib.es5.d.ts" | tr -d ' ')" "$(sha256sum "$TSD/lib/lib.es5.d.ts" | cut -d' ' -f1)" "$(wc -c < "$TSD/lib/tsc" | tr -d ' ')" "$(sha256sum "$TSD/lib/tsc" | cut -d' ' -f1)" | sha256sum | cut -d' ' -f1)"
+[ "$(awk -F'\t' '$1 == "lsp-tsgo-linux-x86_64" {print $5}' "$LP/out.tsv")" = "$WANT_TREE" ] || fail "the tree digest of lsp-tsgo-linux-x86_64 is not the SHA-256 of its listing"
 pass "manifest lines for the language servers"
 # a cached file that is not what the list says is never used
 TYZ="$(ls "$LP/cache"/*-ty-linux-x86_64.tar.gz)"
@@ -309,7 +439,8 @@ shared() { grep '^upload exactly these files to the release language-servers ' "
 [ "$(per_release "$LP/ul1.out" | xargs -n1 | LC_ALL=C sort | xargs)" = "SymbolsNerdFontMono-Regular.ttf ferrum-components-$RV-linux-x86_64.zip ferrum-language-servers-NOTICES.txt ferrum-server-$RV-aarch64 ferrum-server-$RV-x86_64" ] \
   || fail "the upload list of the version's release is not the servers, the font, the notices and the zip: $(per_release "$LP/ul1.out")"
 if per_release "$LP/ul1.out" | grep -q 'ferrum-lsp-'; then fail "the upload list of the version's release names a language server"; fi
-[ "$(shared "$LP/ul1.out" | wc -w)" = 15 ] || fail "with no list of the shared release, all 15 language server files are listed"
+[ "$(shared "$LP/ul1.out" | wc -w)" = 22 ] || fail "with no list of the shared release, all 22 language server files are listed"
+shared "$LP/ul1.out" | grep -q 'ferrum-lsp-clangd-5.4.3-macos-aarch64.tar.gz ' || fail "the shared release's upload list lacks the archive of a server of several files"
 grep -q 'no --shared-release-files list was given' "$LP/ul1.out" || fail "a run without the shared release's list does not say so"
 # the shared release holds all but two of them (and a file of an older version): only the two are listed
 ( cd "$UL" && sha256sum ferrum-lsp-* ) | grep -v -e 'ferrum-lsp-ty-9.8.7-linux-x86_64$' -e 'ferrum-lsp-taplo-0.0.1-windows-x86_64.exe$' > "$LP/have.txt"
