@@ -1,0 +1,553 @@
+# Release: builds the packages for Linux, Windows and macOS from one commit and collects them in a
+# DRAFT release. Nothing is ever published here: a person looks the draft over on GitHub and
+# publishes it by hand.
+#
+# How to use it
+#   Dry run     Actions > Release > Run workflow, "publish" off. Builds everything and keeps the
+#               packages as workflow artifacts (components, language-servers, linux-packages,
+#               windows-packages, macos-packages) for 14 days. No release is read or written.
+#   Release     Set the version in crates/*/Cargo.toml, merge, then push the tag v<version> of that
+#               commit (or run the workflow on the default branch with "publish" on). The run fails
+#               at once when the tag is not v<the version in crates/ferrum/Cargo.toml>. Its last job
+#               creates the draft release v<version> with every file and SHA256SUMS.txt, or
+#               replaces the files of an existing DRAFT of that name. A release that is already
+#               published is never touched: the job stops.
+#   Publish     Open the draft on GitHub, compare it with the run's summary, write the notes,
+#               publish. (With "publish" on and no tag, publishing the draft creates the tag.)
+#
+# What must exist beforehand
+#   - the release tagged "language-servers", created by hand once and published. The language
+#     servers are shared by every version: a run uploads only the files that release does not hold
+#     yet, and stops when a file of the same name is there with other bytes (a published language
+#     server file is never replaced; a new build of a server gets a new version in
+#     scripts/lsp-servers.tsv). The upload happens in the last job, before the draft is written;
+#   - nothing else: no secret but the run's own GITHUB_TOKEN is used, and nothing is code-signed
+#     (the Windows packages are unsigned, the macOS bundle has an ad-hoc signature).
+#
+# The jobs
+#   components        what all three packages share, built once: the static ferrum-server for
+#                     x86_64 and aarch64, the symbols font, the language servers (fetched by the
+#                     SHA-256 of scripts/lsp-servers.tsv), the Linux grammar libraries, the notices,
+#                     the offline zip and the manifest (scripts/release-components.sh)
+#   linux             scripts/package-linux.sh --check: the tar.gz and the four .deb
+#   windows           build-windows.ps1 -Package -ComponentsDir: the grammar DLLs, ferrum.exe, the
+#                     portable zip, the MSI and the Windows offline zip
+#   windows-licences  scripts/check-licenses.sh --components on what the Windows job wrote (that
+#                     check needs bash and cargo, so it runs on Linux)
+#   macos             scripts/package-macos.sh --check --dmg: Ferrum.app as .zip and .dmg (arm64)
+#   release           only for a tag or "publish": scripts/draft-release.sh
+# Every job that takes the components checks them first (scripts/check-components-dir.sh): the
+# manifest against the SHA-256 the components job reported through the run itself, and every file
+# against its manifest line. Each package build then proves that its binary carries exactly that
+# manifest (scripts/check-built-manifest.sh, or the same check in build-windows.ps1).
+#
+# Reproducible: the two servers (scripts/build-server.sh: same commit and toolchain, same bytes),
+# the language server files and their archives (they depend on scripts/lsp-servers.tsv alone) and
+# the Linux offline zip (its times are SOURCE_DATE_EPOCH, the commit's time). Not reproducible
+# byte for byte: the editor binaries, the grammar libraries, the .deb, tar.gz, MSI, zip and dmg.
+#
+# There is no build cache: every run compiles from nothing with the pinned toolchain and
+# Cargo.lock (--locked). The one cache holds the language server downloads; a cached file is
+# never trusted, its SHA-256 is computed again on every run. The workflow has no pull_request
+# trigger, so no run of a fork can write that cache or reach the token.
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: "Put the packages into the DRAFT release of this version (off: keep them as workflow artifacts only)"
+        type: boolean
+        default: false
+  push:
+    tags:
+      - 'v*.*.*'
+
+permissions:
+  contents: read
+
+# One run per ref at a time; a second one waits, a release in progress is never cancelled.
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  # The Rust toolchain of every build (rustup's proxies read this). The musl of its
+  # x86_64-unknown-linux-musl target must be the one packaging/licenses names
+  # (scripts/third-party-notices.sh fails otherwise).
+  RUSTUP_TOOLCHAIN: "1.100.0"
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  components:
+    name: Components
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      manifest_sha256: ${{ steps.manifest.outputs.sha256 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Version, tag and branch
+        id: version
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          PUBLISH: ${{ inputs.publish }}
+        run: |
+          version="$(sed -n 's/^version *= *"\(.*\)"/\1/p' crates/ferrum/Cargo.toml | head -1)"
+          if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::no version (x.y.z) in crates/ferrum/Cargo.toml"; exit 1
+          fi
+          if [ "$REF_TYPE" = tag ] && [ "$REF_NAME" != "v$version" ]; then
+            echo "::error::this run is for the tag $REF_NAME, but crates/ferrum/Cargo.toml says $version: the tag of this commit must be v$version"; exit 1
+          fi
+          if [ "$EVENT_NAME" = workflow_dispatch ] && [ "$PUBLISH" = true ] && [ "$REF_TYPE" != tag ] && [ "$REF" != "refs/heads/$DEFAULT_BRANCH" ]; then
+            echo "::error::a draft release is made from the default branch ($DEFAULT_BRANCH) or from a tag, not from $REF_NAME. Run without \"publish\" to build this branch."; exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          # The one timestamp of the offline zip: the commit's.
+          echo "SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)" >> "$GITHUB_ENV"
+          echo "Ferrum $version, commit $GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Rust toolchain and the two musl targets
+        run: |
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update
+          rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl
+          rustc --version --verbose
+          cargo --version
+
+      - name: Tools of the scripts
+        run: |
+          missing=()
+          for tool in zip unzip objdump readelf curl gzip tar od python3 sha256sum; do
+            command -v "$tool" > /dev/null || missing+=("$tool")
+          done
+          if [ "${#missing[@]}" -gt 0 ]; then
+            echo "not on this image: ${missing[*]}; installing them from the distribution"
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends zip unzip binutils curl gzip tar coreutils python3
+          fi
+          gzip --version | head -1
+
+      # The downloads of scripts/fetch-lsp-servers.sh, each under its SHA-256. The script computes
+      # the SHA-256 of a cached file again before it uses it.
+      - name: Cache of the language server downloads
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: dist/lsp-cache
+          key: lsp-downloads-${{ hashFiles('scripts/lsp-servers.tsv') }}
+
+      - name: Crate sources
+        run: cargo fetch --locked
+
+      - name: Build the components
+        run: scripts/release-components.sh
+
+      - name: Licences of the components and of every crate
+        run: |
+          scripts/check-licenses.sh --components dist/components
+          scripts/check-licenses.sh
+
+      - name: Check the directory and report its manifest
+        id: manifest
+        run: |
+          scripts/check-components-dir.sh dist/components
+          sha="$(sha256sum dist/components/components.tsv | cut -d' ' -f1)"
+          echo "sha256=$sha" >> "$GITHUB_OUTPUT"
+          {
+            echo "components.tsv: SHA-256 \`$sha\`"
+            echo
+            echo '```'
+            grep -E '^(server|symbols|grammars)-' dist/components/components.tsv
+            echo '```'
+            echo "language server lines: $(grep -c '^lsp-' dist/components/components.tsv), SHA-256 of the lines \`$(grep '^lsp-' dist/components/components.tsv | sha256sum | cut -d' ' -f1)\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+          # The language server files travel by themselves (several hundred MB): a package build
+          # reads only their lines; the licence checks and the last job need the files.
+          mkdir dist/language-servers
+          mv dist/components/ferrum-lsp-* dist/language-servers/
+
+      - name: Keep the components
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: components
+          path: dist/components
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Keep the language server files
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: language-servers
+          path: dist/language-servers
+          if-no-files-found: error
+          compression-level: 1
+          retention-days: 14
+
+  linux:
+    name: Linux packages
+    needs: components
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      VERSION: ${{ needs.components.outputs.version }}
+      MANIFEST_SHA256: ${{ needs.components.outputs.manifest_sha256 }}
+      # The newest glibc a package of this workflow may ask for: that of Ubuntu 24.04. A newer
+      # runner image must not raise it unnoticed.
+      GLIBC_CEILING: "2.39"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update
+          # Not built here; scripts/third-party-notices.sh compares its musl with the committed notice.
+          rustup target add x86_64-unknown-linux-musl
+          rustc --version --verbose
+
+      - name: Tools of the scripts
+        run: |
+          missing=()
+          for tool in dpkg-deb fakeroot objdump strip unzip python3 sha256sum timeout; do
+            command -v "$tool" > /dev/null || missing+=("$tool")
+          done
+          if [ "${#missing[@]}" -gt 0 ]; then
+            echo "not on this image: ${missing[*]}; installing them from the distribution"
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends dpkg fakeroot binutils unzip python3 coreutils
+          fi
+          ldd --version | head -1
+
+      - name: Crate sources
+        run: cargo fetch --locked
+
+      - name: Take the components
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: components
+          path: dist/components
+
+      # The licence check of the package script looks at every file of the list.
+      - name: Take the language server files
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: language-servers
+          path: dist/components
+
+      - name: Check the components
+        run: scripts/check-components-dir.sh --manifest-sha256 "$MANIFEST_SHA256" dist/components
+
+      - name: Build and check the packages
+        run: scripts/package-linux.sh --components dist/components --check
+
+      - name: The glibc the packages need
+        run: |
+          worst=0
+          for deb in "dist/ferrum_${VERSION}_amd64.deb" "dist/ferrum-grammars_${VERSION}_amd64.deb"; do
+            need="$(dpkg-deb -f "$deb" Depends | sed -n 's/.*libc6 (>= \([0-9.]*\)).*/\1/p')"
+            [ -n "$need" ] || { echo "::error::$deb names no glibc version"; exit 1; }
+            echo "$(basename "$deb"): glibc >= $need" | tee -a "$GITHUB_STEP_SUMMARY"
+            if [ "$(printf '%s\n%s\n' "$need" "$GLIBC_CEILING" | sort -V | tail -1)" != "$GLIBC_CEILING" ]; then worst=1; fi
+          done
+          if [ "$worst" = 1 ]; then
+            echo "::error::a package needs a glibc newer than $GLIBC_CEILING: build on an older image, or raise GLIBC_CEILING on purpose"; exit 1
+          fi
+
+      - name: Collect
+        run: |
+          mkdir dist/out
+          for f in "ferrum-$VERSION-x86_64.tar.gz" "ferrum_${VERSION}_amd64.deb" "ferrum-symbols-font_${VERSION}_all.deb" \
+                   "ferrum-server_${VERSION}_amd64.deb" "ferrum-grammars_${VERSION}_amd64.deb"; do
+            cp "dist/$f" dist/out/
+          done
+          ( cd dist/out && sha256sum -- * )
+
+      - name: Keep the packages
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: linux-packages
+          path: dist/out
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+
+  windows:
+    name: Windows packages
+    needs: components
+    runs-on: windows-2022
+    timeout-minutes: 90
+    env:
+      VERSION: ${{ needs.components.outputs.version }}
+      MANIFEST_SHA256: ${{ needs.components.outputs.manifest_sha256 }}
+      # WiX 5.0.2, the version build-windows.ps1 names, from the WiX project's own release. The
+      # SHA-256 is the one the winget manifest WiXToolset.WiXCLI 5.0.2.0 publishes for this file.
+      WIX_MSI_URL: https://github.com/wixtoolset/wix/releases/download/v5.0.2/wix-cli-x64.msi
+      WIX_MSI_SHA256: 097383b2773bdd3d76a6a2cd3f4de6357bae59172e1b6fa5ad87ce062074e8d0
+    steps:
+      # The files go into the packages as they are in the repository: no CRLF conversion.
+      - name: Keep line endings
+        run: |
+          git config --global core.autocrlf false
+          git config --global core.eol lf
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update
+          rustc --version --verbose
+
+      - name: Crate sources
+        run: cargo fetch --locked
+
+      - name: Take the components
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: components
+          path: dist/components-in
+
+      - name: Check the components
+        run: scripts/check-components-dir.sh --without-language-servers --manifest-sha256 "$MANIFEST_SHA256" dist/components-in
+
+      # wix.exe is taken out of the installer (an administrative image: nothing is installed on
+      # the machine) and put where build-windows.ps1 looks for a local copy, tools\wix5.
+      - name: WiX 5.0.2
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Stop"
+          $msi = Join-Path $env:RUNNER_TEMP "wix-cli-x64.msi"
+          curl.exe -fsSL --proto "=https" --proto-redir "=https" --retry 3 -o $msi $env:WIX_MSI_URL
+          if ($LASTEXITCODE -ne 0) { throw "could not download $env:WIX_MSI_URL" }
+          $got = (Get-FileHash -Algorithm SHA256 -LiteralPath $msi).Hash.ToLowerInvariant()
+          if ($got -cne $env:WIX_MSI_SHA256) { throw "wix-cli-x64.msi has the SHA-256 $got, expected $env:WIX_MSI_SHA256" }
+          $image = Join-Path $env:RUNNER_TEMP "wix-image"
+          $p = Start-Process -FilePath msiexec.exe -ArgumentList "/a", "`"$msi`"", "/qn", "TARGETDIR=`"$image`"" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "msiexec /a failed with $($p.ExitCode)" }
+          $wix = Get-ChildItem -LiteralPath $image -Recurse -Filter wix.exe | Select-Object -First 1
+          if (-not $wix) { throw "no wix.exe in the installer's image" }
+          New-Item -ItemType Directory -Force -Path tools | Out-Null
+          Copy-Item -Recurse -LiteralPath $wix.Directory.FullName -Destination tools\wix5
+          $version = (& tools\wix5\wix.exe --version | Out-String).Trim()
+          Write-Host "wix --version: $version"
+          if ($version -notmatch '^5\.0\.2') { throw "tools\wix5\wix.exe is not WiX 5.0.2" }
+
+      # Unsigned: FERRUM_SIGN is empty, so the script's signing step only prints its notice.
+      - name: Build and check the packages
+        shell: powershell
+        env:
+          FERRUM_SIGN: ""
+        run: |
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\build-windows.ps1 -Package -ComponentsDir (Join-Path $env:GITHUB_WORKSPACE "dist\components-in")
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Collect
+        run: |
+          # The build must have used Cargo.lock as it is.
+          git diff --exit-code -- Cargo.lock
+          for f in "dist/Ferrum-$VERSION-x64.msi" "dist/Ferrum-$VERSION-x64.zip"; do
+            [ -s "$f" ] || { echo "::error::build-windows.ps1 wrote no $f (it skips the MSI when it finds no WiX 5)"; exit 1; }
+          done
+          mkdir -p dist/out/packages dist/out/components
+          # The names of the release's files.
+          cp "dist/Ferrum-$VERSION-x64.msi" "dist/out/packages/ferrum-$VERSION-windows-x86_64.msi"
+          cp "dist/Ferrum-$VERSION-x64.zip" "dist/out/packages/ferrum-$VERSION-windows-x86_64.zip"
+          cp -R dist/components/. dist/out/components/
+          scripts/check-components-dir.sh --without-language-servers dist/out/components
+          for g in web systems scripting data; do
+            [ -s "dist/out/components/ferrum-grammars-$g-$VERSION-windows-x86_64.dll" ] || { echo "::error::no grammar DLL for $g"; exit 1; }
+          done
+          [ -s "dist/out/components/ferrum-components-$VERSION-windows-x86_64.zip" ] || { echo "::error::no Windows offline zip"; exit 1; }
+          ( cd dist/out/packages && sha256sum -- * )
+
+      - name: Keep the packages
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-packages
+          path: dist/out
+          include-hidden-files: true
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+
+  windows-licences:
+    name: Licences of the Windows components
+    needs: [components, windows]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update
+          rustup target add x86_64-unknown-linux-musl
+
+      - name: Crate sources
+        run: cargo fetch --locked
+
+      - name: Take what the Windows job wrote
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: windows-packages
+          path: dist/windows
+
+      # As on a Windows machine that built them through WSL: the language server files beside the rest.
+      - name: Take the language server files
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: language-servers
+          path: dist/windows/components
+
+      - name: Check the licences
+        run: |
+          scripts/check-components-dir.sh dist/windows/components
+          scripts/check-licenses.sh --components dist/windows/components
+
+  macos:
+    name: macOS packages
+    needs: components
+    runs-on: macos-15
+    timeout-minutes: 60
+    env:
+      VERSION: ${{ needs.components.outputs.version }}
+      MANIFEST_SHA256: ${{ needs.components.outputs.manifest_sha256 }}
+      # The oldest macOS the app runs on: what Info.plist says (LSMinimumSystemVersion) and
+      # what Rust targets for arm64 by default. Set so the C parts are compiled for it too.
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Rust toolchain
+        run: |
+          [ "$(uname -m)" = arm64 ] || { echo "::error::this job builds the arm64 package, the runner is $(uname -m)"; exit 1; }
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update
+          rustc --version --verbose
+
+      - name: Crate sources
+        run: cargo fetch --locked
+
+      - name: Take the components
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: components
+          path: dist/components
+
+      - name: Check the components
+        run: scripts/check-components-dir.sh --without-language-servers --manifest-sha256 "$MANIFEST_SHA256" dist/components
+
+      # hdiutil now and then fails with "Resource busy" on a hosted machine: one more try, without
+      # building again.
+      - name: Build and check the packages
+        run: |
+          if ! scripts/package-macos.sh --components dist/components --check --dmg; then
+            echo "::warning::scripts/package-macos.sh failed; trying once more without building again"
+            sleep 15
+            scripts/package-macos.sh --components dist/components --check --dmg --no-build
+          fi
+
+      - name: The macOS version the binary needs
+        run: |
+          minos="$(otool -l dist/Ferrum.app/Contents/MacOS/ferrum | awk '$1 == "minos" { print $2; exit }')"
+          echo "ferrum (arm64): macOS >= $minos" | tee -a "$GITHUB_STEP_SUMMARY"
+          [ "$minos" = "$MACOSX_DEPLOYMENT_TARGET" ] || { echo "::error::the binary needs macOS $minos, expected $MACOSX_DEPLOYMENT_TARGET"; exit 1; }
+
+      - name: Collect
+        run: |
+          mkdir dist/out
+          cp "dist/ferrum-$VERSION-macos-arm64.zip" "dist/ferrum-$VERSION-macos-arm64.dmg" dist/out/
+          ( cd dist/out && shasum -a 256 -- * )
+
+      - name: Keep the packages
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: macos-packages
+          path: dist/out
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+
+  release:
+    name: Draft release
+    needs: [components, linux, windows, windows-licences, macos]
+    if: ${{ github.event_name == 'push' || inputs.publish }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    env:
+      MANIFEST_SHA256: ${{ needs.components.outputs.manifest_sha256 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Take the components
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: components
+          path: dist/release/components
+
+      - name: Take the language server files
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: language-servers
+          path: dist/release/components
+
+      - name: Take the Linux packages
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: linux-packages
+          path: dist/release/linux
+
+      - name: Take the Windows packages
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: windows-packages
+          path: dist/release/windows
+
+      - name: Take the macOS packages
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: macos-packages
+          path: dist/release/macos
+
+      - name: Check the components
+        run: scripts/check-components-dir.sh --manifest-sha256 "$MANIFEST_SHA256" dist/release/components
+
+      - name: Write the draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          scripts/draft-release.sh --commit "$GITHUB_SHA" \
+            --components dist/release/components \
+            --windows-components dist/release/windows/components \
+            --packages dist/release/linux --packages dist/release/windows/packages --packages dist/release/macos \
+            --out dist/release/out
+          {
+            echo "The DRAFT release is written. It is not published: look it over and publish it by hand."
+            echo
+            echo '```'
+            cat dist/release/out/SHA256SUMS.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

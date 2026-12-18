@@ -405,6 +405,12 @@ Connecting with a server built this way was not tried again; the aarch64 server 
   `--dev-no-components` makes a development package without them. The app is signed ad-hoc only (no
   Developer ID, not notarized): on another Mac, macOS blocks the first start; allow it in System Settings >
   Privacy & Security > Open Anyway. It is built for the Mac's own architecture only.
+- All three at once: the workflow `.github/workflows/release.yml` (Actions > Release) builds the components
+  once and the three sets of packages from them. Run by hand it keeps the packages as workflow artifacts; for a
+  pushed tag `v<version>` it also collects them, with `SHA256SUMS.txt`, in a draft release that a person
+  publishes (`scripts/draft-release.sh`; a published release is never changed). On a Windows machine without
+  WSL, `.\build-windows.ps1 -Package -ComponentsDir DIR` takes the components from a Linux build's directory
+  the same way. The header of the workflow file says how to use it. It has not run on GitHub yet.
 
 Checked: the author builds the Windows zip and MSI on Windows 11. The Linux packages were built and checked on one
 machine earlier; `packaging/guides/INSTALL.md` describes the packages.
