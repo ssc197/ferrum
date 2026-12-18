@@ -1373,12 +1373,12 @@ impl Fx {
 
 /// The record a `fetch` gets from its call-log entry (`write`: the service judged it a write).
 fn from_entry(e: &ferrum_vault::log::LogEntry, write: bool) -> CallRecord {
-    CallRecord { tool: RecordTool::Fetch, connection: e.connection.clone(), method: e.method.clone(), write, path: e.path.clone(), status: e.status, ms: e.ms, masked: e.masked, outcome: e.outcome.clone(), count: None }
+    CallRecord { tool: RecordTool::Fetch, connection: e.connection.clone(), method: e.method.clone(), write, path: e.path.clone(), status: e.status, ms: e.ms, masked: e.masked, outcome: e.outcome.clone(), count: None, path_rule_added: None }
 }
 
 /// A record with no request facts (a list, a describe, a refusal before any request was built).
 fn bare(tool: RecordTool, connection: &str, outcome: &str, count: Option<usize>) -> CallRecord {
-    CallRecord { tool, connection: connection.into(), method: String::new(), write: false, path: String::new(), status: None, ms: None, masked: 0, outcome: outcome.into(), count }
+    CallRecord { tool, connection: connection.into(), method: String::new(), write: false, path: String::new(), status: None, ms: None, masked: 0, outcome: outcome.into(), count, path_rule_added: None }
 }
 
 /// Every call the service answers sends one

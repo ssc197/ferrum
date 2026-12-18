@@ -328,11 +328,25 @@ const GRANT: &str = "Reads allowed in this folder";
 const ASKED_GRANT: &str = "Asked to allow reads in this folder";
 /// A reads grant the service refused, or that never reached it: nothing was stored.
 const NOT_GRANTED: &str = "Reads in this folder not allowed";
-/// "Always Allow" of a path: the request was sent and the key holds the rule now.
-pub const PATH_ADDED: &str = "Path rule added, and sent";
-/// ... or the request was sent and the key does not hold the rule (its settings changed
-/// meanwhile, or the rule could not be written).
-pub const PATH_NOT_ADDED: &str = "Allowed once and sent; the path rule was not added";
+/// After what became of the request of "Always Allow" of a path: the service added the rule
+/// to the key (it stays, whatever became of the request).
+pub const PATH_ADDED: &str = "path rule added";
+/// ... or it added none (the key's settings changed meanwhile, the rule could not be written,
+/// or the decision never reached it).
+pub const PATH_NOT_ADDED: &str = "the path rule was not added";
+/// ... or the service ended before it said.
+pub const PATH_UNKNOWN: &str = "Ferrum could not confirm whether the path rule was added";
+
+/// The ended label of "Always Allow" of a path: `label` (what became of the request) and what
+/// became of the rule, as the service's record of the decision said (`added`; None: no record
+/// came). With the rule added the request was not allowed "once".
+fn with_path_rule(label: &str, added: Option<bool>) -> String {
+    match added {
+        Some(true) => format!("{}; {PATH_ADDED}", label.strip_prefix("Allowed once").map_or(label.to_string(), |rest| format!("Allowed{rest}"))),
+        Some(false) => format!("{label}; {PATH_NOT_ADDED}"),
+        None => format!("{label}; {PATH_UNKNOWN}"),
+    }
+}
 
 /// Body lines a card shows after Show All: every frame wraps and measures only
 /// these, however long the body; Open Request shows the rest.
@@ -934,7 +948,12 @@ fn not_sent_label(choice: &Choice) -> String {
     if *choice == Choice::AllowReadsInFolder {
         return format!("{NOT_GRANTED}, and not sent (the request ended in Ferrum)");
     }
-    "Allowed once, but not sent (the request ended in Ferrum)".to_string()
+    let label = "Allowed once, but not sent (the request ended in Ferrum)";
+    if *choice == Choice::AllowPathAlways {
+        // the decision never reached the service: no rule
+        return with_path_rule(label, Some(false));
+    }
+    label.to_string()
 }
 
 /// Card `prompt` of connection `conn` now says `text` (its answer's true words).
@@ -1006,14 +1025,6 @@ fn decision_of(choice: &Choice, card: &ConnectionCard) -> Option<CardDecision> {
     }
 }
 
-/// Does the key of `reference` hold the `allow` rule `method` `pattern` in the model the
-/// service last sent?
-fn holds_path_rule(wb: &Workbench, reference: &str, method: &str, pattern: &str) -> bool {
-    use ferrum_vault::engine::path_rules::Then;
-    let template = reference.split('/').next().unwrap_or("");
-    super::ui(wb).snap.as_ref().and_then(|s| s.connections.template(template)).is_some_and(|t| t.path_rules.iter().any(|r| r.then == Then::Allow && r.method == method && r.path == pattern))
-}
-
 /// Was the call `arrived` (the workbench clock at its `McpRequest`) given up by the agent at
 /// `now`? Claude Code waits `TOOL_TIMEOUT_MS` for a tool call; an older one is not answered.
 pub fn stale(arrived: Duration, now: Duration) -> bool {
@@ -1077,7 +1088,8 @@ pub fn on_connection_answered(wb: &mut Workbench, conn: &str, prompt: PromptId, 
     if stale(call.arrived, wb.clock.now().saturating_add(call.held)) || (call.local && !super::endpoint::client_waits(wb, conn, req)) {
         hub::drop_card_call(wb, conn, req, &call, Some(STOPPED_WAITING));
         // nothing left Ferrum: the cross (None), never the mark the click set for "sending"
-        relabel(wb, conn, prompt, STOPPED_WAITING.into(), None);
+        let label = if decision == CardDecision::AllowPathAlways { with_path_rule(STOPPED_WAITING, Some(false)) } else { STOPPED_WAITING.to_string() };
+        relabel(wb, conn, prompt, label, None);
         return;
     }
     if !hub::service_runs(wb) {
@@ -1090,16 +1102,18 @@ pub fn on_connection_answered(wb: &mut Workbench, conn: &str, prompt: PromptId, 
     hub::deciding(wb, conn, req);
     hub::decide_sent(wb);
     let (c, rpc, ch, write) = (conn.to_string(), call.rpc_id.clone(), choice.clone(), card.write);
-    let offered = (decision == CardDecision::AllowPathAlways).then(|| (card.reference.clone(), card.allow_path.clone()));
+    let path_rule = (decision == CardDecision::AllowPathAlways).then_some((call.epoch, call.svc));
     super::send(wb, Command::HubDecide { call: call.svc, decision }, move |wb, _cx, r| {
         // what happened, from the service's own answer (also when the call ended meanwhile)
         let mut label = unsent.then(|| (decided_label(&ch, write, &r), decided_end(write, &r)));
-        // "Always Allow" of a path: whether the key holds the rule now is read from the
-        // service's own model, never assumed from the click
-        if let (Some((l, _)), Some((reference, Some((method, pattern))))) = (label.as_mut(), &offered)
-            && *l == SENT
-        {
-            *l = if holds_path_rule(wb, reference, method, pattern) { PATH_ADDED } else { PATH_NOT_ADDED }.to_string();
+        // "Always Allow" of a path: whether the rule was added is the service's word (the
+        // record of this decision), on every ending: a rule that was stored stays, whatever
+        // became of the request. Never read from the files, which another program can write.
+        if let Some((epoch, svc)) = path_rule {
+            let added = hub::take_path_rule(wb, epoch, svc);
+            if let Some((l, _)) = label.as_mut() {
+                *l = with_path_rule(l, added);
+            }
         }
         hub::decided(wb, &c, req, &rpc, r);
         if let Some((l, end)) = label {
@@ -1524,6 +1538,38 @@ mod tests {
         assert_eq!(answered_end(&w, &Choice::AllowOnce), Some(End::Unsure));
         assert_eq!(answered_end(&r, &Choice::AllowOnce), Some(End::Pending));
         assert_eq!(answered_end(&r, &Choice::Deny), None);
+    }
+
+    /// The last line of "Always Allow" of a path says what became of the rule on every ending,
+    /// and never "once" for a rule that was added.
+    #[test]
+    fn an_ended_always_allow_of_a_path_says_what_became_of_the_rule() {
+        let e = |code: &str, message: &str| -> Result<Outcome, Failure> { Ok(Outcome::Hub(HubReply::Error { code: code.into(), message: message.into() })) };
+        let ok: Result<Outcome, Failure> = Ok(Outcome::Hub(HubReply::Result(serde_json::json!({"status": 200}))));
+        let label = |r: &Result<Outcome, Failure>, added: Option<bool>| with_path_rule(&decided_label(&Choice::AllowPathAlways, false, r), added);
+        assert_eq!(label(&ok, Some(true)), "Allowed and sent; path rule added");
+        assert_eq!(label(&ok, Some(false)), "Allowed once and sent; the path rule was not added");
+        assert_eq!(label(&ok, None), "Allowed once and sent; Ferrum could not confirm whether the path rule was added");
+        let endings = [
+            e("connect_failed", "m"), e("connection_lost", "m"), e("timeout", "m"), e("tls_failed", "m"), e("cancelled", "the call was cancelled"),
+            e("cancelled", ferrum_vault::service::NOT_WAITING), e("denied", "m"), e("vault_locked", "m"), e("rate_limited", "m"), e("too_large", "m"), e("something_new", "m"),
+            Err(Failure { code: ferrum_vault::service::FailureCode::Gone, message: "m".into() }),
+        ];
+        for r in &endings {
+            let added = label(r, Some(true));
+            assert!(added.ends_with("; path rule added") && added.starts_with("Allowed") && !added.contains("once") && !added.contains("not added"), "{added}");
+            let not = label(r, Some(false));
+            assert!(not.ends_with("; the path rule was not added") && not.starts_with("Allowed once"), "{not}");
+            assert_eq!(added.matches("path rule").count(), 1, "{added}");
+            // what became of the request is said as for Allow Once
+            let once = decided_label(&Choice::AllowOnce, false, r);
+            assert_eq!(not, format!("{once}; the path rule was not added"));
+            assert_eq!(added, format!("Allowed{}; path rule added", once.strip_prefix("Allowed once").unwrap()));
+        }
+        assert_eq!(label(&e("connect_failed", "m"), Some(true)), "Allowed; the connection failed, and Ferrum could not confirm whether it was sent (connect_failed); path rule added");
+        // a decision that never reached the service added nothing
+        assert_eq!(not_sent_label(&Choice::AllowPathAlways), "Allowed once, but not sent (the request ended in Ferrum); the path rule was not added");
+        assert_eq!(not_sent_label(&Choice::AllowOnce), "Allowed once, but not sent (the request ended in Ferrum)");
     }
 
     #[test]

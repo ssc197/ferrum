@@ -158,6 +158,17 @@ struct Fx {
     /// The template as it was last saved through the service.
     template: Value,
     last: Option<Arc<Snapshot>>,
+    /// The service's record of the hub call answered last.
+    record: Option<CallRecord>,
+}
+
+/// What the fake service needs to answer `catalog`'s environments.
+fn script() -> Script {
+    let mut script = Script::default();
+    for (n, e) in ENVS.iter().enumerate() {
+        script.keys.insert(format!("catalog/{e}"), basic(n + 1));
+    }
+    script
 }
 
 impl Fx {
@@ -175,18 +186,14 @@ impl Fx {
     /// sealed).
     fn with(t: impl FnOnce(&str) -> Value) -> Fx {
         let g = serial();
-        let mut script = Script::default();
-        for (n, e) in ENVS.iter().enumerate() {
-            script.keys.insert(format!("catalog/{e}"), basic(n + 1));
-        }
-        let server = FakeServer::start(script).unwrap();
+        let server = FakeServer::start(script()).unwrap();
         let d = tempfile::tempdir().unwrap();
         let cfg = d.path().join("config");
         std::fs::create_dir_all(&cfg).unwrap();
         let ks: Arc<MemoryKeyStore> = Arc::new(MemoryKeyStore::unavailable("no keyring"));
         let (s, rx) = Service::start(config(&cfg, ks), Arc::new(|| {}));
         let template = t(&server.origin());
-        let mut f = Fx { _g: g, _d: d, cfg, server, s, rx, template, last: None };
+        let mut f = Fx { _g: g, _d: d, cfg, server, s, rx, template, last: None, record: None };
         f.run(Command::Load).unwrap();
         f.run(Command::SetPassphrase { new: sv(PASS) }).unwrap();
         let t: Template = serde_json::from_value(f.template.clone()).unwrap();
@@ -224,13 +231,23 @@ impl Fx {
     fn run(&mut self, c: Command) -> Result<Outcome, Failure> {
         let c = opened::opened(&self.cfg, c);
         let id = self.s.send(c);
+        self.wait(id)
+    }
+
+    fn wait(&mut self, id: u64) -> Result<Outcome, Failure> {
         loop {
             match self.rx.recv_timeout(Duration::from_secs(30)).expect("no event within 30 s") {
                 Event::Finished { id: got, result } if got == id => return result,
                 Event::Snapshot(s) => self.last = Some(s),
+                Event::HubRecord { record, .. } => self.record = Some(*record),
                 _ => {}
             }
         }
+    }
+
+    /// Whether the record of the hub call answered last says a path rule was added.
+    fn rule_added(&mut self) -> Option<bool> {
+        self.record.take().expect("a record").path_rule_added
     }
 
     fn hub(&mut self, mode: ChatMode, tool: ToolCall) -> HubReply {
@@ -1452,4 +1469,99 @@ fn a_rule_that_cannot_be_written_is_kept_nowhere_and_the_request_is_sent_once() 
     assert_eq!(f.sent(), 1);
     assert_eq!(std::fs::read(f.file("connections.json")).unwrap(), file);
     assert_eq!(f.sealed_rules(), vec![allow_rule("GET", "/base")]);
+}
+
+// ---------------------------------------------------------------- what the app is told of the rule
+
+/// The record of a decision says whether "Always allow" of a path added its rule: the
+/// service's own word, for the card's last line.
+#[test]
+fn the_record_of_a_decision_says_whether_the_rule_was_added() {
+    let mut f = Fx::catalogs(rules(&BASE));
+    let c = card(f.fetch(get(STAGE, "/customers/7")));
+    ok(f.decide(c.call, CardDecision::AllowPathAlways));
+    assert_eq!(f.rule_added(), Some(true));
+    // no rule was asked for: the record says nothing of one
+    let c = card(f.fetch(get(STAGE, "/orders/7")));
+    ok(f.decide(c.call, CardDecision::AllowOnce));
+    assert_eq!(f.rule_added(), None);
+    let c = card(f.fetch(get(STAGE, "/orders/7")));
+    err(f.decide(c.call, CardDecision::Deny));
+    assert_eq!(f.rule_added(), None);
+    ok(f.fetch(get(STAGE, "/base")));
+    assert_eq!(f.rule_added(), None);
+    // asked for on a card that did not offer it: refused, and not added
+    let c = card(f.fetch(get(STAGE, "/orders/a~b")));
+    assert_eq!(err(f.decide(c.call, CardDecision::AllowPathAlways)), ("denied".into(), NOT_OFFERED.into()));
+    assert_eq!(f.rule_added(), Some(false));
+    // what changed before the click: sent once, and not added
+    let c = card(f.fetch(get(STAGE, "/orders/7")));
+    f.set_rules(rules(&[("GET", "/base", "allow"), ("GET", "/customers/*", "allow"), ("GET", "/orders/*", "ask")]));
+    ok(f.decide(c.call, CardDecision::AllowPathAlways));
+    assert_eq!(f.rule_added(), Some(false));
+    // a path blocked before the click: nothing sent, and not added
+    let c = card(f.fetch(get(STAGE, "/items/7")));
+    f.set_rules(rules(&[("GET", "/base", "allow"), ("GET", "/items", "block")]));
+    assert_eq!(err(f.decide(c.call, CardDecision::AllowPathAlways)).0, "denied");
+    assert_eq!(f.rule_added(), Some(false));
+    // the next call's record starts clean
+    ok(f.fetch(get(STAGE, "/base")));
+    assert_eq!(f.rule_added(), None);
+}
+
+/// The rule is stored before the request goes out: a request that then fails leaves the rule
+/// in place, and its record says the rule was added.
+#[test]
+fn a_rule_added_before_the_request_failed_stays_and_is_reported() {
+    let mut f = Fx::catalogs(rules(&BASE));
+    let c = card(f.fetch(get(STAGE, "/customers/7")));
+    let mut failing = script();
+    failing.faults.insert("catalog".into(), ferrum_vault::fake_http::Fault { drop_after_send: true, ..Default::default() });
+    f.server.set_script(failing);
+    let (code, _) = err(f.decide(c.call, CardDecision::AllowPathAlways));
+    assert!(matches!(code.as_str(), "connection_lost" | "connect_failed" | "timeout"), "{code}");
+    let record = f.record.take().expect("a record");
+    assert_eq!((record.path_rule_added, record.outcome.as_str()), (Some(true), code.as_str()));
+    let want = vec![allow_rule("GET", "/base"), allow_rule("GET", "/customers/*")];
+    assert_eq!(f.sealed_rules(), want, "the rule is in the sealed copy");
+    assert_eq!(file_rules(&f), want);
+    assert!(f.log().iter().any(|l| l.contains("path rule added")), "{:?}", f.log());
+}
+
+/// A request cancelled while it runs: the rule was stored at the click, and the record of the
+/// cancelled call says so.
+#[test]
+fn a_rule_added_before_the_request_was_cancelled_is_reported() {
+    let mut f = Fx::catalogs(rules(&BASE));
+    let c = card(f.fetch(json!({"connection": STAGE, "method": "GET", "path": "/slow", "query": {"ms": 2000}})));
+    assert_eq!(c.allow_path, offer("GET", "/slow"));
+    let decide = f.s.send(opened::opened(&f.cfg, Command::HubDecide { call: c.call, decision: CardDecision::AllowPathAlways }));
+    let t = std::time::Instant::now();
+    while f.server.requests().is_empty() {
+        assert!(t.elapsed() < Duration::from_secs(10), "the request never arrived");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    f.s.send(opened::opened(&f.cfg, Command::HubCancel { call: c.call }));
+    match f.wait(decide) {
+        Ok(Outcome::Hub(HubReply::Error { code, .. })) => assert_eq!(code, "cancelled"),
+        other => panic!("expected cancelled, got {other:?}"),
+    }
+    assert_eq!(f.rule_added(), Some(true));
+    assert_eq!(f.sealed_rules(), vec![allow_rule("GET", "/base"), allow_rule("GET", "/slow")]);
+}
+
+/// A rule written into `connections.json` by another program while the card waits is not one
+/// the service added: the click adds nothing, and the record does not say it did.
+#[test]
+fn a_rule_planted_in_the_file_is_not_reported_as_added() {
+    let mut f = Fx::catalogs(rules(&BASE));
+    let c = card(f.fetch(get(STAGE, "/customers/7")));
+    assert_eq!(c.allow_path, offer("GET", "/customers/*"));
+    f.edit_file(|t| t["path_rules"] = rules(&[("GET", "/base", "allow"), ("GET", "/customers/*", "allow")]));
+    assert_eq!(ok(f.decide(c.call, CardDecision::AllowPathAlways))["status"], 200);
+    assert_eq!(f.rule_added(), Some(false), "the file holds the rule, the service added none");
+    assert_eq!(f.sent(), 1);
+    assert_eq!(f.sealed_rules(), vec![allow_rule("GET", "/base")], "the sealed copy has no such rule");
+    assert!(f.log().iter().any(|l| l.contains("no path rule added")), "{:?}", f.log());
+    assert_eq!(card(f.fetch(get(STAGE, "/customers/8"))).path_rule, Some(PathRuleAsk::NoRuleAllows), "the planted rule allows nothing");
 }

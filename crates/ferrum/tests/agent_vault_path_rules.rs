@@ -190,7 +190,7 @@ fn a_card_names_the_rule_it_adds_and_the_next_request_runs() {
     assert_eq!(texts(&first["offered"]), ["Deny", "Allow Once", "Always Allow GET /orders/*"], "no reads grant, and the rule by its method and pattern");
     assert_eq!(texts(&first["kinds"]), ["Deny", "AllowOnce", "AllowPathAlways"]);
     let d = state(&e, "d.json");
-    assert_eq!(card(&d, 0)["answer"], "Path rule added, and sent", "{}", card(&d, 0));
+    assert_eq!(card(&d, 0)["answer"], "Allowed and sent; path rule added", "{}", card(&d, 0));
     let second = card(&d, 1);
     let facts = texts(&second["facts"]);
     assert!(facts.iter().any(|f| f == "A path rule asks for this path"), "{facts:?}");
@@ -213,4 +213,87 @@ fn a_card_names_the_rule_it_adds_and_the_next_request_runs() {
     assert!(log.contains("approved by you (no path rule allows this read; path rule added)"), "{log}");
     assert_eq!(log.matches("allowed by path rule").count(), 1, "{log}");
     assert!(log.contains("denied by you (a path rule asks for this path)"), "{log}");
+}
+
+/// The rules of the key as the sealed copy holds them (the vault opened with the tests'
+/// passphrase, after Ferrum ended).
+fn sealed_rules(e: &agent_env::Env) -> Vec<PathRule> {
+    use ferrum_vault::vault_file::{Unlock, VaultFile};
+    let pass = ferrum_vault::secret::SecretValue::from_str_copy(PASS);
+    let v = VaultFile::open(&e.cfg.join("vault"), Unlock::Passphrase(&pass)).expect("the vault opens");
+    v.sealed().and_then(|s| s.templates.get(NAME)).map(|t| t.path_rules.clone()).unwrap_or_default()
+}
+
+/// The script up to the first card answered with its third button ("Always Allow" of the
+/// path), `before` run while the card waits; then the turn's end and a dump to `a.json`.
+fn always_allow_script(e: &agent_env::Env, before: &str) -> String {
+    format!(
+        "{}{OPEN_CLAUDE}{SUBMIT}wait-for 20000 /vault/hub/waiting == 1\nwait-for 20000 /agent/cards >= 1\nsettle\n{PAST_GUARD}{before}cmd agent.test.answer {}\n{}settle\n{}",
+        unlock_lines(),
+        json!({"id": 1, "option": 2}),
+        turn_done(0),
+        dump(e, "a.json")
+    )
+}
+
+/// A request that fails after the click leaves the rule the click stored: the card's last
+/// line says the rule was added, whatever it says of the request.
+#[test]
+fn a_request_that_fails_after_the_click_still_says_the_rule_was_added() {
+    let mut faults = Script::default();
+    faults.faults.insert("staging".into(), ferrum_vault::fake_http::Fault { drop_after_send: true, ..Default::default() });
+    let srv = FakeServer::start(faults).expect("the fake server");
+    let turn = json!([[fetch(41, "GET", "/orders/7"), fetch(42, "GET", "/orders/8"), {"text": "done"}]]);
+    let e = env_claude(json!({ "turns": turn, "unique_rids": true }));
+    let k = canary(1).0;
+    let f = folder(&e);
+    let mut t = ferrum_vault::model::quick_template(NAME, &format!("{}/p/staging", srv.origin()), Auth::Bearer { token: "token".into() }, true).expect("a quick template");
+    t.limits.per_second = 100;
+    t.path_rules = vec![PathRule::new("GET", "/base", Then::Allow)];
+    let keys: &[(&str, &[(&str, &str)])] = &[("staging-api/default", &[("token", k.as_str())])];
+    seed_vault(&e.cfg, &[t], keys, &[(f.as_str(), NAME)]);
+    let (code, out) = run(&e, &always_allow_script(&e, ""));
+    assert_eq!(code, 0, "{out}");
+    let a = state(&e, "a.json");
+    let answer = card(&a, 0)["answer"].as_str().unwrap_or("").to_string();
+    assert!(answer.starts_with("Allowed;") && answer.ends_with("; path rule added"), "{answer}");
+    assert!(!answer.contains("once") && !answer.contains("and sent") && !answer.contains("not added"), "{answer}");
+    let (v, is_error) = tool_answer(&e, &json!(41)).expect("the tool's answer");
+    assert!(is_error, "the request failed: {v}");
+    // the rule is in the sealed copy and in the file, and the next request of its shape got no card
+    let want = PathRule::new("GET", "/orders/*", Then::Allow);
+    assert_eq!(sealed_rules(&e).last(), Some(&want));
+    let file: Value = serde_json::from_slice(&std::fs::read(e.cfg.join("vault/connections.json")).expect("connections.json")).expect("JSON");
+    assert_eq!(file["templates"][0]["path_rules"].as_array().and_then(|r| r.last()), Some(&json!({"method": "GET", "path": "/orders/*", "then": "allow"})));
+    assert_eq!(a["agent"]["cards"].as_array().map(Vec::len), Some(1), "one card: {}", a["agent"]["cards"]);
+    let log = call_log(&e);
+    assert!(log.contains("approved by you (no path rule allows this read; path rule added)"), "{log}");
+    assert_eq!(log.matches("allowed by path rule").count(), 1, "{log}");
+}
+
+/// A rule another program writes into `connections.json` while the card waits is not one
+/// Ferrum added: the click adds none, and the card does not say one was added.
+#[test]
+fn a_rule_planted_in_the_file_is_not_called_added() {
+    let srv = FakeServer::start(Script::default()).expect("the fake server");
+    let turn = json!([[fetch(41, "GET", "/orders/7"), {"text": "done"}]]);
+    let e = setup(turn, &srv.origin());
+    let path = e.cfg.join("vault/connections.json");
+    let mut doc: Value = serde_json::from_slice(&std::fs::read(&path).expect("connections.json")).expect("JSON");
+    doc["templates"][0]["path_rules"].as_array_mut().expect("the rules").push(json!({"method": "GET", "path": "/orders/*", "then": "allow"}));
+    let planted = serde_json::to_string(&doc).expect("JSON");
+    assert!(!planted.contains('\\') && !planted.contains('\n'), "one plain line for the script: {planted}");
+    let before = format!("write-file {} {planted}\nsettle\n", path.display());
+    let (code, out) = run(&e, &always_allow_script(&e, &before));
+    assert_eq!(code, 0, "{out}");
+    let a = state(&e, "a.json");
+    assert_eq!(card(&a, 0)["answer"], "Allowed once and sent; the path rule was not added", "{}", card(&a, 0));
+    let (v, is_error) = tool_answer(&e, &json!(41)).expect("the tool's answer");
+    assert!(!is_error && v["status"] == 200, "sent once: {v}");
+    assert_eq!(srv.requests().len(), 1);
+    let sealed = sealed_rules(&e);
+    assert_eq!(sealed.len(), 2, "the sealed copy holds the two rules it had: {sealed:?}");
+    assert!(!sealed.iter().any(|r| r.path == "/orders/*"), "{sealed:?}");
+    let log = call_log(&e);
+    assert!(log.contains("approved by you (no path rule allows this read; no path rule added)"), "{log}");
 }

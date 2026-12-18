@@ -397,6 +397,10 @@ pub struct HubUi {
     app_records: u64,
     /// Records shown on a row of their own ([`crate::agent::Extra::VaultCall`]), in all.
     record_rows: u64,
+    /// What the service's record said of the path rule a card's "Always Allow" asked for, by
+    /// (the service's generation, its `HubCall`): added or not. Taken by the card when its
+    /// decision is answered (at most [`MAX_RECORDS`], the oldest dropped).
+    path_rules: BTreeMap<(u64, u64), bool>,
 }
 
 /// Records held per chat (oldest dropped), and rows of their own per chat (oldest dropped).
@@ -743,7 +747,7 @@ pub(super) fn proposer_of(wb: &Workbench, conn: &str) -> ferrum_vault::model::Pr
 
 /// A record with no facts (the app's own: nothing of the agent's arguments is in it).
 fn bare_record(tool: RecordTool) -> CallRecord {
-    CallRecord { tool, connection: String::new(), method: String::new(), write: false, path: String::new(), status: None, ms: None, masked: 0, outcome: String::new(), count: None }
+    CallRecord { tool, connection: String::new(), method: String::new(), write: false, path: String::new(), status: None, ms: None, masked: 0, outcome: String::new(), count: None, path_rule_added: None }
 }
 
 /// The code of an answer the app gives: `ok`, a tool error's code, or `refused` (a JSON-RPC
@@ -788,6 +792,14 @@ fn owe_record(wb: &mut Workbench, conn: &str, req: McpReqId, session: &str, turn
 /// of another service's generation names nothing here).
 pub fn on_record(wb: &mut Workbench, call: u64, record: CallRecord) {
     let epoch = super::ui(wb).svc_epoch;
+    // kept for the card whatever became of the call's row: the rule stays when it was added
+    if let Some(added) = record.path_rule_added {
+        let h = hub(wb);
+        while h.path_rules.len() >= MAX_RECORDS {
+            h.path_rules.pop_first();
+        }
+        h.path_rules.insert((epoch, call), added);
+    }
     let key = hub(wb).owners.iter().find(|(_, o)| o.svc == Some((epoch, call))).map(|(k, _)| k.clone());
     let Some(o) = key.and_then(|k| hub(wb).owners.remove(&k).map(|o| (k.0, o))) else { return };
     let (conn, o) = o;
@@ -1637,6 +1649,13 @@ fn park(wb: &mut Workbench, conn: &str, req: McpReqId, mut call: Call, f: &CardF
 /// waits: never anything another card or the agent names.
 pub(super) fn request_of(wb: &Workbench, conn: &str, prompt: PromptId) -> Option<std::sync::Arc<str>> {
     super::ui(wb).hub.calls.iter().find(|((c, _), call)| c == conn && call.card == Some(prompt)).and_then(|(_, call)| call.request.clone())
+}
+
+/// Did the service add the path rule the card of its call `svc` (of generation `epoch`) asked
+/// for? The service's own word, from the call's record; None: no record of it came (the
+/// service ended first).
+pub(super) fn take_path_rule(wb: &mut Workbench, epoch: u64, svc: u64) -> Option<bool> {
+    hub(wb).path_rules.remove(&(epoch, svc))
 }
 
 /// A parked card's call, for the user's decision on it (`vault::cards`).

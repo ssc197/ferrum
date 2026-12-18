@@ -722,6 +722,10 @@ pub struct CallRecord {
     pub outcome: String,
     /// `list_connections`: the connections (or templates) answered.
     pub count: Option<usize>,
+    /// The decision of the call's card was "Always allow" of a path: whether the service added
+    /// that rule to the key (in the sealed copy and in `connections.json`), whatever became of
+    /// the request afterwards. None: no rule was asked for.
+    pub path_rule_added: Option<bool>,
 }
 
 impl CallRecord {
@@ -740,13 +744,14 @@ impl CallRecord {
             masked: e.masked,
             outcome: e.outcome.clone(),
             count: None,
+            path_rule_added: None,
         }
     }
 
     /// A record with no facts but `connection` (a name the service holds, never the agent's)
     /// and the outcome (empty: the answer's code).
     fn bare(tool: RecordTool, connection: &str) -> CallRecord {
-        CallRecord { tool, connection: connection.to_string(), method: String::new(), write: false, path: String::new(), status: None, ms: None, masked: 0, outcome: String::new(), count: None }
+        CallRecord { tool, connection: connection.to_string(), method: String::new(), write: false, path: String::new(), status: None, ms: None, masked: 0, outcome: String::new(), count: None, path_rule_added: None }
     }
 }
 
@@ -1848,6 +1853,10 @@ struct State {
     /// The record facts the hub command running now gathered: sent with its
     /// answer by `send_record`, and cleared before every hub command.
     hub_record: Option<CallRecord>,
+    /// "Always allow" of a path was the decision of this hub command: whether its rule was
+    /// added. It goes into the command's record, whichever way the command ends; cleared
+    /// before every hub command.
+    hub_path_rule: Option<bool>,
     /// The `AttachOpenApi` whose document is being fetched or reduced on a worker (at most one).
     attaching: Option<Attaching>,
     /// Events to send after this step's snapshot (progress, other ids' `Finished`).
@@ -2026,6 +2035,7 @@ impl State {
             cards: BTreeMap::new(),
             spent: BTreeMap::new(),
             hub_record: None,
+            hub_path_rule: None,
             attaching: None,
             out: Vec::new(),
             edits: BTreeMap::new(),
@@ -2223,6 +2233,7 @@ impl State {
                     return Some(Ok(Outcome::Hub(propose_refused())));
                 };
                 self.hub_record = None;
+                self.hub_path_rule = None;
                 let r = self.hub_call(id, &call);
                 if let Some(reply) = &r {
                     self.send_record(id, tool, reply);
@@ -2231,6 +2242,7 @@ impl State {
             }
             Command::HubDecide { call, decision } => {
                 self.hub_record = None;
+                self.hub_path_rule = None;
                 let r = self.hub_decide(id, call, decision);
                 if let Some(reply) = &r {
                     self.send_record(call, RecordTool::Fetch, reply);
@@ -2387,6 +2399,7 @@ impl State {
         if record.outcome.is_empty() {
             record.outcome = code.to_string();
         }
+        record.path_rule_added = self.hub_path_rule.take();
         self.out.push(Event::HubRecord { call, record: Box::new(record) });
     }
 
@@ -2421,6 +2434,8 @@ impl State {
         if let HubReply::Error { code, .. } = &reply {
             record.outcome = code.clone();
         }
+        // a rule the click added stays, whatever became of the request
+        record.path_rule_added = running.cancel_record.path_rule_added;
         self.out.push(Event::HubRecord { call: running.call, record: Box::new(record) });
         self.out.push(Event::Finished { id, result: Ok(Outcome::Hub(reply)) });
         let before = (self.vault_state(), self.kind);
@@ -5800,6 +5815,8 @@ impl State {
         }
         // "Always allow" of a path answers only the card that offered it.
         let add_rule = decision == CardDecision::AllowPathAlways;
+        // (not added, until it is: every refusal below says so in its record)
+        self.hub_path_rule = add_rule.then_some(false);
         if add_rule && w.offer.is_none() {
             return err(ToolCode::Denied, NO_PATH_OFFER);
         }
@@ -5918,6 +5935,7 @@ impl State {
                 Some(rule) if w.offer.as_ref().is_some_and(|(offered, shown)| *offered == rule && *shown == PathOffer::of(&rule, t, &model)) => self.add_path_rule(sealed.as_ref(), &w.reference.template, rule),
                 _ => false,
             };
+            self.hub_path_rule = Some(added);
             words = format!("{}; {})", words.trim_end_matches(')'), if added { PATH_RULE_ADDED } else { NO_PATH_RULE_ADDED });
         }
         // The gate holds the request the user APPROVED, not the one prepared now: whatever the
@@ -5930,6 +5948,8 @@ impl State {
         let r = self.submit_fetch(id, call, (w.chat, w.window), &engine, target, w.request, approved_ctx, w.approved);
         if let Some(running) = self.fetches.get_mut(&id) {
             running.mark_used = mark;
+            // the request runs: its record, however it ends, says what became of the rule
+            running.cancel_record.path_rule_added = self.hub_path_rule.take();
         }
         if r.is_none() {
             self.count_call(&name, per_day, w.more);
