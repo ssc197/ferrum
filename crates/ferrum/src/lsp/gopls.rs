@@ -59,9 +59,12 @@ pub fn command_text() -> String {
 }
 
 /// `go` on this computer's `PATH`, resolved like every program Ferrum starts (no relative
-/// entry, nothing inside the folder).
+/// entry), and never one that lies in a folder that is not trusted.
 fn local_go() -> Option<PathBuf> {
-    ferrum_lsp::resolve_program("go", std::env::var_os("PATH").as_deref(), &ferrum_platform::cli::neutral_dir()).ok()
+    let go = ferrum_lsp::resolve_program("go", std::env::var_os("PATH").as_deref(), &ferrum_platform::cli::neutral_dir()).ok()?;
+    let real = ferrum_platform::paths::canonicalize(&go).ok()?;
+    let untrusted = |p: &Path| crate::trust::decide(p.parent().unwrap_or(p)) == crate::trust::Decision::Untrusted;
+    (!untrusted(&go) && !untrusted(&real)).then_some(go)
 }
 
 /// The `go` the install would run: this computer's, or the connected host's as its Ferrum

@@ -1325,7 +1325,10 @@ pub fn dump(wb: &Workbench) -> Value {
             // The install directory is the first candidate when there is one.
             let install = install_dir();
             let paths = candidates_in(install.as_deref(), store.as_ref(), e);
-            let state = match paths.iter().position(|p| present(p)) {
+            // A server of several files is its unpacked tree in the store: there with its listing.
+            let tree = e.tree.is_some() && language_servers::for_this_platform(&e.id);
+            let state = match paths.iter().position(|p| if tree { p.join(ferrum_unpack::STAMP).is_file() } else { present(p) }) {
+                Some(_) if tree => json!("downloaded"),
                 Some(0) if install.is_some() => json!("install"),
                 Some(_) => json!("downloaded"),
                 None => Value::Null,
