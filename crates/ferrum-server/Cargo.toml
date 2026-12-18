@@ -32,6 +32,8 @@ ferrum-lsp = { path = "../ferrum-lsp" }
 ferrum-term = { path = "../ferrum-term" }
 ferrum-text = { path = "../ferrum-text" }
 ferrum-platform = { path = "../ferrum-platform" }
+# The unpacker of a language server of several files, the editor's own (pure Rust).
+ferrum-unpack = { path = "../ferrum-unpack" }
 # Agents inside the distribution: the project-configuration scan, folder snapshots, the
 # program policy and the supervised spawn (reaper, containment) are the editor's own code.
 # Without the default `syntax` feature: no tree-sitter, no C code in the static server.

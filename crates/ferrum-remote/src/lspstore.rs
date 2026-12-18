@@ -30,11 +30,14 @@ pub struct HostFile {
     pub file: String,
     pub size: u64,
     pub sha256: [u8; 32],
+    /// A server of several files: `file` is its archive, and this is the digest of the files
+    /// the host unpacks from it (capability `lsp-trees`).
+    pub tree: Option<[u8; 32]>,
 }
 
 impl HostFile {
     pub(crate) fn wire(&self) -> msg::LspFileW {
-        msg::LspFileW { id: self.id.clone(), file: self.file.clone(), size: self.size, sha256: Bytes(self.sha256.to_vec()) }
+        msg::LspFileW { id: self.id.clone(), file: self.file.clone(), size: self.size, sha256: Bytes(self.sha256.to_vec()), tree: self.tree.map(|t| Bytes(t.to_vec())) }
     }
 }
 
@@ -46,6 +49,8 @@ pub struct HostRow {
     pub on_path: Option<String>,
     /// The host's store holds the file the question named for the server.
     pub installed: bool,
+    /// The bytes that copy takes on the host's disk (0: the host did not say).
+    pub bytes: u64,
 }
 
 /// Why a transfer, a question or a removal ended without what was asked.
@@ -63,7 +68,9 @@ pub enum StoreFailure {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StoreEvent {
     /// The answer to [`RemoteLspStore::query`].
-    State { id: u64, rows: Vec<HostRow> },
+    /// `go`: the host's `go` program; `gopls`: its gopls, on `PATH` or where Go installs
+    /// programs (both `None` from a host that does not say).
+    State { id: u64, rows: Vec<HostRow>, go: Option<String>, gopls: Option<String> },
     /// A transfer ([`RemoteLspStore::put`]) ended with the file in place, checked by the host;
     /// or a removal ([`RemoteLspStore::remove`]) is done.
     Done { id: u64 },
@@ -269,8 +276,8 @@ impl RemoteLspStore {
             match m {
                 Msg::LspStoreState(s) if self.asked.remove(&s.id) => {
                     self.chan.done(s.id);
-                    let rows = s.rows.into_iter().map(|r| HostRow { server: r.server, on_path: r.on_path, installed: r.installed }).collect();
-                    out.push(StoreEvent::State { id: s.id, rows });
+                    let rows = s.rows.into_iter().map(|r| HostRow { server: r.server, on_path: r.on_path, installed: r.installed, bytes: r.bytes }).collect();
+                    out.push(StoreEvent::State { id: s.id, rows, go: s.go, gopls: s.gopls });
                 }
                 Msg::LspStoreDone(d) => {
                     if self.asked.remove(&d.id) {

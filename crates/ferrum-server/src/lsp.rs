@@ -68,7 +68,10 @@ pub fn check_command(trust: &RwLock<Trust>, files: &Installable, cfg: &ServerCon
             } else {
                 None
             };
-            stored.ok_or(ProgramError::NotFound(why))?
+            // gopls is built by the user's Go into Go's own directory, which is often not on
+            // `PATH`: the user's program all the same, before anything of the store.
+            let in_go = (cfg.command == "gopls").then(|| ferrum_lsp::gotool::find("gopls", &|name| cfg.env.get(name).map(std::ffi::OsString::from))).flatten();
+            in_go.or(stored).ok_or(ProgramError::NotFound(why))?
         }
         found => found?,
     };

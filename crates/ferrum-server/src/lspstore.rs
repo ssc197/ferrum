@@ -17,6 +17,13 @@
 //! user's own plain directories. Once a file is in place the server's older copies (other
 //! hashes) are removed, and so is what a transfer that never ended left behind.
 //!
+//! **A server of several files** (`LspFileW.tree`) arrives as one archive, written and checked
+//! as above. It is then unpacked here, by the editor's own unpacker with its bounds
+//! (`ferrum_unpack`: regular files and directories only, plain relative paths, bounded
+//! counts and sizes), into a new directory next to `<hash>/tree`, which is moved into place
+//! only when the digest of the unpacked files is the one the request named. The archive is
+//! not kept, and a failed unpacking leaves nothing.
+//!
 //! **Removing.** A server is removed with every copy the store has of it. The language servers
 //! of the connection that run from a stored copy are stopped first, and the removal waits
 //! (at most [`STOP_WAIT`]) until they have ended; a server that runs from the user's own program
@@ -26,8 +33,11 @@
 //! the stored file, only if its size and SHA-256 equal what the editor's component list says
 //! (hashed the first time in this run and again whenever its size, time, identity or mode
 //! differ), its owner may run it, nobody else may write it, and every directory above it up to
-//! `.ferrum-server` is the user's own and plain. The list of what the host has says "installed"
-//! only for a copy that passes this same check.
+//! `.ferrum-server` is the user's own and plain. For a server of several files it is the
+//! program inside the unpacked tree, only while the whole tree is the one the editor's
+//! component list names: every file is read and hashed the first time in this run, and again
+//! whenever any entry's size, times, identity or mode differ. The list of what the host has
+//! says "installed" only for a copy that passes this same check.
 
 use crate::host::{Cx, Host, Service};
 use ferrum_agent::sha256::Sha256;
@@ -65,6 +75,28 @@ pub struct StoreFile {
     pub file: String,
     pub size: u64,
     pub sha256: [u8; 32],
+    /// A server of several files: the digest of its unpacked files and its program in the tree.
+    pub tree: Option<([u8; 32], &'static str)>,
+}
+
+/// The directory of a several-file server's unpacked tree, in its `<hash>` directory.
+pub const TREE_DIR: &str = "tree";
+
+/// The SHA-256 of this server for the unpacker.
+struct Sha(Sha256);
+
+impl ferrum_unpack::Digest for Sha {
+    fn new() -> Self {
+        Sha(Sha256::new())
+    }
+
+    fn update(&mut self, data: &[u8]) {
+        self.0.update(data);
+    }
+
+    fn finish(self) -> [u8; 32] {
+        self.0.finish()
+    }
 }
 
 fn hex(b: &[u8]) -> String {
@@ -83,7 +115,17 @@ pub fn checked(w: &msg::LspFileW) -> Result<StoreFile, String> {
     if w.sha256.0.len() != 32 {
         return Err("the SHA-256 must be 32 bytes".into());
     }
-    let line = format!("{}\t{}\t{}\t{}", w.id, w.file, w.size, hex(&w.sha256.0));
+    let digest = match &w.tree {
+        Some(t) if t.0.len() != 32 => return Err("the digest of the files must be 32 bytes".into()),
+        Some(t) => Some(t.0.clone()),
+        None => None,
+    };
+    // The line as the component list has it: with the digest of the files for a server of
+    // several files, which the rules require of such a server and refuse of every other.
+    let line = match &digest {
+        Some(t) => format!("{}\t{}\t{}\t{}\t{}", w.id, w.file, w.size, hex(&w.sha256.0), hex(t)),
+        None => format!("{}\t{}\t{}\t{}", w.id, w.file, w.size, hex(&w.sha256.0)),
+    };
     let fields = rules::check_line(&line, &[])?;
     let Some((server, platform)) = rules::lsp_id(fields.id) else { return Err(format!("{:?} is not a language server", w.id)) };
     if host_platform() != Some(platform) {
@@ -94,7 +136,15 @@ pub fn checked(w: &msg::LspFileW) -> Result<StoreFile, String> {
     }
     let mut sha256 = [0u8; 32];
     sha256.copy_from_slice(&w.sha256.0);
-    Ok(StoreFile { server, file: fields.file.to_string(), size: w.size, sha256 })
+    let tree = match (digest, rules::lsp_tree(server, platform)) {
+        (Some(t), Some(program)) => {
+            let mut d = [0u8; 32];
+            d.copy_from_slice(&t);
+            Some((d, program))
+        }
+        _ => None,
+    };
+    Ok(StoreFile { server, file: fields.file.to_string(), size: w.size, sha256, tree })
 }
 
 /// The catalogue server a component id of this host's platform names.
@@ -116,9 +166,18 @@ fn dir_of(root: &Path, f: &StoreFile) -> PathBuf {
     root.join(f.server).join(&hex(&f.sha256)[..16])
 }
 
-/// Where the file `f` lies in the store at `root`.
+/// Where the program of `f` lies in the store at `root`: the file itself, or the program in
+/// the unpacked tree of a server of several files.
 pub fn path_of(root: &Path, f: &StoreFile) -> PathBuf {
-    dir_of(root, f).join(&f.file)
+    match f.tree {
+        Some((_, program)) => program.split('/').fold(tree_of(root, f), |p, name| p.join(name)),
+        None => dir_of(root, f).join(&f.file),
+    }
+}
+
+/// Where the unpacked tree of the several-file server `f` lies.
+pub fn tree_of(root: &Path, f: &StoreFile) -> PathBuf {
+    dir_of(root, f).join(TREE_DIR)
 }
 
 /// Is `path` a program of the store?
@@ -218,6 +277,8 @@ fn remove_stale_parts(server_dir: &Path, older_than: Duration) {
                 let _ = std::fs::remove_file(e.path());
             }
         }
+        // What an unpacking that never ended left next to a tree.
+        ferrum_unpack::remove_stale(&dir.path().join(TREE_DIR), older_than);
         // A directory that held nothing else goes too (not the one about to be written: it
         // is made again right after).
         let _ = std::fs::remove_dir(dir.path());
@@ -245,7 +306,7 @@ fn remove_other_copies(root: &Path, keep: &StoreFile) {
             continue;
         }
         match remove_plain(&path) {
-            Ok(()) => verified_list().retain(|(p, _, _)| !p.starts_with(&path)),
+            Ok(()) => forget_under(&path),
             Err(err) => log::warn!("an older copy of {} was not removed ({}): {err}", keep.server, path.display()),
         }
     }
@@ -292,7 +353,10 @@ impl Transfer {
         Ok(())
     }
 
-    /// Size, then SHA-256, then mode 0500 and the rename into place.
+    /// Size, then SHA-256, then mode 0500 and the rename into place. For a server of several
+    /// files: size, then SHA-256 of the archive, then the unpacking next to the tree's place,
+    /// the digest of the unpacked files, and the rename of the tree into place; the archive is
+    /// deleted. The program's path is returned.
     pub fn commit(mut self) -> Result<PathBuf, String> {
         if self.written != self.file.size {
             return Err(format!("{} of {} bytes arrived", self.written, self.file.size));
@@ -302,6 +366,20 @@ impl Transfer {
             return Err("the file did not match its checksum".into());
         }
         let out = self.out.take().ok_or("the transfer has ended")?;
+        if let Some((digest, program)) = self.file.tree {
+            out.sync_all().map_err(|e| e.to_string())?;
+            drop(out);
+            let tree = tree_of(&self.root, &self.file);
+            // The archive itself, never what a link put in its place points to.
+            let archive = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(&self.part).map_err(|e| e.to_string())?;
+            ferrum_unpack::unpack::<Sha>(archive, &tree, &[program], Some(&digest), &ferrum_unpack::LIMITS).map_err(|e| e.message())?;
+            // The tree is what is kept: the archive goes.
+            forget_under(&tree);
+            let _ = std::fs::remove_file(&self.part);
+            self.committed = true;
+            remove_other_copies(&self.root, &self.file);
+            return Ok(path_of(&self.root, &self.file));
+        }
         out.set_permissions(std::fs::Permissions::from_mode(0o500)).map_err(|e| e.to_string())?;
         out.sync_all().map_err(|e| e.to_string())?;
         drop(out);
@@ -358,6 +436,58 @@ fn verified_list() -> std::sync::MutexGuard<'static, Vec<(PathBuf, [u8; 32], Sta
 
 fn forget(path: &Path) {
     verified_list().retain(|(p, _, _)| p != path);
+}
+
+/// The trees that passed their check in this run, as they looked then.
+static VERIFIED_TREES: Mutex<Vec<(PathBuf, [u8; 32], ferrum_unpack::TreeStamp)>> = Mutex::new(Vec::new());
+
+fn verified_trees() -> std::sync::MutexGuard<'static, Vec<(PathBuf, [u8; 32], ferrum_unpack::TreeStamp)>> {
+    VERIFIED_TREES.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Nothing at `path` or below it counts as checked any more.
+fn forget_under(path: &Path) {
+    verified_list().retain(|(p, _, _)| !p.starts_with(path));
+    verified_trees().retain(|(p, _, _)| !p.starts_with(path));
+}
+
+/// `Ok(false)`: no tree. `Ok(true)`: the tree at `tree` is the one with the digest `digest`, every
+/// file with its size and SHA-256 and nothing else in it, the user's own, its program one the
+/// owner may run, nothing that others may write. `Err`: why it is not used.
+fn usable_tree(tree: &Path, digest: &[u8; 32], program: &'static str) -> Result<bool, String> {
+    let m = match std::fs::symlink_metadata(tree) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e.to_string()),
+    };
+    if !m.is_dir() {
+        return Err("it is not a directory".into());
+    }
+    for own in [tree.to_path_buf(), path_of_tree_program(tree, program)] {
+        match std::fs::symlink_metadata(&own) {
+            Ok(m) if m.uid() != euid() => return Err(format!("{} belongs to another user", own.display())),
+            Ok(_) => {}
+            Err(e) => return Err(format!("{}: {e}", own.display())),
+        }
+    }
+    let limits = &ferrum_unpack::LIMITS;
+    // As it looks now: unchanged since it was read whole, it is not read again.
+    if let Some(now) = ferrum_unpack::stamp(tree, limits)
+        && verified_trees().iter().any(|(p, d, s)| p == tree && d == digest && *s == now)
+    {
+        return Ok(true);
+    }
+    verified_trees().retain(|(p, _, _)| p != tree);
+    let seen = ferrum_unpack::verify::<Sha>(tree, digest, &[program], limits).map_err(|e| e.message())?;
+    // Unchanged while it was read: what was hashed is what the stamp describes.
+    if ferrum_unpack::stamp(tree, limits).as_ref() == Some(&seen) {
+        verified_trees().push((tree.to_path_buf(), *digest, seen));
+    }
+    Ok(true)
+}
+
+fn path_of_tree_program(tree: &Path, program: &str) -> PathBuf {
+    program.split('/').fold(tree.to_path_buf(), |p, name| p.join(name))
 }
 
 /// `Ok(false)`: no such file. `Ok(true)`: the file at `path` equals `f` (size and SHA-256) and
@@ -419,10 +549,18 @@ pub fn program(f: &StoreFile) -> Option<PathBuf> {
 
 pub fn program_in(root: &Path, f: &StoreFile) -> Option<PathBuf> {
     let path = path_of(root, f);
-    if std::fs::symlink_metadata(&path).is_err() {
+    let present = match f.tree {
+        Some(_) => tree_of(root, f),
+        None => path.clone(),
+    };
+    if std::fs::symlink_metadata(&present).is_err() {
         return None;
     }
-    let answer = store_dirs(root).iter().chain(&[root.join(f.server), dir_of(root, f)]).try_for_each(|d| plain_private(d)).and_then(|()| usable(&path, f));
+    let dirs = store_dirs(root).iter().chain(&[root.join(f.server), dir_of(root, f)]).try_for_each(|d| plain_private(d));
+    let answer = dirs.and_then(|()| match f.tree {
+        Some((digest, program)) => usable_tree(&tree_of(root, f), &digest, program),
+        None => usable(&path, f),
+    });
     match answer {
         Ok(true) => Some(path),
         Ok(false) => None,
@@ -451,26 +589,54 @@ pub fn remove(root: &Path, server: &str) -> Result<(), String> {
     }
     let dir = root.join(server);
     let gone = remove_plain(&dir);
-    verified_list().retain(|(p, _, _)| !p.starts_with(&dir));
+    forget_under(&dir);
     gone.map_err(|e| format!("{}: {e}", dir.display()))
 }
 
 /// Does the store hold a copy of `server` that would be started: one of `files` that passes
 /// the check of [`program_in`] (hashed unless it was in this run and has not changed since)?
+#[cfg(test)]
 pub fn installed(root: Option<&Path>, files: &[StoreFile], server: &str) -> bool {
-    root.is_some_and(|root| files.iter().filter(|f| f.server == server).any(|f| program_in(root, f).is_some()))
+    installed_bytes(root, files, server).is_some()
+}
+
+/// The bytes on disk of the copy of `server` that would be started ([`installed`]): the file's
+/// size, or the sizes of all files of an unpacked tree. `None`: no such copy.
+pub fn installed_bytes(root: Option<&Path>, files: &[StoreFile], server: &str) -> Option<u64> {
+    let root = root?;
+    files.iter().filter(|f| f.server == server).find_map(|f| {
+        program_in(root, f)?;
+        Some(match f.tree {
+            Some(_) => ferrum_unpack::listed_bytes(&tree_of(root, f)).unwrap_or(0),
+            None => f.size,
+        })
+    })
+}
+
+/// The login `PATH` of this host, without the Windows entries interop appends.
+fn login_path() -> std::ffi::OsString {
+    std::ffi::OsString::from(crate::loginenv::linux_only_path(&crate::loginenv::path(), &crate::env::automount_root()))
+}
+
+/// The host's `go`, and its gopls (on the login `PATH`, or where Go installs programs).
+pub fn go_tools() -> (Option<String>, Option<String>) {
+    let path = login_path();
+    let on_path = |name: &str| ferrum_lsp::resolve_program(name, Some(path.as_os_str()), Path::new("/")).ok();
+    let gopls = on_path("gopls").or_else(|| ferrum_lsp::gotool::find("gopls", &|_| None));
+    (on_path("go").map(|p| p.display().to_string()), gopls.map(|p| p.display().to_string()))
 }
 
 /// One row per server of the catalogue: its program on the login `PATH`, and whether the store
 /// holds a copy of it that would be started ([`installed`]). Runs on the store channel's own
 /// thread.
 pub fn rows(root: Option<&Path>, files: &[StoreFile]) -> Vec<msg::LspStoreRowW> {
-    let path = std::ffi::OsString::from(crate::loginenv::linux_only_path(&crate::loginenv::path(), &crate::env::automount_root()));
+    let path = login_path();
     rules::LSP_SERVERS
         .iter()
         .map(|server| {
             let on_path = ferrum_lsp::resolve_program(server, Some(path.as_os_str()), Path::new("/")).ok().map(|p| p.display().to_string());
-            msg::LspStoreRowW { server: server.to_string(), on_path, installed: installed(root, files, server) }
+            let bytes = installed_bytes(root, files, server);
+            msg::LspStoreRowW { server: server.to_string(), on_path, installed: bytes.is_some(), bytes: bytes.unwrap_or(0) }
         })
         .collect()
 }
@@ -567,7 +733,8 @@ impl Service for StoreSvc {
             Msg::LspStoreQuery(q) => {
                 // A file that does not pass the checks is not looked for.
                 let files: Vec<StoreFile> = q.files.iter().filter_map(|f| checked(f).ok()).collect();
-                cx.send(msg::LspStoreState { id: q.id, rows: rows(self.root.as_deref(), &files) });
+                let (go, gopls) = go_tools();
+                cx.send(msg::LspStoreState { id: q.id, rows: rows(self.root.as_deref(), &files), go, gopls });
             }
             Msg::LspStorePut(p) => self.put(cx, p),
             Msg::LspStoreData(d) => {
@@ -659,7 +826,7 @@ mod tests {
     }
 
     fn wire(server: &str, file: &str, data: &[u8]) -> msg::LspFileW {
-        msg::LspFileW { id: id(server), file: file.into(), size: data.len() as u64, sha256: Bytes(sha(data).to_vec()) }
+        msg::LspFileW { id: id(server), file: file.into(), size: data.len() as u64, sha256: Bytes(sha(data).to_vec()), tree: None }
     }
 
     fn mode(p: &Path) -> u32 {
