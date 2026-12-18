@@ -15,6 +15,14 @@
 #                                       # root (a release stops without it: "Add the project's LICENSE file before
 #                                       # packaging a release."); prints a loud warning, the result is not to be released
 #                                       # <version> is read from crates\ferrum\Cargo.toml.
+#   .\build-windows.ps1 -Package -ComponentsDir <dir>   # for a machine without WSL: the server, the font and the
+#                                       # language server lines are taken from <dir>, the output of
+#                                       # scripts/release-components.sh on Linux for the same commit (its grammar lines,
+#                                       # .so files and zip are left there: the DLLs and the Windows zip are made here).
+#                                       # Every file taken is checked against the size and SHA-256 of its line. Nothing
+#                                       # runs in WSL, so the two licence checks are not run either: run
+#                                       # scripts/check-licenses.sh --components on dist\components, and
+#                                       # scripts/check-licenses.sh, where bash and cargo are.
 #
 # Prerequisites: rustup with the stable-x86_64-pc-windows-msvc
 # toolchain, Visual Studio Build Tools with the "Desktop development with C++" workload
@@ -41,7 +49,8 @@ param(
     [switch]$Test,
     [switch]$Package,
     [switch]$AllowNoLicense,
-    [string]$Version = ""
+    [string]$Version = "",
+    [string]$ComponentsDir = ""
 )
 $ErrorActionPreference = "Stop"
 Set-Location -Path $PSScriptRoot
@@ -136,6 +145,55 @@ function Get-DllImports([string]$dll) {
     throw "neither dumpbin.exe nor llvm-objdump.exe is on PATH (and dumpbin.exe was not found with vswhere.exe or in the standard Build Tools location either): cannot check the imports of $dll (use a Developer PowerShell for VS, or add the rustup toolchain's lib\rustlib\x86_64-pc-windows-msvc\bin, which holds llvm-objdump.exe once `rustup component add llvm-tools` is done, to PATH)"
 }
 
+# -ComponentsDir: dist\components as the WSL step leaves it (release-components.sh --no-grammars --no-zip), made from
+# a directory that script wrote on Linux. Taken over: every line of its components.tsv but the grammar lines (the
+# grammars of Windows are the four DLLs built below), the file of every line taken that is not a language server (the
+# servers and the font; a language server is a download and only its line is needed), the two notices and the font's
+# licence files. A file whose size or SHA-256 is not that of its line stops the build.
+function Import-ComponentsDir([string]$from, [string]$to) {
+    if (-not (Test-Path -LiteralPath $from -PathType Container)) { throw "-ComponentsDir: $from is not a directory" }
+    $src = (Resolve-Path -LiteralPath $from).ProviderPath.TrimEnd('\')
+    $srcManifest = Join-Path $src "components.tsv"
+    if (-not (Test-Path -LiteralPath $srcManifest) -or (Get-Item -LiteralPath $srcManifest).Length -eq 0) { throw "-ComponentsDir: no component list: $srcManifest is missing or empty" }
+    if (Test-Path -LiteralPath (Join-Path $src ".incomplete")) { throw "-ComponentsDir: $src is marked .incomplete: it is not a release" }
+    if (Test-Path -LiteralPath $to) {
+        if ((Resolve-Path -LiteralPath $to).ProviderPath.TrimEnd('\') -ieq $src) { throw "-ComponentsDir: $src is the directory this build writes; give the directory that came from Linux" }
+        # As release-components.sh does: only an empty directory or one marked as a components directory is replaced.
+        if (@(Get-ChildItem -LiteralPath $to -Force).Count -ne 0 -and -not (Test-Path -LiteralPath (Join-Path $to ".ferrum-components"))) {
+            throw "$to is not empty and is not a components directory (no .ferrum-components marker): move it away first"
+        }
+        Remove-Item -Recurse -Force -LiteralPath $to
+    }
+    New-Item -ItemType Directory -Force -Path $to | Out-Null
+    $kept = New-Object System.Text.StringBuilder
+    $taken = 0
+    foreach ($raw in [System.IO.File]::ReadAllLines($srcManifest)) {
+        $line = ([string]$raw).TrimEnd("`r")
+        if ($line.StartsWith("grammars-")) { continue }
+        [void]$kept.Append($line + "`n")
+        if ($line.Trim() -eq "" -or $line.StartsWith("#") -or $line.StartsWith("lsp-")) { continue }
+        $c = $line -split "`t"
+        if ($c.Count -lt 4) { throw "-ComponentsDir: bad line in ${srcManifest}: $line" }
+        if ($c[1] -cnotmatch '^[A-Za-z0-9_+-][A-Za-z0-9._+-]*$' -or $c[1].Contains("..")) { throw "-ComponentsDir: bad file name in ${srcManifest}: $($c[1])" }
+        $f = Join-Path $src $c[1]
+        if (-not (Test-Path -LiteralPath $f -PathType Leaf)) { throw "-ComponentsDir: $f is missing (components.tsv lists it)" }
+        if ((Get-Item -LiteralPath $f).Length -ne [int64]$c[2]) { throw "-ComponentsDir: $f has not the size components.tsv lists ($($c[2]))" }
+        if ((Get-FileHash -Algorithm SHA256 -LiteralPath $f).Hash.ToLowerInvariant() -cne $c[3].Trim().ToLowerInvariant()) { throw "-ComponentsDir: $f has not the SHA-256 components.tsv lists" }
+        Copy-Item -LiteralPath $f -Destination (Join-Path $to $c[1])
+        $taken++
+    }
+    if ($taken -eq 0) { throw "-ComponentsDir: $srcManifest lists no server and no font" }
+    [System.IO.File]::WriteAllText((Join-Path $to "components.tsv"), $kept.ToString(), (New-Object System.Text.UTF8Encoding($false)))
+    foreach ($n in "ferrum-language-servers-NOTICES.txt", "ferrum-grammars-NOTICES.txt") {
+        $f = Join-Path $src $n
+        if (-not (Test-Path -LiteralPath $f -PathType Leaf) -or (Get-Item -LiteralPath $f).Length -eq 0) { throw "-ComponentsDir: no $f" }
+        Copy-Item -LiteralPath $f -Destination (Join-Path $to $n)
+    }
+    foreach ($l in @(Get-ChildItem -LiteralPath $src -Filter "SymbolsNerdFont-*.txt" -File)) { Copy-Item -LiteralPath $l.FullName -Destination (Join-Path $to $l.Name) }
+    [System.IO.File]::WriteAllBytes((Join-Path $to ".ferrum-components"), (New-Object byte[] 0))
+    Write-Host ("components from {0}: {1} files checked against components.tsv" -f $src, $taken)
+}
+
 if (-not $Version) {
     $m = Select-String -Path (Join-Path $PSScriptRoot "crates\ferrum\Cargo.toml") -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1
     if (-not $m) { throw "no version in crates\ferrum\Cargo.toml" }
@@ -219,17 +277,22 @@ if ($Package) {
     # dist\components of this checkout (sync-to-windows.sh excludes /dist, so it is not involved),
     # and cargo compiles dist\components\components.tsv into the exe (FERRUM_COMPONENTS_MANIFEST).
     # A package never ships without its component list: a missing or empty file stops the build.
-    if (-not (Get-Command wsl.exe -ErrorAction SilentlyContinue)) {
+    if (-not $ComponentsDir -and -not (Get-Command wsl.exe -ErrorAction SilentlyContinue)) {
         throw "-Package needs WSL: the components (the Linux server) are built there with scripts/release-components.sh. Install WSL, or build without -Package."
     }
     $manifest = Join-Path $PSScriptRoot "dist\components\components.tsv"
-    Step "building the components and their manifest in WSL (scripts/release-components.sh)"
-    # Invoke-WslScript: --cd takes the Windows checkout path as one argument (spaces are fine on Windows
-    # PowerShell 5.1); cargo and rustup are on PATH as in the user's terminal.
-    # --no-grammars --no-zip: the Linux script writes no grammar line and no zip; the four grammar .dll, their
-    # lines and the offline zip are made below, so no id is in the manifest twice and the zip holds the DLLs.
-    Invoke-WslScript "scripts/release-components.sh" @("--out", "dist/components", "--target", "windows-x86_64", "--no-grammars", "--no-zip")
-    if ($LASTEXITCODE -ne 0) { throw "scripts/release-components.sh failed in WSL (see its output above)" }
+    if ($ComponentsDir) {
+        Step "taking the components and their manifest from $ComponentsDir (-ComponentsDir; nothing runs in WSL)"
+        Import-ComponentsDir $ComponentsDir (Join-Path $PSScriptRoot "dist\components")
+    } else {
+        Step "building the components and their manifest in WSL (scripts/release-components.sh)"
+        # Invoke-WslScript: --cd takes the Windows checkout path as one argument (spaces are fine on Windows
+        # PowerShell 5.1); cargo and rustup are on PATH as in the user's terminal.
+        # --no-grammars --no-zip: the Linux script writes no grammar line and no zip; the four grammar .dll, their
+        # lines and the offline zip are made below, so no id is in the manifest twice and the zip holds the DLLs.
+        Invoke-WslScript "scripts/release-components.sh" @("--out", "dist/components", "--target", "windows-x86_64", "--no-grammars", "--no-zip")
+        if ($LASTEXITCODE -ne 0) { throw "scripts/release-components.sh failed in WSL (see its output above)" }
+    }
     if (-not (Test-Path $manifest) -or (Get-Item $manifest).Length -eq 0) { throw "no component list: $manifest is missing or empty" }
     if (Test-Path (Join-Path $PSScriptRoot "dist\components\.incomplete")) { throw "dist\components is marked .incomplete: it is not a release" }
     # The language servers Ferrum can install (scripts/lsp-servers.tsv): the WSL run fetched each one for every
@@ -246,8 +309,11 @@ if ($Package) {
     # The licence notices of the grammar crates and the Rust standard library, beside the DLLs and in the components zip
     # (release-components.sh writes them only when it builds the grammars itself, which it does not here).
     $grammarNotices = Join-Path $PSScriptRoot "dist\components\ferrum-grammars-NOTICES.txt"
-    Invoke-WslScript "scripts/third-party-notices.sh" @("--grammars", "--out", "dist/components/ferrum-grammars-NOTICES.txt")
-    if ($LASTEXITCODE -ne 0) { throw "scripts/third-party-notices.sh --grammars failed in WSL (see its output above)" }
+    # (-ComponentsDir: the file came with the directory, written there by the same script.)
+    if (-not $ComponentsDir) {
+        Invoke-WslScript "scripts/third-party-notices.sh" @("--grammars", "--out", "dist/components/ferrum-grammars-NOTICES.txt")
+        if ($LASTEXITCODE -ne 0) { throw "scripts/third-party-notices.sh --grammars failed in WSL (see its output above)" }
+    }
     if (-not (Test-Path -LiteralPath $grammarNotices) -or (Get-Item -LiteralPath $grammarNotices).Length -eq 0) { throw "no $grammarNotices" }
     # ---- the grammar groups: four DLLs, built here (Linux builds the .so in release-components.sh) ----------
     # Ferrum loads each DLL with LOAD_LIBRARY_SEARCH_SYSTEM32 only, so a DLL's own imports are never looked for in
@@ -349,13 +415,18 @@ if ($Package) {
 
     # The licences, per component: the font in dist\components is the font whose five licence files go beside it, the
     # server's and the grammars' crates pass the licence check (WSL: it needs cargo).
-    Step "checking the licences of the components (scripts/check-licenses.sh --components)"
-    Invoke-WslScript "scripts/check-licenses.sh" @("--components", "dist/components")
-    if ($LASTEXITCODE -ne 0) { throw "scripts/check-licenses.sh --components dist/components failed in WSL (see its output above)" }
-    # ... and THIRD-PARTY-NOTICES.txt (committed, copied into the zip and the MSI) is what the script writes today.
-    Step "checking the licences of every crate and THIRD-PARTY-NOTICES.txt (scripts/check-licenses.sh)"
-    Invoke-WslScript "scripts/check-licenses.sh" @()
-    if ($LASTEXITCODE -ne 0) { throw "scripts/check-licenses.sh failed in WSL (see its output above)" }
+    if ($ComponentsDir) {
+        # Both checks need bash and cargo, which -ComponentsDir does not ask for: they are left to the one who runs it.
+        Write-Host "licence checks: NOT run here (-ComponentsDir). Run scripts/check-licenses.sh --components on dist\components, and scripts/check-licenses.sh, where bash and cargo are."
+    } else {
+        Step "checking the licences of the components (scripts/check-licenses.sh --components)"
+        Invoke-WslScript "scripts/check-licenses.sh" @("--components", "dist/components")
+        if ($LASTEXITCODE -ne 0) { throw "scripts/check-licenses.sh --components dist/components failed in WSL (see its output above)" }
+        # ... and THIRD-PARTY-NOTICES.txt (committed, copied into the zip and the MSI) is what the script writes today.
+        Step "checking the licences of every crate and THIRD-PARTY-NOTICES.txt (scripts/check-licenses.sh)"
+        Invoke-WslScript "scripts/check-licenses.sh" @()
+        if ($LASTEXITCODE -ne 0) { throw "scripts/check-licenses.sh failed in WSL (see its output above)" }
+    }
     try {
         $env:FERRUM_COMPONENTS_MANIFEST = (Resolve-Path $manifest).ProviderPath
         # No bundled symbols font: it is the component `symbols-font`, installed beside the exe by the
