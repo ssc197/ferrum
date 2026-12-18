@@ -222,6 +222,8 @@ scripts/check-lsp-pins.sh               -> sh:scripts/test-release-components.sh
 scripts/fetch-lsp-servers.sh            -> sh:scripts/test-release-components.sh
 scripts/test-release-components.sh      -> sh:scripts/test-release-components.sh
 scripts/check-components-dir.sh         -> sh:scripts/test-release-components.sh
+scripts/draft-release.sh                -> sh:scripts/test-draft-release.sh
+scripts/test-draft-release.sh           -> sh:scripts/test-draft-release.sh
 scripts/check-feature-builds.sh         -> none
 scripts/build-*.sh                      -> none
 scripts/screenshots.sh                  -> none
