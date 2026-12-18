@@ -163,6 +163,23 @@ Every line describes code that is in the tree today.
 - **A daily budget per key** ("Calls per 24 hours", empty for no limit). Past it, every agent call with that
   key waits on a card with Stop or Allow More, so a runaway agent cannot use up an API's quota. The agent is
   never told the numbers; the key's row shows how many calls it made in the last 24 hours.
+- **Path rules per key** (the key's form, "Path rules"; or **Path Rules...** in a key's menu). Each rule is a
+  method, a path under the key's address and a decision: `GET /customers/*` allow, `GET /customers/export`
+  ask, `* /admin/**` block. `*` stands for one part of the path, `**` at the end for everything below. Once a
+  key has rules, a read runs without a card only when a rule allows it; every other read asks, and a blocked
+  path is refused. Rules only narrow: a change still always asks, and so does a protected environment. A card
+  for a read that no rule allows offers **Always Allow** with the exact rule it would add, for example
+  `GET /customers/*`. What the rules do not do:
+    - An allowed path such as `GET /customers/*` still lets an agent read every customer, one at a time. The
+      daily budget limits how many; the call log shows them.
+    - The allow rules are the boundary. An ask or block rule under a wider allow rule (`/reports/*` allowed,
+      `/reports/export` asked) also catches the usual other spellings of its path (capitals, `%` escapes, a
+      trailing `/`, a format such as `.json`, leading zeros of a number), but a service may accept a
+      spelling Ferrum does not recognise. List the allowed paths one by one where that matters.
+    - A service that picks the operation from the query (`/graphql?query=...`, `/api?action=export`) has one
+      path for everything: rules cannot tell its operations apart. Leave such a key on "ask".
+    - An older Ferrum does not know the rules and does not apply them.
+    - The rules are settings of the key, not secrets: an agent can find out which paths ask or are blocked.
 - Add a key with a name, an address (or a pasted `curl` line) and the key.
 - **Ask the agent to set up a key.** Tell Claude Code or Codex in chat what you need, for example "add a key
   for the staging API". The agent fills in the name, the address and how the key is sent. Ferrum shows this as
@@ -228,6 +245,8 @@ On Windows you choose how the vault unlocks: its key in Windows Credential Manag
 passphrase, or Windows Hello (your PIN, face or fingerprint, with a key in the TPM and a recovery key).
 Each key can have a budget, "Calls per 24 hours": past it, every agent call with that key waits for you
 (Stop, or Allow More), so a runaway agent cannot use up an API's quota while you are away.
+A key can also have path rules: which paths an agent may read without asking, which always ask and which
+are refused. They narrow what a key allows; they do not confine the agent or the service behind the key.
 
 Checked against the real Claude Code on Linux (WSL) only; not run against the real Codex, on Windows or on
 macOS.
