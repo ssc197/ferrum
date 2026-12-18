@@ -137,54 +137,6 @@ fn decision_word(t: &Then) -> &str {
     }
 }
 
-/// The segments of a pattern (it starts with `/`).
-fn pattern_segments(p: &str) -> Vec<&str> {
-    p.strip_prefix('/').unwrap_or(p).split('/').collect()
-}
-
-/// Do the requests of the `allow` rule `a` and of the `ask` or `block` rule `r` meet in a
-/// method? A rule that names `GET` or `HEAD` and asks or blocks covers every read.
-fn methods_meet(a: &PathRule, r: &PathRule) -> bool {
-    a.method == "*" || r.method == "*" || a.method == r.method || (matches!(r.method.as_str(), "GET" | "HEAD") && matches!(a.method.as_str(), "GET" | "HEAD" | "POST"))
-}
-
-/// The `ask` or `block` rule `r` names a path that a wildcard of the `allow` rule `a` covers:
-/// a path both match (the engine's own matchers decide) in which a name `r` spells out sits
-/// where `a` has `*` or `**`. Another spelling of that name may then match `a` alone.
-fn under_allow_wildcard(r: &PathRule, a: &PathRule) -> bool {
-    if !methods_meet(a, r) || path_rules::check_rule(a).is_err() || path_rules::check_rule(r).is_err() {
-        return false;
-    }
-    let (asegs, mut rsegs) = (pattern_segments(&a.path), pattern_segments(&r.path));
-    // an ask or block rule covers everything under its path: a last `**` or `/` adds nothing
-    if matches!(rsegs.last(), Some(&"**") | Some(&"")) && rsegs.len() > 1 {
-        rsegs.pop();
-    }
-    let rest = asegs.last() == Some(&"**");
-    let head = if rest { asegs.len() - 1 } else { asegs.len() };
-    let n = if rest { (head + 1).max(rsegs.len()) } else { head };
-    if rsegs.len() > n {
-        return false;
-    }
-    let mut named_under_wildcard = false;
-    let mut sample = String::new();
-    for j in 0..n {
-        // the allow rule's own name at this place; none where it has `*` or is under its `**`
-        let name = asegs.get(j).copied().filter(|s| j < head && *s != "*");
-        let seg = match (rsegs.get(j), name) {
-            (Some(&l), None) if l != "*" => {
-                named_under_wildcard = true;
-                l
-            }
-            (_, Some(name)) => name,
-            (_, None) => "x",
-        };
-        sample.push('/');
-        sample.push_str(seg);
-    }
-    named_under_wildcard && path_rules::matches_narrowly(&a.path, &sample) && path_rules::matches_widely(&r.path, &sample)
-}
-
 /// What the form says under rule `i` of `rules` (not a refusal: the rule is saved as it is):
 /// an `ask` or `block` rule under an `allow` rule's wildcard, one that names a method that
 /// only writes, an `allow` rule that takes a whole subtree. Empty: nothing to say.
@@ -198,7 +150,7 @@ pub fn rule_warnings(rules: &[PathRule], i: usize) -> String {
             }
         }
         Then::Ask | Then::Block => {
-            if rules.iter().any(|a| a.then == Then::Allow && under_allow_wildcard(r, a)) {
+            if rules.iter().any(|a| path_rules::allow_covers(a, r)) {
                 out.push(RULE_UNDER_ALLOW.to_string());
             }
             if matches!(r.method.as_str(), "POST" | "PUT" | "PATCH" | "DELETE") {

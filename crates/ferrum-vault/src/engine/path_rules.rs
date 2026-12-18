@@ -198,6 +198,9 @@ fn is_id(seg: &str) -> bool {
     b.len() == 36 && b.iter().enumerate().all(|(n, c)| if matches!(n, 8 | 13 | 18 | 23) { *c == b'-' } else { c.is_ascii_hexdigit() })
 }
 
+/// The most segments of an offered pattern that become wildcards.
+const MAX_OFFERED_WILDCARDS: usize = 2;
+
 /// The `allow` rule a card may offer to add for the read `method` `path` (the path under the
 /// key's base, without the query, as sent) that none of `rules` allows. None when there is
 /// nothing safe to offer:
@@ -206,11 +209,15 @@ fn is_id(seg: &str) -> bool {
 ///   it is made in the key's form), its list is not sound, or it is full;
 /// * the method is not `GET` or `HEAD`;
 /// * a segment of the path is not plain ([`is_plain`]);
-/// * every segment would be a wildcard;
+/// * an `ask` or `block` rule of the key covers the path;
 /// * a rule of this method and pattern is in the list already.
 ///
-/// The pattern is the path itself: a segment that is a number or a UUID becomes `*`, every
-/// other segment stays as it was sent. Nothing else of the request shapes it.
+/// The pattern is the path itself with at most two wildcards: a segment that is a number or a
+/// UUID becomes `*`, the first two of them from the left; every other segment stays as it was
+/// sent, and so does the first segment whatever it is (it says which part of the service the
+/// rule is for). Nothing else of the request shapes it. A pattern whose wildcard would cover a
+/// path an `ask` or `block` rule of the key names ([`allow_covers`]) is not offered: the path
+/// is offered as it was sent instead.
 pub fn suggest(rules: &[PathRule], method: &str, path: &str) -> Option<PathRule> {
     if rules.is_empty() || rules.len() >= MAX_RULES || check_rules(rules).is_err() {
         return None;
@@ -219,18 +226,85 @@ pub fn suggest(rules: &[PathRule], method: &str, path: &str) -> Option<PathRule>
         return None;
     }
     let segs = segments(path);
-    if !segs.iter().all(|s| is_plain(s)) || segs.iter().all(|s| is_id(s)) {
+    if !segs.iter().all(|s| is_plain(s)) {
         return None;
     }
-    let pattern: String = segs.iter().map(|s| if is_id(s) { "/*".to_string() } else { format!("/{s}") }).collect();
-    let rule = PathRule::new(method, &pattern, Then::Allow);
-    if check_rule(&rule).is_err() || !matches_narrowly(&rule.path, path) {
+    // the rules that ask or block and have a say about a read of this method
+    let guards: Vec<&PathRule> = rules.iter().filter(|r| matches!(r.then, Then::Ask | Then::Block)).collect();
+    if guards.iter().any(|r| (r.method == "*" || matches!(r.method.as_str(), "GET" | "HEAD")) && matches_widely(&r.path, path)) {
         return None;
     }
+    let mut wildcards = 0;
+    let mut pattern = String::with_capacity(path.len());
+    for (n, s) in segs.iter().enumerate() {
+        pattern.push('/');
+        if n > 0 && wildcards < MAX_OFFERED_WILDCARDS && is_id(s) {
+            wildcards += 1;
+            pattern.push('*');
+        } else {
+            pattern.push_str(s);
+        }
+    }
+    let offered = |pattern: &str| -> Option<PathRule> {
+        let rule = PathRule::new(method, pattern, Then::Allow);
+        if check_rule(&rule).is_err() || !matches_narrowly(&rule.path, path) || guards.iter().any(|r| allow_covers(&rule, r)) {
+            return None;
+        }
+        Some(rule)
+    };
+    let rule = offered(&pattern).or_else(|| if wildcards > 0 { offered(path) } else { None })?;
     if rules.iter().any(|r| r.method == rule.method && r.path == rule.path) {
         return None;
     }
     Some(rule)
+}
+
+/// Do the requests of the `allow` rule `a` and of the `ask` or `block` rule `r` meet in a
+/// method? A rule that names `GET` or `HEAD` and asks or blocks covers every read.
+fn methods_meet(a: &PathRule, r: &PathRule) -> bool {
+    a.method == "*" || r.method == "*" || a.method == r.method || (matches!(r.method.as_str(), "GET" | "HEAD") && matches!(a.method.as_str(), "GET" | "HEAD" | "POST"))
+}
+
+/// Does a wildcard of the `allow` rule `a` cover a path the `ask` or `block` rule `r` names:
+/// is there a path both match (by [`matches_narrowly`] and [`matches_widely`]) in which a
+/// name `r` spells out sits where `a` has `*` or `**`? Another spelling of that name, one the
+/// wide matching does not know, would then match `a` alone and run without a card. False for
+/// rules that do not meet in a method, and for a rule that fails [`check_rule`].
+pub fn allow_covers(a: &PathRule, r: &PathRule) -> bool {
+    if a.then != Then::Allow || !matches!(r.then, Then::Ask | Then::Block) {
+        return false;
+    }
+    if !methods_meet(a, r) || check_rule(a).is_err() || check_rule(r).is_err() {
+        return false;
+    }
+    let (asegs, mut rsegs) = (segments(&a.path), segments(&r.path));
+    // an ask or block rule covers everything under its path: a last `**` or `/` adds nothing
+    if matches!(rsegs.last(), Some(&"**") | Some(&"")) && rsegs.len() > 1 {
+        rsegs.pop();
+    }
+    let rest = asegs.last() == Some(&"**");
+    let head = if rest { asegs.len() - 1 } else { asegs.len() };
+    let n = if rest { (head + 1).max(rsegs.len()) } else { head };
+    if rsegs.len() > n {
+        return false;
+    }
+    let mut named_under_wildcard = false;
+    let mut sample = String::new();
+    for j in 0..n {
+        // the allow rule's own name at this place; none where it has `*` or is under its `**`
+        let name = asegs.get(j).copied().filter(|s| j < head && *s != "*");
+        let seg = match (rsegs.get(j), name) {
+            (Some(&l), None) if l != "*" => {
+                named_under_wildcard = true;
+                l
+            }
+            (_, Some(name)) => name,
+            (_, None) => "x",
+        };
+        sample.push('/');
+        sample.push_str(seg);
+    }
+    named_under_wildcard && matches_narrowly(&a.path, &sample) && matches_widely(&r.path, &sample)
 }
 
 // ------------------------------------------------------------------------------- matching

@@ -1016,6 +1016,55 @@ fn a_read_no_rule_allows_offers_its_path_as_a_rule() {
     assert_eq!(f.sent(), 0);
 }
 
+/// The first segment of an offered pattern is never a wildcard: the rule added for a path
+/// under a number allows no path under another name.
+#[test]
+fn the_rule_added_for_a_numbered_first_segment_allows_no_other_first_segment() {
+    let mut f = Fx::catalogs(rules(&BASE));
+    assert_eq!(card(f.fetch(get(STAGE, "/7"))).allow_path, offer("GET", "/7"));
+    assert_eq!(card(f.fetch(get(STAGE, "/2/0/users/7"))).allow_path, offer("GET", "/2/*/users/*"));
+    assert_eq!(card(f.fetch(get(STAGE, "/a/1/b/2/c/3"))).allow_path, offer("GET", "/a/*/b/*/c/3"));
+    let c = card(f.fetch(get(STAGE, "/0/keys")));
+    assert_eq!(c.allow_path, offer("GET", "/0/keys"));
+    assert!(!c.allow_path.as_ref().unwrap().wildcard());
+    assert_eq!(ok(f.decide(c.call, CardDecision::AllowPathAlways))["status"], 200);
+    assert_eq!(f.sealed_rules(), vec![allow_rule("GET", "/base"), allow_rule("GET", "/0/keys")]);
+    ok(f.fetch(get(STAGE, "/0/keys")));
+    assert_eq!(f.sent(), 2);
+    for path in ["/admin/keys", "/1/keys", "/00/keys", "/0/keys/1"] {
+        assert_eq!(card(f.fetch(get(STAGE, path))).path_rule, Some(PathRuleAsk::NoRuleAllows), "{path}");
+    }
+    assert_eq!(f.sent(), 2);
+}
+
+/// Next to a path a rule asks for or blocks, the card offers the path asked for as it was
+/// sent, never a wildcard that would cover the rule's path.
+#[test]
+fn a_card_offers_the_path_itself_next_to_a_rule_that_asks_or_blocks() {
+    for then in ["ask", "block"] {
+        let mut f = Fx::catalogs(rules(&[("GET", "/customers/export", then), ("GET", "/base", "allow")]));
+        let c = card(f.fetch(get(STAGE, "/customers/7")));
+        assert_eq!(c.allow_path, offer("GET", "/customers/7"), "{then}");
+        assert!(!c.allow_path.as_ref().unwrap().wildcard());
+        // no such rule near another branch: its shape, as before
+        assert_eq!(card(f.fetch(get(STAGE, "/orders/7"))).allow_path, offer("GET", "/orders/*"), "{then}");
+        assert_eq!(ok(f.decide(c.call, CardDecision::AllowPathAlways))["status"], 200);
+        assert_eq!(f.sealed_rules().last(), Some(&allow_rule("GET", "/customers/7")), "{then}");
+        ok(f.fetch(get(STAGE, "/customers/7")));
+        assert_eq!(f.sent(), 2);
+        // the next customer asks again, and the rule's own path does what it did
+        assert_eq!(card(f.fetch(get(STAGE, "/customers/8"))).allow_path, offer("GET", "/customers/8"), "{then}");
+        match then {
+            "ask" => {
+                let c = card(f.fetch(get(STAGE, "/customers/export")));
+                assert_eq!((c.path_rule, c.allow_path), (Some(PathRuleAsk::RuleAsks), None));
+            }
+            _ => assert_eq!(err(f.fetch(get(STAGE, "/customers/export"))), blocked(STAGE)),
+        }
+        assert_eq!(f.sent(), 2);
+    }
+}
+
 #[test]
 fn each_other_reason_to_ask_removes_the_offer() {
     // a key without rules: its first rule is made in its form
@@ -1038,8 +1087,8 @@ fn each_other_reason_to_ask_removes_the_offer() {
     // a rule that asks for the path
     let c = card(f.fetch(get(STAGE, "/reports/export")));
     assert_eq!((c.path_rule, c.allow_path), (Some(PathRuleAsk::RuleAsks), None));
-    // a path that is not plain, and one of numbers only
-    for path in ["/customers/7%2Fkeys", "/customers/7;v=1", "/customers/7/", "/7", "/customers/a~b"] {
+    // a path that is not plain
+    for path in ["/customers/7%2Fkeys", "/customers/7;v=1", "/customers/7/", "/customers/a~b"] {
         let c = card(f.fetch(get(STAGE, path)));
         assert_eq!((c.path_rule, c.allow_path), (Some(PathRuleAsk::NoRuleAllows), None), "{path}");
     }

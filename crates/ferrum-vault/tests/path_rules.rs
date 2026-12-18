@@ -793,10 +793,125 @@ fn an_offered_pattern_keeps_names_and_stars_only_numbers_and_uuids() {
     }
 }
 
+/// The first segment says which part of the service the rule is for: it is never a wildcard,
+/// whatever it looks like.
 #[test]
-fn nothing_is_offered_for_a_path_that_is_not_plain_or_is_numbers_only() {
+fn an_offered_pattern_keeps_its_first_segment() {
+    let table = [
+        ("/0/keys", "/0/keys"),
+        ("/7", "/7"),
+        ("/7/8", "/7/*"),
+        ("/2/users/7", "/2/users/*"),
+        ("/123e4567-e89b-12d3-a456-426614174000", "/123e4567-e89b-12d3-a456-426614174000"),
+        ("/123e4567-e89b-12d3-a456-426614174000/keys", "/123e4567-e89b-12d3-a456-426614174000/keys"),
+        ("/7/123e4567-e89b-12d3-a456-426614174000", "/7/*"),
+    ];
+    for (path, pattern) in table {
+        assert_eq!(offered(path).as_deref(), Some(pattern), "{path}");
+    }
+    // the rule offered for /0/keys allows that path and no other first segment
+    assert!(!matches_narrowly("/0/keys", "/admin/keys"));
+}
+
+/// At most two segments become wildcards, the first two numbers or UUIDs from the left; one
+/// further to the right stays as it was sent.
+#[test]
+fn an_offered_pattern_has_at_most_two_wildcards() {
+    let table = [
+        ("/2/0/users/7", "/2/*/users/*"),
+        ("/a/1/b/2/c/3", "/a/*/b/*/c/3"),
+        ("/a/1/2/3", "/a/*/*/3"),
+        ("/a/1/2/3/4", "/a/*/*/3/4"),
+        ("/a/1/b/123e4567-e89b-12d3-a456-426614174000/c/123e4567-e89b-12d3-a456-426614174001", "/a/*/b/*/c/123e4567-e89b-12d3-a456-426614174001"),
+    ];
+    for (path, pattern) in table {
+        assert_eq!(offered(path).as_deref(), Some(pattern), "{path}");
+        assert!(pattern.split('/').filter(|s| *s == "*").count() <= 2, "{pattern}");
+    }
+}
+
+/// A wildcard is not offered over a path an `ask` or `block` rule of the key names: the
+/// path asked for is offered as it was sent.
+#[test]
+fn an_offered_pattern_is_the_path_itself_next_to_a_rule_that_asks_or_blocks() {
+    let suggest = ferrum_vault::engine::path_rules::suggest;
+    let get = |rules: &[PathRule], path: &str| suggest(rules, "GET", path).map(|r| r.path);
+    for then in [Then::Ask, Then::Block] {
+        for method in ["GET", "HEAD", "*"] {
+            let rules = [allow("/base"), PathRule::new(method, "/customers/export", then.clone())];
+            assert_eq!(get(&rules, "/customers/7").as_deref(), Some("/customers/7"), "{method} {then:?}");
+            assert_eq!(suggest(&rules, "HEAD", "/customers/7").map(|r| r.path).as_deref(), Some("/customers/7"), "{method} {then:?}");
+            // another branch of the service is not near that rule
+            assert_eq!(get(&rules, "/orders/7").as_deref(), Some("/orders/*"), "{method} {then:?}");
+            // the rule covers everything under its path, so a longer pattern reaches it too
+            assert_eq!(get(&rules, "/customers/7/orders").as_deref(), Some("/customers/7/orders"), "{method} {then:?}");
+        }
+        // a name under the second wildcard, and a rule with a wildcard of its own
+        let rules = [allow("/base"), PathRule::new("GET", "/customers/*/orders/latest", then.clone())];
+        assert_eq!(get(&rules, "/customers/7/orders/12").as_deref(), Some("/customers/7/orders/12"));
+        let rules = [allow("/base"), PathRule::new("GET", "/*/export", then.clone())];
+        assert_eq!(get(&rules, "/customers/7").as_deref(), Some("/customers/7"));
+        // the path itself is in the list already: nothing
+        let rules = [allow("/base"), PathRule::new("GET", "/customers/export", then.clone()), allow("/customers/7")];
+        assert_eq!(get(&rules, "/customers/7"), None);
+        // a rule that covers the path asked for leaves nothing to offer
+        let rules = [allow("/base"), PathRule::new("GET", "/customers", then.clone())];
+        assert_eq!(get(&rules, "/customers/7"), None);
+        let rules = [allow("/base"), PathRule::new("*", "/customers/7", then.clone())];
+        assert_eq!(get(&rules, "/customers/07"), None);
+    }
+    // a rule for a method that only writes says nothing about reads
+    for method in ["POST", "PUT", "PATCH", "DELETE"] {
+        let rules = [allow("/base"), PathRule::new(method, "/customers/export", Then::Block)];
+        assert_eq!(get(&rules, "/customers/7").as_deref(), Some("/customers/*"), "{method}");
+    }
+    // nor does an allow rule
+    assert_eq!(get(&[allow("/base"), allow("/customers/export")], "/customers/7").as_deref(), Some("/customers/*"));
+}
+
+/// Which `ask` or `block` rules an `allow` rule's wildcard covers.
+#[test]
+fn an_allow_rule_covers_the_names_under_its_wildcards() {
+    use ferrum_vault::engine::path_rules::allow_covers;
+    let a = |m: &str, p: &str| PathRule::new(m, p, Then::Allow);
+    let r = |m: &str, p: &str| PathRule::new(m, p, Then::Ask);
+    let table = [
+        (a("GET", "/customers/*"), r("GET", "/customers/export"), true),
+        (a("GET", "/customers/*"), r("GET", "/customers/export/"), true),
+        (a("GET", "/customers/*"), r("GET", "/customers/export/**"), true),
+        (a("GET", "/customers/*"), r("*", "/customers/export"), true),
+        (a("GET", "/customers/*"), r("HEAD", "/customers/export"), true),
+        (a("POST", "/customers/*"), r("GET", "/customers/export"), true),
+        (a("*", "/customers/*"), r("DELETE", "/customers/export"), true),
+        (a("GET", "/customers/*"), r("DELETE", "/customers/export"), false),
+        (a("GET", "/customers/*"), r("GET", "/customers/export/all"), false),
+        (a("GET", "/customers/*"), r("GET", "/customers"), false),
+        (a("GET", "/customers/*"), r("GET", "/customers/*"), false),
+        (a("GET", "/customers/*"), r("GET", "/orders/export"), false),
+        (a("GET", "/customers/7"), r("GET", "/customers/export"), false),
+        (a("GET", "/customers/export"), r("GET", "/customers/export"), false),
+        (a("GET", "/**"), r("GET", "/admin"), true),
+        (a("GET", "/v1/**"), r("GET", "/v1/admin/keys"), true),
+        (a("GET", "/v1/**"), r("GET", "/v2/admin"), false),
+        (a("GET", "/*/keys"), r("GET", "/admin"), true),
+        (a("GET", "/*/keys"), r("GET", "/admin/users"), false),
+    ];
+    for (allow, rule, want) in table {
+        assert_eq!(allow_covers(&allow, &rule), want, "{} {} over {} {}", allow.method, allow.path, rule.method, rule.path);
+        let blocks = PathRule::new(&rule.method, &rule.path, Then::Block);
+        assert_eq!(allow_covers(&allow, &blocks), want, "block: {} over {}", allow.path, rule.path);
+    }
+    // only an allow rule covers, and only a rule that asks or blocks is covered
+    assert!(!allow_covers(&r("GET", "/customers/*"), &r("GET", "/customers/export")));
+    assert!(!allow_covers(&a("GET", "/customers/*"), &a("GET", "/customers/export")));
+    // a rule that is not sound covers nothing and is covered by nothing
+    assert!(!allow_covers(&a("GET", "/a*b/*"), &r("GET", "/a*b/export")));
+}
+
+#[test]
+fn nothing_is_offered_for_a_path_that_is_not_plain() {
     for path in [
-        "/", "/7", "/7/8", "/123e4567-e89b-12d3-a456-426614174000", "/7/123e4567-e89b-12d3-a456-426614174000", // every segment a wildcard
+        "/",
         "/customers/", "/customers//7", "/customers/7/", // an empty segment
         "/customers/%37", "/customers/7%2Fkeys", "/customers/7;v=1", "/customers/a:b", "/customers/a@b", "/customers/a~b", "/customers/a+b", "/customers/a,b", "/customers/a=b", "/customers/a!b", "/customers/(a)", "/customers/a$b",
         "/customers/*", "/customers/**", "/*", "/a*b/7", // a star sent as text
