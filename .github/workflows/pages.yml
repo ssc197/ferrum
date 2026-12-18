@@ -1,6 +1,6 @@
 name: Website forward
 
-# The website lives at https://brainrack.dev/. GitHub Pages keeps one small page per old address that sends
+# The website lives at https://ferrum.brainrack.dev/. GitHub Pages keeps one small page per old address that sends
 # the visitor to the same page there.
 
 on:
