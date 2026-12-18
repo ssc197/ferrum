@@ -113,7 +113,7 @@ fn choose_logged(
                 // variable naming nothing is logged but nothing was found.
                 match err {
                     VerifyError::Missing => {}
-                    VerifyError::Size { .. } | VerifyError::Mismatch => found = Found::Refused,
+                    VerifyError::Size { .. } | VerifyError::Mismatch | VerifyError::Tree(_) => found = Found::Refused,
                     VerifyError::NotAFile | VerifyError::Denied | VerifyError::Io(_) => {
                         if found == Found::Nothing {
                             found = Found::Unusable;
@@ -216,7 +216,7 @@ mod tests {
     fn entry_of(bytes: &[u8]) -> Entry {
         let mut h = Sha256::new();
         h.update(bytes);
-        Entry { id: "server-x86_64".into(), file: "ferrum-server".into(), size: bytes.len() as u64, sha256: h.finish() }
+        Entry { id: "server-x86_64".into(), file: "ferrum-server".into(), size: bytes.len() as u64, sha256: h.finish(), tree: None }
     }
 
     fn file(dir: &tempfile::TempDir, name: &str, bytes: &[u8]) -> PathBuf {

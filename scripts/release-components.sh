@@ -63,7 +63,11 @@
 #                                                                     (scripts/fetch-lsp-servers.sh: each is fetched
 #                                                                     from its project's release or taken from the
 #                                                                     cache, checked against the SHA-256 of that list,
-#                                                                     and written unchanged)
+#                                                                     and written unchanged). A server of several
+#                                                                     files is one archive on every platform,
+#                                                                     ferrum-lsp-<server>-<version>-<platform>.tar.gz,
+#                                                                     built there from its project's download; its
+#                                                                     manifest line also has the digest of its files
 #   ferrum-language-servers-NOTICES.txt                               their names, versions, projects and licence
 #                                                                     texts (not a component)
 #   components.tsv                                                    the manifest (the one place it lives)

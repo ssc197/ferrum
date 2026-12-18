@@ -18,7 +18,7 @@ fn body(n: usize) -> Vec<u8> {
 fn entry_for(bytes: &[u8]) -> Entry {
     let mut h = Sha256::new();
     h.update(bytes);
-    Entry { id: "font".into(), file: "font.bin".into(), size: bytes.len() as u64, sha256: h.finish() }
+    Entry { id: "font".into(), file: "font.bin".into(), size: bytes.len() as u64, sha256: h.finish(), tree: None }
 }
 
 struct Rig {
@@ -42,7 +42,7 @@ impl Rig {
         self.store().join(".partial")
     }
     fn request(&self, stall: Duration) -> Request {
-        Request { entry: self.entry.clone(), version: "0.1.0".into(), source: Source::Mirror(self.server.origin()), store: self.store(), stall }
+        Request { entry: self.entry.clone(), version: "0.1.0".into(), source: Source::Mirror(self.server.origin()), store: self.store(), stall, keep_archive: false }
     }
     fn req(&self) -> Request {
         self.request(Duration::from_millis(500))
@@ -177,6 +177,7 @@ fn same_origin_redirect_is_followed() {
         source: Source::Mirror(server.origin()),
         store: tmp.path().join("c"),
         stall: Duration::from_millis(500),
+        keep_archive: false,
     };
     let (_, last) = run(req);
     assert!(matches!(last, Event::Done { .. }), "{last:?}");
@@ -529,7 +530,7 @@ fn a_refused_redirect_shows_only_scheme_and_host() {
 }
 
 fn request_of(server: &FakeRelease, entry: &Entry, version: &str, store: &Path) -> Request {
-    Request { entry: entry.clone(), version: version.into(), source: Source::Mirror(server.origin()), store: store.to_path_buf(), stall: Duration::from_millis(500) }
+    Request { entry: entry.clone(), version: version.into(), source: Source::Mirror(server.origin()), store: store.to_path_buf(), stall: Duration::from_millis(500), keep_archive: false }
 }
 
 /// A language server is fetched from the one release every version of Ferrum shares and kept

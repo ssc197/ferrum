@@ -20,6 +20,7 @@ crossbeam-channel = "0.5"
 getrandom = "0.3"
 log = "0.4"
 ferrum-platform = { path = "../ferrum-platform" }
+ferrum-unpack = { path = "../ferrum-unpack" }
 
 # The Windows system proxy (Internet Options), as `ferrum-vault`.
 [target.'cfg(windows)'.dependencies]

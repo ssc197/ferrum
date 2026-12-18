@@ -130,7 +130,15 @@
 /// missing server is reported as before), and such a server never sends kind 5. A protocol 21
 /// client never opens the channel and never sends the field: nothing is started from the
 /// host's store for it. Nothing branches on this number.
-pub const PROTOCOL_VERSION: u16 = 22;
+/// 23 = language servers of several files (additive, behind [`CAP_LSP_TREES`]):
+/// `LspFileW.tree`, trailing: the file is an archive the host unpacks in its store, with its own
+/// bounds, and this is the digest of the unpacked files; `LspStoreRowW.bytes`, trailing: the
+/// installed copy's size on the host's disk; `LspStoreState.go` and `.gopls`, trailing: the
+/// host's `go` and its gopls. A protocol 22 server does not list the capability: the client
+/// names no such file to it (the server would refuse the archive's name), offers no such
+/// server there, and takes the trailing fields it does not get as "not said". A protocol 22
+/// client never sends the field. Nothing branches on this number.
+pub const PROTOCOL_VERSION: u16 = 23;
 pub const MIN_COMPATIBLE: u16 = 1;
 
 /// What a server of this version implements (sent in `Welcome.caps`; the client hides
@@ -173,7 +181,13 @@ pub const CAPABILITIES: &[&str] = &[
     CAP_GIT_PROBLEM,
     CAP_GIT_WORKTREES,
     CAP_LSP_INSTALL,
+    CAP_LSP_TREES,
 ];
+
+/// The server unpacks a language server of several files that the editor sends as one archive
+/// (protocol 23, see [`PROTOCOL_VERSION`]): `LspFileW.tree`. A client names no such file to a
+/// server that does not list it.
+pub const CAP_LSP_TREES: &str = "lsp-trees";
 
 /// The server keeps language servers the editor sends it (protocol 22, see
 /// [`PROTOCOL_VERSION`]): it serves the store channel (`OpenLspStore`) and starts a stored

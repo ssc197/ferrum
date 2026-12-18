@@ -2,16 +2,33 @@
 //! `ferrum`'s `build.rs` includes this very file (`#[path]`): the build-time check of the embedded
 //! list and the run-time parser apply the same rules and cannot drift apart.
 
-/// One line's fields once every rule holds: `(id, file, size, sha256 hex)`.
+/// One line's fields once every rule holds: `(id, file, size, sha256 hex)`, and for a language
+/// server of several files the digest of its unpacked tree.
 pub struct Fields<'a> {
     pub id: &'a str,
     pub file: &'a str,
     pub size: u64,
     pub hex: &'a str,
+    pub tree: Option<&'a str>,
 }
 
 /// The language servers a component may carry, by the command that starts them.
-pub const LSP_SERVERS: [&str; 4] = ["rust-analyzer", "ty", "marksman", "taplo"];
+pub const LSP_SERVERS: [&str; 6] = ["rust-analyzer", "ty", "marksman", "taplo", "clangd", "tsgo"];
+
+/// The language servers that are several files: `(server, its program in the tree, the same for
+/// Windows)`. Such a server's file is an archive (`.tar.gz`) that is unpacked where it is
+/// installed; its line carries the digest of the unpacked tree as a fifth field. Every other
+/// server is one file, its program.
+pub const LSP_TREES: [(&str, &str, &str); 2] = [("clangd", "bin/clangd", "bin/clangd.exe"), ("tsgo", "lib/tsc", "lib/tsc.exe")];
+
+/// The program of the several-file server `server` inside its tree, for `platform` (`/` between
+/// the names). `None`: the server is one file.
+pub fn lsp_tree(server: &str, platform: &str) -> Option<&'static str> {
+    LSP_TREES.iter().find(|(s, _, _)| *s == server).map(|(_, exe, windows)| if platform.starts_with("windows-") { *windows } else { *exe })
+}
+
+/// The name a several-file server's archive ends with, on every platform.
+pub const LSP_ARCHIVE: &str = ".tar.gz";
 
 /// The platforms a language server component is built for.
 pub const LSP_PLATFORMS: [&str; 4] = ["linux-x86_64", "linux-aarch64", "windows-x86_64", "macos-aarch64"];
@@ -37,9 +54,14 @@ pub fn lsp_version(s: &str) -> bool {
 }
 
 /// The server's own version in the name of its file,
-/// `ferrum-lsp-<server>-<version>-<platform>` (with `.exe` after it for Windows, and only there).
+/// `ferrum-lsp-<server>-<version>-<platform>` (with `.exe` after it for Windows, and only there;
+/// with `.tar.gz` after it for a several-file server, on every platform).
 /// `None`: the name does not have that form.
 pub fn lsp_file_version<'a>(server: &str, platform: &str, file: &'a str) -> Option<&'a str> {
+    if lsp_tree(server, platform).is_some() {
+        let version = file.strip_suffix(LSP_ARCHIVE)?.strip_prefix("ferrum-lsp-")?.strip_prefix(server)?.strip_prefix('-')?.strip_suffix(platform)?.strip_suffix('-')?;
+        return lsp_version(version).then_some(version);
+    }
     let exe = file.len() > 4 && file[file.len() - 4..].eq_ignore_ascii_case(".exe");
     if exe != platform.starts_with("windows-") {
         return None;
@@ -52,6 +74,12 @@ pub fn lsp_file_version<'a>(server: &str, platform: &str, file: &'a str) -> Opti
 /// A language server's file is a program named for the server's own version: on Windows its name
 /// must end in `.exe` (nothing else is started there by its path alone), and nowhere else may it.
 fn check_lsp_file(server: &str, platform: &str, file: &str) -> Result<(), String> {
+    if lsp_tree(server, platform).is_some() {
+        return match lsp_file_version(server, platform, file) {
+            Some(_) => Ok(()),
+            None => Err(format!("bad file name {file:?}: a language server of several files is named ferrum-lsp-{server}-<version>-{platform}{LSP_ARCHIVE}")),
+        };
+    }
     let exe = file.len() > 4 && file[file.len() - 4..].eq_ignore_ascii_case(".exe");
     match (platform.starts_with("windows-"), exe) {
         (true, false) => return Err(format!("bad file name {file:?}: a Windows language server must end in .exe")),
@@ -65,13 +93,22 @@ fn check_lsp_file(server: &str, platform: &str, file: &str) -> Result<(), String
 }
 
 /// Check `<id>\t<file>\t<size>\t<sha256 hex>` against `ids` and the language server ids
-/// ([`lsp_id`]).
+/// ([`lsp_id`]). The line of a several-file language server ([`LSP_TREES`]) has a fifth field,
+/// the digest of its unpacked tree (64 hex digits), and no other line has one.
 pub fn check_line<'a>(line: &'a str, ids: &[&str]) -> Result<Fields<'a>, String> {
     let fields: Vec<&str> = line.split('\t').collect();
-    let [id, file, size, hex] = fields[..] else {
-        return Err(format!("expected 4 tab-separated fields, found {}", fields.len()));
+    let (id, file, size, hex, tree) = match fields[..] {
+        [id, file, size, hex] => (id, file, size, hex, None),
+        [id, file, size, hex, tree] => (id, file, size, hex, Some(tree)),
+        _ => return Err(format!("expected 4 tab-separated fields, found {}", fields.len())),
     };
     let lsp = lsp_id(id);
+    match (lsp.and_then(|(server, platform)| lsp_tree(server, platform)), tree) {
+        (Some(_), None) => return Err(format!("{id} is a language server of several files: its line needs a fifth field, the digest of its files")),
+        (None, Some(_)) => return Err(format!("expected 4 tab-separated fields, found {}", fields.len())),
+        (Some(_), Some(t)) if t.len() != 64 || !t.bytes().all(|b| b.is_ascii_hexdigit()) => return Err("the digest of the files must be 64 hex digits".into()),
+        _ => {}
+    }
     if !ids.contains(&id) && lsp.is_none() {
         return Err(format!("unknown id {id:?}"));
     }
@@ -90,7 +127,7 @@ pub fn check_line<'a>(line: &'a str, ids: &[&str]) -> Result<Fields<'a>, String>
     if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err("sha256 must be 64 hex digits".into());
     }
-    Ok(Fields { id, file, size, hex })
+    Ok(Fields { id, file, size, hex, tree })
 }
 
 /// A single, plain file name: safe to join to a directory or a URL on every platform.

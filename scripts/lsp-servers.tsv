@@ -2,13 +2,17 @@
 #
 # scripts/fetch-lsp-servers.sh downloads every `file` line from its project's own release, checks
 # the SHA-256 of the download, takes the one executable out and writes it, unchanged, as the
-# component file ferrum-lsp-<server>-<version>-<platform> (with .exe for Windows). The licence
+# component file ferrum-lsp-<server>-<version>-<platform> (with .exe for Windows). A server of
+# several files (LSP_TREES of rules.rs) becomes one archive instead,
+# ferrum-lsp-<server>-<version>-<platform>.tar.gz, holding its program and its members. The licence
 # texts of the `licence` lines go into ferrum-language-servers-NOTICES.txt. scripts/check-lsp-pins.sh
 # checks this file; scripts/release-components.sh runs both.
 #
 # To move a server to another version: change its `server` line's version, the URL and the SHA-256
-# of each of its `file` lines, and the URL and the SHA-256 of its `licence` lines. Nothing else in
-# the repository names a server's version. Take each SHA-256 from the downloaded file itself
+# of each of its `file` lines, and the URL and the SHA-256 of its `licence` lines. For a server of
+# several files also look at its `member` lines (a path may carry the version), run
+# scripts/fetch-lsp-servers.sh and put the SHA-256 it prints for each archive it built in the
+# `archive` lines. Nothing else in the repository names a server's version. Take each SHA-256 from the downloaded file itself
 # (sha256sum) and compare it with the checksum the project publishes, where it publishes one.
 #
 # Fields are separated by ONE tab. Lines starting with # and empty lines are ignored.
@@ -22,19 +26,35 @@
 #       gzip-compressed), tar.gz or zip (an archive); <member> is the executable's path inside a
 #       tar.gz or zip, and - for raw and gz. <sha256> is that of the download, not of the
 #       executable. <URL> is https, host github.com, a release asset of the server's project.
+#       For a server of several files <kind> is tar.gz or zip and <member> is the directory
+#       inside the download that holds the server: the program (its path below that directory is
+#       in LSP_TREES) and the `member` lines are taken from there.
+#   member   <name>  <path>
+#       only for a server of several files: a file the program needs, or with a final / a
+#       directory with everything below it, as a path below the directory of the `file` lines;
+#       the same for every platform. Nothing but the program and the members is taken: what a
+#       download holds beyond them (clangd: sanitizer runtime libraries) stays out.
+#   archive  <name>  <platform>  <sha256>
+#       only for a server of several files, one per `file` line: the SHA-256 of the archive that
+#       scripts/fetch-lsp-servers.sh builds. The script fails when it builds other bytes, so
+#       every build of a release names the same file.
 #   absent   <name>  <platform>  <reason>
 #       the project has no usable build for this platform: the release has no such component and
 #       Ferrum does not offer the install there. Every server has a file or an absent line for
 #       every platform.
 #   licence  <name>  <title>  <sha256>  <URL>
 #       a licence text of the server (at least one per server), fetched and checked like a file;
-#       <title> is the heading it gets in the notices (the file's name upstream).
+#       <title> is the heading it gets in the notices (the file's name upstream). For a server
+#       of several files the URL may be member:<path>, a member its download carries: the text
+#       is taken from there (the first `file` line's download) and checked the same way.
 #
 # Linux builds: a statically linked build is taken where the project has one (ty, taplo: they run
 # in every distribution). rust-analyzer and Marksman have none: their builds for glibc are taken
 # (rust-analyzer needs glibc 2.28 or later, Marksman glibc 2.17 or later and libstdc++). Their
 # builds named "musl" are not static: they start only where musl is the system's C library.
-# macOS: the arm64 build, or a universal one (Marksman).
+# clangd is linked against glibc (2.27 or later); the project has no build for Linux on arm64.
+# The native TypeScript server is statically linked.
+# macOS: the arm64 build, or a universal one (Marksman, clangd).
 
 server	rust-analyzer	2026-12-14	MIT OR Apache-2.0	https://github.com/rust-lang/rust-analyzer
 file	rust-analyzer	linux-x86_64	gz	-	44c2436c03cc11c5d937bcb6724f7af28ee82912bc8dfd40d93d552b4f683584	https://github.com/rust-lang/rust-analyzer/releases/download/2026-12-14/rust-analyzer-x86_64-unknown-linux-gnu.gz
@@ -64,3 +84,30 @@ file	taplo	linux-aarch64	gz	-	033681d01eec8376c3fd38fa3703c79316f5e14bb013d85994
 file	taplo	windows-x86_64	zip	taplo.exe	1615eed140039bd58e7089109883b1c434de5d6de8f64a993e6e8c80ca57bdf9	https://github.com/tamasfe/taplo/releases/download/0.10.0/taplo-windows-x86_64.zip
 file	taplo	macos-aarch64	gz	-	713734314c3e71894b9e77513c5349835eefbd52908445a0d73b0c7dc469347d	https://github.com/tamasfe/taplo/releases/download/0.10.0/taplo-darwin-aarch64.gz
 licence	taplo	LICENSE	b23690ab205e06bf09725ef88e0b321175cbc2dd4d9f8ec7f7cd0577302c244d	https://github.com/tamasfe/taplo/raw/0.10.0/LICENSE
+
+server	clangd	23.1.0	Apache-2.0 WITH LLVM-exception	https://github.com/clangd/clangd
+file	clangd	linux-x86_64	zip	clangd_23.1.0	e53b1a96196095faedb7642cf64964f7fb9ad4a0c1f00dd2c172a3d9dcbafdfd	https://github.com/clangd/clangd/releases/download/23.1.0/clangd-linux-23.1.0.zip
+absent	clangd	linux-aarch64	the project publishes no build for Linux on arm64
+file	clangd	windows-x86_64	zip	clangd_23.1.0	23412a240756a162e7b98a282f36aa2a23a88db5ce16a0cbc4fef7253768c810	https://github.com/clangd/clangd/releases/download/23.1.0/clangd-windows-23.1.0.zip
+file	clangd	macos-aarch64	zip	clangd_23.1.0	1082e6638223b785ca2daf0939f13afcd0bb95c84ee9a4bbaff4745365159253	https://github.com/clangd/clangd/releases/download/23.1.0/clangd-mac-23.1.0.zip
+member	clangd	LICENSE.TXT
+member	clangd	lib/clang/23/include/
+archive	clangd	linux-x86_64	6f2ddaca4a15b550ed6059313bbb6c98a319d3f38dc66a5314855dde2655b3ef
+archive	clangd	windows-x86_64	3c56f26b616c976ce64fea15f44ae9bf4f6149d1ea220f0840fc59cb0ad5483c
+archive	clangd	macos-aarch64	7d4bc5ac7794afac59e52e5af78df50f98f79a761365d86c1360499f1db31938
+licence	clangd	LICENSE.TXT	8d85c1057d742e597985c7d4e6320b015a9139385cff4cbae06ffc0ebe89afee	member:LICENSE.TXT
+
+server	tsgo	7.1.2	Apache-2.0	https://github.com/microsoft/TypeScript
+file	tsgo	linux-x86_64	tar.gz	package	aebf2043dea481bfe914e5c5243c3cd988ab3b390a412340de0f96583938e866	https://github.com/microsoft/TypeScript/releases/download/v7.1.2/typescript-linux-x64.tgz
+file	tsgo	linux-aarch64	tar.gz	package	4a04ab4ee5df406b2de7fa09e8c32bdb6992d759cb7d646e176e19bbd8f2d7ea	https://github.com/microsoft/TypeScript/releases/download/v7.1.2/typescript-linux-arm64.tgz
+file	tsgo	windows-x86_64	tar.gz	package	8b337c0f12bdd65c6377bee8a9457e0f9ad5684d738601af0557de550f4b6b66	https://github.com/microsoft/TypeScript/releases/download/v7.1.2/typescript-win32-x64.tgz
+file	tsgo	macos-aarch64	tar.gz	package	2b7fe05be9042551561fe37c9e5e9056d2dd44682593e236246a99c45698e673	https://github.com/microsoft/TypeScript/releases/download/v7.1.2/typescript-darwin-arm64.tgz
+member	tsgo	LICENSE
+member	tsgo	NOTICE.txt
+member	tsgo	lib/
+archive	tsgo	linux-x86_64	2852d6fb4972f05bd227738244e2e86a29e265ceabcd74668743f76c96408b38
+archive	tsgo	linux-aarch64	6b038ab8a46d6c6e8a611f80cb56dc86c05459822973bd35162636730c7231e1
+archive	tsgo	windows-x86_64	a63c1282cef7d9f00f050ed3ec012c64e0201bed24f6088d1419a72d234f4b02
+archive	tsgo	macos-aarch64	990a1217ae891ed935465883ecd0077947ab19b7d44dd7f78117773bb9f6411a
+licence	tsgo	LICENSE	a5e9f9b1575301c7a7a03508fdaa2e05a918cc17fd21c6e898096a96d6a34f61	member:LICENSE
+licence	tsgo	NOTICE.txt	7550906c9fa208c0d6065cf510ef5d22f10ab3550184f60716c2b66b59e62966	member:NOTICE.txt

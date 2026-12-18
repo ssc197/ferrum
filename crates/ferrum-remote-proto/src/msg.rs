@@ -140,6 +140,14 @@ record! {
     /// id (`lsp-<server>-<platform>`), the plain file name, the size and the SHA-256 (32
     /// bytes). The host checks every field itself and never takes a path from it.
     pub struct LspFileW { id: String, file: String, size: u64, sha256: Bytes }
+    ext {
+        /// A language server of several files (protocol 23, capability `lsp-trees`): `file` is
+        /// the archive its files are unpacked from on the host, `size` and `sha256` are the
+        /// archive's, and this is the digest of the unpacked files (32 bytes), which the host
+        /// checks after unpacking and again before it starts the program. `None`: the file is
+        /// the program.
+        tree: Option<Bytes> = None,
+    }
 }
 record! {
     pub struct ServerConfigW {
@@ -745,8 +753,22 @@ record! {
     /// `on_path`: the program of that name on the host's login `PATH`. `installed`: the
     /// host's store holds a file of the size [`LspStoreQuery`] named for the server.
     pub struct LspStoreRowW { server: String, on_path: Option<String>, installed: bool }
+    ext {
+        /// The bytes the installed copy takes on the host's disk (protocol 23); 0: not said.
+        bytes: u64 = 0,
+    }
 }
-record! { pub struct LspStoreState { id: u64, rows: Vec<LspStoreRowW> } }
+record! {
+    pub struct LspStoreState { id: u64, rows: Vec<LspStoreRowW> }
+    ext {
+        /// The `go` program on the host's login `PATH` (protocol 23): with it the user may
+        /// build gopls there.
+        go: Option<String> = None,
+        /// gopls on the host: on its login `PATH`, or in the directory Go installs programs
+        /// to (protocol 23).
+        gopls: Option<String> = None,
+    }
+}
 record! {
     /// Begin sending `file` to the host's store. The host works the destination out itself
     /// (from the id and the SHA-256), accepts one transfer at a time per connection and at

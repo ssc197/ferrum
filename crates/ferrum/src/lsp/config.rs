@@ -53,7 +53,7 @@ pub struct ServerTables {
 
 /// The trusted open folder (`None` while it is untrusted / undecided or no folder is open).
 /// A remote folder's decision was made when it opened (`trust::decide_remote_folder`).
-fn trusted_folder(wb: &crate::workbench::Workbench) -> Option<HostPath> {
+pub(crate) fn trusted_folder(wb: &crate::workbench::Workbench) -> Option<HostPath> {
     let ws = wb.workspace.as_ref()?;
     match &ws.root {
         HostPath::Local(r) => (wb.trust.trusted && crate::trust::decide_open_folder(r) == crate::trust::Decision::Trusted).then(|| ws.root.clone()),

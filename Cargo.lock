@@ -958,6 +958,7 @@ dependencies = [
  "ferrum-syntax",
  "ferrum-term",
  "ferrum-text",
+ "ferrum-unpack",
  "ferrum-vault",
  "ferrum-workspace",
  "libc",
@@ -1015,6 +1016,7 @@ version = "0.1.2"
 dependencies = [
  "crossbeam-channel",
  "ferrum-platform",
+ "ferrum-unpack",
  "getrandom 0.3.4",
  "log",
  "ring",
@@ -1141,6 +1143,7 @@ dependencies = [
  "ferrum-remote-proto",
  "ferrum-term",
  "ferrum-text",
+ "ferrum-unpack",
  "ferrum-workspace",
  "globset",
  "ignore",
@@ -1196,6 +1199,16 @@ dependencies = [
  "log",
  "regex",
  "ropey",
+ "tempfile",
+]
+
+[[package]]
+name = "ferrum-unpack"
+version = "0.1.2"
+dependencies = [
+ "ferrum-platform",
+ "flate2",
+ "sha2",
  "tempfile",
 ]
 

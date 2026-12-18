@@ -31,6 +31,13 @@ pub struct LspCommand {
     pub args: &'static [&'static str],
 }
 
+/// The other default server of TypeScript and JavaScript: TypeScript's own native server
+/// (`tsgo --lsp --stdio`), which needs no Node.js and which Ferrum can install. It comes second:
+/// it reports a file's problems only when asked for them (LSP pull diagnostics), which the
+/// editor does not do yet, so `typescript-language-server` stays the first choice where it is
+/// installed.
+const TS_NATIVE: &[LspCommand] = &[LspCommand { command: "tsgo", args: &["--lsp", "--stdio"] }];
+
 /// A language definition. Instances are `'static` and live in the registry.
 pub struct Language {
     /// VS Code language id, e.g. `rust`, `typescriptreact`, `shellscript`.
@@ -250,7 +257,8 @@ static LANGUAGES: [Language; 19] = [
         .block("/*", "*/")
         .auto(AC_JS)
         .tab(2, true)
-        .server("typescript-language-server", &["--stdio"]),
+        .server("typescript-language-server", &["--stdio"])
+        .server_alt(TS_NATIVE),
     Language::new("javascriptreact", "JavaScript React", G::JavaScript)
         .ext(&["jsx"])
         .alias(&["jsx"])
@@ -259,7 +267,8 @@ static LANGUAGES: [Language; 19] = [
         .brackets(BR_ANGLE)
         .auto(AC_JS)
         .tab(2, true)
-        .server("typescript-language-server", &["--stdio"]),
+        .server("typescript-language-server", &["--stdio"])
+        .server_alt(TS_NATIVE),
     Language::new("typescript", "TypeScript", G::TypeScript)
         .ext(&["ts", "mts", "cts"])
         .alias(&["ts"])
@@ -268,7 +277,8 @@ static LANGUAGES: [Language; 19] = [
         .brackets(BR_ANGLE)
         .auto(AC_JS)
         .tab(2, true)
-        .server("typescript-language-server", &["--stdio"]),
+        .server("typescript-language-server", &["--stdio"])
+        .server_alt(TS_NATIVE),
     Language::new("typescriptreact", "TypeScript React", G::Tsx)
         .ext(&["tsx"])
         .alias(&["tsx"])
@@ -277,7 +287,8 @@ static LANGUAGES: [Language; 19] = [
         .brackets(BR_ANGLE)
         .auto(AC_JS)
         .tab(2, true)
-        .server("typescript-language-server", &["--stdio"]),
+        .server("typescript-language-server", &["--stdio"])
+        .server_alt(TS_NATIVE),
     Language::new("python", "Python", G::Python)
         .ext(&["py", "pyi", "pyw", "pyx"])
         .shebang(&["python", "pypy"])

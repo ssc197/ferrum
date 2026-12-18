@@ -91,7 +91,7 @@ mod tests {
     const BASE: &str = "https://github.com/ssc197/ferrum/releases/download";
 
     fn entry(id: &str, file: &str) -> Entry {
-        Entry { id: id.into(), file: file.into(), size: 1, sha256: [0; 32] }
+        Entry { id: id.into(), file: file.into(), size: 1, sha256: [0; 32], tree: None }
     }
 
     fn f() -> Entry {

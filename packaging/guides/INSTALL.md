@@ -190,12 +190,29 @@ is downloaded or contacted at start-up, and Ferrum never checks for updates.
   and `<url>/language-servers/<file>` for a language server.
 
 The zip holds no language server. A language server Ferrum can install (rust-analyzer, ty,
-Marksman, Taplo) is one file of the release named `language-servers`, which every version of
-Ferrum shares. The file is named `ferrum-lsp-<server>-<its version>-<platform>` (`.exe` for
-Windows): download the one for your platform (`linux-x86_64`, `linux-aarch64`, `windows-x86_64`
-or `macos-aarch64`), copy it over and use **Install from File...**, or put it into the folder of
-`ferrum.components.source`. Each server is the program its project published; their licences are
-in `ferrum-language-servers-NOTICES.txt`, which comes with Ferrum.
+Marksman, Taplo, clangd, the native TypeScript server) is one file of the release named
+`language-servers`, which every version of Ferrum shares. The file is named
+`ferrum-lsp-<server>-<its version>-<platform>` (`.exe` for Windows): download the one for your
+platform (`linux-x86_64`, `linux-aarch64`, `windows-x86_64` or `macos-aarch64`), copy it over and
+use **Install from File...**, or put it into the folder of `ferrum.components.source`. Each
+server is the program its project published; their licences are in
+`ferrum-language-servers-NOTICES.txt`, which comes with Ferrum.
+
+clangd (C and C++) and the native TypeScript server (`tsgo`) need files beside their program
+(clangd its headers, the TypeScript server its library files), so each is one archive,
+`ferrum-lsp-<server>-<its version>-<platform>.tar.gz`. Ferrum checks the archive, unpacks it
+into its own folder and checks the unpacked files again before every start of the server; do not
+unpack it yourself. clangd has no build for Linux on arm64: install it with the system's packages
+there. For TypeScript and JavaScript, `typescript-language-server` stays the first choice where
+it is installed (it needs Node.js); the native server is used where it is not, and does not yet
+show a file's problems as you type.
+
+gopls (Go) is not a download: the Go project publishes no program of it. When gopls is missing
+and `go` is installed, Ferrum offers **Install gopls with Go**, which runs
+`go install golang.org/x/tools/gopls@<version>` in a terminal tab where you see Go's output;
+close the tab to cancel. Ferrum finds gopls on `PATH` and where Go installs programs (`GOBIN`,
+or `bin` in your `GOPATH`, usually `~/go/bin`). gopls is yours: Ferrum never removes it. Without
+Go, install Go first (https://go.dev/dl/).
 
 An installed language server is kept by its own version, so an update of Ferrum does not download
 it again. When a version of Ferrum comes with a newer version of a server, Ferrum offers to
@@ -220,8 +237,10 @@ it, or you install it from a file as above.
   `\\wsl$\...` folder offers to reopen it in WSL. Ferrum installs the server in the distribution
   under `~/.ferrum-server/` together with a `ferrum .` launcher in `~/.ferrum-server/bin`.
   A language server that is missing in the distribution, on the SSH host or in the container can
-  be installed from the window too (rust-analyzer, ty, Marksman, Taplo): Ferrum downloads it on
-  your computer and sends it over the connection, so the other machine needs no internet access.
+  be installed from the window too (rust-analyzer, ty, Marksman, Taplo, clangd, the native
+  TypeScript server): Ferrum downloads it on your computer and sends it over the connection, so
+  the other machine needs no internet access. gopls is built there by that machine's own Go,
+  which needs internet access for it.
   It is kept under `~/.ferrum-server/lsp/` there; *Language Servers...* lists and removes it.
 - **SSH**: *Connect to Host...*, *Add New SSH Host...* (hosts come from your `~/.ssh/config`), or
   `ferrum --remote ssh-remote+<host> /path/on/host`.

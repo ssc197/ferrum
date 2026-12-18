@@ -424,6 +424,7 @@ if [ -n "$COMPONENTS" ] && grep -q '^lsp-' "$COMPONENTS/components.tsv"; then
   LSP_CHECKED=1
   LSP_PINS="${FERRUM_TEST_LSP_PINS:-$REPO/scripts/lsp-servers.tsv}"
   LSP_NOTE="ferrum-language-servers-NOTICES.txt"
+  LSP_SEVERAL=" $(sed -n 's/^pub const LSP_TREES: \[(&str, &str, &str); [0-9]*\] = \[\(.*\)\];$/\1/p' "$REPO/crates/ferrum-components/src/rules.rs" | tr -d '"() ' | awk -F, '{ for (i = 1; i + 2 <= NF; i += 3) printf "%s ", $i }')"
   if ! bash "$REPO/scripts/check-lsp-pins.sh" > /dev/null; then
     NOTICE_PROBLEMS+=("scripts/check-lsp-pins.sh failed (see above): the language servers' licences are not checked")
   else
@@ -438,6 +439,8 @@ if [ -n "$COMPONENTS" ] && grep -q '^lsp-' "$COMPONENTS/components.tsv"; then
         lplatform="${lid#"lsp-$lname-"}"
         lwant="ferrum-lsp-$lname-$lversion-$lplatform"
         case "$lplatform" in windows-*) lwant="$lwant.exe";; esac
+        # a server of several files is one archive on every platform
+        case "$LSP_SEVERAL" in *" $lname "*) lwant="ferrum-lsp-$lname-$lversion-$lplatform.tar.gz";; esac
         [ "$lfile" = "$lwant" ] || continue
         lfound=1
         if [ -s "$COMPONENTS/$LSP_NOTE" ]; then

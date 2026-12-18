@@ -399,6 +399,10 @@ fn the_list_shows_states_installs_and_removes() {
         (TY_ROW.to_string(), format!("Not installed ({})", size_text(&server_bytes()))),
         ("Marksman (Markdown language server)".to_string(), "Not available as a download".to_string()),
         ("Taplo (TOML language server)".to_string(), format!("On PATH ({})", taplo.display())),
+        ("clangd (C and C++ language server)".to_string(), "Not available as a download".to_string()),
+        ("tsgo (TypeScript 7 native language server)".to_string(), "Not available as a download".to_string()),
+        // gopls is no download: the user's Go builds it, and there is none here.
+        ("gopls (Go language server)".to_string(), "Not installed (needs Go)".to_string()),
     ];
     assert_eq!(list(&first), want);
 
@@ -474,7 +478,7 @@ fn the_list_in_an_untrusted_folder_starts_nothing() {
     ));
     let first = e.dump("list.json");
     assert_eq!(state_of(&first, TY_ROW), format!("Not installed ({})", size_text(&server_bytes())));
-    assert_eq!(list(&first).len(), 4, "{}", first["quickInput"]);
+    assert_eq!(list(&first).len(), 7, "{}", first["quickInput"]);
     assert_eq!(state_of(&st, TY_ROW), format!("Installed (Ferrum's copy, {})", size_text(&server_bytes())));
     assert_eq!(std::fs::read(e.stored(TY)).unwrap(), server_bytes());
     assert_eq!(st["lsp"]["servers"], json!([]), "{}", st["lsp"]);

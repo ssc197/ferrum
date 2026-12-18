@@ -38,11 +38,11 @@ fn hex(b: &[u8]) -> String {
 /// The fake server's bytes as the editor's component list would name them for `server`.
 fn host_file(server: &str) -> HostFile {
     let data = std::fs::read(FAKE).unwrap();
-    HostFile { id: format!("lsp-{server}-{}", platform()), file: format!("ferrum-lsp-{server}-0.1.2-{}", platform()), size: data.len() as u64, sha256: sha(&data) }
+    HostFile { id: format!("lsp-{server}-{}", platform()), file: format!("ferrum-lsp-{server}-0.1.2-{}", platform()), size: data.len() as u64, sha256: sha(&data), tree: None }
 }
 
 fn wire(f: &HostFile) -> LspFileW {
-    LspFileW { id: f.id.clone(), file: f.file.clone(), size: f.size, sha256: Bytes(f.sha256.to_vec()) }
+    LspFileW { id: f.id.clone(), file: f.file.clone(), size: f.size, sha256: Bytes(f.sha256.to_vec()), tree: None }
 }
 
 struct Host {
@@ -200,7 +200,7 @@ fn a_sent_file_is_stored_private_at_the_servers_path_and_can_be_removed() {
     let mut store = h.store();
     let f = host_file("taplo");
     let before = h.rows(&mut store, std::slice::from_ref(&f));
-    assert_eq!(before.iter().map(|r| r.server.as_str()).collect::<Vec<_>>(), ["rust-analyzer", "ty", "marksman", "taplo"]);
+    assert_eq!(before.iter().map(|r| r.server.as_str()).collect::<Vec<_>>(), ["rust-analyzer", "ty", "marksman", "taplo", "clangd", "tsgo"]);
     assert!(before.iter().all(|r| !r.installed));
     let ty = before.iter().find(|r| r.server == "ty").unwrap();
     assert_eq!(ty.on_path.as_deref(), Some(h.home.path().join("bin/ty").to_str().unwrap()), "the host's login PATH");
@@ -276,7 +276,7 @@ fn what_does_not_match_is_refused_and_leaves_nothing() {
 
     // More bytes than the request named, by hand: refused at the byte that is too many.
     let raw = RelayChannel::open(&h.e.conn, Msg::OpenLspStore(OpenLspStore {}), h.e.waker.clone(), None);
-    let small = LspFileW { id: format!("lsp-ty-{}", platform()), file: format!("ferrum-lsp-ty-1-{}", platform()), size: 4, sha256: Bytes(sha(b"abcd").to_vec()) };
+    let small = LspFileW { id: format!("lsp-ty-{}", platform()), file: format!("ferrum-lsp-ty-1-{}", platform()), size: 4, sha256: Bytes(sha(b"abcd").to_vec()), tree: None };
     let answer = |what: &str| {
         h.e.wait(what, 30, || {
             raw.drain().into_iter().find_map(|m| match m {
@@ -317,7 +317,7 @@ fn what_does_not_match_is_refused_and_leaves_nothing() {
 fn one_transfer_at_a_time_and_a_closed_channel_leaves_nothing() {
     let h = host();
     let open = || RelayChannel::open(&h.e.conn, Msg::OpenLspStore(OpenLspStore {}), h.e.waker.clone(), None);
-    let file = |server: &str| LspFileW { id: format!("lsp-{server}-{}", platform()), file: format!("ferrum-lsp-{server}-1-{}", platform()), size: 4, sha256: Bytes(sha(b"abcd").to_vec()) };
+    let file = |server: &str| LspFileW { id: format!("lsp-{server}-{}", platform()), file: format!("ferrum-lsp-{server}-1-{}", platform()), size: 4, sha256: Bytes(sha(b"abcd").to_vec()), tree: None };
     let answer = |c: &RelayChannel, what: &str| {
         h.e.wait(what, 30, || {
             c.drain().into_iter().find_map(|m| match m {
@@ -420,7 +420,7 @@ fn a_stored_program_starts_only_when_it_matches_and_the_folder_is_trusted() {
     assert!(matches!(h.put(&mut store, &f), StoreEvent::Done { .. }));
     assert!(h.rows(&mut store, std::slice::from_ref(&f)).iter().any(|r| r.server == "taplo" && r.installed));
     let raw = RelayChannel::open(&h.e.conn, Msg::OpenLspStore(OpenLspStore {}), h.e.waker.clone(), None);
-    let newer = HostFile { id: f.id.clone(), file: format!("ferrum-lsp-taplo-0.1.3-{}", platform()), size: 4, sha256: sha(b"abcd") };
+    let newer = HostFile { id: f.id.clone(), file: format!("ferrum-lsp-taplo-0.1.3-{}", platform()), size: 4, sha256: sha(b"abcd"), tree: None };
     raw.send(Msg::LspStorePut(LspStorePut { id: 9, file: wire(&newer) }));
     raw.send(Msg::LspStoreData(LspStoreData { id: 9, data: Bytes(b"abcd".to_vec()) }));
     raw.send(Msg::LspStoreCommit(LspStoreCommit { id: 9 }));
@@ -498,7 +498,7 @@ fn a_stored_program_the_host_cannot_run_is_said_once() {
     let h = host();
     let raw = RelayChannel::open(&h.e.conn, Msg::OpenLspStore(OpenLspStore {}), h.e.waker.clone(), None);
     let send = |id: u64, server: &str, text: &str| {
-        let f = HostFile { id: format!("lsp-{server}-{}", platform()), file: format!("ferrum-lsp-{server}-1-{}", platform()), size: text.len() as u64, sha256: sha(text.as_bytes()) };
+        let f = HostFile { id: format!("lsp-{server}-{}", platform()), file: format!("ferrum-lsp-{server}-1-{}", platform()), tree: None, size: text.len() as u64, sha256: sha(text.as_bytes()) };
         raw.send(Msg::LspStorePut(LspStorePut { id, file: wire(&f) }));
         raw.send(Msg::LspStoreData(LspStoreData { id, data: Bytes(text.as_bytes().to_vec()) }));
         raw.send(Msg::LspStoreCommit(LspStoreCommit { id }));
@@ -536,7 +536,7 @@ fn a_cancelled_transfer_leaves_nothing_on_the_host() {
     assert!(matches!(h.end(&mut store, id), StoreEvent::Failed { why: StoreFailure::Cancelled, .. }));
     // In the middle: the file is a pipe that has given half of its bytes.
     let data = vec![7u8; 400_000];
-    let f = HostFile { id: format!("lsp-ty-{}", platform()), file: format!("ferrum-lsp-ty-1-{}", platform()), size: data.len() as u64, sha256: sha(&data) };
+    let f = HostFile { id: format!("lsp-ty-{}", platform()), file: format!("ferrum-lsp-ty-1-{}", platform()), size: data.len() as u64, sha256: sha(&data), tree: None };
     let (reader, mut writer) = std::io::pipe().unwrap();
     let source = std::fs::File::from(std::os::fd::OwnedFd::from(reader));
     let id = store.put(f.clone(), Box::new(move || Ok(source)));
@@ -559,5 +559,217 @@ fn a_cancelled_transfer_leaves_nothing_on_the_host() {
     h.e.wait("the host to delete what it had", 30, || h.nothing_of("ty").then_some(()));
     // The connection is free for the next transfer.
     assert!(matches!(h.put(&mut store, &host_file("taplo")), StoreEvent::Done { .. }));
+    h.e.finish();
+}
+
+// ---------------------------------------------------------------- servers of several files
+
+use ferrum_unpack::fixture;
+
+/// The archive of a server of several files and what the editor's list would say of it: the
+/// program (`bin/clangd`, the fake server) and what it needs beside it.
+fn tree_of(entries: &[fixture::Entry], digest_of: &[fixture::Entry]) -> (HostFile, Vec<u8>) {
+    let archive = fixture::tar_gz(entries);
+    let tree = sha(fixture::listing_text(digest_of, &|d: &[u8]| sha(d)).as_bytes());
+    let f = HostFile { id: format!("lsp-clangd-{}", platform()), file: format!("ferrum-lsp-clangd-9.0-{}.tar.gz", platform()), size: archive.len() as u64, sha256: sha(&archive), tree: Some(tree) };
+    (f, archive)
+}
+
+fn clangd_files() -> Vec<fixture::Entry> {
+    let program = std::fs::read(FAKE).unwrap();
+    vec![fixture::file("LICENSE.TXT", b"the licence\n"), fixture::file("bin/clangd", &program), fixture::file("lib/clang/9/include/stddef.h", b"#define NULL 0\n"), fixture::file("lib/clang/9/include/sub/x.h", b"")]
+}
+
+impl Host {
+    fn tree(&self, f: &HostFile) -> PathBuf {
+        self.store_root().join("clangd").join(&hex(&f.sha256)[..16]).join("tree")
+    }
+
+    /// Send `archive` as `f`; the transfer's end.
+    fn put_bytes(&self, store: &mut RemoteLspStore, f: &HostFile, archive: &[u8]) -> StoreEvent {
+        let at = self.home.path().join("to-send.tar.gz");
+        std::fs::write(&at, archive).unwrap();
+        let id = store.put(f.clone(), Box::new(move || std::fs::File::open(&at).map_err(|e| e.to_string())));
+        self.end(store, id)
+    }
+}
+
+fn clangd_row(rows: &[HostRow]) -> &HostRow {
+    rows.iter().find(|r| r.server == "clangd").unwrap()
+}
+
+/// A server of several files arrives as one archive and is unpacked by the host: the tree is
+/// private, the archive is not kept, the list says what the tree takes, and the program that
+/// starts is the one inside the tree.
+#[test]
+fn a_server_of_several_files_is_unpacked_on_the_host_and_started_from_its_tree() {
+    let h = host();
+    let mut store = h.store();
+    let files = clangd_files();
+    let (f, archive) = tree_of(&files, &files);
+    let named = |f: &HostFile| vec![("clangd".to_string(), f.clone())];
+    let (mut l, key) = h.lsp("clangd", &[], named(&f), true);
+    assert_eq!(h.outcome(&mut l, &key), Err("not installed: clangd".into()));
+
+    assert!(matches!(h.put_bytes(&mut store, &f, &archive), StoreEvent::Done { .. }));
+    let tree = h.tree(&f);
+    assert_eq!(std::fs::read(tree.join("bin/clangd")).unwrap(), std::fs::read(FAKE).unwrap());
+    assert_eq!(std::fs::read(tree.join("lib/clang/9/include/stddef.h")).unwrap(), b"#define NULL 0\n");
+    assert_eq!(mode(&tree.join("bin/clangd")), 0o500);
+    for file in ["LICENSE.TXT", "lib/clang/9/include/stddef.h", "lib/clang/9/include/sub/x.h", ferrum_unpack::STAMP] {
+        assert_eq!(mode(&tree.join(file)), 0o400, "{file}");
+    }
+    for dir in [tree.clone(), tree.join("bin"), tree.join("lib/clang/9/include/sub"), tree.parent().unwrap().to_path_buf()] {
+        assert_eq!(mode(&dir), 0o700, "{}", dir.display());
+    }
+    // Only the tree: the archive and what was written while it arrived are gone.
+    let beside: Vec<_> = std::fs::read_dir(tree.parent().unwrap()).unwrap().map(|d| d.unwrap().file_name()).collect();
+    assert_eq!(beside, ["tree"], "{beside:?}");
+    let row = clangd_row(&h.rows(&mut store, std::slice::from_ref(&f))).clone();
+    let unpacked: u64 = files.iter().map(|e| e.data.len() as u64).sum();
+    assert!(row.installed);
+    assert_eq!(row.bytes, unpacked, "the size of the unpacked files");
+
+    l.restart(&key);
+    assert_eq!(h.outcome(&mut l, &key), Ok(tree.join("bin/clangd")));
+    drop(l);
+
+    // The editor's list names another tree for the same archive: this one is not it.
+    let mut other = f.clone();
+    other.tree.as_mut().unwrap()[0] ^= 1;
+    let (mut l, key) = h.lsp("clangd", &[], named(&other), true);
+    assert_eq!(h.outcome(&mut l, &key), Err("not installed: clangd".into()));
+    drop(l);
+    // An editor that names the archive as a file of its own (no tree): never started as one.
+    let mut plain = f.clone();
+    plain.tree = None;
+    let (mut l, key) = h.lsp("clangd", &[], named(&plain), true);
+    assert_eq!(h.outcome(&mut l, &key), Err("not installed: clangd".into()));
+    drop(l);
+
+    // Removing takes the whole tree.
+    let id = store.remove(&f.id);
+    assert!(matches!(h.end(&mut store, id), StoreEvent::Done { .. }));
+    assert!(h.nothing_of("clangd"));
+    assert!(!clangd_row(&h.rows(&mut store, std::slice::from_ref(&f))).installed);
+    h.e.finish();
+}
+
+/// After the install nothing in the tree may differ: a file that was changed (also one that
+/// is not the program, and with the same size), added or removed, or a link in a file's
+/// place, and the server is not started and not listed as installed. Sent again, it is whole.
+#[test]
+fn a_changed_tree_on_the_host_is_not_started() {
+    let h = host();
+    let mut store = h.store();
+    let files = clangd_files();
+    let (f, archive) = tree_of(&files, &files);
+    let named = vec![("clangd".to_string(), f.clone())];
+    let tree = h.tree(&f);
+    let header = tree.join("lib/clang/9/include/stddef.h");
+    let writable = |p: &Path, m: u32| std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap();
+    type Change<'a> = (&'a str, Box<dyn Fn() + 'a>);
+    let changes: Vec<Change> = vec![
+        ("a header with other bytes of the same size", Box::new(|| {
+            writable(&header, 0o600);
+            std::fs::write(&header, b"#define NULL 1\n").unwrap();
+            writable(&header, 0o400);
+        })),
+        ("a file that was added", Box::new(|| std::fs::write(tree.join("lib/clang/9/include/added.h"), b"x").unwrap())),
+        ("a file that was removed", Box::new(|| std::fs::remove_file(tree.join("LICENSE.TXT")).unwrap())),
+        ("an empty directory that was added", Box::new(|| std::fs::create_dir(tree.join("lib/more")).unwrap())),
+        ("a link in a file's place", Box::new(|| {
+            let kept = h.home.path().join("stddef.h");
+            std::fs::copy(&header, &kept).unwrap();
+            std::fs::remove_file(&header).unwrap();
+            std::os::unix::fs::symlink(&kept, &header).unwrap();
+        })),
+        ("the listing is gone", Box::new(|| std::fs::remove_file(tree.join(ferrum_unpack::STAMP)).unwrap())),
+        ("the program can be written by others", Box::new(|| writable(&tree.join("bin/clangd"), 0o777))),
+    ];
+    for (what, change) in &changes {
+        assert!(matches!(h.put_bytes(&mut store, &f, &archive), StoreEvent::Done { .. }), "{what}");
+        let (mut l, key) = h.lsp("clangd", &[], named.clone(), true);
+        assert_eq!(h.outcome(&mut l, &key), Ok(tree.join("bin/clangd")), "{what}: whole before the change");
+        drop(l);
+        change();
+        let (mut l, key) = h.lsp("clangd", &[], named.clone(), true);
+        assert_eq!(h.outcome(&mut l, &key), Err("not installed: clangd".into()), "{what}");
+        drop(l);
+        assert!(!clangd_row(&h.rows(&mut store, std::slice::from_ref(&f))).installed, "{what}");
+    }
+    h.e.finish();
+}
+
+/// An archive the host will not unpack leaves nothing of the server there: a link, a path that
+/// leaves the tree, an entry that claims more than it holds, and a tree that is not the one the
+/// editor's list names. A copy that was installed before stays as it was.
+#[test]
+fn an_archive_the_host_refuses_leaves_nothing() {
+    let h = host();
+    let mut store = h.store();
+    let good = clangd_files();
+    let with = |extra: fixture::Entry| {
+        let mut v = clangd_files();
+        v.push(extra);
+        v
+    };
+    let mut lying = fixture::file("lib/big.h", b"small");
+    lying.claimed = Some(1 << 32);
+    let hostile: Vec<(&str, Vec<fixture::Entry>)> = vec![
+        ("a symbolic link", with(fixture::special("lib/link", b'2', "/etc/passwd"))),
+        ("a hard link", with(fixture::special("lib/hard", b'1', "bin/clangd"))),
+        ("a path that leaves the tree", with(fixture::file("lib/../../../escaped", b"x"))),
+        ("an absolute path", with(fixture::file("/tmp/escaped", b"x"))),
+        ("the same file twice", with(fixture::file("LICENSE.TXT", b"again"))),
+        ("two names that differ in case only", with(fixture::file("license.txt", b"again"))),
+        ("an entry larger than the archive", with(lying)),
+    ];
+    for (what, entries) in &hostile {
+        let (f, archive) = tree_of(entries, &good);
+        let end = h.put_bytes(&mut store, &f, &archive);
+        assert!(matches!(end, StoreEvent::Failed { why: StoreFailure::Host, .. }), "{what}: {end:?}");
+        assert!(h.nothing_of("clangd") || std::fs::read_dir(h.store_root().join("clangd")).unwrap().next().is_none(), "{what}: something was left");
+        assert!(!h.home.path().join("escaped").exists() && !h.store_root().join("escaped").exists(), "{what}");
+    }
+    // Good bytes, but not the tree the list names: refused after unpacking, nothing kept.
+    let (mut f, archive) = tree_of(&good, &good);
+    f.tree.as_mut().unwrap()[5] ^= 0x40;
+    let end = h.put_bytes(&mut store, &f, &archive);
+    assert!(matches!(end, StoreEvent::Failed { why: StoreFailure::Host, .. }), "{end:?}");
+    assert!(h.nothing_of("clangd") || std::fs::read_dir(h.store_root().join("clangd")).unwrap().next().is_none());
+
+    // An installed copy is not harmed by a later archive that is refused.
+    let (f, archive) = tree_of(&good, &good);
+    assert!(matches!(h.put_bytes(&mut store, &f, &archive), StoreEvent::Done { .. }));
+    let (bad, bad_archive) = tree_of(&with(fixture::special("lib/link", b'2', "/etc/passwd")), &good);
+    assert!(matches!(h.put_bytes(&mut store, &bad, &bad_archive), StoreEvent::Failed { .. }));
+    assert!(clangd_row(&h.rows(&mut store, std::slice::from_ref(&f))).installed, "the copy that was there is whole");
+    assert!(!h.tree(&bad).exists());
+    h.e.finish();
+}
+
+/// gopls is no stored server: the host's Go builds it into Go's own directory, which is often
+/// not on `PATH`. One there is started only when nobody but the user could have put it there
+/// or could replace it: not from a directory the group or everyone may write (a shared
+/// `GOPATH`, `/go` of a container image), and not a file others may write.
+#[test]
+fn a_gopls_in_gos_directory_starts_only_when_it_is_the_users_alone() {
+    let h = host();
+    let bin = h.home.path().join("go").join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let program = bin.join("gopls");
+    std::fs::copy(FAKE, &program).unwrap();
+    let set = |p: &Path, m: u32| std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap();
+    for (dir, file, what) in [(0o775, 0o755, "a directory the group may write"), (0o1777, 0o755, "a sticky directory everyone may write"), (0o755, 0o775, "a file the group may write")] {
+        set(&bin, dir);
+        set(&program, file);
+        let (mut l, key) = h.lsp("gopls", &[], Vec::new(), true);
+        assert_eq!(h.outcome(&mut l, &key), Err("not installed: gopls".into()), "{what}");
+    }
+    set(&bin, 0o755);
+    set(&program, 0o755);
+    let (mut l, key) = h.lsp("gopls", &[], Vec::new(), true);
+    assert_eq!(h.outcome(&mut l, &key), Ok(program.clone()));
     h.e.finish();
 }

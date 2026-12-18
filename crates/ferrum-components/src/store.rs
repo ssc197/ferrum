@@ -6,6 +6,13 @@
 //! version ([`Entry::store_version`]), so an update of Ferrum that names the same server file
 //! finds it installed. Only one copy of a language server is kept: when a file of it has been
 //! checked and is in place, the directories of its other versions are removed.
+//!
+//! A language server of several files (`Entry::tree`) is downloaded as one archive. The archive
+//! is size- and SHA-256-checked like every file, then unpacked (`ferrum_unpack`, with its
+//! bounds) to `<root>/<id>/<version>/tree`, and it is not kept: what is read back later is the
+//! tree, which passes only while the digest of its files equals the entry's ([`verify_tree`]).
+//! Only an archive that is to be sent to another computer is kept as the file it is
+//! ([`Store::commit_archive`]), next to where its tree would be.
 
 use crate::hash::Sha256;
 use crate::manifest::Entry;
@@ -20,6 +27,8 @@ const MISMATCH: &str = "The download did not match the expected checksum. Nothin
 pub enum StoreError {
     Mismatch,
     Size { found: u64, expected: u64 },
+    /// The archive of a several-file component is not one that may be unpacked.
+    Unpack(String),
     Io(String),
 }
 
@@ -27,6 +36,7 @@ impl StoreError {
     pub fn message(&self) -> String {
         match self {
             StoreError::Mismatch => MISMATCH.to_string(),
+            StoreError::Unpack(why) => format!("The download could not be unpacked: {why}. Nothing was installed."),
             StoreError::Size { found, expected } => {
                 format!("The download has the wrong size ({found} bytes, expected {expected}). Nothing was installed.")
             }
@@ -45,12 +55,15 @@ pub enum VerifyError {
     /// them, unlike an [`Io`](VerifyError::Io) error, which may pass. A Windows sharing or lock
     /// violation (another program holds the file) is `Io`.
     Denied,
+    /// The unpacked files of a several-file component are not the expected ones: why.
+    Tree(String),
     Io(String),
 }
 
 impl VerifyError {
     pub fn message(&self) -> String {
         match self {
+            VerifyError::Tree(why) => format!("The installed files did not match the expected checksum ({why})."),
             VerifyError::Missing => "The file is missing.".to_string(),
             VerifyError::NotAFile => "The path is not a regular file.".to_string(),
             VerifyError::Size { found, expected } => {
@@ -131,6 +144,12 @@ impl Store {
         self.root.join(&e.id).join(e.store_version(version)).join(&e.file)
     }
 
+    /// Where the unpacked tree of the several-file component `e` is kept by the Ferrum of
+    /// `version`: next to where its archive would be.
+    pub fn tree_of(&self, e: &Entry, version: &str) -> PathBuf {
+        self.root.join(&e.id).join(e.store_version(version)).join(TREE_DIR)
+    }
+
     pub fn begin(&self) -> io::Result<Partial> {
         ensure_private_dir(&self.root)?;
         let dir = self.root.join(".partial");
@@ -156,7 +175,29 @@ impl Store {
     /// A target that already verifies is kept and the partial is dropped. With a language
     /// server's file checked and in place, the stored copies of its other versions are removed
     /// ([`Store::remove_other_copies`]).
-    pub fn commit(&self, mut p: Partial, e: &Entry, version: &str) -> Result<PathBuf, StoreError> {
+    ///
+    /// The archive of a several-file language server for this platform is unpacked instead
+    /// ([`Store::tree_of`] is what is returned) and not kept; one for another platform cannot
+    /// run here and is kept as the file it is ([`Store::commit_archive`]).
+    pub fn commit(&self, p: Partial, e: &Entry, version: &str) -> Result<PathBuf, StoreError> {
+        let lsp = crate::rules::lsp_id(&e.id);
+        match (e.tree, lsp) {
+            (Some(_), Some((_, platform))) if crate::lsp::this_platform() == Some(platform) => self.commit_tree(p, e, version),
+            (Some(_), _) => self.commit_archive(p, e, version),
+            // A language server is run from the store: its file is a program.
+            (None, _) => self.commit_file(p, e, version, lsp.is_some()),
+        }
+    }
+
+    /// [`Store::commit`] for the archive of a several-file component that is not unpacked here:
+    /// it is kept as a file (to be sent to the computer it is for), and nothing else of the
+    /// component is touched.
+    pub fn commit_archive(&self, p: Partial, e: &Entry, version: &str) -> Result<PathBuf, StoreError> {
+        self.commit_file(p, e, version, false)
+    }
+
+    /// Size, then SHA-256, of what was written to the partial.
+    fn checked(p: &mut Partial, e: &Entry) -> Result<(), StoreError> {
         if p.written != e.size {
             return Err(StoreError::Size { found: p.written, expected: e.size });
         }
@@ -164,19 +205,26 @@ impl Store {
         if digest != e.sha256 {
             return Err(StoreError::Mismatch);
         }
-        plain_component(&e.id).and_then(|_| plain_component(e.store_version(version))).and_then(|_| plain_component(&e.file)).map_err(io_err)?;
         let file = p.file.take().ok_or_else(|| StoreError::Io("partial file is closed".into()))?;
         file.sync_all().map_err(io_err)?;
-        drop(file);
-        // A language server is run from the store: its file is a program.
-        let program = crate::rules::lsp_id(&e.id).is_some();
-        make_read_only(&p.path, program).map_err(io_err)?;
+        Ok(())
+    }
 
-        let target = self.path_of(e, version);
-        let dir = target.parent().map(Path::to_path_buf).unwrap_or_default();
+    /// The directory of `e`'s version, made with the ones above it.
+    fn version_dir(&self, e: &Entry, version: &str) -> Result<PathBuf, StoreError> {
+        plain_component(&e.id).and_then(|_| plain_component(e.store_version(version))).and_then(|_| plain_component(&e.file)).map_err(io_err)?;
+        let dir = self.root.join(&e.id).join(e.store_version(version));
         ensure_private_dir(&self.root).map_err(io_err)?;
         ensure_private_dir(&self.root.join(&e.id)).map_err(io_err)?;
         ensure_private_dir(&dir).map_err(io_err)?;
+        Ok(dir)
+    }
+
+    fn commit_file(&self, mut p: Partial, e: &Entry, version: &str, program: bool) -> Result<PathBuf, StoreError> {
+        Self::checked(&mut p, e)?;
+        let dir = self.version_dir(e, version)?;
+        make_read_only(&p.path, program).map_err(io_err)?;
+        let target = self.path_of(e, version);
 
         if read_verified(&target, e).is_ok() {
             if program {
@@ -191,6 +239,29 @@ impl Store {
         if program {
             self.remove_other_copies(e, version);
         }
+        Ok(target)
+    }
+
+    /// The archive in the partial passed its size and SHA-256: unpack it next to where the tree
+    /// goes and move the tree into place only when every file is written and the digest of the
+    /// files is the entry's. A tree that is in place and verifies is kept. The archive goes with
+    /// the partial. Whatever fails, no tree of this download is left.
+    fn commit_tree(&self, mut p: Partial, e: &Entry, version: &str) -> Result<PathBuf, StoreError> {
+        Self::checked(&mut p, e)?;
+        let (Some(digest), Some(program)) = (e.tree, e.tree_program()) else { return Err(StoreError::Io(format!("{} is not a component of several files", e.id))) };
+        self.version_dir(e, version)?;
+        let target = self.tree_of(e, version);
+        if verify_tree(&target, e).is_ok() {
+            self.remove_other_copies(e, version);
+            return Ok(target);
+        }
+        ferrum_unpack::remove_stale(&target, STALE_UNPACK);
+        let archive = ferrum_platform::private::open_private_read(&p.path).map_err(io_err)?;
+        ferrum_unpack::unpack::<Sha256>(archive, &target, &[program], Some(&digest), &ferrum_unpack::LIMITS).map_err(|err| match err {
+            ferrum_unpack::Error::Refused(why) => StoreError::Unpack(why),
+            ferrum_unpack::Error::Io(why) => StoreError::Io(why),
+        })?;
+        self.remove_other_copies(e, version);
         Ok(target)
     }
 
@@ -307,6 +378,26 @@ impl Store {
         }
         out
     }
+}
+
+/// The directory of a several-file component's unpacked tree, in its version's directory.
+pub const TREE_DIR: &str = "tree";
+
+/// What an unpacking that never ended left behind is deleted when it is older than this.
+const STALE_UNPACK: std::time::Duration = std::time::Duration::from_secs(3600);
+
+/// Is the tree at `dir` the unpacked tree of the several-file component `e`: every file and
+/// directory of it and nothing else, each file with its size and SHA-256, its program one its
+/// owner may run, nothing that others may write (`ferrum_unpack::verify`)? Everything is read.
+/// Returns what the tree looked like, to notice a later change without reading it again
+/// (`ferrum_unpack::stamp`).
+pub fn verify_tree(dir: &Path, e: &Entry) -> Result<ferrum_unpack::TreeStamp, VerifyError> {
+    let (Some(digest), Some(program)) = (e.tree, e.tree_program()) else { return Err(VerifyError::Tree("the component is not one of several files".into())) };
+    ferrum_unpack::verify::<Sha256>(dir, &digest, &[program], &ferrum_unpack::LIMITS).map_err(|err| match err {
+        ferrum_unpack::TreeError::Missing => VerifyError::Missing,
+        ferrum_unpack::TreeError::Mismatch(why) => VerifyError::Tree(why),
+        ferrum_unpack::TreeError::Io(why) => VerifyError::Io(why),
+    })
 }
 
 /// The shape of a version directory name: dot-separated decimal numbers (`0.1.0`), optionally

@@ -7,7 +7,7 @@ use ferrum_remote_proto::wire::{Bytes, Wire, from_slice, to_vec};
 use ferrum_remote_proto::{RemotePath, record};
 
 fn file() -> msg::LspFileW {
-    msg::LspFileW { id: "lsp-taplo-linux-x86_64".into(), file: "ferrum-lsp-taplo-0.1.2-linux-x86_64".into(), size: 4_321, sha256: Bytes(vec![7; 32]) }
+    msg::LspFileW { id: "lsp-taplo-linux-x86_64".into(), file: "ferrum-lsp-taplo-0.1.2-linux-x86_64".into(), size: 4_321, sha256: Bytes(vec![7; 32]), tree: None }
 }
 
 #[test]
@@ -23,9 +23,11 @@ fn the_store_messages_round_trip_and_are_announced() {
         Msg::LspStoreState(msg::LspStoreState {
             id: 3,
             rows: vec![
-                msg::LspStoreRowW { server: "taplo".into(), on_path: Some("/usr/bin/taplo".into()), installed: false },
-                msg::LspStoreRowW { server: "ty".into(), on_path: None, installed: true },
+                msg::LspStoreRowW { server: "taplo".into(), on_path: Some("/usr/bin/taplo".into()), installed: false, bytes: 0 },
+                msg::LspStoreRowW { server: "ty".into(), on_path: None, installed: true, bytes: 0 },
             ],
+            go: None,
+            gopls: None,
         }),
         Msg::LspStorePut(msg::LspStorePut { id: 4, file: file() }),
         Msg::LspStoreData(msg::LspStoreData { id: 4, data: Bytes(vec![1, 2, 3]) }),

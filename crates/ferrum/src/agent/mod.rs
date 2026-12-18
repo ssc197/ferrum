@@ -2018,7 +2018,7 @@ pub fn on_wake(wb: &mut Workbench, cx: &mut Cx) -> bool {
     visible |= chat::at_files::poll(wb);
     for (tag, code) in std::mem::take(&mut wb.agent.task_exits) {
         crate::agent_mode::pane::task_ended(wb, cx, &tag);
-        if !crate::host::connect::task_exited(wb, &tag, code) {
+        if !crate::host::connect::task_exited(wb, &tag, code) && !crate::lsp::gopls::task_exited(wb, &tag, code) {
             welcome::task_exited(wb, &tag, code);
         }
     }

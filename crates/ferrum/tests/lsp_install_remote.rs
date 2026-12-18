@@ -435,7 +435,9 @@ fn the_list_shows_the_hosts_states_installs_and_removes() {
     ));
     let a = read(&first);
     assert_eq!(a["quickInput"]["placeholder"], format!("Language servers in {PLACE}"));
-    assert_eq!(list(&a).len(), 4, "{}", a["quickInput"]);
+    assert_eq!(list(&a).len(), 7, "{}", a["quickInput"]);
+    assert_eq!(row(&a, "clangd"), "Not available for this host");
+    assert_eq!(row(&a, "gopls"), "Not installed (needs Go)");
     assert_eq!(row(&a, "rust-analyzer"), format!("Not installed ({})", size_text(&e.data)));
     assert_eq!(row(&a, "ty"), format!("On PATH ({})", e.bin.join("ty").display()), "the host's login PATH");
     assert_eq!(row(&a, "Marksman"), "Not available for this host");

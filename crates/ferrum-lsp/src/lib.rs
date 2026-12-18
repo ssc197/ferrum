@@ -7,6 +7,7 @@
 pub mod client;
 pub mod completion;
 pub mod edits;
+pub mod gotool;
 pub mod manager;
 pub mod markup;
 pub mod program;
