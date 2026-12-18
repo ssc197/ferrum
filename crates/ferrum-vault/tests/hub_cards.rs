@@ -2438,3 +2438,70 @@ fn a_call_the_vault_cannot_count_is_not_sent() {
     ok(f.fetch(get(STAGE, "/prompts")));
     test_fail_vault_writes(&f.cfg.join(ferrum_vault::store::DIR_NAME), false);
 }
+
+fn hour_now() -> u64 {
+    ferrum_vault::usage::hour_of(std::time::SystemTime::now())
+}
+
+/// Another window sends the key's last call between this window's look at the budget and its
+/// count: the count, taken from the file under its lock, finds no room, and the call waits on
+/// the card instead of going out past the budget.
+#[test]
+fn a_budget_another_window_spends_meanwhile_asks_instead_of_sending() {
+    let mut f = Fx::with(false, catalogs_budget);
+    let root = f.cfg.join(ferrum_vault::store::DIR_NAME);
+    ok(f.fetch(get(STAGE, "/prompts")));
+    let there = root.clone();
+    test_before_vault_write(
+        &root,
+        Box::new(move || {
+            let mut other = VaultFile::open(&there, Unlock::Passphrase(&sv(PASS))).unwrap();
+            other.edit_usage(|u| u.count("catalogs", hour_now())).unwrap();
+        }),
+    );
+    let c = card(f.fetch(get(STAGE, "/prompts")));
+    assert_eq!(c.budget, Some(Budget { used: 2, per_day: 2, more: 2 }));
+    assert_eq!(f.server.requests().len(), 1, "nothing was sent past the budget");
+    assert_eq!(f.vault().usage().used("catalogs", hour_now()), 2, "and nothing was counted for it");
+    // the user's Allow More sends it, counted
+    ok(f.decide(c.call, CardDecision::AllowOnce));
+    assert_eq!(f.vault().usage().used("catalogs", hour_now()), 3);
+}
+
+/// A call refused because too many requests are running is not counted.
+#[test]
+fn a_call_refused_while_too_many_requests_run_is_not_counted() {
+    let mut f = Fx::with(false, |o| {
+        let mut v = catalogs(o);
+        v["limits"]["per_day"] = json!(100);
+        v
+    });
+    let slow = || json!({"connection": STAGE, "method": "GET", "path": "/slow", "query": {"ms": 700}});
+    let ids: Vec<u64> = (0..MAX_FETCHES).map(|_| f.s.send(Fx::call(Some("/w"), ChatMode::Asking, slow()))).collect();
+    assert_eq!(err(f.fetch(get(STAGE, "/prompts"))).0, "rate_limited");
+    let mut left = ids;
+    while !left.is_empty() {
+        if let Event::Finished { id, result } = f.rx.recv_timeout(Duration::from_secs(20)).unwrap() {
+            assert!(matches!(result, Ok(Outcome::Hub(HubReply::Result(_)))), "{result:?}");
+            left.retain(|i| *i != id);
+        }
+    }
+    assert_eq!(f.vault().usage().used("catalogs", hour_now()), MAX_FETCHES as u32, "only the calls that were sent");
+}
+
+/// The vault folder's write lock is held (another window is in the middle of a change that
+/// waits for the user): a call of a budgeted key is refused as not counted after a short wait,
+/// the service goes on, and the call goes out once the lock is free.
+#[test]
+fn a_count_does_not_wait_for_ever_behind_another_windows_write() {
+    let mut f = Fx::with(false, catalogs_budget);
+    let lock = std::fs::File::options().read(true).write(true).open(f.file("vault.lock")).unwrap();
+    lock.lock().unwrap();
+    let t = Instant::now();
+    assert_eq!(err(f.fetch(get(STAGE, "/prompts"))), ("denied".to_string(), NOT_COUNTED.to_string()));
+    assert!(t.elapsed() < Duration::from_secs(8), "{:?}", t.elapsed());
+    assert!(f.server.requests().is_empty());
+    lock.unlock().unwrap();
+    ok(f.fetch(get(STAGE, "/prompts")));
+    assert_eq!(f.vault().usage().used("catalogs", hour_now()), 1);
+}

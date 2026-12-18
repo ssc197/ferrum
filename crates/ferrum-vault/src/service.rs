@@ -1116,6 +1116,18 @@ const NOT_CONFIRMED: &str = "Ferrum could not confirm whether the request was se
 /// `fetch` calls running at once over all chats; one more is refused (`rate_limited`), so an
 /// agent's loop cannot queue unbounded work (the engine runs at most 8 at a time).
 pub const MAX_FETCHES: usize = 16;
+
+/// How long the count of a call waits for the vault folder's write lock before the call is
+/// refused as not counted.
+const COUNT_WAIT: Duration = Duration::from_secs(2);
+
+/// What became of the count of one call ([`Service::count_call`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Count {
+    Counted,
+    Spent,
+    Failed,
+}
 /// The longest error message an agent is given, in characters.
 const MAX_MESSAGE: usize = 300;
 
@@ -3584,6 +3596,18 @@ impl State {
 
     /// [`State::with_vault`] without the deferred list first (its own write).
     fn write_vault(&mut self, f: impl FnOnce(&mut VaultFile) -> Result<(), VaultFileError>) -> Result<(), Failure> {
+        self.write_vault_as(true, f)
+    }
+
+    /// [`Service::write_vault`]; `secrets`: the write may change a secret, the copy or the key
+    /// (false: only the count of calls, and what is built from the secrets is kept).
+    fn write_vault_as(&mut self, secrets: bool, f: impl FnOnce(&mut VaultFile) -> Result<(), VaultFileError>) -> Result<(), Failure> {
+        self.before_vault_write()?;
+        self.write_vault_now(secrets, f)
+    }
+
+    /// What tests put before a vault write (nothing otherwise).
+    fn before_vault_write(&mut self) -> Result<(), Failure> {
         #[cfg(feature = "test-hooks")]
         {
             let root = self.dir.as_ref().map(|d| d.root().to_path_buf());
@@ -3599,6 +3623,11 @@ impl State {
         if self.dir.as_ref().is_some_and(|d| FAIL_VAULT.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|r| r == d.root())) {
             return Err(fail(FailureCode::Io, "vault.bin: refused by the test"));
         }
+        Ok(())
+    }
+
+    /// [`Service::write_vault_as`] after [`Service::before_vault_write`].
+    fn write_vault_now(&mut self, secrets: bool, f: impl FnOnce(&mut VaultFile) -> Result<(), VaultFileError>) -> Result<(), Failure> {
         let slot = self.slot.clone();
         let r = {
             let mut g = slot.write().unwrap_or_else(|e| e.into_inner());
@@ -3606,7 +3635,7 @@ impl State {
                 return Err(fail(FailureCode::VaultLocked, LOCKED));
             };
             let r = f(v);
-            if r.is_ok() {
+            if r.is_ok() && secrets {
                 g.epoch += 1;
             }
             r
@@ -5707,8 +5736,31 @@ impl State {
         // (the first card is the second look, whatever the rule says).
         let first_of_proposed = t.proposed.as_ref().is_some_and(|m| !m.used);
         // A spent budget (the sealed copy's): every request of the key waits for the user, a read the rule allows included
-        let budget = self.spent_budget(&t.name, t.limits.per_day);
-        if budget.is_some() || first_of_proposed || !runs {
+        let mut budget = self.spent_budget(&t.name, t.limits.per_day);
+        // 7. A read the sealed rule allows runs now: counted first, when there is room for one
+        // more request to run (a call that is counted is sent).
+        if budget.is_none() && !first_of_proposed && runs {
+            if self.fetches.len() >= MAX_FETCHES {
+                return err(ToolCode::RateLimited, format!("{MAX_FETCHES} requests are already running; wait for one to finish"));
+            }
+            match self.count_call(&t.name, t.limits.per_day, None) {
+                Count::Counted => {
+                    let by = if verdict == Verdict::Allow { READ_BY_PATH_RULE } else { READ_BY_RULE };
+                    return self.submit_fetch(id, id, (call.chat.clone(), call.window), &engine, target, a.request.clone(), why(by), prepared);
+                }
+                Count::Failed => {
+                    let e = CallError::new(Code::Denied, NOT_COUNTED);
+                    self.hub_record = Some(CallRecord::of_entry(&engine.log_refused(&target, &a.request, &why("not counted"), &e), write));
+                    return Some(engine_error(&e, false));
+                }
+                // spent meanwhile: the card, as for a budget found spent above
+                Count::Spent => {
+                    let n = t.limits.per_day.unwrap_or(0);
+                    budget = self.spent_budget(&t.name, t.limits.per_day).or(Some(Budget { used: n, per_day: n, more: crate::usage::more_for(n) }));
+                }
+            }
+        }
+        {
             if self.cards.len() >= MAX_CARDS {
                 return err(ToolCode::RateLimited, TOO_MANY_WAITING.to_string());
             }
@@ -5735,17 +5787,8 @@ impl State {
             let credentials = credentials(&target);
             let waiting = Waiting { chat: call.chat.clone(), who: call.who.clone(), window: call.window, folder: folder.to_string(), reference: r, request: a.request.clone(), target, approved: prepared, credentials, more: budget.map(|b| b.more), path_rule: asks_by_rule, offer };
             self.cards.insert(id, waiting);
-            return Some(HubReply::NeedsCard(Box::new(facts)));
+            Some(HubReply::NeedsCard(Box::new(facts)))
         }
-        // 7. A read the sealed rule allows runs now.
-        let (name, per_day) = (t.name.clone(), t.limits.per_day);
-        if !self.count_call(&name, per_day, None) {
-            let e = CallError::new(Code::Denied, NOT_COUNTED);
-            self.hub_record = Some(CallRecord::of_entry(&engine.log_refused(&target, &a.request, &why("not counted"), &e), write));
-            return Some(engine_error(&e, false));
-        }
-        let by = if verdict == Verdict::Allow { READ_BY_PATH_RULE } else { READ_BY_RULE };
-        self.submit_fetch(id, id, (call.chat.clone(), call.window), &engine, target, a.request.clone(), why(by), prepared)
     }
 
     /// The vault folder's `usage.json` and the hour now (None: no folder open).
@@ -5776,25 +5819,57 @@ impl State {
     /// One agent's call of `template` is about to be sent: counted first when the key has a
     /// budget (after `more` calls the user allowed on its card), in `vault.bin` (one write of
     /// its own: nothing else goes with an agent's call) and then, as before, in `usage.json`.
-    /// False: the vault could not take the count, and the call is not to be sent (a budget
-    /// nobody counts is no budget). A key without a budget writes nothing and is true.
-    fn count_call(&mut self, template: &str, per_day: Option<u32>, more: Option<u32>) -> bool {
-        if per_day.is_none() {
-            return true;
+    /// `Failed`: the vault could not take the count, and the call is not to be sent (a budget
+    /// nobody counts is no budget). `Spent`: the budget has no room for it as the vault file
+    /// holds the count at this moment, under its write lock (another window counted since
+    /// this one looked), and nothing was counted: the call needs the user's card. Never for a
+    /// call the user allowed (`more`). A key without a budget writes nothing and is `Counted`.
+    fn count_call(&mut self, template: &str, per_day: Option<u32>, more: Option<u32>) -> Count {
+        let Some(per_day) = per_day else { return Count::Counted };
+        let Some((root, mut u, now)) = self.usage_now() else { return Count::Failed };
+        // The lock first, and not for ever: a window that asks the user for its vault's key
+        // holds it meanwhile, and this thread serves every other command.
+        if let Err(e) = self.before_vault_write() {
+            log::warn!("vault: a call could not be counted in vault.bin: {}", e.message);
+            return Count::Failed;
         }
-        let Some((root, mut u, now)) = self.usage_now() else { return false };
-        let written = self.write_vault(|v| {
-            v.edit_usage(|u| {
-                if let Some(m) = more {
-                    u.allow_more(template, m, now);
-                }
-                u.count(template, now);
-                u.prune(now);
-            })
+        let held = match VaultFile::lock_within(&root, COUNT_WAIT) {
+            Ok(Some(held)) => held,
+            Ok(None) => {
+                log::warn!("vault: a call could not be counted in vault.bin: another window is writing the vault");
+                return Count::Failed;
+            }
+            Err(e) => {
+                log::warn!("vault: a call could not be counted in vault.bin: {}", e.kind());
+                return Count::Failed;
+            }
+        };
+        let in_file = u.used(template, now);
+        let mut fits = true;
+        let written = self.write_vault_now(false, |v| {
+            v.edit_usage_locked(
+                |u| {
+                    if let Some(m) = more {
+                        u.allow_more(template, m, now);
+                    }
+                    let s = u.spent(template, per_day, now);
+                    if more.is_none() && s.used.max(in_file) >= s.allowed {
+                        fits = false;
+                        return;
+                    }
+                    u.count(template, now);
+                    u.prune(now);
+                },
+                &held,
+            )
         });
+        drop(held);
         if let Err(e) = written {
             log::warn!("vault: a call could not be counted in vault.bin: {}", e.message);
-            return false;
+            return Count::Failed;
+        }
+        if !fits {
+            return Count::Spent;
         }
         if let Some(m) = more {
             u.allow_more(template, m, now);
@@ -5805,7 +5880,7 @@ impl State {
         }
         // the Vault view shows the count
         self.dirty = true;
-        true
+        Count::Counted
     }
 
     /// [`Snapshot::budget_used`].
@@ -6008,7 +6083,7 @@ impl State {
         // the mark of a proposed key not used yet becomes used once this request was sent
         let mark = t.proposed.as_ref().is_some_and(|m| !m.used).then(|| w.reference.template.clone());
         let (name, per_day) = (t.name.clone(), t.limits.per_day);
-        if !self.count_call(&name, per_day, w.more) {
+        if self.count_call(&name, per_day, w.more) != Count::Counted {
             self.hub_record = Some(CallRecord::of_entry(&engine.log_refused(&target, &w.request, &ctx("not counted"), &CallError::new(Code::Denied, NOT_COUNTED)), w_write));
             return err(ToolCode::Denied, NOT_COUNTED);
         }

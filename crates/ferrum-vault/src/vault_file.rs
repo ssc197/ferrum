@@ -1746,7 +1746,21 @@ impl VaultFile {
     /// what another window wrote since this handle loaded it (one write; none when `f` changed
     /// nothing). A call another window counted meanwhile is kept.
     pub fn edit_usage(&mut self, f: impl FnOnce(&mut Usage)) -> Result<(), VaultFileError> {
-        let _lock = WriteLock::take(&self.dir)?;
+        let held = WriteLock::take(&self.dir)?;
+        self.edit_usage_locked(f, &held)
+    }
+
+    /// The vault folder's write lock, waited for no longer than `wait` (None: still held, for
+    /// instance by a window that is asking the user for its vault's key). For
+    /// [`VaultFile::edit_usage_locked`]: taken before anything else is held, so nothing waits
+    /// behind a count that waits.
+    pub(crate) fn lock_within(dir: &Path, wait: std::time::Duration) -> io::Result<Option<WriteLock>> {
+        WriteLock::take_within(dir, wait)
+    }
+
+    /// [`VaultFile::edit_usage`] under the write lock the caller holds. `f` sees the count as
+    /// the file holds it now, whatever this handle had read.
+    pub(crate) fn edit_usage_locked(&mut self, f: impl FnOnce(&mut Usage), _held: &WriteLock) -> Result<(), VaultFileError> {
         self.reload_if_changed()?;
         let mut u = self.plain.usage.clone();
         f(&mut u);
