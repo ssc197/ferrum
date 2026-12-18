@@ -6,6 +6,14 @@
 //!
 //! gopls is built there by the user's Go, and that directory is often not on `PATH`: a `gopls`
 //! that `PATH` does not have is looked for there ([`find`]).
+//!
+//! `PATH` is the user's own choice of where programs come from; this directory is one Ferrum
+//! looks in by itself. So, on Unix, a program there is taken only when nobody but the user
+//! (or root) could have put it there or could replace it ([`refusal`]): the file and its
+//! directory belong to the user or to root, and neither the group nor others may write
+//! either. A shared `GOPATH` that a group may write, or the world-writable `/go` of a
+//! container image, is a place where another user of the machine could leave a `gopls`.
+//! Windows has no such check here: the file is taken as it is found, as a program on `PATH` is.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -60,7 +68,50 @@ pub fn find(name: &str, env: &dyn Fn(&str) -> Option<OsString>) -> Option<PathBu
     let var = |n: &str| env(n).or_else(|| std::env::var_os(n));
     let file = if cfg!(windows) { format!("{name}.exe") } else { name.to_string() };
     let candidate = bin_dir(&var)?.join(file);
-    crate::resolve_program(candidate.to_str()?, None, Path::new("/")).ok()
+    let program = crate::resolve_program(candidate.to_str()?, None, Path::new("/")).ok()?;
+    if let Some(why) = refusal(&program) {
+        log::warn!("`{}` is not used: {why}", program.display());
+        return None;
+    }
+    Some(program)
+}
+
+/// Why the program at `path`, in a directory Ferrum looked in by itself, is not started
+/// (`None`: it may be). Unix: the file (what a link at its name points to) and the directory
+/// it lies in must belong to the user or to root, and neither the group nor others may write
+/// either of them. Elsewhere there is no such rule.
+pub fn refusal(path: &Path) -> Option<String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        // SAFETY: `geteuid` has no preconditions and cannot fail.
+        let me = unsafe { libc::geteuid() };
+        let real = match std::fs::canonicalize(path) {
+            Ok(real) => real,
+            Err(e) => return Some(format!("{e}")),
+        };
+        let mut checked = vec![(real.clone(), "it")];
+        // Both directories: the one Go names, and the one the program really lies in.
+        for dir in [path.parent(), real.parent()].into_iter().flatten() {
+            if !checked.iter().any(|(p, _)| p == dir) {
+                checked.push((dir.to_path_buf(), "its directory"));
+            }
+        }
+        for (p, what) in checked {
+            let m = match std::fs::metadata(&p) {
+                Ok(m) => m,
+                Err(e) => return Some(format!("{}: {e}", p.display())),
+            };
+            if m.uid() != me && m.uid() != 0 {
+                return Some(format!("{what} ({}) belongs to another user", p.display()));
+            }
+            if m.mode() & 0o022 != 0 {
+                return Some(format!("{what} ({}) is writable by other users", p.display()));
+            }
+        }
+    }
+    let _ = path;
+    None
 }
 
 #[cfg(test)]
@@ -107,6 +158,7 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let bin = d.path().join("gobin");
         std::fs::create_dir(&bin).unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
         let env = vars(&[("GOBIN", bin.to_str().unwrap()), ("GOENV", "off")]);
         assert_eq!(find("gopls", &env), None);
         std::fs::write(bin.join("gopls"), "#!/bin/sh\n").unwrap();
@@ -114,5 +166,49 @@ mod tests {
         std::fs::set_permissions(bin.join("gopls"), std::fs::Permissions::from_mode(0o755)).unwrap();
         assert_eq!(find("gopls", &env), Some(bin.join("gopls")));
         assert_eq!(find("other", &env), None);
+    }
+
+    /// Go's directory is not on `PATH`, so nothing but this check stands between what lies
+    /// there and a start: a program another user could have put there, or could replace, is
+    /// not found.
+    #[cfg(unix)]
+    #[test]
+    fn a_program_others_could_have_written_is_not_found() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let bin = d.path().join("gobin");
+        std::fs::create_dir(&bin).unwrap();
+        let program = bin.join("gopls");
+        std::fs::write(&program, "#!/bin/sh\n").unwrap();
+        let set = |p: &Path, mode: u32| std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode)).unwrap();
+        let env = vars(&[("GOBIN", bin.to_str().unwrap()), ("GOENV", "off")]);
+        for (dir, file, found, what) in [
+            (0o755, 0o755, true, "the user's own, written by nobody else"),
+            (0o700, 0o500, true, "private"),
+            (0o775, 0o755, false, "a directory the group may write"),
+            (0o1777, 0o755, false, "a directory everyone may write, sticky or not"),
+            (0o757, 0o755, false, "a directory others may write"),
+            (0o755, 0o775, false, "a file the group may write"),
+            (0o755, 0o757, false, "a file others may write"),
+        ] {
+            set(&bin, dir);
+            set(&program, file);
+            assert_eq!(find("gopls", &env).is_some(), found, "{what}");
+            assert_eq!(refusal(&program).is_none(), found, "{what}");
+        }
+        set(&bin, 0o755);
+        set(&program, 0o755);
+        // A link in the user's own directory is the user's choice; what it names is checked.
+        let elsewhere = d.path().join("shared");
+        std::fs::create_dir(&elsewhere).unwrap();
+        std::fs::rename(&program, elsewhere.join("gopls")).unwrap();
+        std::os::unix::fs::symlink(elsewhere.join("gopls"), &program).unwrap();
+        set(&elsewhere, 0o755);
+        assert_eq!(find("gopls", &env), Some(program.clone()));
+        set(&elsewhere, 0o777);
+        assert_eq!(find("gopls", &env), None, "the program the link names lies where others may write");
+        set(&elsewhere, 0o755);
+        set(&elsewhere.join("gopls"), 0o777);
+        assert_eq!(find("gopls", &env), None, "the program the link names may be written by others");
     }
 }

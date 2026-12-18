@@ -101,6 +101,7 @@ impl Env {
     /// Put the "language server" at `dir/gopls`.
     fn put_gopls(&self, dir: &Path) {
         std::fs::create_dir_all(dir).unwrap();
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755)).unwrap();
         std::fs::copy(FAKE, dir.join("gopls")).unwrap();
         std::fs::set_permissions(dir.join("gopls"), std::fs::Permissions::from_mode(0o755)).unwrap();
     }
@@ -390,4 +391,28 @@ fn a_failed_build_is_said_and_can_be_tried_again() {
     assert!(items(&st).iter().any(|i| i == LABEL), "{:?}", items(&st));
     assert_eq!(e.go_runs(), [INSTALL_ARGS]);
     assert_eq!(e.starts(), 0);
+}
+
+/// Go's directory is not on `PATH`: a gopls there is started only when nobody but the user
+/// could have put it there or could replace it. One in a directory the group or everyone may
+/// write (a shared `GOPATH`), or a file others may write, is not started: gopls is missing, as
+/// if it were not there.
+#[test]
+fn a_gopls_others_could_have_written_is_not_started() {
+    for (dir_mode, file_mode, what) in [(0o775, 0o755, "a directory the group may write"), (0o1777, 0o755, "a sticky directory everyone may write"), (0o755, 0o757, "a file others may write")] {
+        let e = env();
+        e.put_gopls(&e.go_bin());
+        std::fs::set_permissions(e.go_bin().join("gopls"), std::fs::Permissions::from_mode(file_mode)).unwrap();
+        std::fs::set_permissions(e.go_bin(), std::fs::Permissions::from_mode(dir_mode)).unwrap();
+        let st = e.run(&format!("settle\n{MISSING}\nsettle\n{LIST}"));
+        assert_eq!(st["lsp"]["servers"][0]["status"], "NotInstalled", "{what}: {}", st["lsp"]);
+        assert_eq!(e.starts(), 0, "{what}: it ran");
+        assert_eq!(gopls_row(&st), "Not installed (needs Go)", "{what}");
+        // Made the user's own alone, it is the user's program.
+        std::fs::set_permissions(e.go_bin(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(e.go_bin().join("gopls"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let st = e.run(&format!("settle\n{READY}\nsettle"));
+        assert_eq!(st["lsp"]["servers"][0]["status"], "Ready", "{what}: {}", st["lsp"]);
+        assert_eq!(e.starts(), 1, "{what}");
+    }
 }

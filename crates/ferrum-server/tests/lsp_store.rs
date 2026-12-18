@@ -748,3 +748,28 @@ fn an_archive_the_host_refuses_leaves_nothing() {
     assert!(!h.tree(&bad).exists());
     h.e.finish();
 }
+
+/// gopls is no stored server: the host's Go builds it into Go's own directory, which is often
+/// not on `PATH`. One there is started only when nobody but the user could have put it there
+/// or could replace it: not from a directory the group or everyone may write (a shared
+/// `GOPATH`, `/go` of a container image), and not a file others may write.
+#[test]
+fn a_gopls_in_gos_directory_starts_only_when_it_is_the_users_alone() {
+    let h = host();
+    let bin = h.home.path().join("go").join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let program = bin.join("gopls");
+    std::fs::copy(FAKE, &program).unwrap();
+    let set = |p: &Path, m: u32| std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap();
+    for (dir, file, what) in [(0o775, 0o755, "a directory the group may write"), (0o1777, 0o755, "a sticky directory everyone may write"), (0o755, 0o775, "a file the group may write")] {
+        set(&bin, dir);
+        set(&program, file);
+        let (mut l, key) = h.lsp("gopls", &[], Vec::new(), true);
+        assert_eq!(h.outcome(&mut l, &key), Err("not installed: gopls".into()), "{what}");
+    }
+    set(&bin, 0o755);
+    set(&program, 0o755);
+    let (mut l, key) = h.lsp("gopls", &[], Vec::new(), true);
+    assert_eq!(h.outcome(&mut l, &key), Ok(program.clone()));
+    h.e.finish();
+}
