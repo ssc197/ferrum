@@ -472,7 +472,6 @@ pub fn same_as_sealed(file: &Template, copy: &Template) -> bool {
     if unsealed_source(copy, file).is_none() {
         return false;
     }
-    let mut s = s;
     if let Some(o) = s.openapi.as_mut() {
         o.source = String::new();
     }

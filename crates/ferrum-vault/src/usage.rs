@@ -4,8 +4,9 @@
 //! * Only numbers: a key's name, an hour, how many calls were sent and how many more the user
 //!   allowed on a card in that hour. Never a request, a path or a secret.
 //! * The count a budget is judged on is kept inside `vault.bin` (`VaultFile::usage`), written
-//!   under the vault's write lock after each counted call, so windows sharing a vault folder
-//!   share it and a program that cannot open the vault cannot take a call off it or add room.
+//!   under the vault's write lock before each counted call is sent (a call the vault cannot
+//!   count is not sent), so windows sharing a vault folder share it and a program that cannot
+//!   open the vault cannot take a call off it or add room.
 //! * `usage.json`, in the vault folder, holds the same numbers in the clear. It is written
 //!   after each count and read before each check, and believed only where it counts MORE
 //!   calls than the vault (a window of an older version counts only there); what it says the
@@ -108,16 +109,6 @@ impl Usage {
         h.extra = h.extra.saturating_add(n);
     }
 
-    /// Every hour of `other` added to this count.
-    pub fn add(&mut self, other: &Usage) {
-        for (key, hours) in &other.keys {
-            for (hour, o) in hours {
-                let h = self.keys.entry(key.clone()).or_default().entry(*hour).or_default();
-                h.used = h.used.saturating_add(o.used);
-                h.extra = h.extra.saturating_add(o.extra);
-            }
-        }
-    }
 }
 
 /// How many one "Allow More" adds for a budget of `per_day`.
@@ -185,18 +176,6 @@ mod tests {
         assert_eq!(u.spent("a", 5, 10), Spent { used: 5, allowed: 7 });
         assert!(u.spent("a", 5, 10).fits());
         assert_eq!(u.spent("a", 5, 34), Spent { used: 0, allowed: 5 }, "both left the window together");
-    }
-
-    #[test]
-    fn a_count_added_to_another_keeps_both() {
-        let mut u = Usage::default();
-        u.count("a", 10);
-        let mut more = Usage::default();
-        more.count("a", 10);
-        more.count("a", 11);
-        more.allow_more("b", 3, 11);
-        u.add(&more);
-        assert_eq!((u.used("a", 11), u.spent("b", 1, 11)), (3, Spent { used: 0, allowed: 4 }));
     }
 
     #[test]

@@ -42,6 +42,7 @@ const FILES_CHANGED: &str = "the vault's files changed; nothing was sent";
 const NO_GRANT: &str = "reads in this folder cannot be allowed for this request; nothing was sent";
 const WAITING: &str = "too many requests are waiting for you";
 const NOT_SAVED: &str = "the grant could not be saved; nothing was sent";
+const NOT_COUNTED: &str = "the call could not be counted against the key's daily budget; nothing was sent";
 const GONE: &str = "the request is no longer waiting";
 const CANCELLED_WHILE_SENT: &str = "the call was cancelled while its request was being sent; it may have been applied, so check before sending it again";
 const MAY_HAVE_BEEN_SENT: &str = "the connection was lost after the request was sent; it may have been applied, so check before sending it again";
@@ -2411,20 +2412,28 @@ fn a_call_of_a_key_without_a_budget_writes_nothing_to_the_vault() {
 }
 
 #[test]
-fn a_call_the_vault_could_not_count_counts_all_the_same() {
+fn a_call_the_vault_cannot_count_is_not_sent() {
     let mut f = Fx::with(false, catalogs_budget);
     let root = f.cfg.join(ferrum_vault::store::DIR_NAME);
+    ok(f.fetch(get(STAGE, "/prompts")));
     test_fail_vault_writes(&root, true);
-    spend(&mut f);
-    std::fs::remove_file(f.file(ferrum_vault::usage::USAGE_FILE)).unwrap();
+    assert_eq!(err(f.fetch(get(STAGE, "/prompts"))), ("denied".to_string(), NOT_COUNTED.to_string()));
+    assert_eq!(f.server.requests().len(), 1, "nothing was sent");
+    test_fail_vault_writes(&root, false);
+    // the refused call took nothing off the budget
+    ok(f.fetch(get(STAGE, "/prompts")));
     let c = card(f.fetch(get(STAGE, "/prompts")));
     assert_eq!(c.budget, Some(Budget { used: 2, per_day: 2, more: 2 }));
-    // the next counted call writes them all, with what Allow More added
+    // nor does Allow More send a call it cannot count
+    test_fail_vault_writes(&root, true);
+    assert_eq!(err(f.decide(c.call, CardDecision::AllowOnce)), ("denied".to_string(), NOT_COUNTED.to_string()));
     test_fail_vault_writes(&root, false);
-    ok(f.decide(c.call, CardDecision::AllowOnce));
-    std::fs::remove_file(f.file(ferrum_vault::usage::USAGE_FILE)).unwrap();
-    f.restart();
-    f.run(Command::Unlock { passphrase: sv(PASS) }).unwrap();
+    assert_eq!(f.server.requests().len(), 2);
+    assert_eq!(card(f.fetch(get(STAGE, "/prompts"))).budget, Some(Budget { used: 2, per_day: 2, more: 2 }));
+    // a key without a budget is sent as before
+    drop(f);
+    let mut f = Fx::with(false, catalogs);
+    test_fail_vault_writes(&f.cfg.join(ferrum_vault::store::DIR_NAME), true);
     ok(f.fetch(get(STAGE, "/prompts")));
-    assert_eq!(card(f.fetch(get(STAGE, "/prompts"))).budget, Some(Budget { used: 4, per_day: 2, more: 2 }));
+    test_fail_vault_writes(&f.cfg.join(ferrum_vault::store::DIR_NAME), false);
 }

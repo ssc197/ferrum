@@ -1104,6 +1104,8 @@ const CHANGED_SINCE: &str = "the connection changed since you approved; nothing 
 const FILES_CHANGED: &str = "the vault's files changed; nothing was sent";
 const NO_GRANT: &str = "reads in this folder cannot be allowed for this request; nothing was sent";
 const NOT_SAVED: &str = "the grant could not be saved; nothing was sent";
+/// A call of a key with a daily budget is sent only once it is counted in the vault.
+const NOT_COUNTED: &str = "the call could not be counted against the key's daily budget; nothing was sent";
 /// The answer to a decision on a call that no longer waits: nothing was sent.
 pub const NOT_WAITING: &str = "the request is no longer waiting";
 const CANCELLED: &str = "the call was cancelled";
@@ -1955,9 +1957,6 @@ struct State {
     /// `GRANTS_NOT_RECORDED` was told since the vault last opened:
     /// a record that keeps failing at each command is told once, not at every command.
     grants_told: bool,
-    /// Agents' calls (and what the user allowed on budget cards) that `vault.bin` could not
-    /// take yet: they count, and are written with the next call counted.
-    uncounted: crate::usage::Usage,
     /// The deferred list did not reach `vault.bin` (why): no other vault write until it did.
     deferred_failed: Option<String>,
     /// Tests: saves are not refused while an entry is changed (`test-hooks` only).
@@ -2073,7 +2072,6 @@ impl State {
             probe_pending: false,
             last_created: None,
             grants_told: false,
-            uncounted: crate::usage::Usage::default(),
             deferred_failed: None,
             #[cfg(feature = "test-hooks")]
             skip_changed: false,
@@ -5730,12 +5728,13 @@ impl State {
         }
         // 7. A read the sealed rule allows runs now.
         let (name, per_day) = (t.name.clone(), t.limits.per_day);
-        let by = if verdict == Verdict::Allow { READ_BY_PATH_RULE } else { READ_BY_RULE };
-        let sent = self.submit_fetch(id, id, (call.chat.clone(), call.window), &engine, target, a.request.clone(), why(by), prepared);
-        if sent.is_none() {
-            self.count_call(&name, per_day, None);
+        if !self.count_call(&name, per_day, None) {
+            let e = CallError::new(Code::Denied, NOT_COUNTED);
+            self.hub_record = Some(CallRecord::of_entry(&engine.log_refused(&target, &a.request, &why("not counted"), &e), write));
+            return Some(engine_error(&e, false));
         }
-        sent
+        let by = if verdict == Verdict::Allow { READ_BY_PATH_RULE } else { READ_BY_RULE };
+        self.submit_fetch(id, id, (call.chat.clone(), call.window), &engine, target, a.request.clone(), why(by), prepared)
     }
 
     /// The vault folder's `usage.json` and the hour now (None: no folder open).
@@ -5746,13 +5745,11 @@ impl State {
     }
 
     /// `template` against a budget of `per_day` at the hour `now`. The count and what the user
-    /// allowed on cards are the vault's (`VaultFile::usage`, with what this run could not write
-    /// there yet): no plain file takes a call off the count or adds room. `file` (`usage.json`)
-    /// is believed only where it counts more calls (a window of an older version counts there).
+    /// allowed on cards are the vault's (`VaultFile::usage`): no plain file takes a call off
+    /// the count or adds room. `file` (`usage.json`) is believed only where it counts more
+    /// calls (a window of an older version counts there).
     fn spent_of(&self, template: &str, per_day: u32, file: &crate::usage::Usage, now: u64) -> crate::usage::Spent {
-        let mut u = self.slot.read().unwrap_or_else(|e| e.into_inner()).vault.as_ref().map(|v| v.usage().clone()).unwrap_or_default();
-        u.add(&self.uncounted);
-        let s = u.spent(template, per_day, now);
+        let s = self.slot.read().unwrap_or_else(|e| e.into_inner()).vault.as_ref().map_or(crate::usage::Spent { used: 0, allowed: per_day }, |v| v.usage().spent(template, per_day, now));
         crate::usage::Spent { used: s.used.max(file.used(template, now)), allowed: s.allowed }
     }
 
@@ -5765,30 +5762,28 @@ impl State {
         (!s.fits()).then(|| Budget { used: s.used, per_day: n, more: crate::usage::more_for(n) })
     }
 
-    /// One agent's call of `template` was sent: counted when the key has a budget (after `more`
-    /// calls the user allowed on its card), in `vault.bin` (one write of its own: nothing else
-    /// goes with an agent's call) and, as before, in `usage.json`. A count the vault could not
-    /// take is kept in memory, counts all the same, and goes with the next one.
-    fn count_call(&mut self, template: &str, per_day: Option<u32>, more: Option<u32>) {
+    /// One agent's call of `template` is about to be sent: counted first when the key has a
+    /// budget (after `more` calls the user allowed on its card), in `vault.bin` (one write of
+    /// its own: nothing else goes with an agent's call) and then, as before, in `usage.json`.
+    /// False: the vault could not take the count, and the call is not to be sent (a budget
+    /// nobody counts is no budget). A key without a budget writes nothing and is true.
+    fn count_call(&mut self, template: &str, per_day: Option<u32>, more: Option<u32>) -> bool {
         if per_day.is_none() {
-            return;
+            return true;
         }
-        let Some((root, mut u, now)) = self.usage_now() else { return };
-        if let Some(m) = more {
-            self.uncounted.allow_more(template, m, now);
-        }
-        self.uncounted.count(template, now);
-        self.uncounted.prune(now);
-        let owed = self.uncounted.clone();
+        let Some((root, mut u, now)) = self.usage_now() else { return false };
         let written = self.write_vault(|v| {
             v.edit_usage(|u| {
-                u.add(&owed);
+                if let Some(m) = more {
+                    u.allow_more(template, m, now);
+                }
+                u.count(template, now);
                 u.prune(now);
             })
         });
-        match written {
-            Ok(()) => self.uncounted = crate::usage::Usage::default(),
-            Err(e) => log::warn!("vault: a call could not be counted in vault.bin: {}", e.message),
+        if let Err(e) = written {
+            log::warn!("vault: a call could not be counted in vault.bin: {}", e.message);
+            return false;
         }
         if let Some(m) = more {
             u.allow_more(template, m, now);
@@ -5799,6 +5794,7 @@ impl State {
         }
         // the Vault view shows the count
         self.dirty = true;
+        true
     }
 
     /// [`Snapshot::budget_used`].
@@ -6001,14 +5997,15 @@ impl State {
         // the mark of a proposed key not used yet becomes used once this request was sent
         let mark = t.proposed.as_ref().is_some_and(|m| !m.used).then(|| w.reference.template.clone());
         let (name, per_day) = (t.name.clone(), t.limits.per_day);
+        if !self.count_call(&name, per_day, w.more) {
+            self.hub_record = Some(CallRecord::of_entry(&engine.log_refused(&target, &w.request, &ctx("not counted"), &CallError::new(Code::Denied, NOT_COUNTED)), w_write));
+            return err(ToolCode::Denied, NOT_COUNTED);
+        }
         let r = self.submit_fetch(id, call, (w.chat, w.window), &engine, target, w.request, approved_ctx, w.approved);
         if let Some(running) = self.fetches.get_mut(&id) {
             running.mark_used = mark;
             // the request runs: its record, however it ends, says what became of the rule
             running.cancel_record.path_rule_added = self.hub_path_rule.take();
-        }
-        if r.is_none() {
-            self.count_call(&name, per_day, w.more);
         }
         r
     }
