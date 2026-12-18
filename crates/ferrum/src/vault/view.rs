@@ -508,7 +508,7 @@ pub fn tooltip(wb: &Workbench, h: &CHit) -> Option<String> {
 pub fn menu_items(kind: CKind, previous: bool, on: bool) -> Vec<(&'static str, &'static str)> {
     // a single connection: its own few entries
     if kind == CKind::Key {
-        let mut v = vec![("Change key...", "vault.changeKey"), ("Test", "vault.test"), ("Advanced...", "vault.edit"), ("", ""), ("Rename...", "vault.rename")];
+        let mut v = vec![("Change key...", "vault.changeKey"), ("Test", "vault.test"), ("Advanced...", "vault.edit"), ("Path Rules...", "vault.pathRules"), ("", ""), ("Rename...", "vault.rename")];
         v.push((if on { "Turn Off for This Folder" } else { "Turn On for This Folder..." }, "vault.turnOnForFolder"));
         v.push(("", ""));
         if previous {
@@ -1103,6 +1103,13 @@ mod tests {
 
     fn labels(kind: CKind, previous: bool) -> Vec<&'static str> {
         menu_items(kind, previous, false).into_iter().filter(|(_, c)| !c.is_empty()).map(|(l, _)| l).collect()
+    }
+
+    #[test]
+    fn a_keys_menu_opens_its_path_rules() {
+        let menu = menu_items(CKind::Key, false, true);
+        let at = menu.iter().position(|e| *e == ("Advanced...", "vault.edit")).expect("Advanced...");
+        assert_eq!(menu[at + 1], ("Path Rules...", "vault.pathRules"));
     }
 
     #[test]

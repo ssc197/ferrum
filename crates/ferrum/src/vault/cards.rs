@@ -22,7 +22,7 @@ use ferrum_agent::bridge::claude::hub::TOOL_TIMEOUT_MS;
 use ferrum_agent::policy::{reveal, reveal_text};
 use ferrum_agent::runtime::{Choice, ConnectionCard, McpReqId, PromptId};
 use ferrum_gfx::{Color, Cx, FontId, Point, Rect, Scene, TextStyle};
-use ferrum_vault::service::{CardDecision, CardFacts, Command, Failure, HubReply, Outcome};
+use ferrum_vault::service::{CardDecision, CardFacts, Command, Failure, HubReply, Outcome, PathRuleAsk};
 use std::time::Duration;
 
 /// The start of the fact that names the headers a request of the local address left out.
@@ -52,6 +52,21 @@ pub const PROPOSED_FIRST_UNKNOWN: &str = "Your key goes to {host}. Proposed by a
 pub const PROPOSED_FACT: &str = "Set up from {agent}'s proposal on {date}";
 /// [`PROPOSED_FACT`] for a mark whose agent or date Ferrum does not know.
 pub const PROPOSED_FACT_UNKNOWN: &str = "Set up from an agent's proposal";
+
+/// Why a read asks although the key's reads setting or the folder would let it run: none of
+/// the key's path rules allows it.
+pub const NO_PATH_RULE: &str = "No path rule allows this read";
+/// ... or one of them says ask for this path.
+pub const PATH_RULE_ASKS: &str = "A path rule asks for this path";
+/// The rule "Always Allow <method> <pattern>" adds, whole (the button may be narrower than it).
+pub const ADDS_PATH_RULE: &str = "Always Allow adds this path rule to {key}: allow {method} {pattern}";
+/// Before the key's name in it when the key has more than one environment, more than one
+/// project, or both: a key's rules are for all of them.
+pub const EVERY_ENVIRONMENT: &str = "every environment of ";
+pub const EVERY_PROJECT: &str = "every project of ";
+pub const EVERY_ENVIRONMENT_AND_PROJECT: &str = "every environment and project of ";
+/// Under it when the pattern holds a `*`.
+pub const ALSO_ALLOWS: &str = "Also allows every other path of this shape.";
 
 /// The host of `url` as the request goes to it (with its port when the URL names one): what
 /// follows the scheme up to the path, the query or the fragment, without user info. Whole,
@@ -164,6 +179,28 @@ pub fn card_of(facts: &CardFacts, agent_name: &str, rpc_id: &str) -> ConnectionC
     if facts.added_after_grant {
         shown.push(ADDED_AFTER_GRANT.to_string());
     }
+    // why a read asks although reads are allowed: the key's path rules
+    match facts.path_rule {
+        Some(PathRuleAsk::NoRuleAllows) => shown.push(NO_PATH_RULE.to_string()),
+        Some(PathRuleAsk::RuleAsks) => shown.push(PATH_RULE_ASKS.to_string()),
+        None => {}
+    }
+    // the rule the card offers to add, as the service made it: shown whole, and what else it allows
+    let allow_path = facts.allow_path.as_ref().filter(|_| facts.path_rule == Some(PathRuleAsk::NoRuleAllows) && !facts.write && !facts.deletes && !facts.protected && facts.budget.is_none());
+    if let Some(o) = allow_path {
+        // how far the rule reaches is the service's word (its own count of the key's
+        // environments and projects), never read from the files here
+        let key = match (o.environments, o.projects) {
+            (false, false) => one_line(&facts.template),
+            (true, false) => format!("{EVERY_ENVIRONMENT}{}", one_line(&facts.template)),
+            (false, true) => format!("{EVERY_PROJECT}{}", one_line(&facts.template)),
+            (true, true) => format!("{EVERY_ENVIRONMENT_AND_PROJECT}{}", one_line(&facts.template)),
+        };
+        shown.push(ADDS_PATH_RULE.replace("{key}", &key).replace("{method}", &one_line(&o.method)).replace("{pattern}", &one_line(&o.pattern)));
+        if o.wildcard() {
+            shown.push(ALSO_ALLOWS.to_string());
+        }
+    }
     shown.push(one_line(&facts.auth_fact));
     // a key set up from an agent's proposal: the warning until it was used once (painted above
     // the buttons, `FactPlace::Proposed`), then one plain fact
@@ -221,6 +258,7 @@ pub fn card_of(facts: &CardFacts, agent_name: &str, rpc_id: &str) -> ConnectionC
         facts: shown,
         reason,
         reads_grant_label,
+        allow_path: allow_path.map(|o| (one_line(&o.method), one_line(&o.pattern))),
         rpc_id: one_line(rpc_id),
         limit: false,
         budget_more: facts.budget.map(|b| b.more),
@@ -253,6 +291,7 @@ pub fn limit_card(made: u32, rpc_id: &str) -> ConnectionCard {
         facts: vec![format!("This turn made {} requests. Continue?", thousands(made as usize))],
         reason: None,
         reads_grant_label: None,
+        allow_path: None,
         rpc_id: one_line(rpc_id),
         limit: true,
         budget_more: None,
@@ -289,6 +328,25 @@ const GRANT: &str = "Reads allowed in this folder";
 const ASKED_GRANT: &str = "Asked to allow reads in this folder";
 /// A reads grant the service refused, or that never reached it: nothing was stored.
 const NOT_GRANTED: &str = "Reads in this folder not allowed";
+/// After what became of the request of "Always Allow" of a path: the service added the rule
+/// to the key (it stays, whatever became of the request).
+pub const PATH_ADDED: &str = "path rule added";
+/// ... or it added none (the key's settings changed meanwhile, the rule could not be written,
+/// or the decision never reached it).
+pub const PATH_NOT_ADDED: &str = "the path rule was not added";
+/// ... or the service ended before it said.
+pub const PATH_UNKNOWN: &str = "Ferrum could not confirm whether the path rule was added";
+
+/// The ended label of "Always Allow" of a path: `label` (what became of the request) and what
+/// became of the rule, as the service's record of the decision said (`added`; None: no record
+/// came). With the rule added the request was not allowed "once".
+fn with_path_rule(label: &str, added: Option<bool>) -> String {
+    match added {
+        Some(true) => format!("{}; {PATH_ADDED}", label.strip_prefix("Allowed once").map_or(label.to_string(), |rest| format!("Allowed{rest}"))),
+        Some(false) => format!("{label}; {PATH_NOT_ADDED}"),
+        None => format!("{label}; {PATH_UNKNOWN}"),
+    }
+}
 
 /// Body lines a card shows after Show All: every frame wraps and measures only
 /// these, however long the body; Open Request shows the rest.
@@ -810,6 +868,7 @@ pub fn answered_label(c: &ConnectionCard, choice: &Choice) -> Option<String> {
     Some(match choice {
         Choice::Deny => DENIED.to_string(),
         Choice::AllowReadsInFolder => "Allowing reads in this folder: sending\u{2026}".to_string(),
+        Choice::AllowPathAlways => "Allowing this path: sending\u{2026}".to_string(),
         _ => SENDING.to_string(),
     })
 }
@@ -889,7 +948,12 @@ fn not_sent_label(choice: &Choice) -> String {
     if *choice == Choice::AllowReadsInFolder {
         return format!("{NOT_GRANTED}, and not sent (the request ended in Ferrum)");
     }
-    "Allowed once, but not sent (the request ended in Ferrum)".to_string()
+    let label = "Allowed once, but not sent (the request ended in Ferrum)";
+    if *choice == Choice::AllowPathAlways {
+        // the decision never reached the service: no rule
+        return with_path_rule(label, Some(false));
+    }
+    label.to_string()
 }
 
 /// Card `prompt` of connection `conn` now says `text` (its answer's true words).
@@ -954,6 +1018,9 @@ fn decision_of(choice: &Choice, card: &ConnectionCard) -> Option<CardDecision> {
         Choice::AllowOnce => Some(CardDecision::AllowOnce),
         // only on a card that offered it (the runtime offers it only then too)
         Choice::AllowReadsInFolder if card.reads_grant_label.is_some() && !card.write && !card.protected => Some(CardDecision::AllowReadsInFolder),
+        // only on a card that offered it; the decision names no pattern (the service derives
+        // the rule again from the request it holds)
+        Choice::AllowPathAlways if card.allow_path.is_some() && !card.write && !card.deletes && !card.protected => Some(CardDecision::AllowPathAlways),
         _ => None,
     }
 }
@@ -1021,7 +1088,8 @@ pub fn on_connection_answered(wb: &mut Workbench, conn: &str, prompt: PromptId, 
     if stale(call.arrived, wb.clock.now().saturating_add(call.held)) || (call.local && !super::endpoint::client_waits(wb, conn, req)) {
         hub::drop_card_call(wb, conn, req, &call, Some(STOPPED_WAITING));
         // nothing left Ferrum: the cross (None), never the mark the click set for "sending"
-        relabel(wb, conn, prompt, STOPPED_WAITING.into(), None);
+        let label = if decision == CardDecision::AllowPathAlways { with_path_rule(STOPPED_WAITING, Some(false)) } else { STOPPED_WAITING.to_string() };
+        relabel(wb, conn, prompt, label, None);
         return;
     }
     if !hub::service_runs(wb) {
@@ -1034,9 +1102,19 @@ pub fn on_connection_answered(wb: &mut Workbench, conn: &str, prompt: PromptId, 
     hub::deciding(wb, conn, req);
     hub::decide_sent(wb);
     let (c, rpc, ch, write) = (conn.to_string(), call.rpc_id.clone(), choice.clone(), card.write);
+    let path_rule = (decision == CardDecision::AllowPathAlways).then_some((call.epoch, call.svc));
     super::send(wb, Command::HubDecide { call: call.svc, decision }, move |wb, _cx, r| {
         // what happened, from the service's own answer (also when the call ended meanwhile)
-        let label = unsent.then(|| (decided_label(&ch, write, &r), decided_end(write, &r)));
+        let mut label = unsent.then(|| (decided_label(&ch, write, &r), decided_end(write, &r)));
+        // "Always Allow" of a path: whether the rule was added is the service's word (the
+        // record of this decision), on every ending: a rule that was stored stays, whatever
+        // became of the request. Never read from the files, which another program can write.
+        if let Some((epoch, svc)) = path_rule {
+            let added = hub::take_path_rule(wb, epoch, svc);
+            if let Some((l, _)) = label.as_mut() {
+                *l = with_path_rule(l, added);
+            }
+        }
         hub::decided(wb, &c, req, &rpc, r);
         if let Some((l, end)) = label {
             relabel(wb, &c, prompt, l, Some(end));
@@ -1071,6 +1149,7 @@ mod tests {
             added_after_grant: false, // (the new CardFacts member added_after_grant, before offer_reads_grant)
             offer_reads_grant: false,
             path_rule: None,
+            allow_path: None,
             budget: None,
         }
     }
@@ -1459,5 +1538,92 @@ mod tests {
         assert_eq!(answered_end(&w, &Choice::AllowOnce), Some(End::Unsure));
         assert_eq!(answered_end(&r, &Choice::AllowOnce), Some(End::Pending));
         assert_eq!(answered_end(&r, &Choice::Deny), None);
+    }
+
+    /// The last line of "Always Allow" of a path says what became of the rule on every ending,
+    /// and never "once" for a rule that was added.
+    #[test]
+    fn an_ended_always_allow_of_a_path_says_what_became_of_the_rule() {
+        let e = |code: &str, message: &str| -> Result<Outcome, Failure> { Ok(Outcome::Hub(HubReply::Error { code: code.into(), message: message.into() })) };
+        let ok: Result<Outcome, Failure> = Ok(Outcome::Hub(HubReply::Result(serde_json::json!({"status": 200}))));
+        let label = |r: &Result<Outcome, Failure>, added: Option<bool>| with_path_rule(&decided_label(&Choice::AllowPathAlways, false, r), added);
+        assert_eq!(label(&ok, Some(true)), "Allowed and sent; path rule added");
+        assert_eq!(label(&ok, Some(false)), "Allowed once and sent; the path rule was not added");
+        assert_eq!(label(&ok, None), "Allowed once and sent; Ferrum could not confirm whether the path rule was added");
+        let endings = [
+            e("connect_failed", "m"), e("connection_lost", "m"), e("timeout", "m"), e("tls_failed", "m"), e("cancelled", "the call was cancelled"),
+            e("cancelled", ferrum_vault::service::NOT_WAITING), e("denied", "m"), e("vault_locked", "m"), e("rate_limited", "m"), e("too_large", "m"), e("something_new", "m"),
+            Err(Failure { code: ferrum_vault::service::FailureCode::Gone, message: "m".into() }),
+        ];
+        for r in &endings {
+            let added = label(r, Some(true));
+            assert!(added.ends_with("; path rule added") && added.starts_with("Allowed") && !added.contains("once") && !added.contains("not added"), "{added}");
+            let not = label(r, Some(false));
+            assert!(not.ends_with("; the path rule was not added") && not.starts_with("Allowed once"), "{not}");
+            assert_eq!(added.matches("path rule").count(), 1, "{added}");
+            // what became of the request is said as for Allow Once
+            let once = decided_label(&Choice::AllowOnce, false, r);
+            assert_eq!(not, format!("{once}; the path rule was not added"));
+            assert_eq!(added, format!("Allowed{}; path rule added", once.strip_prefix("Allowed once").unwrap()));
+        }
+        assert_eq!(label(&e("connect_failed", "m"), Some(true)), "Allowed; the connection failed, and Ferrum could not confirm whether it was sent (connect_failed); path rule added");
+        // a decision that never reached the service added nothing
+        assert_eq!(not_sent_label(&Choice::AllowPathAlways), "Allowed once, but not sent (the request ended in Ferrum); the path rule was not added");
+        assert_eq!(not_sent_label(&Choice::AllowOnce), "Allowed once, but not sent (the request ended in Ferrum)");
+    }
+
+    #[test]
+    fn a_read_the_path_rules_make_ask_says_why_and_names_the_rule_it_offers() {
+        use ferrum_vault::service::PathOffer;
+        let mut f = facts();
+        (f.write, f.method, f.body, f.body_bytes) = (false, "GET".into(), None, 0);
+        f.path_rule = Some(PathRuleAsk::RuleAsks);
+        let c = card_of(&f, "Claude Code", "7");
+        assert!(c.facts.iter().any(|x| x == PATH_RULE_ASKS) && !c.facts.iter().any(|x| x == NO_PATH_RULE), "{:?}", c.facts);
+        assert_eq!((c.allow_path.clone(), c.reads_grant_label.clone()), (None, None));
+        assert_eq!(decision_of(&Choice::AllowPathAlways, &c), None, "not on a card that does not offer it");
+        f.path_rule = Some(PathRuleAsk::NoRuleAllows);
+        let c = card_of(&f, "Claude Code", "7");
+        assert!(c.facts.iter().any(|x| x == NO_PATH_RULE), "{:?}", c.facts);
+        assert!(!c.facts.iter().any(|x| x.starts_with("Always Allow adds") || x == ALSO_ALLOWS), "{:?}", c.facts);
+        assert_eq!(c.allow_path, None);
+        // the rule the service offers, whole, and what else it allows
+        f.allow_path = Some(PathOffer { method: "GET".into(), pattern: "/customers/*".into(), environments: false, projects: false });
+        let c = card_of(&f, "Claude Code", "7");
+        assert_eq!(c.allow_path, Some(("GET".into(), "/customers/*".into())));
+        let adds = format!("Always Allow adds this path rule to {}: allow GET /customers/*", f.template);
+        let at = c.facts.iter().position(|x| *x == adds).unwrap_or_else(|| panic!("{:?}", c.facts));
+        assert_eq!(c.facts[at + 1], ALSO_ALLOWS);
+        assert_eq!(c.facts[at - 1], NO_PATH_RULE);
+        assert_eq!(fact_place(&adds), FactPlace::Facts);
+        assert_eq!(decision_of(&Choice::AllowPathAlways, &c), Some(CardDecision::AllowPathAlways));
+        assert_eq!(answered_label(&c, &Choice::AllowPathAlways).as_deref(), Some("Allowing this path: sending\u{2026}"));
+        // a pattern without a wildcard allows that path only
+        f.allow_path = Some(PathOffer { method: "HEAD".into(), pattern: "/reports/daily".into(), environments: false, projects: false });
+        let c = card_of(&f, "Claude Code", "7");
+        assert!(c.facts.iter().any(|x| x.ends_with(": allow HEAD /reports/daily")) && !c.facts.iter().any(|x| x == ALSO_ALLOWS), "{:?}", c.facts);
+        // a key with more than one environment or project: the line says the rule is for all of them
+        for (environments, projects, to) in [(true, false, "every environment of catalogs"), (false, true, "every project of catalogs"), (true, true, "every environment and project of catalogs")] {
+            f.allow_path = Some(PathOffer { method: "GET".into(), pattern: "/customers/*".into(), environments, projects });
+            let c = card_of(&f, "Claude Code", "7");
+            let adds = format!("Always Allow adds this path rule to {to}: allow GET /customers/*");
+            assert!(c.facts.contains(&adds), "{adds}: {:?}", c.facts);
+            assert_eq!(c.facts.iter().filter(|x| x.starts_with("Always Allow adds")).count(), 1);
+            assert_eq!(c.allow_path, Some(("GET".into(), "/customers/*".into())), "the button is the same");
+        }
+        f.allow_path = Some(PathOffer { method: "HEAD".into(), pattern: "/reports/daily".into(), environments: false, projects: false });
+        // never rendered where it may not be offered, whatever the facts hold
+        let offered = f.clone();
+        let changes: [fn(&mut CardFacts); 6] = [|f: &mut CardFacts| f.write = true, |f: &mut CardFacts| f.deletes = true, |f: &mut CardFacts| f.protected = true, |f: &mut CardFacts| f.path_rule = Some(PathRuleAsk::RuleAsks), |f: &mut CardFacts| f.path_rule = None, |f: &mut CardFacts| {
+            f.budget = Some(ferrum_vault::service::Budget { used: 1, per_day: 1, more: 1 })
+        }];
+        for change in changes {
+            let mut f = offered.clone();
+            change(&mut f);
+            let c = card_of(&f, "Claude Code", "7");
+            assert_eq!(c.allow_path, None, "{f:?}");
+            assert!(!c.facts.iter().any(|x| x.starts_with("Always Allow adds") || x == ALSO_ALLOWS), "{:?}", c.facts);
+            assert_eq!(decision_of(&Choice::AllowPathAlways, &c), None);
+        }
     }
 }

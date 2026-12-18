@@ -450,6 +450,7 @@ vault.openApi.remove vault
 vault.openFolder vault
 vault.openNotes vault
 vault.openRequest vault
+vault.pathRules vault
 vault.recoverWithPassphrase vault
 vault.refresh vault
 vault.removeKey vault

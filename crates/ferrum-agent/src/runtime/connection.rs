@@ -86,6 +86,10 @@ pub struct ConnectionCard {
     pub facts: Vec<String>,
     pub reason: Option<String>,
     pub reads_grant_label: Option<String>,
+    /// The path rule the card offers to add to the key, as `(method, pattern)`: its choice is
+    /// "Always Allow `<method> <pattern>`". Only on a read of an environment that is not
+    /// protected.
+    pub allow_path: Option<(String, String)>,
     /// The JSON-RPC id of the tool call, as the app shows it. Shown and signed only: the
     /// runtime supersedes on the id it read from the call itself (with its type), never on
     /// this text.
@@ -414,6 +418,16 @@ impl AgentRuntime {
         {
             options.push(PromptOption { label: label.clone(), choice: Choice::AllowReadsInFolder });
         }
+        // a path rule for the key: reads of an unprotected environment only, as the grant
+        if let Some((method, pattern)) = &card.allow_path
+            && !card.limit
+            && card.budget_more.is_none()
+            && !card.protected
+            && !card.write
+            && !card.deletes
+        {
+            options.push(PromptOption { label: allow_path_label(method, pattern), choice: Choice::AllowPathAlways });
+        }
         let now = self.now();
         let entry = self.activity.push(turn, now, Status::Pending, Provenance::Observed, Kind::Permission { what: title.clone(), answer: None, allowed: None }, None, None);
         let pid = PromptId::fresh();
@@ -612,6 +626,11 @@ impl AgentRuntime {
     }
 }
 
+/// The words of the choice that adds a path rule: the rule's method and pattern, whole.
+pub fn allow_path_label(method: &str, pattern: &str) -> String {
+    format!("Always Allow {method} {pattern}")
+}
+
 /// What the activity log records as a connection card's answer: the user's decision in its
 /// own words, never a button's (an "Allow Once" that was never sent) and never whether the
 /// request was sent (the app tells that on the card). A limit card's answer is what it did
@@ -622,6 +641,7 @@ fn decision_text(choice: &Choice, limit: bool) -> &'static str {
         (_, true) => "Allowed 200 more calls",
         (Choice::Deny, false) => "Denied",
         (Choice::AllowReadsInFolder, false) => "Asked to allow reads in this folder",
+        (Choice::AllowPathAlways, false) => "Asked to always allow this path",
         (_, false) => "Allowed once",
     }
 }

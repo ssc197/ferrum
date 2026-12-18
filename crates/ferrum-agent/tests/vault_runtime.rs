@@ -251,6 +251,7 @@ fn card(rpc_id: &str) -> ConnectionCard {
         facts: vec!["Reads from stage".into()],
         reason: None,
         reads_grant_label: None,
+        allow_path: None,
         rpc_id: rpc_id.into(),
         limit: false,
         budget_more: None,
@@ -1870,4 +1871,38 @@ fn the_propose_sentence_says_how_to_send_the_body_from_powershell() {
     assert!(VAULT_NOTE_PROPOSE.contains("send `POST` with a JSON body"));
     // the first note has no such sentence: the propose sentence never follows it
     assert!(!VAULT_NOTE_SLICE_1.contains("--data-binary"));
+}
+
+#[test]
+fn a_card_offers_a_path_rule_by_its_method_and_pattern_for_a_plain_read_only() {
+    let mut w = Wire::start(&["ferrum"]);
+    let s = w.turn();
+    let path = || Some(("GET".to_string(), "/orders/*".to_string()));
+    let (req, _) = w.pending_call(&s, json!(1));
+    let mut c = card("1");
+    c.allow_path = path();
+    let p = w.park(req, c);
+    let opts: Vec<(&str, &Choice)> = p.options.iter().map(|o| (o.label.as_str(), &o.choice)).collect();
+    assert_eq!(opts, vec![("Deny", &Choice::Deny), ("Allow Once", &Choice::AllowOnce), ("Always Allow GET /orders/*", &Choice::AllowPathAlways)]);
+    assert!(Choice::AllowPathAlways.allows() && Choice::AllowPathAlways.needs_deliberate());
+    assert_eq!(Choice::AllowPathAlways.key(), "AllowPathAlways");
+    // only the card's own answer takes it, with the signature of what was shown
+    assert!(!w.rt.answer_connection(p.id, &Choice::AllowPathAlways, p.sig.wrapping_add(1), ""));
+    assert!(w.rt.answer_connection(p.id, &Choice::AllowPathAlways, p.sig, ""));
+    // never for a write, a delete, a protected environment, a spent budget or the limit card
+    let changes: [fn(&mut ConnectionCard); 5] = [|c| c.write = true, |c| c.deletes = true, |c| c.protected = true, |c| c.budget_more = Some(100), |c| c.limit = true];
+    for (n, change) in changes.into_iter().enumerate() {
+        let (req, _) = w.pending_call(&s, json!(10 + n));
+        let mut c = card(&(10 + n).to_string());
+        c.allow_path = path();
+        change(&mut c);
+        let p = w.park(req, c);
+        assert!(!p.options.iter().any(|o| o.choice == Choice::AllowPathAlways), "{n}: {:?}", p.options);
+        assert!(!w.rt.answer_connection(p.id, &Choice::AllowPathAlways, p.sig, ""), "{n}: a choice the card does not offer");
+        assert!(w.rt.answer_connection(p.id, &Choice::Deny, p.sig, ""));
+    }
+    // a card without the offer has no such choice
+    let (req, _) = w.pending_call(&s, json!(30));
+    let p = w.park(req, card("30"));
+    assert!(!w.rt.answer_connection(p.id, &Choice::AllowPathAlways, p.sig, ""));
 }

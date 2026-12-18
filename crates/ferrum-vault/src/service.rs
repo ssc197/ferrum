@@ -32,7 +32,7 @@ use crate::engine::{
     Access, AgentRequest, AllowAll, Auth, BasicUser, CallContext, CallError, Clock, Code, Engine, EngineConfig, ExactGate, METHOD_OVERRIDE_HEADERS, Prepared, method_parameter,
     RateSpec, ReadPolicy, Response, SharedSecrets, Target, needs_approval,
 };
-use crate::engine::path_rules::{self, Verdict};
+use crate::engine::path_rules::{self, PathRule, Verdict};
 use crate::hub::{FetchArgs, ToolCall, shown};
 use crate::hub_tools::{self, ToolCode};
 use crate::import::{self, ApplyReport, Format, ImportError, MAX_IMPORT, Mapping, PreviewRow, Source, Summary};
@@ -722,6 +722,10 @@ pub struct CallRecord {
     pub outcome: String,
     /// `list_connections`: the connections (or templates) answered.
     pub count: Option<usize>,
+    /// The decision of the call's card was "Always allow" of a path: whether the service added
+    /// that rule to the key (in the sealed copy and in `connections.json`), whatever became of
+    /// the request afterwards. None: no rule was asked for.
+    pub path_rule_added: Option<bool>,
 }
 
 impl CallRecord {
@@ -740,13 +744,14 @@ impl CallRecord {
             masked: e.masked,
             outcome: e.outcome.clone(),
             count: None,
+            path_rule_added: None,
         }
     }
 
     /// A record with no facts but `connection` (a name the service holds, never the agent's)
     /// and the outcome (empty: the answer's code).
     fn bare(tool: RecordTool, connection: &str) -> CallRecord {
-        CallRecord { tool, connection: connection.to_string(), method: String::new(), write: false, path: String::new(), status: None, ms: None, masked: 0, outcome: String::new(), count: None }
+        CallRecord { tool, connection: connection.to_string(), method: String::new(), write: false, path: String::new(), status: None, ms: None, masked: 0, outcome: String::new(), count: None, path_rule_added: None }
     }
 }
 
@@ -776,6 +781,12 @@ pub enum CardDecision {
     /// Allow Once, and from now on reads of this template's environment in this folder run
     /// without a card (one sealed grant). Refused for a write and a protected environment.
     AllowReadsInFolder,
+    /// Allow Once, and add the `allow` path rule the card offered ([`CardFacts::allow_path`])
+    /// to the key. The decision names no pattern: the service derives the rule again from the
+    /// waiting request and the confirmed settings as they are at the click. When it can no
+    /// longer be offered the request is sent once and no rule is added; a card that never
+    /// offered it refuses the decision.
+    AllowPathAlways,
 }
 
 /// What the request card shows, all of it checked by Ferrum on the PREPARED request (the
@@ -826,8 +837,37 @@ pub struct CardFacts {
     /// The key's path rules make this read ask, whatever its reads setting or a grant says
     /// (it may ask for another reason too); None for a write and for a key without rules.
     pub path_rule: Option<PathRuleAsk>,
+    /// "Always allow `<method> <pattern>`" is offered: the `allow` rule that choice adds to
+    /// the key. Only for a read that asks because no rule of the key allows it and for no other
+    /// reason, of a key that has rules already.
+    pub allow_path: Option<PathOffer>,
     /// The key's budget is spent: the card asks for that (Stop, or Allow More), whatever the request.
     pub budget: Option<Budget>,
+}
+
+/// The `allow` path rule a card offers to add, as its button names it, and how far it reaches:
+/// a key's rules are for every environment and every project of the key.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PathOffer {
+    pub method: String,
+    pub pattern: String,
+    /// The key has more than one environment: the rule is for each of them.
+    pub environments: bool,
+    /// The key has more than one project: the rule is for each of them.
+    pub projects: bool,
+}
+
+impl PathOffer {
+    /// `rule` offered for the key `t`, whose instances are `model`'s.
+    fn of(rule: &PathRule, t: &Template, model: &Connections) -> PathOffer {
+        let projects: BTreeSet<Option<&str>> = model.instances_of(&t.name).map(|i| i.project.as_deref()).collect();
+        PathOffer { method: rule.method.clone(), pattern: rule.path.clone(), environments: t.environments.len() > 1, projects: projects.len() > 1 }
+    }
+
+    /// The pattern holds a wildcard: the rule allows other paths than the one asked for.
+    pub fn wildcard(&self) -> bool {
+        self.pattern.split('/').any(|s| s == "*")
+    }
 }
 
 /// Why a key's path rules make a read ask.
@@ -1044,6 +1084,12 @@ fn by_you(words: &str, rule: Option<PathRuleAsk>) -> String {
         None => words.to_string(),
     }
 }
+/// After the card's reason, for "Always allow" of a path: the rule was added.
+pub const PATH_RULE_ADDED: &str = "path rule added";
+/// ... or it was not, and the request was sent once.
+pub const NO_PATH_RULE_ADDED: &str = "no path rule added";
+/// The answer to "Always allow" of a path on a card that did not offer it: nothing was sent.
+const NO_PATH_OFFER: &str = "a path rule cannot be added for this request; nothing was sent";
 
 /// The calls waiting for a card over all chats; one more is refused (`rate_limited`).
 pub const MAX_CARDS: usize = 64;
@@ -1162,6 +1208,33 @@ fn path_verdict(t: &Template, p: &Prepared, req: &AgentRequest) -> Verdict {
     path_rules::verdict(&t.path_rules, &p.method, p.path(), p.access == Access::Read, overridden)
 }
 
+/// The `allow` rule the card of the read `p` may offer to add to its key `t` (the effective
+/// template: the confirmed settings' rules). `only_reason`: the read asks because no rule of
+/// the key allows it and for nothing else (no spent budget, not the first request of a key an
+/// agent proposed, and the reads setting or the folder's grant would let it run in an
+/// environment that is not protected). The pattern comes from the path of the prepared request
+/// alone; a request whose method a header or a parameter may change gets none.
+fn path_offer(t: &Template, p: &Prepared, req: &AgentRequest, only_reason: bool) -> Option<PathRule> {
+    if !only_reason || p.access != Access::Read || p.protected {
+        return None;
+    }
+    // rules the confirmed settings lost stand for "every read asks": never a list to add to
+    if t.path_rules.contains(&PathRule::matches_nothing()) {
+        return None;
+    }
+    if path_verdict(t, p, req) != Verdict::NoMatch {
+        return None;
+    }
+    if p.headers.iter().any(|(k, _)| METHOD_OVERRIDE_HEADERS.iter().any(|o| k.eq_ignore_ascii_case(o))) || method_parameter(req) {
+        return None;
+    }
+    // a pattern the card's button cannot show whole is made in the key's form
+    path_rules::suggest(&t.path_rules, &p.method, p.path()).filter(|r| r.path.len() <= MAX_OFFERED_PATTERN)
+}
+
+/// The longest pattern a card offers to add, in bytes.
+pub const MAX_OFFERED_PATTERN: usize = 120;
+
 /// The answer of every request a `block` rule refuses, with the connection for `{name}`: it
 /// names the connection only, never the rule or the path.
 pub const PATH_BLOCKED: &str = "this path is not allowed for {name}; nothing was sent";
@@ -1235,6 +1308,7 @@ fn card_facts(call: u64, p: &Prepared, r: &Reference, t: &Template, a: &FetchArg
         added_after_grant: added_after_grant && read && !p.protected,
         offer_reads_grant: read && !p.protected,
         path_rule: None,
+        allow_path: None,
         budget: None,
     }
 }
@@ -1666,6 +1740,9 @@ struct Waiting {
     more: Option<u32>,
     /// The key's path rules made the read ask (the card said so, and offered no grant).
     path_rule: Option<PathRuleAsk>,
+    /// The `allow` rule the card offered to add (its button named it), with the offer as the
+    /// card showed it: the only one "Always allow" of this card may add.
+    offer: Option<(PathRule, PathOffer)>,
 }
 
 /// What of a target says how the credentials go out and is not in [`Prepared`].
@@ -1776,6 +1853,10 @@ struct State {
     /// The record facts the hub command running now gathered: sent with its
     /// answer by `send_record`, and cleared before every hub command.
     hub_record: Option<CallRecord>,
+    /// "Always allow" of a path was the decision of this hub command: whether its rule was
+    /// added. It goes into the command's record, whichever way the command ends; cleared
+    /// before every hub command.
+    hub_path_rule: Option<bool>,
     /// The `AttachOpenApi` whose document is being fetched or reduced on a worker (at most one).
     attaching: Option<Attaching>,
     /// Events to send after this step's snapshot (progress, other ids' `Finished`).
@@ -1954,6 +2035,7 @@ impl State {
             cards: BTreeMap::new(),
             spent: BTreeMap::new(),
             hub_record: None,
+            hub_path_rule: None,
             attaching: None,
             out: Vec::new(),
             edits: BTreeMap::new(),
@@ -2151,6 +2233,7 @@ impl State {
                     return Some(Ok(Outcome::Hub(propose_refused())));
                 };
                 self.hub_record = None;
+                self.hub_path_rule = None;
                 let r = self.hub_call(id, &call);
                 if let Some(reply) = &r {
                     self.send_record(id, tool, reply);
@@ -2159,6 +2242,7 @@ impl State {
             }
             Command::HubDecide { call, decision } => {
                 self.hub_record = None;
+                self.hub_path_rule = None;
                 let r = self.hub_decide(id, call, decision);
                 if let Some(reply) = &r {
                     self.send_record(call, RecordTool::Fetch, reply);
@@ -2315,6 +2399,7 @@ impl State {
         if record.outcome.is_empty() {
             record.outcome = code.to_string();
         }
+        record.path_rule_added = self.hub_path_rule.take();
         self.out.push(Event::HubRecord { call, record: Box::new(record) });
     }
 
@@ -2349,6 +2434,8 @@ impl State {
         if let HubReply::Error { code, .. } = &reply {
             record.outcome = code.clone();
         }
+        // a rule the click added stays, whatever became of the request
+        record.path_rule_added = running.cancel_record.path_rule_added;
         self.out.push(Event::HubRecord { call: running.call, record: Box::new(record) });
         self.out.push(Event::Finished { id, result: Ok(Outcome::Hub(reply)) });
         let before = (self.vault_state(), self.kind);
@@ -5578,7 +5665,8 @@ impl State {
         // reads setting or the folder's grant would let it run: the rules never loosen. Every
         // other read of such a key asks, whatever the setting or a grant says.
         let asks_by_rule = if write { None } else { PathRuleAsk::of(verdict) };
-        let runs = path_rules::read_runs(read_by_rule(&prepared, folders, folder, &r), verdict);
+        let today = read_by_rule(&prepared, folders, folder, &r);
+        let runs = path_rules::read_runs(today, verdict);
         // 6. Everything but a read the sealed rule allows waits for the user's card; so does
         // every request of a key set up from an agent's proposal until one of it was sent
         // (the first card is the second look, whatever the rule says).
@@ -5600,8 +5688,17 @@ impl State {
                 facts.offer_reads_grant = false;
                 facts.path_rule = asks_by_rule;
             }
+            // "Always allow <method> <pattern>": only when the missing rule is the one reason
+            // this read asks, and the key has rules already.
+            let only_reason = asks_by_rule == Some(PathRuleAsk::NoRuleAllows) && budget.is_none() && !first_of_proposed && today;
+            let offer = path_offer(t, &prepared, &a.request, only_reason);
+            let offer = offer.map(|rule| {
+                let shown = PathOffer::of(&rule, t, model);
+                (rule, shown)
+            });
+            facts.allow_path = offer.as_ref().map(|(_, shown)| shown.clone());
             let credentials = credentials(&target);
-            let waiting = Waiting { chat: call.chat.clone(), who: call.who.clone(), window: call.window, folder: folder.to_string(), reference: r, request: a.request.clone(), target, approved: prepared, credentials, more: budget.map(|b| b.more), path_rule: asks_by_rule };
+            let waiting = Waiting { chat: call.chat.clone(), who: call.who.clone(), window: call.window, folder: folder.to_string(), reference: r, request: a.request.clone(), target, approved: prepared, credentials, more: budget.map(|b| b.more), path_rule: asks_by_rule, offer };
             self.cards.insert(id, waiting);
             return Some(HubReply::NeedsCard(Box::new(facts)));
         }
@@ -5716,6 +5813,13 @@ impl State {
         if grant && (w.approved.access == Access::Write || w.approved.protected || w.path_rule.is_some()) {
             return err(ToolCode::Denied, NO_GRANT);
         }
+        // "Always allow" of a path answers only the card that offered it.
+        let add_rule = decision == CardDecision::AllowPathAlways;
+        // (not added, until it is: every refusal below says so in its record)
+        self.hub_path_rule = add_rule.then_some(false);
+        if add_rule && w.offer.is_none() {
+            return err(ToolCode::Denied, NO_PATH_OFFER);
+        }
         // The copy as it is now: a template, instance, switch or key changed since the card
         // gives another request (or none), and nothing is sent.
         let sealed = self.copy_now();
@@ -5816,9 +5920,27 @@ impl State {
                 return err(ToolCode::Denied, NOT_SAVED);
             }
         }
+        // "Always allow <method> <pattern>": the rule is derived again, from the waiting request
+        // and the copy as it is at this click, and added only when it is still the one the card
+        // named. Otherwise (the key's rules, its reads setting, the grant, the budget or the
+        // files changed meanwhile, or a write failed) no rule is added and the request is sent
+        // once, as "Allow Once" sends it.
+        let mut words = by_you(APPROVED, w.path_rule);
+        if add_rule {
+            let only_reason = self.spent_budget(&t.name, t.limits.per_day).is_none() && !t.proposed.as_ref().is_some_and(|m| !m.used) && read_by_rule(&prepared, &folders, &w.folder, &w.reference);
+            let now = path_offer(t, &prepared, &w.request, only_reason);
+            let added = match now {
+                // (and reaching as far as the card said: an environment or a project added
+                // since is not what was approved)
+                Some(rule) if w.offer.as_ref().is_some_and(|(offered, shown)| *offered == rule && *shown == PathOffer::of(&rule, t, &model)) => self.add_path_rule(sealed.as_ref(), &w.reference.template, rule),
+                _ => false,
+            };
+            self.hub_path_rule = Some(added);
+            words = format!("{}; {})", words.trim_end_matches(')'), if added { PATH_RULE_ADDED } else { NO_PATH_RULE_ADDED });
+        }
         // The gate holds the request the user APPROVED, not the one prepared now: whatever the
         // check above lets through, the worker sends only what the card showed.
-        let approved_ctx = ctx(&by_you(APPROVED, w.path_rule));
+        let approved_ctx = ctx(&words);
         drop(prepared);
         // the mark of a proposed key not used yet becomes used once this request was sent
         let mark = t.proposed.as_ref().is_some_and(|m| !m.used).then(|| w.reference.template.clone());
@@ -5826,11 +5948,50 @@ impl State {
         let r = self.submit_fetch(id, call, (w.chat, w.window), &engine, target, w.request, approved_ctx, w.approved);
         if let Some(running) = self.fetches.get_mut(&id) {
             running.mark_used = mark;
+            // the request runs: its record, however it ends, says what became of the rule
+            running.cancel_record.path_rule_added = self.hub_path_rule.take();
         }
         if r.is_none() {
             self.count_call(&name, per_day, w.more);
         }
         r
+    }
+
+    /// Add `rule` to the key `template`, in `connections.json` and in the sealed copy, as one
+    /// step: the files first (a rule only the files hold is never applied), put back should
+    /// the copy's write fail. Under the saving rule: nothing is written while an entry of the
+    /// files is changed, while removals or old grants wait for `vault.bin`, or when the files'
+    /// rules are not the copy's. True: both hold the rule now.
+    fn add_path_rule(&mut self, sealed: Option<&Sealed>, template: &str, rule: PathRule) -> bool {
+        let Some(mut copy) = sealed.cloned() else { return false };
+        if !self.deferred.is_empty() || self.grants_to_record() || self.unchanged(Some(&copy)).is_err() {
+            return false;
+        }
+        let mut next = self.conns.clone();
+        let (Some(in_copy), Some(in_files)) = (copy.templates.get_mut(template), next.template_mut(template)) else { return false };
+        if in_copy.path_rules != in_files.path_rules {
+            return false;
+        }
+        in_copy.path_rules.push(rule.clone());
+        in_files.path_rules.push(rule);
+        if path_rules::check_rules(&in_copy.path_rules).is_err() {
+            return false;
+        }
+        let Ok(undo) = self.before_write(CONNECTIONS_FILE) else { return false };
+        if let Err(e) = self.save_connections(next) {
+            log::warn!("vault: a path rule could not be written to {CONNECTIONS_FILE}: {}", e.message);
+            return false;
+        }
+        let ours = self.read_plain(CONNECTIONS_FILE);
+        if let Err(e) = self.write_copy(copy) {
+            log::warn!("vault: a path rule could not be written to vault.bin: {}", e.message);
+            let notes = self.put_back(vec![(CONNECTIONS_FILE, undo, Some(ours))]);
+            if !notes.is_empty() {
+                log::warn!("vault: {notes}");
+            }
+            return false;
+        }
+        true
     }
 
     /// A request of `template` the user allowed

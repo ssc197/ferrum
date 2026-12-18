@@ -985,7 +985,7 @@ pub fn card_options(p: &ferrum_agent::runtime::PermissionPrompt, agent: &str) ->
             Choice::Deny => "Deny".to_string(),
             Choice::AllowOnce => "Allow Once".to_string(),
             Choice::AllowSession => "Allow for This Chat Session (this exact target)".to_string(),
-            Choice::AllowReadsInFolder => o.label.clone(),
+            Choice::AllowReadsInFolder | Choice::AllowPathAlways => o.label.clone(),
             Choice::Agent { kind, .. } => match kind {
                 PermissionKind::AllowOnce => "Allow Once".to_string(),
                 PermissionKind::AllowAlways => format!("Always Allow (kept by {agent})"),
