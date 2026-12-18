@@ -1,9 +1,12 @@
-name: Website
+name: Website forward
+
+# The website lives at https://brainrack.dev/. GitHub Pages keeps one small page per old address that sends
+# the visitor to the same page there.
 
 on:
   push:
     branches: [main]
-    paths: ['website/**', '.github/workflows/pages.yml']
+    paths: ['.github/pages/**', '.github/workflows/pages.yml']
   workflow_dispatch:
 
 permissions:
@@ -16,30 +19,15 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  build:
-    runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: website
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: npm
-          cache-dependency-path: website/package-lock.json
-      - run: npm ci
-      - run: npm run build
-      - uses: actions/upload-pages-artifact@v3
-        with:
-          path: website/dist
-
   deploy:
-    needs: build
     runs-on: ubuntu-latest
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
+      - uses: actions/checkout@v4
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: .github/pages
       - id: deployment
         uses: actions/deploy-pages@v4
