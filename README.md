@@ -61,9 +61,33 @@ no agent ran), three runs each, lowest to highest:
 | Editor, this repository open, one 6,228-line Rust file shown | 57.5 to 59.7 MB | 50.9 to 52.8 MB | 20.8 to 21.2 MB |
 
 About 24 to 29 MB of each resident figure is file-backed pages, mostly the program file itself, and about
-9 MB is the window's shared buffers. Memory was not measured on Windows. Start-up, measured on 2026-12-14 the same way (release build, Ubuntu 24.04 under WSL2, CPU renderer, a fresh
-profile, five runs each, from process start to the first painted frame): 21 to 26 ms with this repository open
-in the editor, 17 to 21 ms in Agent Mode. Not measured on Windows or macOS.
+9 MB is the window's shared buffers. Start-up, measured on 2026-12-14 the same way (release build, Ubuntu 24.04
+under WSL2, CPU renderer, a fresh profile, five runs each, from process start to the first painted frame): 21 to
+26 ms with this repository open in the editor, 17 to 21 ms in Agent Mode. Not measured on macOS.
+
+### Compared with VS Code and Zed
+
+Measured on Windows 11, median of five runs each:
+
+| | Ferrum 0.1.3 | Zed 1.32.0 | VS Code 1.147.0 |
+|---|---|---|---|
+| Window on screen after start | 97 ms | 324 ms | 422 ms |
+| Start-up work finished | 1.3 s | 5.3 s | 8.4 s |
+| Memory in use (working set) | 79 MB | 689 MB | 1,393 MB |
+| Memory private to the editor | 16 MB | 108 MB | 1,073 MB |
+| Idle CPU, share of one core | 0.05% | 1.5% | 0.47% |
+| Processes | 1 | 2 | 11 |
+
+Each editor opened the same empty folder with a fresh profile and no extensions; one warm-up run was discarded,
+then five runs were kept. Memory was read after 60 seconds idle and summed over every process the editor
+started; idle CPU is the 30 seconds after that. VS Code was opened with no Welcome tab, so that all three show
+an empty window. An empty folder is the lightest case for every editor: a real project with language servers
+raises all three. The full method and its limits are on the
+[comparison page](https://ferrum-editor.netlify.app/compare/).
+
+These figures differ from the Linux ones above because they measure different things on a different system: a
+visible window on Windows, not the first painted frame, and the Windows working set, not resident memory on
+Linux.
 
 ## Who it's for
 
