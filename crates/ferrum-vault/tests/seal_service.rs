@@ -532,17 +532,79 @@ fn a_daily_budget_edited_in_the_file_is_reviewed_then_confirmed_or_restored() {
     assert!(r.f.drift().is_empty());
 }
 
+/// A budget only the file holds, on a vault whose copy holds the budgets: it applies to
+/// agents at once, is a row to confirm, and enters the copy only when the user confirms.
 #[test]
-fn a_daily_budget_only_the_file_holds_applies_and_enters_the_copy() {
+fn a_daily_budget_only_the_file_holds_applies_and_waits_to_be_confirmed() {
     let mut r = rig();
+    assert!(!r.f.copy().budgets_to_take, "a vault made by this version holds the budgets from the start");
     r.f.edit_files(|c| c.template_mut("catalogs").unwrap().limits.per_day = Some(9));
     assert_eq!(r.f.effective().0.template("catalogs").unwrap().limits.per_day, Some(9), "it applies to agents as it is");
-    assert!(r.f.drift().is_empty(), "no row: the stricter direction needs no answer");
-    assert_eq!(r.f.copy().templates["catalogs"].limits.per_day, Some(9), "taken by the user's next action");
-    // from then on the file cannot take it away again
+    let d = r.f.drift();
+    let b = row(&d, "catalogs: calls per 24 hours");
+    assert_eq!((b.was.as_str(), b.now.as_str(), b.changed), (seal::NONE, "9", true));
+    // the user's later actions do not take it into the copy
+    r.f.run(Command::Load).unwrap();
+    r.f.restart();
+    r.f.run(Command::Unlock { passphrase: sv(PASS) }).unwrap();
+    assert_eq!(r.f.copy().templates["catalogs"].limits.per_day, None);
+    // Restore takes it out of the file; Confirm takes it into the copy
+    r.f.restore_shown().unwrap();
+    assert_eq!(r.f.files().template("catalogs").unwrap().limits.per_day, None);
+    r.f.edit_files(|c| c.template_mut("catalogs").unwrap().limits.per_day = Some(9));
+    r.f.confirm_shown();
+    assert_eq!(r.f.copy().templates["catalogs"].limits.per_day, Some(9));
+    assert!(r.f.drift().is_empty());
+}
+
+/// A vault whose copy was written before budgets were kept takes the file's budgets the
+/// first time it opens, in one write, and never again.
+#[test]
+fn a_copy_written_before_budgets_takes_the_files_once() {
+    let mut r = rig();
+    r.f.edit_files(|c| c.template_mut("catalogs").unwrap().limits.per_day = Some(9));
+    // the copy as an earlier version wrote it: no budgets beside it
+    r.f.vault().edit_sealed(|s| s.budgets_to_take = true).unwrap();
+    assert!(r.f.copy().budgets_to_take);
+    r.f.restart();
+    r.f.run(Command::Unlock { passphrase: sv(PASS) }).unwrap();
+    let copy = r.f.copy();
+    assert_eq!((copy.templates["catalogs"].limits.per_day, copy.budgets_to_take), (Some(9), false));
+    assert!(r.f.drift().is_empty());
+    let generation = |r: &Rig| ferrum_vault::secret::SecretSource::generation(&r.f.vault());
+    let g = generation(&r);
+    // a second budget written into the files later is not taken
     r.f.edit_files(|c| c.template_mut("catalogs").unwrap().limits.per_day = None);
-    assert_eq!(r.f.effective().0.template("catalogs").unwrap().limits.per_day, Some(9));
-    assert_eq!(row(&r.f.drift(), "catalogs: calls per 24 hours").was, "9");
+    r.f.confirm_shown();
+    r.f.edit_files(|c| c.template_mut("catalogs").unwrap().limits.per_day = Some(3));
+    r.f.restart();
+    r.f.run(Command::Unlock { passphrase: sv(PASS) }).unwrap();
+    assert_eq!(r.f.copy().templates["catalogs"].limits.per_day, None);
+    assert_eq!(generation(&r), g + 1, "only the confirm wrote");
+    assert_eq!(row(&r.f.drift(), "catalogs: calls per 24 hours").now, "3");
+}
+
+/// A replace that moved the vault file away and stopped: the next start puts it back, and
+/// the vault opens as it was.
+#[test]
+fn a_vault_file_left_under_a_replaced_name_is_the_vault_at_the_next_start() {
+    let mut r = rig();
+    let root = r.f.root();
+    let copy = r.f.copy();
+    std::fs::rename(root.join(VAULT_FILE), root.join("~RF5e6f.TMP")).unwrap();
+    r.f.restart();
+    assert!(root.join(VAULT_FILE).exists() && !root.join("~RF5e6f.TMP").exists());
+    r.f.run(Command::Unlock { passphrase: sv(PASS) }).unwrap();
+    assert_eq!(r.f.copy(), copy);
+    // two such files: nothing is chosen, no vault is made, and the files are named
+    let bytes = std::fs::read(root.join(VAULT_FILE)).unwrap();
+    std::fs::rename(root.join(VAULT_FILE), root.join("~RF5e6f.TMP")).unwrap();
+    std::fs::write(root.join("~RF70.TMP"), bytes).unwrap();
+    r.f.restart();
+    assert!(!root.join(VAULT_FILE).exists());
+    let e = r.f.run(Command::SetPassphrase { new: sv(PASS) }).unwrap_err();
+    assert!(e.message.contains("~RF5e6f.TMP, ~RF70.TMP"), "{}", e.message);
+    assert!(!root.join(VAULT_FILE).exists());
 }
 
 /// A passphrase vault of before the sealed copy existed (no copy, no id) holding `secrets`, at generation 4.

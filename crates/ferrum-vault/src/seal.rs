@@ -101,6 +101,16 @@ pub struct Sealed {
     /// CA path → SHA-256 (hex) of its bytes when sealed.
     #[serde(default)]
     pub ca: BTreeMap<String, String>,
+    /// This copy was read from a vault file that holds no daily budgets for it (written before
+    /// budgets were kept): [`adopt_budgets`] takes the files' once and clears this. While it
+    /// is false the copy holds the budgets (`limits.per_day` of its templates): a template
+    /// without one has no budget by the user's choice, and a budget only the files hold is a
+    /// row to confirm. Not a member of the copy as it is written: `vault.bin` keeps the
+    /// budgets beside the copy (`budgets`, key → calls), where a build that does not know
+    /// them leaves them as they are, and the templates inside the copy are written without
+    /// them, as such a build expects (see `vault_file`).
+    #[serde(skip)]
+    pub budgets_to_take: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -459,8 +469,9 @@ fn unsealed_source<'a>(copy: &Template, file: &'a Template) -> Option<&'a str> {
 }
 
 /// The file's template is the one the copy holds (`sealable(file) == *copy`), a source the
-/// copy was sealed without (see [`unsealed_source`]) and a budget only the file holds (see
-/// [`adopt_budgets`]) left aside: agents are not refused for either.
+/// copy was sealed without (see [`unsealed_source`]) and a budget only the file holds (it
+/// applies as it is, and has its own row or is taken by [`adopt_budgets`]) left aside: agents
+/// are not refused for either.
 pub fn same_as_sealed(file: &Template, copy: &Template) -> bool {
     let mut s = sealable(file);
     if copy.limits.per_day.is_none() {
@@ -534,27 +545,29 @@ pub fn stricter_budget(copy: Option<u32>, file: Option<u32>) -> Option<u32> {
     }
 }
 
-/// A budget only the files hold is taken into the copy: each template of `copy` without a
-/// budget gets the one `files` hold for it (a copy written before budgets were part of it holds
-/// none; this is how it gets them, when the vault opens). It only ever adds a budget where the
-/// copy has none: the stricter direction, which needs no confirmation. A budget the copy holds
-/// is never changed here: the files' other value is a changed row. True: the copy changed.
+/// The first time a vault is opened by a build that keeps budgets in the copy, the copy
+/// takes each key's budget from the files, once: a template of it without a budget gets the
+/// one `files` hold for it, and the copy is marked as holding the budgets
+/// ([`Sealed::budgets_to_take`] cleared). It only adds a budget where the copy has none (the stricter
+/// direction, which needs no confirmation). A copy that is marked is left as it is: from
+/// then on a budget only the files hold applies to agents at once and is a row to confirm,
+/// never taken silently. True: the copy changed.
 pub fn adopt_budgets(copy: &mut Sealed, files: &Connections) -> bool {
-    let mut changed = false;
+    if !copy.budgets_to_take {
+        return false;
+    }
     for (name, t) in copy.templates.iter_mut() {
-        if t.limits.per_day.is_none()
-            && let Some(n) = files.template(name).and_then(|f| f.limits.per_day)
-        {
-            t.limits.per_day = Some(n);
-            changed = true;
+        if t.limits.per_day.is_none() {
+            t.limits.per_day = files.template(name).and_then(|f| f.limits.per_day);
         }
     }
-    changed
+    copy.budgets_to_take = false;
+    true
 }
 
-/// [`adopt_budgets`] would change `copy`.
-pub fn budgets_to_adopt(copy: &Sealed, files: &Connections) -> bool {
-    copy.templates.iter().any(|(name, t)| t.limits.per_day.is_none() && files.template(name).is_some_and(|f| f.limits.per_day.is_some()))
+/// [`adopt_budgets`] has not run on `copy` yet.
+pub fn budgets_to_adopt(copy: &Sealed) -> bool {
+    copy.budgets_to_take
 }
 
 /// The field text of the row of a key's daily budget.
@@ -965,10 +978,11 @@ fn template_rows(out: &mut Out, name: &str, copy: Option<&Template>, file: Optio
         out.push(format!("{name}: {label}"), was, show(k, f), changed, serde_json::json!([c, f]));
     }
     // The daily budget, the one sealed member of `limits`.
-    // A budget only the file holds has no row: it applies to agents as it is, and the copy
-    // takes it at the user's next action with the vault open ([`adopt_budgets`]).
+    // (a copy that does not hold budgets yet takes the file's when the vault opens,
+    // [`adopt_budgets`]: no row until then)
     let (c, f) = (copy.map(|t| t.limits.per_day), file.limits.per_day);
-    if c != Some(None) && c.map_or(f.is_some(), |c| c != f) {
+    let to_adopt = c == Some(None) && sealed.is_some_and(|s| s.budgets_to_take);
+    if !to_adopt && c.map_or(f.is_some(), |c| c != f) {
         let shown = |n: Option<u32>| n.map_or(NONE.to_string(), |n| n.to_string());
         out.push(format!("{name}: {BUDGET_ROW}"), c.map_or(NOT_CONFIRMED.to_string(), shown), shown(f), changed, serde_json::json!([c.flatten(), f]));
     }
@@ -1543,8 +1557,8 @@ pub fn restored(copy: &Sealed, files: Option<&Connections>, folders: Option<&Fol
         let file = files.and_then(|f| f.template(name));
         let budget = t.limits.per_day;
         t.limits = file.map(|f| f.limits).unwrap_or_default();
-        // (a budget only the file holds stays: the copy takes it, see `adopt_budgets`)
-        if budget.is_some() {
+        // (a copy that does not hold budgets yet leaves the file's: see `adopt_budgets`)
+        if !copy.budgets_to_take || budget.is_some() {
             t.limits.per_day = budget;
         }
         if let (Some(o), Some(fo)) = (t.openapi.as_mut(), file.and_then(|f| f.openapi.as_ref()))

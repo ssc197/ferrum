@@ -2287,6 +2287,7 @@ fn copy_without_budgets(f: &Fx) {
                 t["limits"].as_object_mut().unwrap().remove("per_day");
             }
             *s = serde_json::from_value(v).unwrap();
+            s.budgets_to_take = true;
         })
         .unwrap();
 }

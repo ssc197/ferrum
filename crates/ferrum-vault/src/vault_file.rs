@@ -329,6 +329,15 @@ struct Plain {
     /// rekey, conversion and recovery; changed only by [`VaultFile::edit_usage`]. Absent when empty.
     #[serde(default, skip_serializing_if = "usage_is_empty")]
     usage: Usage,
+    /// The keys' daily budgets as the file holds them: key → calls in 24 hours, for the
+    /// templates of the sealed copy; present (empty too) once the copy holds budgets. In
+    /// memory they are part of the copy (`Sealed::budgets_to_take`, each template's
+    /// `limits.per_day`) and this member is None: [`Plain::for_file`] moves them here for a
+    /// write and [`Plain::from_file`] back after a read. So the templates inside the copy are
+    /// written exactly as a build that does not know budgets writes and compares them, and
+    /// such a build, for which this is an unknown member, writes it back unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    budgets: Option<BTreeMap<String, u32>>,
     /// Members this build does not know (a later build's), written back unchanged by every
     /// write, rekey and conversion and never interpreted. Absent when empty.
     #[serde(flatten)]
@@ -340,9 +349,47 @@ fn usage_is_empty(u: &Usage) -> bool {
     u.keys.is_empty()
 }
 
+impl Plain {
+    /// This plaintext as it is written when its copy holds budgets: they are moved out of the
+    /// copy's templates into `budgets`. None: nothing to move (written as it is).
+    fn for_file(&self) -> Option<Plain> {
+        let s = self.sealed.as_ref()?;
+        if s.budgets_to_take && s.templates.values().all(|t| t.limits.per_day.is_none()) {
+            return None;
+        }
+        let mut p = self.clone();
+        let mut budgets = BTreeMap::new();
+        for (name, t) in p.sealed.as_mut()?.templates.iter_mut() {
+            if let Some(n) = t.limits.per_day.take() {
+                budgets.insert(name.clone(), n);
+            }
+        }
+        p.budgets = Some(budgets);
+        Some(p)
+    }
+
+    /// After a read: the file's `budgets` go back into the copy's templates (an entry of a
+    /// key the copy does not hold is dropped). A copy without the member has them to take.
+    fn from_file(mut self) -> Plain {
+        if self.sealed.is_none() {
+            return self;
+        }
+        let budgets = self.budgets.take();
+        if let Some(s) = self.sealed.as_mut() {
+            s.budgets_to_take = budgets.is_none();
+            for (name, n) in budgets.unwrap_or_default() {
+                if let Some(t) = s.templates.get_mut(&name) {
+                    t.limits.per_day = Some(n);
+                }
+            }
+        }
+        self
+    }
+}
+
 /// `Plain`'s own member names: never a key of `Plain::other` (a name twice in the file makes
 /// it open by no means).
-const KNOWN_MEMBERS: [&str; 10] = ["generation", "id", "created", "store_leftover", "auto_lock_minutes", "sealed", "key_item", "shared_key_left", "usage", "secrets"];
+const KNOWN_MEMBERS: [&str; 11] = ["generation", "id", "created", "store_leftover", "auto_lock_minutes", "sealed", "key_item", "shared_key_left", "usage", "budgets", "secrets"];
 
 /// A byte buffer that is wiped on drop and wipes its old allocation whenever it grows.
 struct ZBuf(Vec<u8>);
@@ -766,6 +813,8 @@ fn drop_credential(uk: &dyn UserKey, cred: &CredId) {
 /// Encrypt `plain` under `key` with `header`: the whole file's bytes.
 fn seal(key: &Key, header: &Header, plain: &Plain) -> Result<Vec<u8>, VaultFileError> {
     debug_assert!(!KNOWN_MEMBERS.iter().any(|k| plain.other.contains_key(*k)), "an unknown member with a known name");
+    let moved = plain.for_file();
+    let plain = moved.as_ref().unwrap_or(plain);
     let est = 64 + plain.secrets.iter().map(|(k, e)| k.len() + 2 * (e.v.len() + e.prev.as_ref().map_or(0, |p| p.len())) + 64).sum::<usize>();
     let mut buf = ZBuf::with_capacity(est + TAG_LEN);
     serde_json::to_writer(&mut buf, plain).map_err(|e| VaultFileError::Refused(format!("could not encode the vault file: {e}")))?;
@@ -795,7 +844,7 @@ fn unseal(key: &Key, bytes: &[u8], hlen: usize) -> Result<Plain, VaultFileError>
     let cipher = XChaCha20Poly1305::new(chacha20poly1305::Key::from_slice(&key[..]));
     cipher.decrypt_in_place(XNonce::from_slice(nonce), aad, &mut buf.0).map_err(|_| VaultFileError::WrongKey)?;
     let plain: Plain = serde_json::from_slice(&buf.0).map_err(|e| VaultFileError::Damaged(format!("the content does not read: {e}")))?;
-    Ok(plain)
+    Ok(plain.from_file())
 }
 
 /// What a handle loaded: a change in any of these means another process wrote the file.
@@ -1950,6 +1999,105 @@ mod stamp_tests {
         // and a file read again leaves the handle where it reads from the start
         let (bytes, st) = read_file(&d.path().join(VAULT_FILE)).unwrap();
         assert_eq!((bytes.len() as u64, &bytes[..4]), (st.len, &MAGIC[..]));
+    }
+}
+
+#[cfg(test)]
+mod budget_file_tests {
+    use super::*;
+    use crate::keystore::MemoryKeyStore;
+    use crate::model::{Limits, Template};
+    use serde_json::{Value, json};
+
+    fn template(per_day: Option<u32>) -> Template {
+        let mut t: Template = serde_json::from_value(json!({
+            "name": "catalogs",
+            "base_url": "https://api.example/{env}",
+            "environments": [{"name": "stage"}],
+            "auth": {"scheme": "bearer", "token": "token"},
+            "limits": {"per_second": 9, "concurrent": 2}
+        }))
+        .unwrap();
+        t.limits.per_day = per_day;
+        t
+    }
+
+    /// A template as a build that does not keep budgets in the copy seals it, and compares
+    /// a file's template with the copy's: every limit cleared.
+    fn sealed_without_budgets(t: &Template) -> Template {
+        let mut s = crate::seal::sealable(t);
+        s.limits = Limits::default();
+        s
+    }
+
+    /// The vault file as such a build reads and writes it: the copy's members it knows, the
+    /// members of the file it does not know passed through.
+    #[derive(Serialize, Deserialize)]
+    struct Before {
+        generation: u64,
+        sealed: Option<BeforeCopy>,
+        #[serde(flatten)]
+        other: BTreeMap<String, Value>,
+        secrets: BTreeMap<String, Value>,
+    }
+
+    #[derive(Serialize, Deserialize)]
+    struct BeforeCopy {
+        templates: BTreeMap<String, Template>,
+    }
+
+    #[test]
+    fn the_budgets_are_written_beside_a_copy_whose_templates_are_as_before() {
+        let d = tempfile::tempdir().unwrap();
+        let ks = MemoryKeyStore::new();
+        let mut v = VaultFile::create(d.path(), NewKey::KeyStore(&ks)).unwrap();
+        let t = template(Some(5));
+        let mut copy = Sealed::default();
+        copy.templates.insert("catalogs".into(), crate::seal::sealable(&t));
+        v.set_sealed(copy).unwrap();
+        // what is written
+        let file = serde_json::to_value(v.plain.for_file().unwrap()).unwrap();
+        assert_eq!(file["budgets"], json!({"catalogs": 5}));
+        assert_eq!(file["sealed"]["templates"]["catalogs"], serde_json::to_value(sealed_without_budgets(&t)).unwrap(), "the template is written as before");
+        assert!(file["sealed"].get("budgets").is_none());
+        // a build that does not know the member: the key is not "changed" for it, and what
+        // it writes back still holds the budgets
+        let before: Before = serde_json::from_value(file).unwrap();
+        assert_eq!(before.sealed.as_ref().unwrap().templates["catalogs"], sealed_without_budgets(&t));
+        assert_eq!(before.other["budgets"], json!({"catalogs": 5}));
+        let back: Plain = serde_json::from_value(serde_json::to_value(&before).unwrap()).unwrap();
+        let back = back.from_file();
+        let s = back.sealed.as_ref().unwrap();
+        assert_eq!((s.templates["catalogs"].limits.per_day, s.budgets_to_take, &back.budgets), (Some(5), false, &None));
+        // read again from the file itself, by a second handle
+        let other = VaultFile::open(d.path(), Unlock::KeyStore(&ks)).unwrap();
+        assert_eq!(other.sealed(), v.sealed());
+        // an entry of a key such a build removed meanwhile is dropped
+        let mut gone: Plain = serde_json::from_value(serde_json::to_value(v.plain.for_file().unwrap()).unwrap()).unwrap();
+        gone.sealed.as_mut().unwrap().templates.clear();
+        let gone = gone.from_file();
+        assert!(!gone.sealed.as_ref().unwrap().budgets_to_take && gone.for_file().unwrap().budgets == Some(BTreeMap::new()));
+    }
+
+    #[test]
+    fn a_copy_read_without_budgets_is_written_without_them_until_it_takes_them() {
+        let d = tempfile::tempdir().unwrap();
+        let ks = MemoryKeyStore::new();
+        let mut v = VaultFile::create(d.path(), NewKey::KeyStore(&ks)).unwrap();
+        let mut copy = Sealed::default();
+        copy.templates.insert("catalogs".into(), crate::seal::sealable(&template(None)));
+        // a copy made here holds the budgets: an empty list says so
+        v.set_sealed(copy).unwrap();
+        assert_eq!(serde_json::to_value(v.plain.for_file().unwrap()).unwrap()["budgets"], json!({}));
+        // as a file written before budgets were kept reads: none to write, and so after a
+        // write and a read by another handle
+        v.edit_sealed(|s| s.budgets_to_take = true).unwrap();
+        assert!(v.plain.for_file().is_none());
+        assert!(serde_json::to_value(&v.plain).unwrap().get("budgets").is_none());
+        let mut other = VaultFile::open(d.path(), Unlock::KeyStore(&ks)).unwrap();
+        assert!(other.sealed().unwrap().budgets_to_take);
+        other.edit_usage(|u| u.count("catalogs", 3)).unwrap();
+        assert!(VaultFile::open(d.path(), Unlock::KeyStore(&ks)).unwrap().sealed().unwrap().budgets_to_take);
     }
 }
 

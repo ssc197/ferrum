@@ -350,7 +350,7 @@ macro_rules! stop_point {
 /// Both structs are taken apart whole (no `..`): a member added later does not compile here
 /// until it is compared.
 fn same_plain(a: &Plain, b: &Plain) -> bool {
-    let Plain { generation, id, created, store_leftover, auto_lock_minutes, sealed, key_item, shared_key_left, usage, other, secrets } = a;
+    let Plain { generation, id, created, store_leftover, auto_lock_minutes, sealed, key_item, shared_key_left, usage, budgets: _, other, secrets } = a;
     let Plain {
         generation: generation_b,
         id: id_b,
@@ -361,6 +361,8 @@ fn same_plain(a: &Plain, b: &Plain) -> bool {
         key_item: key_item_b,
         shared_key_left: shared_key_left_b,
         usage: usage_b,
+        // (in memory the budgets are in the copy, compared below: this member is None)
+        budgets: _,
         other: other_b,
         secrets: secrets_b,
     } = b;

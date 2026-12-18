@@ -4955,11 +4955,11 @@ impl State {
         self.slot.read().unwrap_or_else(|e| e.into_inner()).vault.as_ref().and_then(|v| v.sealed()).is_some_and(Sealed::has_uncovered_grants)
     }
 
-    /// A key of the open vault's copy has no daily budget while `connections.json` holds one for
-    /// it (a copy written before budgets were part of it, or a budget added outside Ferrum):
-    /// `apply_deferred` takes it into the copy. Never from a file that cannot be read.
+    /// The open vault's copy does not hold the keys' daily budgets yet (written before they
+    /// were part of it): `apply_deferred` takes them from `connections.json`, once. Never
+    /// from a file that cannot be read.
     fn budgets_to_adopt(&self) -> bool {
-        self.conns_error.is_none() && self.slot.read().unwrap_or_else(|e| e.into_inner()).vault.as_ref().and_then(|v| v.sealed()).is_some_and(|c| seal::budgets_to_adopt(c, &self.conns))
+        self.conns_error.is_none() && self.slot.read().unwrap_or_else(|e| e.into_inner()).vault.as_ref().and_then(|v| v.sealed()).is_some_and(seal::budgets_to_adopt)
     }
 
     /// The copy as `vault.bin` holds it, without the records still waiting for it (only the
