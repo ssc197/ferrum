@@ -5743,7 +5743,7 @@ impl State {
             if self.fetches.len() >= MAX_FETCHES {
                 return err(ToolCode::RateLimited, format!("{MAX_FETCHES} requests are already running; wait for one to finish"));
             }
-            match self.count_call(&t.name, t.limits.per_day, None) {
+            match self.count_call(&t.name, t.limits.per_day, false, None) {
                 Count::Counted => {
                     let by = if verdict == Verdict::Allow { READ_BY_PATH_RULE } else { READ_BY_RULE };
                     return self.submit_fetch(id, id, (call.chat.clone(), call.window), &engine, target, a.request.clone(), why(by), prepared);
@@ -5823,8 +5823,9 @@ impl State {
     /// nobody counts is no budget). `Spent`: the budget has no room for it as the vault file
     /// holds the count at this moment, under its write lock (another window counted since
     /// this one looked), and nothing was counted: the call needs the user's card. Never for a
-    /// call the user allowed (`more`). A key without a budget writes nothing and is `Counted`.
-    fn count_call(&mut self, template: &str, per_day: Option<u32>, more: Option<u32>) -> Count {
+    /// call the user approved on a card (`by_user`; with `more`, the calls that card allowed):
+    /// the click is for this call. A key without a budget writes nothing and is `Counted`.
+    fn count_call(&mut self, template: &str, per_day: Option<u32>, by_user: bool, more: Option<u32>) -> Count {
         let Some(per_day) = per_day else { return Count::Counted };
         let Some((root, mut u, now)) = self.usage_now() else { return Count::Failed };
         // The lock first, and not for ever: a window that asks the user for its vault's key
@@ -5853,7 +5854,7 @@ impl State {
                         u.allow_more(template, m, now);
                     }
                     let s = u.spent(template, per_day, now);
-                    if more.is_none() && s.used.max(in_file) >= s.allowed {
+                    if !by_user && s.used.max(in_file) >= s.allowed {
                         fits = false;
                         return;
                     }
@@ -6083,7 +6084,7 @@ impl State {
         // the mark of a proposed key not used yet becomes used once this request was sent
         let mark = t.proposed.as_ref().is_some_and(|m| !m.used).then(|| w.reference.template.clone());
         let (name, per_day) = (t.name.clone(), t.limits.per_day);
-        if self.count_call(&name, per_day, w.more) != Count::Counted {
+        if self.count_call(&name, per_day, true, w.more) != Count::Counted {
             self.hub_record = Some(CallRecord::of_entry(&engine.log_refused(&target, &w.request, &ctx("not counted"), &CallError::new(Code::Denied, NOT_COUNTED)), w_write));
             return err(ToolCode::Denied, NOT_COUNTED);
         }

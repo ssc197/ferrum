@@ -333,7 +333,7 @@ struct Plain {
     /// templates of the sealed copy; present (empty too) once the copy holds budgets. In
     /// memory they are part of the copy (`Sealed::budgets_to_take`, each template's
     /// `limits.per_day`) and this member is None: [`Plain::for_file`] moves them here for a
-    /// write and [`Plain::from_file`] back after a read. So the templates inside the copy are
+    /// write and [`Plain::read_back`] back after a read. So the templates inside the copy are
     /// written exactly as a build that does not know budgets writes and compares them, and
     /// such a build, for which this is an unknown member, writes it back unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -370,7 +370,7 @@ impl Plain {
 
     /// After a read: the file's `budgets` go back into the copy's templates (an entry of a
     /// key the copy does not hold is dropped). A copy without the member has them to take.
-    fn from_file(mut self) -> Plain {
+    fn read_back(mut self) -> Plain {
         if self.sealed.is_none() {
             return self;
         }
@@ -844,7 +844,7 @@ fn unseal(key: &Key, bytes: &[u8], hlen: usize) -> Result<Plain, VaultFileError>
     let cipher = XChaCha20Poly1305::new(chacha20poly1305::Key::from_slice(&key[..]));
     cipher.decrypt_in_place(XNonce::from_slice(nonce), aad, &mut buf.0).map_err(|_| VaultFileError::WrongKey)?;
     let plain: Plain = serde_json::from_slice(&buf.0).map_err(|e| VaultFileError::Damaged(format!("the content does not read: {e}")))?;
-    Ok(plain.from_file())
+    Ok(plain.read_back())
 }
 
 /// What a handle loaded: a change in any of these means another process wrote the file.
@@ -2080,7 +2080,7 @@ mod budget_file_tests {
         assert_eq!(before.sealed.as_ref().unwrap().templates["catalogs"], sealed_without_budgets(&t));
         assert_eq!(before.other["budgets"], json!({"catalogs": 5}));
         let back: Plain = serde_json::from_value(serde_json::to_value(&before).unwrap()).unwrap();
-        let back = back.from_file();
+        let back = back.read_back();
         let s = back.sealed.as_ref().unwrap();
         assert_eq!((s.templates["catalogs"].limits.per_day, s.budgets_to_take, &back.budgets), (Some(5), false, &None));
         // read again from the file itself, by a second handle
@@ -2089,7 +2089,7 @@ mod budget_file_tests {
         // an entry of a key such a build removed meanwhile is dropped
         let mut gone: Plain = serde_json::from_value(serde_json::to_value(v.plain.for_file().unwrap()).unwrap()).unwrap();
         gone.sealed.as_mut().unwrap().templates.clear();
-        let gone = gone.from_file();
+        let gone = gone.read_back();
         assert!(!gone.sealed.as_ref().unwrap().budgets_to_take && gone.for_file().unwrap().budgets == Some(BTreeMap::new()));
     }
 
