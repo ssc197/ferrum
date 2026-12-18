@@ -146,7 +146,7 @@ pub struct Snapshot {
     /// header only, open or locked). None for another kind.
     pub user_key_hardware: Option<Hardware>,
     /// Agents' calls in the last 24 hours, by template, for each template with a budget
-    /// (`Limits::per_day`; `usage.json`, read when the snapshot is made).
+    /// (`Limits::per_day`; the vault's count, read when the snapshot is made).
     pub budget_used: BTreeMap<String, u32>,
     /// References (as text) that have a previous value to restore. Empty while the vault is not open.
     pub previous: BTreeSet<String>,
@@ -1955,6 +1955,9 @@ struct State {
     /// `GRANTS_NOT_RECORDED` was told since the vault last opened:
     /// a record that keeps failing at each command is told once, not at every command.
     grants_told: bool,
+    /// Agents' calls (and what the user allowed on budget cards) that `vault.bin` could not
+    /// take yet: they count, and are written with the next call counted.
+    uncounted: crate::usage::Usage,
     /// The deferred list did not reach `vault.bin` (why): no other vault write until it did.
     deferred_failed: Option<String>,
     /// Tests: saves are not refused while an entry is changed (`test-hooks` only).
@@ -2070,6 +2073,7 @@ impl State {
             probe_pending: false,
             last_created: None,
             grants_told: false,
+            uncounted: crate::usage::Usage::default(),
             deferred_failed: None,
             #[cfg(feature = "test-hooks")]
             skip_changed: false,
@@ -3217,7 +3221,7 @@ impl State {
             Ok(Some((id, generation, created))) => {
                 if self.accept(id, generation, created, false).is_err() {
                     self.close_vault();
-                } else if (!self.deferred.is_empty() || self.grants_to_record()) && !self.agent_call {
+                } else if (!self.deferred.is_empty() || self.grants_to_record() || self.budgets_to_adopt()) && !self.agent_call {
                     // never on an agent's command: the user's next one writes it
                     let _ = self.apply_deferred();
                 }
@@ -3430,7 +3434,7 @@ impl State {
         self.probe_if_pending();
         // A deferred list that did not reach vault.bin is tried again at every command of the
         // user's (never an agent's: no vault write it did not ask for).
-        if ((self.deferred_failed.is_some() && !self.deferred.is_empty()) || self.grants_to_record()) && !self.agent_call {
+        if ((self.deferred_failed.is_some() && !self.deferred.is_empty()) || self.grants_to_record() || self.budgets_to_adopt()) && !self.agent_call {
             let _ = self.apply_deferred();
         }
     }
@@ -4942,6 +4946,13 @@ impl State {
         self.slot.read().unwrap_or_else(|e| e.into_inner()).vault.as_ref().and_then(|v| v.sealed()).is_some_and(Sealed::has_uncovered_grants)
     }
 
+    /// A key of the open vault's copy has no daily budget while `connections.json` holds one for
+    /// it (a copy written before budgets were part of it, or a budget added outside Ferrum):
+    /// `apply_deferred` takes it into the copy. Never from a file that cannot be read.
+    fn budgets_to_adopt(&self) -> bool {
+        self.conns_error.is_none() && self.slot.read().unwrap_or_else(|e| e.into_inner()).vault.as_ref().and_then(|v| v.sealed()).is_some_and(|c| seal::budgets_to_adopt(c, &self.conns))
+    }
+
     /// The copy as `vault.bin` holds it, without the records still waiting for it (only the
     /// write of the records compares against this).
     fn copy_on_disk(&self) -> Option<Sealed> {
@@ -5192,6 +5203,16 @@ impl State {
         if let Some(c) = &mut copy {
             c.cover_old_grants();
         }
+        // A daily budget only connections.json holds (a copy written before budgets were part
+        // of it) enters the copy in this write too. Until it is written the file's budget
+        // applies to agents as it is (`seal::template_for_calls`).
+        let before_budgets = copy.clone();
+        if let Some(c) = &mut copy
+            && self.conns_error.is_none()
+        {
+            seal::adopt_budgets(c, &self.conns);
+        }
+        let only_budgets = before_budgets == now && copy != now;
         let ids: Vec<SecretId> = {
             let g = self.slot.read().unwrap_or_else(|e| e.into_inner());
             g.vault
@@ -5219,6 +5240,11 @@ impl State {
                     // found connections.json missing)
                     self.notice(AGENT_MODE_NO_LONGER.into());
                 }
+                Ok(())
+            }
+            Err(e) if only_budgets && deferred.is_empty() && self.deferred.is_empty() => {
+                // only the budgets: the file's apply meanwhile, and the user's next action tries again
+                log::warn!("vault: a key's daily budget could not be written to vault.bin: {}", e.message);
                 Ok(())
             }
             Err(e) => {
@@ -5719,21 +5745,51 @@ impl State {
         Some((root, u, crate::usage::hour_of((self.cfg.wall)())))
     }
 
-    /// `template`'s budget when it is set and spent (read from `usage.json` now: other windows count too).
+    /// `template` against a budget of `per_day` at the hour `now`. The count and what the user
+    /// allowed on cards are the vault's (`VaultFile::usage`, with what this run could not write
+    /// there yet): no plain file takes a call off the count or adds room. `file` (`usage.json`)
+    /// is believed only where it counts more calls (a window of an older version counts there).
+    fn spent_of(&self, template: &str, per_day: u32, file: &crate::usage::Usage, now: u64) -> crate::usage::Spent {
+        let mut u = self.slot.read().unwrap_or_else(|e| e.into_inner()).vault.as_ref().map(|v| v.usage().clone()).unwrap_or_default();
+        u.add(&self.uncounted);
+        let s = u.spent(template, per_day, now);
+        crate::usage::Spent { used: s.used.max(file.used(template, now)), allowed: s.allowed }
+    }
+
+    /// `template`'s budget when it is set and spent (the vault read again before each command:
+    /// other windows count too).
     fn spent_budget(&self, template: &str, per_day: Option<u32>) -> Option<Budget> {
         let n = per_day?;
-        let (_, u, now) = self.usage_now()?;
-        let s = u.spent(template, n, now);
+        let (_, file, now) = self.usage_now()?;
+        let s = self.spent_of(template, n, &file, now);
         (!s.fits()).then(|| Budget { used: s.used, per_day: n, more: crate::usage::more_for(n) })
     }
 
     /// One agent's call of `template` was sent: counted when the key has a budget (after `more`
-    /// calls the user allowed on its card). A failed write is logged; the call was sent anyway.
+    /// calls the user allowed on its card), in `vault.bin` (one write of its own: nothing else
+    /// goes with an agent's call) and, as before, in `usage.json`. A count the vault could not
+    /// take is kept in memory, counts all the same, and goes with the next one.
     fn count_call(&mut self, template: &str, per_day: Option<u32>, more: Option<u32>) {
         if per_day.is_none() {
             return;
         }
         let Some((root, mut u, now)) = self.usage_now() else { return };
+        if let Some(m) = more {
+            self.uncounted.allow_more(template, m, now);
+        }
+        self.uncounted.count(template, now);
+        self.uncounted.prune(now);
+        let owed = self.uncounted.clone();
+        let written = self.write_vault(|v| {
+            v.edit_usage(|u| {
+                u.add(&owed);
+                u.prune(now);
+            })
+        });
+        match written {
+            Ok(()) => self.uncounted = crate::usage::Usage::default(),
+            Err(e) => log::warn!("vault: a call could not be counted in vault.bin: {}", e.message),
+        }
         if let Some(m) = more {
             u.allow_more(template, m, now);
         }
@@ -5752,7 +5808,7 @@ impl State {
             return BTreeMap::new();
         }
         let Some((_, u, now)) = self.usage_now() else { return BTreeMap::new() };
-        with.into_iter().map(|n| (n.to_string(), u.used(n, now))).collect()
+        with.into_iter().map(|n| (n.to_string(), self.spent_of(n, 0, &u, now).used)).collect()
     }
 
     /// Run `request` on a worker through an [`ExactGate`] of `approved`; `id` (the command it

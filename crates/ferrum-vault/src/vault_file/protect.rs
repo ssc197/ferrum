@@ -345,12 +345,12 @@ macro_rules! stop_point {
 
 /// Are the two plaintexts the same in everything a conversion must keep: id, generation,
 /// `created`, every entry (value, previous value, date), the sealed copy, the mark, Lock When
-/// Idle and the members this build does not know?
+/// Idle, the count of the keys' budgets and the members this build does not know?
 ///
 /// Both structs are taken apart whole (no `..`): a member added later does not compile here
 /// until it is compared.
 fn same_plain(a: &Plain, b: &Plain) -> bool {
-    let Plain { generation, id, created, store_leftover, auto_lock_minutes, sealed, key_item, shared_key_left, other, secrets } = a;
+    let Plain { generation, id, created, store_leftover, auto_lock_minutes, sealed, key_item, shared_key_left, usage, other, secrets } = a;
     let Plain {
         generation: generation_b,
         id: id_b,
@@ -360,6 +360,7 @@ fn same_plain(a: &Plain, b: &Plain) -> bool {
         sealed: sealed_b,
         key_item: key_item_b,
         shared_key_left: shared_key_left_b,
+        usage: usage_b,
         other: other_b,
         secrets: secrets_b,
     } = b;
@@ -378,6 +379,7 @@ fn same_plain(a: &Plain, b: &Plain) -> bool {
         && auto_lock_minutes == auto_lock_minutes_b
         && key_item == key_item_b
         && shared_key_left == shared_key_left_b
+        && usage == usage_b
         && other == other_b
 }
 

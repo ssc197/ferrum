@@ -2277,12 +2277,11 @@ fn spend(f: &mut Fx) {
 }
 
 /// The vault's copy as it was written before a key's budget was part of it: no budget in any
-/// template and no mark that budgets are held.
+/// template.
 fn copy_without_budgets(f: &Fx) {
     f.vault()
         .edit_sealed(|s| {
             let mut v = serde_json::to_value(&*s).unwrap();
-            v.as_object_mut().unwrap().remove("budgets");
             for t in v["templates"].as_object_mut().unwrap().values_mut() {
                 t["limits"].as_object_mut().unwrap().remove("per_day");
             }

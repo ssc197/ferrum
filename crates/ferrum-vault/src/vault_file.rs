@@ -86,6 +86,7 @@ use crate::keystore::{ItemId, KeyStore, KeyStoreError};
 use crate::recovery::RecoveryKey;
 use crate::user_key::{Challenge, CredId, Hardware, UserKey, UserKeyError};
 use crate::seal::Sealed;
+use crate::usage::Usage;
 use crate::secret::{Bound, SecretId, SecretSource, SecretValue, check_secret_value};
 
 mod protect;
@@ -323,6 +324,11 @@ struct Plain {
     /// deleted or holds another value. Absent when None.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     shared_key_left: Option<String>,
+    /// Agents' calls of the keys with a daily budget, per hour, and what the user allowed past
+    /// a budget on a card (`crate::usage`): what a budget is judged on. Kept by every write,
+    /// rekey, conversion and recovery; changed only by [`VaultFile::edit_usage`]. Absent when empty.
+    #[serde(default, skip_serializing_if = "usage_is_empty")]
+    usage: Usage,
     /// Members this build does not know (a later build's), written back unchanged by every
     /// write, rekey and conversion and never interpreted. Absent when empty.
     #[serde(flatten)]
@@ -330,9 +336,13 @@ struct Plain {
     secrets: BTreeMap<String, Entry>,
 }
 
+fn usage_is_empty(u: &Usage) -> bool {
+    u.keys.is_empty()
+}
+
 /// `Plain`'s own member names: never a key of `Plain::other` (a name twice in the file makes
 /// it open by no means).
-const KNOWN_MEMBERS: [&str; 9] = ["generation", "id", "created", "store_leftover", "auto_lock_minutes", "sealed", "key_item", "shared_key_left", "secrets"];
+const KNOWN_MEMBERS: [&str; 10] = ["generation", "id", "created", "store_leftover", "auto_lock_minutes", "sealed", "key_item", "shared_key_left", "usage", "secrets"];
 
 /// A byte buffer that is wiped on drop and wipes its old allocation whenever it grows.
 struct ZBuf(Vec<u8>);
@@ -1566,6 +1576,27 @@ impl VaultFile {
         }
         let mut next = self.plain.clone();
         next.sealed = Some(s);
+        self.write_next(next)
+    }
+
+    /// The count of agents' calls against the keys' daily budgets, as this handle read it last.
+    pub fn usage(&self) -> &Usage {
+        &self.plain.usage
+    }
+
+    /// Change the count as it is in `vault.bin` NOW: under the write lock, after reading back
+    /// what another window wrote since this handle loaded it (one write; none when `f` changed
+    /// nothing). A call another window counted meanwhile is kept.
+    pub fn edit_usage(&mut self, f: impl FnOnce(&mut Usage)) -> Result<(), VaultFileError> {
+        let _lock = WriteLock::take(&self.dir)?;
+        self.reload_if_changed()?;
+        let mut u = self.plain.usage.clone();
+        f(&mut u);
+        if self.plain.usage == u {
+            return Ok(());
+        }
+        let mut next = self.plain.clone();
+        next.usage = u;
         self.write_next(next)
     }
 
