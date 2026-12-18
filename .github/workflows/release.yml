@@ -6,13 +6,17 @@
 #   Dry run     Actions > Release > Run workflow, "publish" off. Builds everything and keeps the
 #               packages as workflow artifacts (components, language-servers, linux-packages,
 #               windows-packages, macos-packages) for 14 days. No release is read or written.
-#   Release     Set the version in crates/*/Cargo.toml, merge, then push the tag v<version> of that
+#   Release     Set the version in crates/*/Cargo.toml, write what is new in it to
+#               packaging/release-notes/<version>.md (the run stops at once without that file),
+#               merge, then push the tag v<version> of that
 #               commit (or run the workflow on the default branch with "publish" on). The run fails
 #               at once when the tag is not v<the version in crates/ferrum/Cargo.toml>. Its last job
-#               creates the draft release v<version> with every file and SHA256SUMS.txt, or
-#               replaces the files of an existing DRAFT of that name. A release that is already
+#               creates the draft release v<version> with every file, SHA256SUMS.txt and the notes
+#               (scripts/release-notes.sh: that file inside packaging/release-notes/frame.md), or
+#               replaces the files of an existing DRAFT of that name, whose notes it leaves as
+#               they are. A release that is already
 #               published is never touched: the job stops.
-#   Publish     Open the draft on GitHub, compare it with the run's summary, write the notes,
+#   Publish     Open the draft on GitHub, compare it with the run's summary, read the notes,
 #               publish. (With "publish" on and no tag, publishing the draft creates the tag.)
 #
 # What must exist beforehand
@@ -115,6 +119,14 @@ jobs:
           fi
           if [ "$EVENT_NAME" = workflow_dispatch ] && [ "$PUBLISH" = true ] && [ "$REF_TYPE" != tag ] && [ "$REF" != "refs/heads/$DEFAULT_BRANCH" ]; then
             echo "::error::a draft release is made from the default branch ($DEFAULT_BRANCH) or from a tag, not from $REF_NAME. Run without \"publish\" to build this branch."; exit 1
+          fi
+          # A release is never drafted without its notes: stop here, before anything is built.
+          if [ "$EVENT_NAME" = push ] || [ "$PUBLISH" = true ]; then
+            if ! scripts/release-notes.sh --version "$version" > /dev/null; then
+              echo "::error::the release v$version has no notes: write what is new in it to packaging/release-notes/$version.md"; exit 1
+            fi
+          elif [ ! -f "packaging/release-notes/$version.md" ]; then
+            echo "::notice::packaging/release-notes/$version.md does not exist yet: a draft release of $version needs it"
           fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
           # The one timestamp of the offline zip: the commit's.
