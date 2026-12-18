@@ -54,6 +54,47 @@ mkdir "$T/empty"
 expect_fail "no component file" bash "$REPO/scripts/components-manifest.sh" 1.2.3 "$T/empty"
 pass "a directory without component files fails, and says why"
 
+# 2'. check-components-dir.sh: a directory that travelled holds the files its list describes
+DIRCHECK=(bash "$REPO/scripts/check-components-dir.sh")
+mkdir "$T/cd"
+cp "$T/files/ferrum-server-1.2.3-x86_64" "$T/files/SymbolsNerdFontMono-Regular.ttf" "$T/cd/"
+printf 'a language server' > "$T/cd/ferrum-lsp-ty-9.8.7-linux-x86_64"
+bash "$REPO/scripts/components-manifest.sh" 1.2.3 "$T/cd" > "$T/cd/components.tsv"
+[ "$(wc -l < "$T/cd/components.tsv")" = 3 ] || fail "the stand-in directory should have 3 lines"
+CDSHA="$(sha256sum "$T/cd/components.tsv" | cut -d' ' -f1)"
+"${DIRCHECK[@]}" "$T/cd" | grep -qx "ok: the 3 files of $T/cd are those components.tsv lists" || fail "check-components-dir.sh on a complete directory"
+"${DIRCHECK[@]}" "$T/cd" --manifest-sha256 "$CDSHA" > /dev/null || fail "check-components-dir.sh with the list's own SHA-256"
+expect_fail "it is not the list that was built" "${DIRCHECK[@]}" "$T/cd" --manifest-sha256 "$(printf 'other' | sha256sum | cut -d' ' -f1)"
+expect_fail "is not a SHA-256" "${DIRCHECK[@]}" "$T/cd" --manifest-sha256 abc
+# the language server files may be left behind, the others may not
+mv "$T/cd/ferrum-lsp-ty-9.8.7-linux-x86_64" "$T/"
+expect_fail "ferrum-lsp-ty-9.8.7-linux-x86_64 is not in" "${DIRCHECK[@]}" "$T/cd"
+"${DIRCHECK[@]}" --without-language-servers "$T/cd" | grep -q '^ok: the 2 files .* (1 language server files are not there and were not checked)$' || fail "--without-language-servers does not accept a directory without the language server files"
+printf 'another program!!' > "$T/cd/ferrum-lsp-ty-9.8.7-linux-x86_64"
+expect_fail "lsp-ty-linux-x86_64: ferrum-lsp-ty-9.8.7-linux-x86_64 has the SHA-256" "${DIRCHECK[@]}" --without-language-servers "$T/cd"
+mv -f "$T/ferrum-lsp-ty-9.8.7-linux-x86_64" "$T/cd/"
+mv "$T/cd/SymbolsNerdFontMono-Regular.ttf" "$T/"
+expect_fail "symbols-font: SymbolsNerdFontMono-Regular.ttf is not in" "${DIRCHECK[@]}" --without-language-servers "$T/cd"
+# a file of another size, and of the same size with other bytes
+head -c 701 /dev/zero | tr '\0' 'b' > "$T/cd/SymbolsNerdFontMono-Regular.ttf"
+expect_fail "has 701 bytes, the list says 700" "${DIRCHECK[@]}" "$T/cd"
+head -c 700 /dev/zero | tr '\0' 'c' > "$T/cd/SymbolsNerdFontMono-Regular.ttf"
+expect_fail "symbols-font: SymbolsNerdFontMono-Regular.ttf has the SHA-256" "${DIRCHECK[@]}" "$T/cd"
+mv -f "$T/SymbolsNerdFontMono-Regular.ttf" "$T/cd/"
+# a list that names a file outside the directory, an id twice, a development output, no list
+cp "$T/cd/components.tsv" "$T/cd.tsv"
+sed 's|^symbols-font\t[^\t]*|symbols-font\t../files/SymbolsNerdFontMono-Regular.ttf|' "$T/cd.tsv" > "$T/cd/components.tsv"
+expect_fail "bad file name" "${DIRCHECK[@]}" "$T/cd"
+{ cat "$T/cd.tsv"; head -1 "$T/cd.tsv"; } > "$T/cd/components.tsv"
+expect_fail "is listed twice" "${DIRCHECK[@]}" "$T/cd"
+cp "$T/cd.tsv" "$T/cd/components.tsv"
+echo 'server-aarch64: not built' > "$T/cd/.incomplete"
+expect_fail "marked .incomplete" "${DIRCHECK[@]}" "$T/cd"
+rm "$T/cd/.incomplete"
+expect_fail "no component list" "${DIRCHECK[@]}" "$T/empty"
+"${DIRCHECK[@]}" "$T/cd" > /dev/null || fail "the stand-in directory no longer passes after the checks above"
+pass "check-components-dir.sh: every listed file by size and SHA-256, the list by its own SHA-256, language server files optional on request"
+
 # 2a. grammar libraries: one line per group after the font; a second file for a group is refused
 mkdir "$T/gram"
 cp "$T/files/ferrum-server-1.2.3-x86_64" "$T/files/SymbolsNerdFontMono-Regular.ttf" "$T/gram/"
