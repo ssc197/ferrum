@@ -1724,3 +1724,123 @@ fn a_changed_mark_is_named_proposal_mark_in_the_review() {
     let d = seal::drift(&files, &Folders::default(), Some(&copy), None, &|_| None);
     row(&d, "catalogs: proposal mark");
 }
+
+/// `catalogs` with a budget of `per_day` agents' calls in 24 hours (None: no budget).
+fn budgeted(per_day: Option<u32>) -> Template {
+    let mut t = catalogs("https://api.example");
+    t.limits.per_day = per_day;
+    t
+}
+
+/// A copy holding `t` as saved.
+fn copy_of(t: &Template) -> Sealed {
+    let mut copy = Sealed::default();
+    copy.templates.insert(t.name.clone(), sealable(t));
+    copy
+}
+
+#[test]
+fn the_copy_keeps_a_keys_daily_budget_and_no_other_limit() {
+    let mut t = budgeted(Some(40));
+    (t.limits.per_second, t.limits.concurrent, t.limits.timeout_secs) = (7, 2, 9);
+    assert_eq!(sealable(&t).limits, ferrum_vault::model::Limits { per_day: Some(40), ..Default::default() });
+    assert_ne!(seal::template_digest(&t), seal::template_digest(&budgeted(Some(41))), "a form opened on another budget is another form");
+    assert!(!seal::same_as_sealed(&budgeted(Some(41)), &sealable(&t)));
+}
+
+#[test]
+fn calls_use_the_stricter_daily_budget_of_the_copy_and_the_file() {
+    // (the copy's, the file's, the one calls are judged on)
+    for (copy, file, calls) in [(Some(5), Some(5), Some(5)), (Some(5), None, Some(5)), (Some(5), Some(9), Some(5)), (Some(5), Some(3), Some(3)), (None, Some(4), Some(4)), (None, None, None)] {
+        let got = seal::template_for_calls(&copy_of(&budgeted(copy)), &files_with(&[budgeted(file)]), "catalogs").unwrap().limits.per_day;
+        assert_eq!(got, calls, "copy {copy:?}, file {file:?}");
+    }
+    // a key the files no longer hold keeps the copy's budget
+    assert_eq!(seal::template_for_calls(&copy_of(&budgeted(Some(5))), &Connections::default(), "catalogs").unwrap().limits.per_day, Some(5));
+    // the other limits are the file's
+    let mut f = budgeted(Some(5));
+    f.limits.per_second = 1;
+    assert_eq!(seal::template_for_calls(&copy_of(&budgeted(Some(5))), &files_with(&[f]), "catalogs").unwrap().limits.per_second, 1);
+}
+
+#[test]
+fn a_daily_budget_edited_in_the_file_is_a_changed_row() {
+    let copy = copy_of(&budgeted(Some(40)));
+    let rows = |file: Option<u32>| seal::drift(&files_with(&[budgeted(file)]), &Folders::default(), Some(&copy), None, &|_| None);
+    assert!(rows(Some(40)).is_empty());
+    let d = rows(Some(4000));
+    let r = row(&d, "catalogs: calls per 24 hours");
+    assert_eq!((r.was.as_str(), r.now.as_str(), r.changed), ("40", "4000", true));
+    let d = rows(None);
+    let r = row(&d, "catalogs: calls per 24 hours");
+    assert_eq!((r.was.as_str(), r.now.as_str(), r.changed), ("40", seal::NONE, true));
+    // a budget only the file holds: no row while the copy does not hold budgets yet (it takes
+    // the file's when the vault opens); a row to confirm once it does
+    let mut without = copy_of(&budgeted(None));
+    without.budgets_to_take = true;
+    let d = seal::drift(&files_with(&[budgeted(Some(7))]), &Folders::default(), Some(&without), None, &|_| None);
+    assert!(d.is_empty(), "{d:?}");
+    without.budgets_to_take = false;
+    let d = seal::drift(&files_with(&[budgeted(Some(7))]), &Folders::default(), Some(&without), None, &|_| None);
+    let r = row(&d, "catalogs: calls per 24 hours");
+    assert_eq!((r.was.as_str(), r.now.as_str(), r.changed), (seal::NONE, "7", true));
+    assert_eq!(d.len(), 1, "{d:?}");
+    assert_eq!(seal::template_for_calls(&without, &files_with(&[budgeted(Some(7))]), "catalogs").unwrap().limits.per_day, Some(7), "it applies to agents meanwhile");
+    // a key the copy does not hold: its budget is one of the rows to confirm
+    let d = seal::drift(&files_with(&[budgeted(Some(7))]), &Folders::default(), Some(&Sealed::default()), None, &|_| None);
+    let r = row(&d, "catalogs: calls per 24 hours");
+    assert_eq!((r.was.as_str(), r.now.as_str(), r.changed), (seal::NOT_CONFIRMED, "7", false));
+}
+
+#[test]
+fn confirm_takes_the_files_daily_budget_and_restore_writes_the_copys_back() {
+    let copy = copy_of(&budgeted(Some(40)));
+    let mut edited = budgeted(Some(4000));
+    edited.limits.per_second = 2;
+    let files = files_with(&[edited]);
+    let none = |_: &str| -> Option<Vec<u8>> { None };
+    let list = seal::drift_list(&files, &Folders::default(), Some(&copy), None, &none);
+    let (confirmed, _) = seal::of_files(&files, &Folders::default(), Some(&copy), &list, &Default::default(), &none);
+    assert_eq!(confirmed.templates["catalogs"].limits.per_day, Some(4000));
+    let keys = |_: &Reference| std::collections::BTreeMap::new();
+    let (restored, _) = seal::restored(&copy, Some(&files), None, &keys);
+    let l = restored.template("catalogs").unwrap().limits;
+    assert_eq!((l.per_day, l.per_second), (Some(40), 2), "the budget is the copy's, the other limits the file's");
+    let (restored, _) = seal::restored(&copy, None, None, &keys);
+    assert_eq!(restored.template("catalogs").unwrap().limits.per_day, Some(40));
+}
+
+#[test]
+fn the_copy_takes_the_files_budgets_once_and_never_again() {
+    let files = files_with(&[budgeted(Some(7))]);
+    // a copy written before budgets were kept holds none
+    let mut copy = copy_of(&budgeted(None));
+    assert!(!seal::budgets_to_adopt(&copy), "a copy made by this version holds the budgets");
+    copy.budgets_to_take = true;
+    // (the restored files keep a budget such a copy has not taken yet)
+    let keys = |_: &Reference| std::collections::BTreeMap::new();
+    assert_eq!(seal::restored(&copy, Some(&files), None, &keys).0.template("catalogs").unwrap().limits.per_day, Some(7));
+    assert!(seal::adopt_budgets(&mut copy, &files));
+    assert_eq!((copy.templates["catalogs"].limits.per_day, copy.budgets_to_take), (Some(7), false));
+    assert!(!seal::budgets_to_adopt(&copy));
+    // from then on nothing is taken from the files: not a raised, lowered or removed budget
+    for file in [Some(7000), Some(1), None] {
+        assert!(!seal::adopt_budgets(&mut copy, &files_with(&[budgeted(file)])));
+        assert_eq!(copy.templates["catalogs"].limits.per_day, Some(7));
+    }
+    // nor a budget added to a key that has none: it is a row, and Restore takes it out again
+    let mut none = copy_of(&budgeted(None));
+    none.budgets_to_take = true;
+    assert!(seal::adopt_budgets(&mut none, &files_with(&[budgeted(None)])));
+    assert!(!seal::adopt_budgets(&mut none, &files));
+    assert_eq!(none.templates["catalogs"].limits.per_day, None);
+    assert_eq!(seal::restored(&none, Some(&files), None, &keys).0.template("catalogs").unwrap().limits.per_day, None);
+    // a key the copy does not hold is not taken in
+    let mut empty = Sealed { budgets_to_take: true, ..Sealed::default() };
+    assert!(seal::adopt_budgets(&mut empty, &files));
+    assert!(empty.templates.is_empty());
+    // Confirm makes a copy that holds the budgets
+    let none_ca = |_: &str| -> Option<Vec<u8>> { None };
+    let list = seal::drift_list(&files, &Folders::default(), None, None, &none_ca);
+    assert!(!seal::of_files(&files, &Folders::default(), None, &list, &Default::default(), &none_ca).0.budgets_to_take);
+}

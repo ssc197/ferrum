@@ -500,8 +500,9 @@ pub struct Limits {
     #[serde(default = "d_timeout")]
     pub timeout_secs: u32,
     /// Agents' calls allowed in any 24 hours (None: no budget). Past it, each call waits on a
-    /// card (Stop, the default, or Allow More). Counted in `usage.json` (`crate::usage`); the
-    /// user's own Save and Test calls do not count.
+    /// card (Stop, the default, or Allow More). Counted in the vault (`crate::usage`); the
+    /// user's own Save and Test calls do not count. The one member the sealed copy keeps
+    /// (`crate::seal::sealable`): agents are judged on the stricter of the copy's and the files'.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub per_day: Option<u32>,
 }

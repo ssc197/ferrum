@@ -1,12 +1,17 @@
-//! A key's budget (`Limits::per_day`): agents' calls counted per hour in `usage.json`, in the
-//! vault folder, summed over the last 24 hours (a rolling window: no midnight and no time zone).
+//! A key's budget (`Limits::per_day`): agents' calls counted per hour, summed over the last
+//! 24 hours (a rolling window: no midnight and no time zone).
 //!
 //! * Only numbers: a key's name, an hour, how many calls were sent and how many more the user
 //!   allowed on a card in that hour. Never a request, a path or a secret.
-//! * Read again before each check and written after each count, so windows sharing a vault folder
-//!   share the count (two windows counting in the same instant can each miss the other's one).
-//! * A soft limit against a runaway agent, not a lock: a program running as the user can edit or
-//!   remove the file, which only ever lets more calls in. A missing or damaged file counts from 0.
+//! * The count a budget is judged on is kept inside `vault.bin` (`VaultFile::usage`), written
+//!   under the vault's write lock before each counted call is sent (a call the vault cannot
+//!   count is not sent), so windows sharing a vault folder share it and a program that cannot
+//!   open the vault cannot take a call off it or add room.
+//! * `usage.json`, in the vault folder, holds the same numbers in the clear. It is written
+//!   after each count and read before each check, and believed only where it counts MORE
+//!   calls than the vault (a window of an older version counts only there); what it says the
+//!   user allowed is never read. A missing or damaged file says nothing.
+//! * The clock is the system's: a program that can set it back can move the window.
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;

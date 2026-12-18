@@ -86,6 +86,7 @@ use crate::keystore::{ItemId, KeyStore, KeyStoreError};
 use crate::recovery::RecoveryKey;
 use crate::user_key::{Challenge, CredId, Hardware, UserKey, UserKeyError};
 use crate::seal::Sealed;
+use crate::usage::Usage;
 use crate::secret::{Bound, SecretId, SecretSource, SecretValue, check_secret_value};
 
 mod protect;
@@ -323,6 +324,20 @@ struct Plain {
     /// deleted or holds another value. Absent when None.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     shared_key_left: Option<String>,
+    /// Agents' calls of the keys with a daily budget, per hour, and what the user allowed past
+    /// a budget on a card (`crate::usage`): what a budget is judged on. Kept by every write,
+    /// rekey, conversion and recovery; changed only by [`VaultFile::edit_usage`]. Absent when empty.
+    #[serde(default, skip_serializing_if = "usage_is_empty")]
+    usage: Usage,
+    /// The keys' daily budgets as the file holds them: key → calls in 24 hours, for the
+    /// templates of the sealed copy; present (empty too) once the copy holds budgets. In
+    /// memory they are part of the copy (`Sealed::budgets_to_take`, each template's
+    /// `limits.per_day`) and this member is None: [`Plain::for_file`] moves them here for a
+    /// write and [`Plain::read_back`] back after a read. So the templates inside the copy are
+    /// written exactly as a build that does not know budgets writes and compares them, and
+    /// such a build, for which this is an unknown member, writes it back unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    budgets: Option<BTreeMap<String, u32>>,
     /// Members this build does not know (a later build's), written back unchanged by every
     /// write, rekey and conversion and never interpreted. Absent when empty.
     #[serde(flatten)]
@@ -330,9 +345,51 @@ struct Plain {
     secrets: BTreeMap<String, Entry>,
 }
 
+fn usage_is_empty(u: &Usage) -> bool {
+    u.keys.is_empty()
+}
+
+impl Plain {
+    /// This plaintext as it is written when its copy holds budgets: they are moved out of the
+    /// copy's templates into `budgets`. None: nothing to move (written as it is).
+    fn for_file(&self) -> Option<Plain> {
+        let s = self.sealed.as_ref()?;
+        if s.budgets_to_take && s.templates.values().all(|t| t.limits.per_day.is_none()) {
+            return None;
+        }
+        let mut p = self.clone();
+        let mut budgets = BTreeMap::new();
+        for (name, t) in p.sealed.as_mut()?.templates.iter_mut() {
+            if let Some(n) = t.limits.per_day.take() {
+                budgets.insert(name.clone(), n);
+            }
+        }
+        p.budgets = Some(budgets);
+        Some(p)
+    }
+
+    /// After a read: the file's `budgets` go back into the copy's templates (an entry of a
+    /// key the copy does not hold is dropped). A copy without the member has them to take.
+    fn read_back(mut self) -> Plain {
+        if self.sealed.is_none() {
+            return self;
+        }
+        let budgets = self.budgets.take();
+        if let Some(s) = self.sealed.as_mut() {
+            s.budgets_to_take = budgets.is_none();
+            for (name, n) in budgets.unwrap_or_default() {
+                if let Some(t) = s.templates.get_mut(&name) {
+                    t.limits.per_day = Some(n);
+                }
+            }
+        }
+        self
+    }
+}
+
 /// `Plain`'s own member names: never a key of `Plain::other` (a name twice in the file makes
 /// it open by no means).
-const KNOWN_MEMBERS: [&str; 9] = ["generation", "id", "created", "store_leftover", "auto_lock_minutes", "sealed", "key_item", "shared_key_left", "secrets"];
+const KNOWN_MEMBERS: [&str; 11] = ["generation", "id", "created", "store_leftover", "auto_lock_minutes", "sealed", "key_item", "shared_key_left", "usage", "budgets", "secrets"];
 
 /// A byte buffer that is wiped on drop and wipes its old allocation whenever it grows.
 struct ZBuf(Vec<u8>);
@@ -756,6 +813,8 @@ fn drop_credential(uk: &dyn UserKey, cred: &CredId) {
 /// Encrypt `plain` under `key` with `header`: the whole file's bytes.
 fn seal(key: &Key, header: &Header, plain: &Plain) -> Result<Vec<u8>, VaultFileError> {
     debug_assert!(!KNOWN_MEMBERS.iter().any(|k| plain.other.contains_key(*k)), "an unknown member with a known name");
+    let moved = plain.for_file();
+    let plain = moved.as_ref().unwrap_or(plain);
     let est = 64 + plain.secrets.iter().map(|(k, e)| k.len() + 2 * (e.v.len() + e.prev.as_ref().map_or(0, |p| p.len())) + 64).sum::<usize>();
     let mut buf = ZBuf::with_capacity(est + TAG_LEN);
     serde_json::to_writer(&mut buf, plain).map_err(|e| VaultFileError::Refused(format!("could not encode the vault file: {e}")))?;
@@ -785,20 +844,28 @@ fn unseal(key: &Key, bytes: &[u8], hlen: usize) -> Result<Plain, VaultFileError>
     let cipher = XChaCha20Poly1305::new(chacha20poly1305::Key::from_slice(&key[..]));
     cipher.decrypt_in_place(XNonce::from_slice(nonce), aad, &mut buf.0).map_err(|_| VaultFileError::WrongKey)?;
     let plain: Plain = serde_json::from_slice(&buf.0).map_err(|e| VaultFileError::Damaged(format!("the content does not read: {e}")))?;
-    Ok(plain)
+    Ok(plain.read_back())
 }
 
 /// What a handle loaded: a change in any of these means another process wrote the file.
+/// `head` changes with EVERY write of a vault file, whatever the file system records: it
+/// covers the write's random nonce. Length, time and file id alone do not tell two writes of
+/// one length apart where times are coarse or ids are not stable.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 struct Stamp {
     len: u64,
     modified: Option<SystemTime>,
     id: Option<ferrum_platform::fsid::FileId>,
+    /// SHA-256 of the file's first [`STAMP_HEAD`] bytes (the header and the nonce).
+    head: [u8; 32],
 }
+
+/// How much of a file its stamp's `head` covers: the longest header and the nonce after it.
+const STAMP_HEAD: usize = MAX_HEADER + NONCE_LEN;
 
 /// A stamp no file has: set when the stamp of this handle's own write could not
 /// be read, so the next use reads the file again (never taken as unchanged).
-const UNKNOWN_STAMP: Stamp = Stamp { len: u64::MAX, modified: None, id: None };
+const UNKNOWN_STAMP: Stamp = Stamp { len: u64::MAX, modified: None, id: None, head: [0; 32] };
 
 /// Tests (`test-hooks` only): what the next write in `dir` meets once its file has landed.
 #[cfg(feature = "test-hooks")]
@@ -827,9 +894,18 @@ pub fn test_after_landing(dir: &Path, what: Option<AfterLanding>) {
 #[cfg(feature = "test-hooks")]
 static AFTER_LANDING: std::sync::Mutex<Vec<(PathBuf, AfterLanding)>> = std::sync::Mutex::new(Vec::new());
 
+/// The stamp of the open file `f`, read from its start; `f` is left at its start.
 fn stamp_of(f: &File) -> io::Result<Stamp> {
+    use std::io::Seek;
     let m = f.metadata()?;
-    Ok(Stamp { len: m.len(), modified: m.modified().ok(), id: ferrum_platform::fsid::file_id(f).ok() })
+    let mut r = f;
+    r.seek(io::SeekFrom::Start(0))?;
+    let mut b = Vec::with_capacity(STAMP_HEAD);
+    r.take(STAMP_HEAD as u64).read_to_end(&mut b)?;
+    r.seek(io::SeekFrom::Start(0))?;
+    let mut head = [0u8; 32];
+    head.copy_from_slice(ring::digest::digest(&ring::digest::SHA256, &b).as_ref());
+    Ok(Stamp { len: m.len(), modified: m.modified().ok(), id: ferrum_platform::fsid::file_id(f).ok(), head })
 }
 
 /// Read a vault-like file whole (bounded), with its stamp.
@@ -847,7 +923,18 @@ fn read_file(path: &Path) -> Result<(Vec<u8>, Stamp), VaultFileError> {
     Ok((b, st))
 }
 
-/// Write `bytes` as a new private file in `dir` and rename it to `name` (replacing it).
+/// Put the fully written `tmp` in place of the vault file `target` in ONE step that is written
+/// through ([`ferrum_platform::fsx::replace_durable`]): a process that dies in the middle
+/// leaves the old file or the new one under the vault's name, never neither. (The several
+/// steps of a replace that keeps the old file's attributes can stop between moving the old
+/// file away and moving the new one in.) The new file has what the vault folder gives a new
+/// file, as the vault file had when it was made.
+fn replace_vault_file(tmp: &Path, target: &Path) -> io::Result<()> {
+    ferrum_platform::fsx::replace_durable(tmp, target)
+}
+
+/// Write `bytes` as a new private file in `dir` and rename it to `name` (replacing it). The
+/// vault file itself is replaced by [`replace_vault_file`].
 pub(crate) fn write_atomic(dir: &Path, name: &str, bytes: &[u8]) -> io::Result<()> {
     let rnd: [u8; 8] = random().map_err(|e| io::Error::other(e.to_string()))?;
     let tmp = dir.join(format!(".{name}.tmp-{}-{}", std::process::id(), rnd.iter().map(|b| format!("{b:02x}")).collect::<String>()));
@@ -856,6 +943,9 @@ pub(crate) fn write_atomic(dir: &Path, name: &str, bytes: &[u8]) -> io::Result<(
         f.write_all(bytes)?;
         f.sync_all()?;
         drop(f);
+        if name == VAULT_FILE {
+            return replace_vault_file(&tmp, &dir.join(name));
+        }
         ferrum_platform::fsx::replace(&tmp, &dir.join(name)).map_err(|e| e.into_io())?;
         ferrum_platform::private::sync_dir(dir);
         Ok(())
@@ -887,6 +977,17 @@ thread_local! {
 
 impl WriteLock {
     fn take(dir: &Path) -> io::Result<WriteLock> {
+        Self::take_until(dir, None).map(|l| l.expect("a wait without an end takes the lock or fails"))
+    }
+
+    /// [`WriteLock::take`] that gives up after `wait` (None: the lock is still held by
+    /// another window, for instance one that is asking for its vault's key). Never blocks
+    /// longer; `Duration::ZERO` is one try.
+    pub(crate) fn take_within(dir: &Path, wait: std::time::Duration) -> io::Result<Option<WriteLock>> {
+        Self::take_until(dir, Some(std::time::Instant::now() + wait))
+    }
+
+    fn take_until(dir: &Path, until: Option<std::time::Instant>) -> io::Result<Option<WriteLock>> {
         #[cfg(debug_assertions)]
         assert!(!HELD.with(|h| h.borrow().iter().any(|d| d == dir)), "vault.lock taken twice on one thread: it would block for ever");
         let mut o = std::fs::OpenOptions::new();
@@ -903,15 +1004,25 @@ impl WriteLock {
         let path = dir.join(LOCK_FILE);
         for _ in 0..16 {
             let f = o.open(&path)?;
-            f.lock()?;
+            match until {
+                None => f.lock()?,
+                Some(end) => loop {
+                    match f.try_lock() {
+                        Ok(()) => break,
+                        Err(std::fs::TryLockError::WouldBlock) if std::time::Instant::now() < end => std::thread::sleep(std::time::Duration::from_millis(10)),
+                        Err(std::fs::TryLockError::WouldBlock) => return Ok(None),
+                        Err(std::fs::TryLockError::Error(e)) => return Err(e),
+                    }
+                },
+            }
             if names_same_file(&f, &path) {
                 #[cfg(debug_assertions)]
                 HELD.with(|h| h.borrow_mut().push(dir.to_path_buf()));
-                return Ok(WriteLock {
+                return Ok(Some(WriteLock {
                     file: f,
                     #[cfg(debug_assertions)]
                     dir: dir.to_path_buf(),
-                });
+                }));
             }
         }
         Err(io::Error::other("the vault lock file keeps being replaced"))
@@ -1076,6 +1187,56 @@ impl VaultFile {
         Header::parse(&b).map(|(h, _)| Some(h))
     }
 
+    /// `vault.bin` is not there, and ONE file an interrupted replace left behind holds a vault
+    /// file (`~RF<hex>.TMP` beginning with the vault file's magic: the file that was
+    /// `vault.bin` until the replace moved it away): it is put back under the vault's name
+    /// (never over a file that is there), and its name is returned. It is the last file that
+    /// was the vault: at most the interrupted write is lost, and the open that follows checks
+    /// it with the vault's key like any vault file. Several such files: refused, naming them,
+    /// nothing changed (which one is the vault cannot be told without its key). None, a
+    /// `vault.bin` that is there, or `vault.lock` held by a writer right now: `Ok(None)`.
+    /// No key, no store; never waits for the lock.
+    pub fn recover_missing(dir: &Path) -> Result<Option<String>, VaultFileError> {
+        let target = dir.join(VAULT_FILE);
+        let absent = |p: &Path| matches!(std::fs::symlink_metadata(p), Err(e) if e.kind() == io::ErrorKind::NotFound);
+        // (names only, before the lock: a folder without such a file is not touched, and no
+        // lock file is made in it)
+        if !absent(&target) || !absent(&dir.join(PENDING_REKEY_FILE)) || !protect::has_temporary_name(dir, true) {
+            return Ok(None);
+        }
+        let Some(held) = WriteLock::take_within(dir, std::time::Duration::ZERO)? else { return Ok(None) };
+        if !absent(&target) {
+            return Ok(None);
+        }
+        let mut left = protect::replaced_copies(dir, &held);
+        match left.len() {
+            0 => Ok(None),
+            1 => {
+                let name = left.remove(0);
+                ferrum_platform::fsx::rename_noreplace(&dir.join(&name), &target)?;
+                ferrum_platform::private::sync_dir(dir);
+                log::warn!("vault: {VAULT_FILE} was missing; {name}, left by an interrupted write, was put back as the vault file");
+                Ok(Some(name))
+            }
+            _ => Err(VaultFileError::Refused(protect::missing_with_copies(&left))),
+        }
+    }
+
+    /// Remove the temporary files a write of the vault file left behind in `dir`
+    /// (`.vault.bin*.tmp-*`, `~RF*.TMP`; regular files beginning with the vault file's magic)
+    /// that are older than a minute. Only while `vault.lock` is free (every write of a vault
+    /// file holds it from before its temporary file is made until it is renamed: none taken
+    /// here belongs to a write in progress); never waits for it. Returns how many.
+    pub fn remove_stale_temporaries(dir: &Path) -> usize {
+        if !protect::has_temporary_name(dir, false) {
+            return 0;
+        }
+        match WriteLock::take_within(dir, std::time::Duration::ZERO) {
+            Ok(Some(held)) => protect::remove_stale_temporaries_older(dir, Some(std::time::Duration::from_secs(60)), &held),
+            _ => 0,
+        }
+    }
+
     /// Create a new, empty vault in `dir` (which [`crate::store`] made private; it must
     /// exist). Refused when one exists. With the OS store the key goes into the store
     /// first, under a new item of the vault's own (never one that is there already); if that
@@ -1094,9 +1255,14 @@ impl VaultFile {
             Ok(_) => return Err(VaultFileError::Io(io::Error::new(io::ErrorKind::InvalidInput, format!("{} is not a plain directory of this user", dir.display())))),
             Err(e) => return Err(VaultFileError::Io(io::Error::new(e.kind(), format!("the vault directory {} is gone: {e}", dir.display())))),
         }
-        let _lock = WriteLock::take(dir)?;
+        let held = WriteLock::take(dir)?;
         if dir.join(VAULT_FILE).exists() {
             return Err(VaultFileError::Refused("a vault file exists already".into()));
+        }
+        // A vault file an interrupted write moved away is a vault: no new one beside it.
+        let left = protect::replaced_copies(dir, &held);
+        if !left.is_empty() {
+            return Err(VaultFileError::Refused(protect::missing_with_copies(&left)));
         }
         // A pending or kept passphrase file may be the only copy that opens:
         // no new vault beside it; a new vault's first open would remove it.
@@ -1391,8 +1557,7 @@ impl VaultFile {
                     return Err(VaultFileError::WrongKey);
                 }
                 let plain = unseal(&key, &pb, plen).map_err(|_| VaultFileError::WrongKey)?;
-                ferrum_platform::fsx::replace(&pending, &path).map_err(|e| VaultFileError::Io(e.into_io()))?;
-                ferrum_platform::private::sync_dir(dir);
+                replace_vault_file(&pending, &path)?;
                 log::info!("vault: finished an interrupted key rotation");
                 let (_, stamp) = read_file(&path)?;
                 Ok(VaultFile { dir: dir.to_path_buf(), key, header: ph, plain, stamp, writes: 0, stale: false, legacy: None })
@@ -1419,6 +1584,9 @@ impl VaultFile {
             return Err(VaultFileError::Io(io::Error::new(io::ErrorKind::NotFound, "there is no vault file to move aside")));
         }
         let moved = protect::move_aside(dir, &present, today, &held)?;
+        // An older copy a write left behind goes with the vault it was of: it is never taken
+        // for the vault file later ([`VaultFile::recover_missing`]).
+        protect::remove_stale_temporaries(dir, &held);
         Ok(moved[0].clone())
     }
 
@@ -1569,6 +1737,41 @@ impl VaultFile {
         self.write_next(next)
     }
 
+    /// The count of agents' calls against the keys' daily budgets, as this handle read it last.
+    pub fn usage(&self) -> &Usage {
+        &self.plain.usage
+    }
+
+    /// Change the count as it is in `vault.bin` NOW: under the write lock, after reading back
+    /// what another window wrote since this handle loaded it (one write; none when `f` changed
+    /// nothing). A call another window counted meanwhile is kept.
+    pub fn edit_usage(&mut self, f: impl FnOnce(&mut Usage)) -> Result<(), VaultFileError> {
+        let held = WriteLock::take(&self.dir)?;
+        self.edit_usage_locked(f, &held)
+    }
+
+    /// The vault folder's write lock, waited for no longer than `wait` (None: still held, for
+    /// instance by a window that is asking the user for its vault's key). For
+    /// [`VaultFile::edit_usage_locked`]: taken before anything else is held, so nothing waits
+    /// behind a count that waits.
+    pub(crate) fn lock_within(dir: &Path, wait: std::time::Duration) -> io::Result<Option<WriteLock>> {
+        WriteLock::take_within(dir, wait)
+    }
+
+    /// [`VaultFile::edit_usage`] under the write lock the caller holds. `f` sees the count as
+    /// the file holds it now, whatever this handle had read.
+    pub(crate) fn edit_usage_locked(&mut self, f: impl FnOnce(&mut Usage), _held: &WriteLock) -> Result<(), VaultFileError> {
+        self.reload_if_changed()?;
+        let mut u = self.plain.usage.clone();
+        f(&mut u);
+        if self.plain.usage == u {
+            return Ok(());
+        }
+        let mut next = self.plain.clone();
+        next.usage = u;
+        self.write_next(next)
+    }
+
     /// [`VaultFile::apply`] and, with `sealed`, the new copy, in ONE write.
     pub fn apply_sealed(&mut self, changes: Vec<Change>, sealed: Option<Sealed>) -> Result<(), VaultFileError> {
         for c in &changes {
@@ -1671,7 +1874,7 @@ impl VaultFile {
                     let _ = std::fs::remove_file(&pending);
                     return Err(VaultFileError::KeyStore(e));
                 }
-                if let Err(e) = ferrum_platform::fsx::replace(&pending, &self.dir.join(VAULT_FILE)) {
+                if let Err(e) = replace_vault_file(&pending, &self.dir.join(VAULT_FILE)) {
                     if self.header.kind == KeyKind::KeyStore && self.header.item == header.item {
                         // Put the old key back so the old file stays readable.
                         if item.store(key_to_item(&self.key).as_bytes()).is_ok() {
@@ -1684,7 +1887,7 @@ impl VaultFile {
                             let _ = item.delete();
                         }
                     }
-                    return Err(VaultFileError::Io(e.into_io()));
+                    return Err(VaultFileError::Io(e));
                 }
                 ferrum_platform::private::sync_dir(&self.dir);
                 self.key = key;
@@ -1780,6 +1983,135 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
         drop(first);
         assert!(waiter.join().unwrap(), "the lock held is the one on the file the path names");
+    }
+}
+
+#[cfg(test)]
+mod stamp_tests {
+    use super::*;
+    use crate::keystore::MemoryKeyStore;
+
+    /// Two handles on one vault, on a file system whose length, time and file id cannot tell
+    /// two writes apart: the second handle still sees the first one's write, and writes on it.
+    #[test]
+    fn a_write_the_file_system_cannot_tell_apart_is_still_seen() {
+        let d = tempfile::tempdir().unwrap();
+        let ks = MemoryKeyStore::new();
+        let mut a = VaultFile::create(d.path(), NewKey::KeyStore(&ks)).unwrap();
+        let mut b = VaultFile::open(d.path(), Unlock::KeyStore(&ks)).unwrap();
+        a.edit_usage(|u| u.count("k", 7)).unwrap();
+        b.edit_usage(|u| u.count("k", 7)).unwrap();
+        // what such a file system shows `a`: everything as it loaded it, but the content
+        let now = stamp_of(&File::open(d.path().join(VAULT_FILE)).unwrap()).unwrap();
+        assert_ne!(now.head, a.stamp.head, "every write changes the head");
+        a.stamp = Stamp { head: a.stamp.head, ..now };
+        assert!(a.reload_if_changed().unwrap(), "seen as changed");
+        a.stamp = Stamp { head: [9; 32], ..a.stamp };
+        a.edit_usage(|u| u.count("k", 7)).unwrap();
+        assert_eq!(a.usage().used("k", 7), 3, "the other handle's count was kept");
+        assert_eq!(a.generation(), b.generation() + 1);
+        // and a file read again leaves the handle where it reads from the start
+        let (bytes, st) = read_file(&d.path().join(VAULT_FILE)).unwrap();
+        assert_eq!((bytes.len() as u64, &bytes[..4]), (st.len, &MAGIC[..]));
+    }
+}
+
+#[cfg(test)]
+mod budget_file_tests {
+    use super::*;
+    use crate::keystore::MemoryKeyStore;
+    use crate::model::{Limits, Template};
+    use serde_json::{Value, json};
+
+    fn template(per_day: Option<u32>) -> Template {
+        let mut t: Template = serde_json::from_value(json!({
+            "name": "catalogs",
+            "base_url": "https://api.example/{env}",
+            "environments": [{"name": "stage"}],
+            "auth": {"scheme": "bearer", "token": "token"},
+            "limits": {"per_second": 9, "concurrent": 2}
+        }))
+        .unwrap();
+        t.limits.per_day = per_day;
+        t
+    }
+
+    /// A template as a build that does not keep budgets in the copy seals it, and compares
+    /// a file's template with the copy's: every limit cleared.
+    fn sealed_without_budgets(t: &Template) -> Template {
+        let mut s = crate::seal::sealable(t);
+        s.limits = Limits::default();
+        s
+    }
+
+    /// The vault file as such a build reads and writes it: the copy's members it knows, the
+    /// members of the file it does not know passed through.
+    #[derive(Serialize, Deserialize)]
+    struct Before {
+        generation: u64,
+        sealed: Option<BeforeCopy>,
+        #[serde(flatten)]
+        other: BTreeMap<String, Value>,
+        secrets: BTreeMap<String, Value>,
+    }
+
+    #[derive(Serialize, Deserialize)]
+    struct BeforeCopy {
+        templates: BTreeMap<String, Template>,
+    }
+
+    #[test]
+    fn the_budgets_are_written_beside_a_copy_whose_templates_are_as_before() {
+        let d = tempfile::tempdir().unwrap();
+        let ks = MemoryKeyStore::new();
+        let mut v = VaultFile::create(d.path(), NewKey::KeyStore(&ks)).unwrap();
+        let t = template(Some(5));
+        let mut copy = Sealed::default();
+        copy.templates.insert("catalogs".into(), crate::seal::sealable(&t));
+        v.set_sealed(copy).unwrap();
+        // what is written
+        let file = serde_json::to_value(v.plain.for_file().unwrap()).unwrap();
+        assert_eq!(file["budgets"], json!({"catalogs": 5}));
+        assert_eq!(file["sealed"]["templates"]["catalogs"], serde_json::to_value(sealed_without_budgets(&t)).unwrap(), "the template is written as before");
+        assert!(file["sealed"].get("budgets").is_none());
+        // a build that does not know the member: the key is not "changed" for it, and what
+        // it writes back still holds the budgets
+        let before: Before = serde_json::from_value(file).unwrap();
+        assert_eq!(before.sealed.as_ref().unwrap().templates["catalogs"], sealed_without_budgets(&t));
+        assert_eq!(before.other["budgets"], json!({"catalogs": 5}));
+        let back: Plain = serde_json::from_value(serde_json::to_value(&before).unwrap()).unwrap();
+        let back = back.read_back();
+        let s = back.sealed.as_ref().unwrap();
+        assert_eq!((s.templates["catalogs"].limits.per_day, s.budgets_to_take, &back.budgets), (Some(5), false, &None));
+        // read again from the file itself, by a second handle
+        let other = VaultFile::open(d.path(), Unlock::KeyStore(&ks)).unwrap();
+        assert_eq!(other.sealed(), v.sealed());
+        // an entry of a key such a build removed meanwhile is dropped
+        let mut gone: Plain = serde_json::from_value(serde_json::to_value(v.plain.for_file().unwrap()).unwrap()).unwrap();
+        gone.sealed.as_mut().unwrap().templates.clear();
+        let gone = gone.read_back();
+        assert!(!gone.sealed.as_ref().unwrap().budgets_to_take && gone.for_file().unwrap().budgets == Some(BTreeMap::new()));
+    }
+
+    #[test]
+    fn a_copy_read_without_budgets_is_written_without_them_until_it_takes_them() {
+        let d = tempfile::tempdir().unwrap();
+        let ks = MemoryKeyStore::new();
+        let mut v = VaultFile::create(d.path(), NewKey::KeyStore(&ks)).unwrap();
+        let mut copy = Sealed::default();
+        copy.templates.insert("catalogs".into(), crate::seal::sealable(&template(None)));
+        // a copy made here holds the budgets: an empty list says so
+        v.set_sealed(copy).unwrap();
+        assert_eq!(serde_json::to_value(v.plain.for_file().unwrap()).unwrap()["budgets"], json!({}));
+        // as a file written before budgets were kept reads: none to write, and so after a
+        // write and a read by another handle
+        v.edit_sealed(|s| s.budgets_to_take = true).unwrap();
+        assert!(v.plain.for_file().is_none());
+        assert!(serde_json::to_value(&v.plain).unwrap().get("budgets").is_none());
+        let mut other = VaultFile::open(d.path(), Unlock::KeyStore(&ks)).unwrap();
+        assert!(other.sealed().unwrap().budgets_to_take);
+        other.edit_usage(|u| u.count("catalogs", 3)).unwrap();
+        assert!(VaultFile::open(d.path(), Unlock::KeyStore(&ks)).unwrap().sealed().unwrap().budgets_to_take);
     }
 }
 

@@ -345,12 +345,12 @@ macro_rules! stop_point {
 
 /// Are the two plaintexts the same in everything a conversion must keep: id, generation,
 /// `created`, every entry (value, previous value, date), the sealed copy, the mark, Lock When
-/// Idle and the members this build does not know?
+/// Idle, the count of the keys' budgets and the members this build does not know?
 ///
 /// Both structs are taken apart whole (no `..`): a member added later does not compile here
 /// until it is compared.
 fn same_plain(a: &Plain, b: &Plain) -> bool {
-    let Plain { generation, id, created, store_leftover, auto_lock_minutes, sealed, key_item, shared_key_left, other, secrets } = a;
+    let Plain { generation, id, created, store_leftover, auto_lock_minutes, sealed, key_item, shared_key_left, usage, budgets: _, other, secrets } = a;
     let Plain {
         generation: generation_b,
         id: id_b,
@@ -360,6 +360,9 @@ fn same_plain(a: &Plain, b: &Plain) -> bool {
         sealed: sealed_b,
         key_item: key_item_b,
         shared_key_left: shared_key_left_b,
+        usage: usage_b,
+        // (in memory the budgets are in the copy, compared below: this member is None)
+        budgets: _,
         other: other_b,
         secrets: secrets_b,
     } = b;
@@ -378,6 +381,7 @@ fn same_plain(a: &Plain, b: &Plain) -> bool {
         && auto_lock_minutes == auto_lock_minutes_b
         && key_item == key_item_b
         && shared_key_left == shared_key_left_b
+        && usage == usage_b
         && other == other_b
 }
 
@@ -1228,7 +1232,37 @@ fn is_stale_name(name: &str) -> bool {
 /// copy under the old key. Any other file with such a name is kept: `connections.json`
 /// and `folders.json` are written without this lock, and a half-failed `ReplaceFileW` can
 /// leave the only copy of one under a `~RF` name. A file that cannot be removed is logged and left.
-pub(crate) fn remove_stale_temporaries(dir: &Path, _held: &WriteLock) -> usize {
+pub(crate) fn remove_stale_temporaries(dir: &Path, held: &WriteLock) -> usize {
+    remove_stale_temporaries_older(dir, None, held)
+}
+
+/// The `~RF<hex>.TMP` regular files in `dir` that begin with the vault file's magic, by name,
+/// sorted: what a replace that moved the vault file away and then stopped left behind.
+pub(crate) fn replaced_copies(dir: &Path, _held: &WriteLock) -> Vec<String> {
+    let Ok(rd) = std::fs::read_dir(dir) else { return Vec::new() };
+    let mut names: Vec<String> = rd
+        .flatten()
+        .filter_map(|e| e.file_name().to_str().map(str::to_string))
+        .filter(|n| n.starts_with("~RF") && is_stale_name(n))
+        .filter(|n| std::fs::symlink_metadata(dir.join(n)).is_ok_and(|m| m.file_type().is_file()) && starts_with_magic(&dir.join(n)))
+        .collect();
+    names.sort();
+    names
+}
+
+/// Does `dir` hold a name of one of Ferrum's temporary files (`replaced`: only `~RF<hex>.TMP`)?
+/// Names only: nothing is opened.
+pub(crate) fn has_temporary_name(dir: &Path, replaced: bool) -> bool {
+    std::fs::read_dir(dir).is_ok_and(|rd| rd.flatten().any(|e| e.file_name().to_str().is_some_and(|n| is_stale_name(n) && (!replaced || n.starts_with("~RF")))))
+}
+
+/// The refusal of a missing vault file beside copies that may be it.
+pub(crate) fn missing_with_copies(names: &[String]) -> String {
+    format!("The vault file is missing, and the vault folder holds what an interrupted write left of it: {}. Nothing was changed. Rename the one to keep to {} and remove the others.", names.join(", "), super::VAULT_FILE)
+}
+
+/// [`remove_stale_temporaries`], only files last written more than `older` ago (None: all).
+pub(crate) fn remove_stale_temporaries_older(dir: &Path, older: Option<std::time::Duration>, _held: &WriteLock) -> usize {
     let Ok(rd) = std::fs::read_dir(dir) else { return 0 };
     let mut n = 0;
     for e in rd.flatten() {
@@ -1239,7 +1273,8 @@ pub(crate) fn remove_stale_temporaries(dir: &Path, _held: &WriteLock) -> usize {
         }
         let path = dir.join(name);
         match std::fs::symlink_metadata(&path) {
-            Ok(m) if m.file_type().is_file() => {}
+            // (a time that cannot be read, or one in the future, is not old)
+            Ok(m) if m.file_type().is_file() && older.is_none_or(|d| m.modified().ok().and_then(|t| t.elapsed().ok()).is_some_and(|age| age > d)) => {}
             _ => continue,
         }
         if !starts_with_magic(&path) {

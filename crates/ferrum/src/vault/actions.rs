@@ -952,12 +952,13 @@ enum Origin {
     Restore,
 }
 
-/// The footer of a list that offers Restore. `kept`: the limits and the
-/// rest are kept from `connections.json` (false when it cannot be read).
+/// The footer of a list that offers Restore. `kept`: the limits (but a key's calls per 24
+/// hours, which are protected and have a row) and the rest are kept from `connections.json`
+/// (false when it cannot be read).
 fn restore_footer(kept: bool) -> String {
     let mut f = String::from("Restore writes the confirmed values (left of each arrow) back into the files and discards the rest. The files as they were are moved to the vault folder.");
     if kept {
-        f.push_str(" Limits, test results and OpenAPI dates and counts are not protected and stay as they are.");
+        f.push_str(" Rate limits and timeouts, test results and OpenAPI dates and counts are not protected and stay as they are.");
     }
     f
 }

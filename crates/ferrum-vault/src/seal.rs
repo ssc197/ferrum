@@ -14,8 +14,10 @@
 //!   (never a key: neither side holds one). A difference where the copy has the entry (an
 //!   entry missing from the files included) is **changed** and refuses saving; an entry only
 //!   in the files is **unconfirmed** and exists for nobody until the user reviewed it.
-//! * `limits` are not sealed (the worst an edit does is more or fewer requests to the same
-//!   sealed address); members this build does not know (`extra`) are not sealed by it, but
+//! * Of `limits` only the daily budget (`per_day`) is sealed: the files can lower it for agents,
+//!   never raise or remove it ([`stricter_budget`]). The rate, the number at once and the
+//!   timeout are not sealed (the worst an edit does is more or fewer requests at a time to the
+//!   same sealed address); members this build does not know (`extra`) are not sealed by it, but
 //!   one a newer build sealed is compared.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -73,8 +75,9 @@ pub const OUTSIDE_REMOVED: &str = "added outside Ferrum; will be removed";
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Sealed {
     /// The whole Template as the user last saved or confirmed it, through [`sealable`]
-    /// (limits and unknown members cleared, `openapi` reduced to its `sha256`; every other
-    /// member kept, `description` included, so a member added later is sealed by default).
+    /// (limits but the daily budget and unknown members cleared, `openapi` reduced to its
+    /// `sha256`; every other member kept, `description` included, so a member added later is
+    /// sealed by default).
     #[serde(default)]
     pub templates: BTreeMap<String, Template>,
     /// Reference (as text) → its sealed fields.
@@ -98,6 +101,16 @@ pub struct Sealed {
     /// CA path → SHA-256 (hex) of its bytes when sealed.
     #[serde(default)]
     pub ca: BTreeMap<String, String>,
+    /// This copy was read from a vault file that holds no daily budgets for it (written before
+    /// budgets were kept): [`adopt_budgets`] takes the files' once and clears this. While it
+    /// is false the copy holds the budgets (`limits.per_day` of its templates): a template
+    /// without one has no budget by the user's choice, and a budget only the files hold is a
+    /// row to confirm. Not a member of the copy as it is written: `vault.bin` keeps the
+    /// budgets beside the copy (`budgets`, key → calls), where a build that does not know
+    /// them leaves them as they are, and the templates inside the copy are written without
+    /// them, as such a build expects (see `vault_file`).
+    #[serde(skip)]
+    pub budgets_to_take: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -411,12 +424,12 @@ pub fn bound_of(t: &Template, i: &Instance) -> Bound {
     }
 }
 
-/// A template as the copy holds it: `limits` and unknown members (`extra`, also of each
-/// environment) cleared, `openapi` reduced to its `sha256` and `source` (what Refresh reads
-/// again: an edit of it is a changed row); every other member kept.
+/// A template as the copy holds it: of `limits` only the daily budget kept, unknown members
+/// (`extra`, also of each environment) cleared, `openapi` reduced to its `sha256` and `source`
+/// (what Refresh reads again: an edit of it is a changed row); every other member kept.
 pub fn sealable(t: &Template) -> Template {
     let mut s = t.clone();
-    s.limits = Limits::default();
+    s.limits = Limits { per_day: t.limits.per_day, ..Limits::default() };
     s.extra = Map::new();
     for e in &mut s.environments {
         e.extra = Map::new();
@@ -456,16 +469,20 @@ fn unsealed_source<'a>(copy: &Template, file: &'a Template) -> Option<&'a str> {
 }
 
 /// The file's template is the one the copy holds (`sealable(file) == *copy`), a source the
-/// copy was sealed without (see [`unsealed_source`]) left aside: agents are not refused for it.
+/// copy was sealed without (see [`unsealed_source`]) and a budget only the file holds (it
+/// applies as it is, and has its own row or is taken by [`adopt_budgets`]) left aside: agents
+/// are not refused for either.
 pub fn same_as_sealed(file: &Template, copy: &Template) -> bool {
-    let s = sealable(file);
+    let mut s = sealable(file);
+    if copy.limits.per_day.is_none() {
+        s.limits.per_day = None;
+    }
     if s == *copy {
         return true;
     }
     if unsealed_source(copy, file).is_none() {
         return false;
     }
-    let mut s = s;
     if let Some(o) = s.openapi.as_mut() {
         o.source = String::new();
     }
@@ -518,6 +535,43 @@ pub fn normalise_base(url: &str) -> Option<String> {
     }
     Some(u.to_string())
 }
+
+/// The daily budget agents' calls are judged on: the stricter of the copy's and the files'
+/// (None, no budget, is the loosest). The files can lower a key's budget, never raise or remove it.
+pub fn stricter_budget(copy: Option<u32>, file: Option<u32>) -> Option<u32> {
+    match (copy, file) {
+        (Some(c), Some(f)) => Some(c.min(f)),
+        (c, f) => c.or(f),
+    }
+}
+
+/// The first time a vault is opened by a build that keeps budgets in the copy, the copy
+/// takes each key's budget from the files, once: a template of it without a budget gets the
+/// one `files` hold for it, and the copy is marked as holding the budgets
+/// ([`Sealed::budgets_to_take`] cleared). It only adds a budget where the copy has none (the stricter
+/// direction, which needs no confirmation). A copy that is marked is left as it is: from
+/// then on a budget only the files hold applies to agents at once and is a row to confirm,
+/// never taken silently. True: the copy changed.
+pub fn adopt_budgets(copy: &mut Sealed, files: &Connections) -> bool {
+    if !copy.budgets_to_take {
+        return false;
+    }
+    for (name, t) in copy.templates.iter_mut() {
+        if t.limits.per_day.is_none() {
+            t.limits.per_day = files.template(name).and_then(|f| f.limits.per_day);
+        }
+    }
+    copy.budgets_to_take = false;
+    true
+}
+
+/// [`adopt_budgets`] has not run on `copy` yet.
+pub fn budgets_to_adopt(copy: &Sealed) -> bool {
+    copy.budgets_to_take
+}
+
+/// The field text of the row of a key's daily budget.
+pub const BUDGET_ROW: &str = "calls per 24 hours";
 
 /// One difference between the files and the copy. See [`drift`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -923,6 +977,15 @@ fn template_rows(out: &mut Out, name: &str, copy: Option<&Template>, file: Optio
         let was = if copy.is_none() { NOT_CONFIRMED.to_string() } else { show(k, c) };
         out.push(format!("{name}: {label}"), was, show(k, f), changed, serde_json::json!([c, f]));
     }
+    // The daily budget, the one sealed member of `limits`.
+    // (a copy that does not hold budgets yet takes the file's when the vault opens,
+    // [`adopt_budgets`]: no row until then)
+    let (c, f) = (copy.map(|t| t.limits.per_day), file.limits.per_day);
+    let to_adopt = c == Some(None) && sealed.is_some_and(|s| s.budgets_to_take);
+    if !to_adopt && c.map_or(f.is_some(), |c| c != f) {
+        let shown = |n: Option<u32>| n.map_or(NONE.to_string(), |n| n.to_string());
+        out.push(format!("{name}: {BUDGET_ROW}"), c.map_or(NOT_CONFIRMED.to_string(), shown), shown(f), changed, serde_json::json!([c.flatten(), f]));
+    }
     env_rows(out, name, copy, Some(file));
     if let Some(p) = &file.ca_file {
         let now = ca_bytes(p).map(|b| sha256_hex(&b));
@@ -1223,13 +1286,16 @@ fn file_instances(files: &Connections) -> BTreeMap<String, &Instance> {
 }
 
 /// The copy's template `name` as calls use it: the copy's members, and the files' `limits`
-/// (not sealed: the worst an edit does is more or fewer requests to the same sealed
-/// address; the defaults when the files lack the template). A key whose path rules only the
+/// (not sealed: the worst an edit does is more or fewer requests at a time to the same sealed
+/// address; the defaults when the files lack the template) but the daily budget, which is the
+/// stricter of the copy's and the files' ([`stricter_budget`]). A key whose path rules only the
 /// files hold gets the one rule that matches nothing (`PathRule::matches_nothing`).
 pub fn template_for_calls(sealed: &Sealed, files: &Connections, name: &str) -> Option<Template> {
     let mut t = sealed.templates.get(name)?.clone();
     t.name = name.to_string();
+    let budget = t.limits.per_day;
     t.limits = files.template(name).map(|f| f.limits).unwrap_or_default();
+    t.limits.per_day = stricter_budget(budget, t.limits.per_day);
     // Path rules come from the copy only: the files can add, change or remove none. Rules that
     // only the files hold (the copy was written without them) are not applied either; they
     // say the key had rules, so until the user confirms it is judged as a key whose rules
@@ -1248,7 +1314,7 @@ pub fn agent_mode_on(sealed: &Sealed, files: &Connections) -> bool {
 
 /// The model agents and key-bearing calls are judged against: the copy's templates,
 /// instances, switches and grants only, with their labels, descriptions and notes from the
-/// copy. From the files it takes `limits` (see [`template_for_calls`]) and, of instances in
+/// copy. From the files it takes `limits` but a looser daily budget (see [`template_for_calls`]) and, of instances in
 /// both, `last_test` reduced to its outcome and status (the agent is told at most "last test
 /// failed (<status>)": the files' text and time are not passed on). A folder switch or read
 /// grant is ON only where BOTH the copy and `folders.json` say on: off in either is off.
@@ -1471,7 +1537,7 @@ pub fn missing_row(file: &str, switches: usize, grants: usize) -> Drift {
 /// holds them (`fields_set` is rebuilt from it, never taken from the files). Pure.
 ///
 /// * Templates: each one of the copy as it holds it, with the files' `limits` (the defaults when
-///   the files lack it) and, when the files' `openapi.sha256` is the copy's, the files'
+///   the files lack it) but the daily budget, which is the copy's when it holds one, and, when the files' `openapi.sha256` is the copy's, the files'
 ///   `openapi.fetched` and `operations` (not sealed: shown only).
 /// * Instances: each one of the copy (label, base URL, variables, plain values) whose template
 ///   and environment the copy holds, with the files' `last_test`.
@@ -1489,7 +1555,12 @@ pub fn restored(copy: &Sealed, files: Option<&Connections>, folders: Option<&Fol
         let mut t = t.clone();
         t.name = name.clone();
         let file = files.and_then(|f| f.template(name));
+        let budget = t.limits.per_day;
         t.limits = file.map(|f| f.limits).unwrap_or_default();
+        // (a copy that does not hold budgets yet leaves the file's: see `adopt_budgets`)
+        if !copy.budgets_to_take || budget.is_some() {
+            t.limits.per_day = budget;
+        }
         if let (Some(o), Some(fo)) = (t.openapi.as_mut(), file.and_then(|f| f.openapi.as_ref()))
             && o.sha256.is_some()
             && fo.sha256 == o.sha256

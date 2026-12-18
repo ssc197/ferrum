@@ -42,6 +42,7 @@ const FILES_CHANGED: &str = "the vault's files changed; nothing was sent";
 const NO_GRANT: &str = "reads in this folder cannot be allowed for this request; nothing was sent";
 const WAITING: &str = "too many requests are waiting for you";
 const NOT_SAVED: &str = "the grant could not be saved; nothing was sent";
+const NOT_COUNTED: &str = "the call could not be counted against the key's daily budget; nothing was sent";
 const GONE: &str = "the request is no longer waiting";
 const CANCELLED_WHILE_SENT: &str = "the call was cancelled while its request was being sent; it may have been applied, so check before sending it again";
 const MAY_HAVE_BEEN_SENT: &str = "the connection was lost after the request was sent; it may have been applied, so check before sending it again";
@@ -2268,4 +2269,239 @@ fn a_key_without_a_budget_counts_nothing() {
     let mut f = Fx::with(false, catalogs);
     ok(f.fetch(get(STAGE, "/prompts")));
     assert!(!f.file(ferrum_vault::usage::USAGE_FILE).exists(), "no file for keys without a budget");
+}
+
+/// The budget's two calls, sent.
+fn spend(f: &mut Fx) {
+    ok(f.fetch(get(STAGE, "/prompts")));
+    ok(f.fetch(get(STAGE, "/prompts")));
+}
+
+/// The vault's copy as it was written before a key's budget was part of it: no budget in any
+/// template.
+fn copy_without_budgets(f: &Fx) {
+    f.vault()
+        .edit_sealed(|s| {
+            let mut v = serde_json::to_value(&*s).unwrap();
+            for t in v["templates"].as_object_mut().unwrap().values_mut() {
+                t["limits"].as_object_mut().unwrap().remove("per_day");
+            }
+            *s = serde_json::from_value(v).unwrap();
+            s.budgets_to_take = true;
+        })
+        .unwrap();
+}
+
+/// `usage.json` written by another program: `used` calls and `extra` allowed in this hour.
+fn write_usage(f: &Fx, used: u32, extra: u32) {
+    let hour = ferrum_vault::usage::hour_of(std::time::SystemTime::now()).to_string();
+    std::fs::write(f.file(ferrum_vault::usage::USAGE_FILE), json!({"keys": {"catalogs": {hour: {"used": used, "extra": extra}}}}).to_string()).unwrap();
+}
+
+#[test]
+fn a_spent_budget_is_not_lifted_by_an_edit_of_the_file() {
+    let mut f = Fx::with(false, catalogs_budget);
+    assert_eq!(f.copy().templates["catalogs"].limits.per_day, Some(2), "the copy holds the budget");
+    spend(&mut f);
+    // the budget removed from connections.json
+    f.edit_connections(|t| {
+        t["limits"].as_object_mut().unwrap().remove("per_day");
+    });
+    let c = card(f.fetch(get(STAGE, "/prompts")));
+    assert_eq!(c.budget, Some(Budget { used: 2, per_day: 2, more: 2 }));
+    assert!(!c.offer_reads_grant);
+    // and raised
+    f.edit_connections(|t| t["limits"]["per_day"] = json!(1_000_000));
+    assert_eq!(card(f.fetch(get(STAGE, "/prompts"))).budget, Some(Budget { used: 2, per_day: 2, more: 2 }));
+    assert_eq!(f.server.requests().len(), 2, "nothing more was sent");
+}
+
+#[test]
+fn a_budget_lowered_in_the_file_applies_at_once() {
+    let mut f = Fx::with(false, catalogs_budget);
+    ok(f.fetch(get(STAGE, "/prompts")));
+    f.edit_connections(|t| t["limits"]["per_day"] = json!(1));
+    assert_eq!(card(f.fetch(get(STAGE, "/prompts"))).budget, Some(Budget { used: 1, per_day: 1, more: 1 }));
+    assert_eq!(f.server.requests().len(), 1);
+}
+
+#[test]
+fn the_count_and_what_allow_more_added_are_kept_in_the_vault() {
+    let mut f = Fx::with(false, catalogs_budget);
+    spend(&mut f);
+    // usage.json removed: the count is still the vault's
+    std::fs::remove_file(f.file(ferrum_vault::usage::USAGE_FILE)).unwrap();
+    assert_eq!(card(f.fetch(get(STAGE, "/prompts"))).budget.map(|b| b.used), Some(2));
+    // a count of nothing and room for a thousand more, written by another program
+    write_usage(&f, 0, 1000);
+    let c = card(f.fetch(get(STAGE, "/prompts")));
+    assert_eq!(c.budget, Some(Budget { used: 2, per_day: 2, more: 2 }));
+    assert_eq!(f.server.requests().len(), 2, "nothing more was sent");
+    // Allow More is the user's: this call and one more go, whatever the file says after
+    ok(f.decide(c.call, CardDecision::AllowOnce));
+    std::fs::remove_file(f.file(ferrum_vault::usage::USAGE_FILE)).unwrap();
+    ok(f.fetch(get(STAGE, "/prompts")));
+    assert_eq!(f.server.requests().len(), 4);
+    write_usage(&f, 0, 1000);
+    assert_eq!(card(f.fetch(get(STAGE, "/prompts"))).budget, Some(Budget { used: 4, per_day: 2, more: 2 }));
+    // and across a restart
+    f.restart();
+    f.run(Command::Unlock { passphrase: sv(PASS) }).unwrap();
+    std::fs::remove_file(f.file(ferrum_vault::usage::USAGE_FILE)).unwrap();
+    assert_eq!(card(f.fetch(get(STAGE, "/prompts"))).budget, Some(Budget { used: 4, per_day: 2, more: 2 }));
+}
+
+#[test]
+fn a_usage_file_that_counts_more_calls_than_the_vault_is_believed() {
+    let mut f = Fx::with(false, catalogs_budget);
+    write_usage(&f, 2, 0);
+    assert_eq!(card(f.fetch(get(STAGE, "/prompts"))).budget.map(|b| b.used), Some(2));
+    assert!(f.server.requests().is_empty());
+}
+
+#[test]
+fn a_copy_written_without_budgets_takes_the_files_budget_when_the_vault_opens() {
+    let mut f = Fx::with(false, catalogs_budget);
+    copy_without_budgets(&f);
+    // until then the file's budget is the one that applies
+    spend(&mut f);
+    assert!(card(f.fetch(get(STAGE, "/prompts"))).budget.is_some());
+    f.restart();
+    f.run(Command::Unlock { passphrase: sv(PASS) }).unwrap();
+    assert_eq!(f.copy().templates["catalogs"].limits.per_day, Some(2), "the copy took the file's budget");
+    f.edit_connections(|t| {
+        t["limits"].as_object_mut().unwrap().remove("per_day");
+    });
+    assert_eq!(card(f.fetch(get(STAGE, "/prompts"))).budget, Some(Budget { used: 2, per_day: 2, more: 2 }));
+    assert_eq!(f.server.requests().len(), 2);
+}
+
+#[test]
+fn saving_the_key_changes_the_budget_the_copy_holds() {
+    let mut f = Fx::with(false, catalogs_budget);
+    spend(&mut f);
+    assert!(card(f.fetch(get(STAGE, "/prompts"))).budget.is_some());
+    let origin = f.server.origin();
+    let save = |v: Value| Command::SaveTemplate { based_on: None, template: template(v), ca_seen: None, seen: None, replaces: Some("catalogs".into()) };
+    // raised to three in the key's form
+    let mut v = catalogs(&origin);
+    v["limits"]["per_day"] = json!(3);
+    f.run(save(v)).unwrap();
+    assert_eq!(f.copy().templates["catalogs"].limits.per_day, Some(3));
+    ok(f.fetch(get(STAGE, "/prompts")));
+    assert_eq!(card(f.fetch(get(STAGE, "/prompts"))).budget, Some(Budget { used: 3, per_day: 3, more: 3 }));
+    // and removed
+    f.run(save(catalogs(&origin))).unwrap();
+    assert_eq!(f.copy().templates["catalogs"].limits.per_day, None);
+    ok(f.fetch(get(STAGE, "/prompts")));
+    ok(f.fetch(get(STAGE, "/prompts")));
+    assert_eq!(f.server.requests().len(), 5);
+}
+
+#[test]
+fn a_call_of_a_key_without_a_budget_writes_nothing_to_the_vault() {
+    let mut f = Fx::with(false, catalogs);
+    let before = std::fs::read(f.file("vault.bin")).unwrap();
+    ok(f.fetch(get(STAGE, "/prompts")));
+    assert_eq!(std::fs::read(f.file("vault.bin")).unwrap(), before);
+    // while a counted call is written there
+    drop(f);
+    let mut f = Fx::with(false, catalogs_budget);
+    let before = std::fs::read(f.file("vault.bin")).unwrap();
+    ok(f.fetch(get(STAGE, "/prompts")));
+    assert_ne!(std::fs::read(f.file("vault.bin")).unwrap(), before);
+}
+
+#[test]
+fn a_call_the_vault_cannot_count_is_not_sent() {
+    let mut f = Fx::with(false, catalogs_budget);
+    let root = f.cfg.join(ferrum_vault::store::DIR_NAME);
+    ok(f.fetch(get(STAGE, "/prompts")));
+    test_fail_vault_writes(&root, true);
+    assert_eq!(err(f.fetch(get(STAGE, "/prompts"))), ("denied".to_string(), NOT_COUNTED.to_string()));
+    assert_eq!(f.server.requests().len(), 1, "nothing was sent");
+    test_fail_vault_writes(&root, false);
+    // the refused call took nothing off the budget
+    ok(f.fetch(get(STAGE, "/prompts")));
+    let c = card(f.fetch(get(STAGE, "/prompts")));
+    assert_eq!(c.budget, Some(Budget { used: 2, per_day: 2, more: 2 }));
+    // nor does Allow More send a call it cannot count
+    test_fail_vault_writes(&root, true);
+    assert_eq!(err(f.decide(c.call, CardDecision::AllowOnce)), ("denied".to_string(), NOT_COUNTED.to_string()));
+    test_fail_vault_writes(&root, false);
+    assert_eq!(f.server.requests().len(), 2);
+    assert_eq!(card(f.fetch(get(STAGE, "/prompts"))).budget, Some(Budget { used: 2, per_day: 2, more: 2 }));
+    // a key without a budget is sent as before
+    drop(f);
+    let mut f = Fx::with(false, catalogs);
+    test_fail_vault_writes(&f.cfg.join(ferrum_vault::store::DIR_NAME), true);
+    ok(f.fetch(get(STAGE, "/prompts")));
+    test_fail_vault_writes(&f.cfg.join(ferrum_vault::store::DIR_NAME), false);
+}
+
+fn hour_now() -> u64 {
+    ferrum_vault::usage::hour_of(std::time::SystemTime::now())
+}
+
+/// Another window sends the key's last call between this window's look at the budget and its
+/// count: the count, taken from the file under its lock, finds no room, and the call waits on
+/// the card instead of going out past the budget.
+#[test]
+fn a_budget_another_window_spends_meanwhile_asks_instead_of_sending() {
+    let mut f = Fx::with(false, catalogs_budget);
+    let root = f.cfg.join(ferrum_vault::store::DIR_NAME);
+    ok(f.fetch(get(STAGE, "/prompts")));
+    let there = root.clone();
+    test_before_vault_write(
+        &root,
+        Box::new(move || {
+            let mut other = VaultFile::open(&there, Unlock::Passphrase(&sv(PASS))).unwrap();
+            other.edit_usage(|u| u.count("catalogs", hour_now())).unwrap();
+        }),
+    );
+    let c = card(f.fetch(get(STAGE, "/prompts")));
+    assert_eq!(c.budget, Some(Budget { used: 2, per_day: 2, more: 2 }));
+    assert_eq!(f.server.requests().len(), 1, "nothing was sent past the budget");
+    assert_eq!(f.vault().usage().used("catalogs", hour_now()), 2, "and nothing was counted for it");
+    // the user's Allow More sends it, counted
+    ok(f.decide(c.call, CardDecision::AllowOnce));
+    assert_eq!(f.vault().usage().used("catalogs", hour_now()), 3);
+}
+
+/// A call refused because too many requests are running is not counted.
+#[test]
+fn a_call_refused_while_too_many_requests_run_is_not_counted() {
+    let mut f = Fx::with(false, |o| {
+        let mut v = catalogs(o);
+        v["limits"]["per_day"] = json!(100);
+        v
+    });
+    let slow = || json!({"connection": STAGE, "method": "GET", "path": "/slow", "query": {"ms": 700}});
+    let ids: Vec<u64> = (0..MAX_FETCHES).map(|_| f.s.send(Fx::call(Some("/w"), ChatMode::Asking, slow()))).collect();
+    assert_eq!(err(f.fetch(get(STAGE, "/prompts"))).0, "rate_limited");
+    let mut left = ids;
+    while !left.is_empty() {
+        if let Event::Finished { id, result } = f.rx.recv_timeout(Duration::from_secs(20)).unwrap() {
+            assert!(matches!(result, Ok(Outcome::Hub(HubReply::Result(_)))), "{result:?}");
+            left.retain(|i| *i != id);
+        }
+    }
+    assert_eq!(f.vault().usage().used("catalogs", hour_now()), MAX_FETCHES as u32, "only the calls that were sent");
+}
+
+/// The vault folder's write lock is held (another window is in the middle of a change that
+/// waits for the user): a call of a budgeted key is refused as not counted after a short wait,
+/// the service goes on, and the call goes out once the lock is free.
+#[test]
+fn a_count_does_not_wait_for_ever_behind_another_windows_write() {
+    let mut f = Fx::with(false, catalogs_budget);
+    let lock = std::fs::File::options().read(true).write(true).open(f.file("vault.lock")).unwrap();
+    lock.lock().unwrap();
+    let t = Instant::now();
+    assert_eq!(err(f.fetch(get(STAGE, "/prompts"))), ("denied".to_string(), NOT_COUNTED.to_string()));
+    assert!(t.elapsed() < Duration::from_secs(8), "{:?}", t.elapsed());
+    assert!(f.server.requests().is_empty());
+    lock.unlock().unwrap();
+    ok(f.fetch(get(STAGE, "/prompts")));
+    assert_eq!(f.vault().usage().used("catalogs", hour_now()), 1);
 }

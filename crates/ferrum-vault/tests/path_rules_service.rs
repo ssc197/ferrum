@@ -1368,6 +1368,26 @@ fn a_spent_budget_at_the_click_adds_no_rule() {
 }
 
 #[test]
+fn a_spent_budget_withholds_the_offer_whatever_the_file_says_of_the_budget() {
+    let mut f = Fx::with(|o| {
+        let mut v = catalogs(o);
+        v["limits"]["per_day"] = json!(1);
+        v["path_rules"] = rules(&BASE);
+        v
+    });
+    ok(f.fetch(get(STAGE, "/base")));
+    f.edit_file(|t| {
+        t["limits"].as_object_mut().unwrap().remove("per_day");
+    });
+    let c = card(f.fetch(get(STAGE, "/customers/7")));
+    assert!(c.budget.is_some() && c.allow_path.is_none(), "{c:?}");
+    f.edit_file(|t| t["limits"]["per_day"] = json!(500));
+    let c = card(f.fetch(get(STAGE, "/customers/7")));
+    assert!(c.budget.is_some() && c.allow_path.is_none(), "{c:?}");
+    assert_eq!(f.sent(), 1);
+}
+
+#[test]
 fn the_other_cards_of_the_key_survive_an_added_rule() {
     let mut f = Fx::catalogs(rules(&BASE));
     let first = card(f.fetch(get(STAGE, "/customers/7")));

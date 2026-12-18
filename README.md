@@ -162,7 +162,9 @@ Every line describes code that is in the tree today.
   Unlock. No agent can bring up the Windows Hello prompt through Ferrum.
 - **A daily budget per key** ("Calls per 24 hours", empty for no limit). Past it, every agent call with that
   key waits on a card with Stop or Allow More, so a runaway agent cannot use up an API's quota. The agent is
-  never told the numbers; the key's row shows how many calls it made in the last 24 hours.
+  never told the numbers; the key's row shows how many calls it made in the last 24 hours. The budget and
+  the count are kept inside the vault: an edit of the vault's plain files can lower a budget, never raise
+  or remove it, and cannot take a call off the count.
 - **Path rules per key** (the key's form, "Path rules"; or **Path Rules...** in a key's menu). Each rule is a
   method, a path under the key's address and a decision: `GET /customers/*` allow, `GET /customers/export`
   ask, `* /admin/**` block. `*` stands for one part of the path, `**` at the end for everything below. Once a
