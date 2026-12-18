@@ -1607,7 +1607,7 @@ mod tests {
             f.allow_path = Some(PathOffer { method: "GET".into(), pattern: "/customers/*".into(), environments, projects });
             let c = card_of(&f, "Claude Code", "7");
             let adds = format!("Always Allow adds this path rule to {to}: allow GET /customers/*");
-            assert!(c.facts.iter().any(|x| *x == adds), "{adds}: {:?}", c.facts);
+            assert!(c.facts.contains(&adds), "{adds}: {:?}", c.facts);
             assert_eq!(c.facts.iter().filter(|x| x.starts_with("Always Allow adds")).count(), 1);
             assert_eq!(c.allow_path, Some(("GET".into(), "/customers/*".into())), "the button is the same");
         }
