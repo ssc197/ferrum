@@ -1200,6 +1200,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "ferrum-unpack"
+version = "0.1.2"
+dependencies = [
+ "ferrum-platform",
+ "flate2",
+ "sha2",
+ "tempfile",
+]
+
+[[package]]
 name = "ferrum-vault"
 version = "0.1.2"
 dependencies = [

@@ -1,0 +1,17 @@
+[package]
+name = "ferrum-unpack"
+version = "0.1.2"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/ssc197/ferrum"
+description = "Ferrum's unpacker for a language server of several files: a strict gzip-compressed tar reader with hard bounds, and the digest that checks the unpacked tree"
+
+# flate2 is already in Cargo.lock (the PNG decoder uses it), so no new crate is pulled. The
+# SHA-256 comes from the caller ([`Digest`]): the editor and the host's server each have one.
+[dependencies]
+flate2 = "1"
+ferrum-platform = { path = "../ferrum-platform" }
+
+[dev-dependencies]
+tempfile = "3"
+sha2 = "0.10"
