@@ -3139,6 +3139,13 @@ impl State {
         self.recoverable = false;
         self.dirty = true;
         let unfinished = || unfinished_passphrase(&root);
+        // A vault file an interrupted write moved away and never replaced is put back before
+        // anything reads "no vault here" (one file: it was the vault; several: refused).
+        if let Err(e) = VaultFile::recover_missing(&root) {
+            self.close_vault();
+            self.failed = Some(e.to_string());
+            return;
+        }
         match VaultFile::probe(&root) {
             // Vault.bin lost beside a passphrase file of an unfinished switch
             // (headers only; an agent's command too). Never "not set up": a new vault made here
@@ -3518,6 +3525,10 @@ impl State {
         self.remembered.clear();
         // a new open: a record of old grants that fails again is told again
         self.grants_told = false;
+        // what an interrupted write of the vault file left behind, once it is old
+        if let Some(root) = self.dir.as_ref().map(|d| d.root().to_path_buf()) {
+            VaultFile::remove_stale_temporaries(&root);
+        }
         // what was removed while locked first; a failure is shown and retried, the open stands
         let _ = self.apply_deferred();
         Ok(())

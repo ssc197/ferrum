@@ -579,3 +579,91 @@ fn the_count_of_the_budgets_is_kept_by_every_write() {
     let raw = std::fs::read(d.path().join("vault.bin")).unwrap();
     assert!(!raw.windows(13).any(|w| w == b"zq-budget-key"));
 }
+
+/// A vault with one entry in `d`, and the bytes of its file.
+fn one_entry_vault(d: &Path, ks: &MemoryKeyStore) -> Vec<u8> {
+    let mut v = VaultFile::create(d, NewKey::KeyStore(ks)).unwrap();
+    v.apply(vec![set("conn:loremapi/catalog/stage#public_key", CANARY)]).unwrap();
+    std::fs::read(d.join("vault.bin")).unwrap()
+}
+
+/// A replace that moved the vault file away and stopped: `vault.bin` is gone and one file
+/// with the replaced file's name holds it. It is put back, and opens with the vault's key.
+#[test]
+fn a_vault_file_an_interrupted_replace_moved_away_is_put_back() {
+    let d = tempfile::tempdir().unwrap();
+    let ks = MemoryKeyStore::new();
+    let bytes = one_entry_vault(d.path(), &ks);
+    assert_eq!(VaultFile::recover_missing(d.path()).unwrap(), None, "a vault file that is there is left alone");
+    std::fs::rename(d.path().join("vault.bin"), d.path().join("~RF1a2b3c.TMP")).unwrap();
+    // the new file the write never moved in is not taken for the vault
+    std::fs::write(d.path().join(".vault.bin.tmp-77-00ff"), &bytes[..bytes.len() / 2]).unwrap();
+    assert_eq!(VaultFile::probe(d.path()).unwrap(), None);
+    assert_eq!(VaultFile::recover_missing(d.path()).unwrap().as_deref(), Some("~RF1a2b3c.TMP"));
+    assert_eq!(std::fs::read(d.path().join("vault.bin")).unwrap(), bytes);
+    assert!(!d.path().join("~RF1a2b3c.TMP").exists());
+    let v = VaultFile::open(d.path(), Unlock::KeyStore(&ks)).unwrap();
+    assert_eq!(v.get(&id("conn:loremapi/catalog/stage#public_key")).unwrap().expose(), CANARY);
+}
+
+#[test]
+fn several_files_that_may_be_the_missing_vault_file_are_left_and_named() {
+    let d = tempfile::tempdir().unwrap();
+    let ks = MemoryKeyStore::new();
+    let bytes = one_entry_vault(d.path(), &ks);
+    std::fs::rename(d.path().join("vault.bin"), d.path().join("~RF1a2b3c.TMP")).unwrap();
+    std::fs::write(d.path().join("~RF99.TMP"), &bytes).unwrap();
+    let before = files(d.path());
+    let e = VaultFile::recover_missing(d.path()).unwrap_err().to_string();
+    assert!(e.contains("~RF1a2b3c.TMP, ~RF99.TMP") && e.contains("Nothing was changed"), "{e}");
+    assert_eq!(files(d.path()), before);
+    // and no new vault is made beside them
+    let e = VaultFile::create(d.path(), NewKey::KeyStore(&MemoryKeyStore::new())).unwrap_err().to_string();
+    assert!(e.contains("~RF1a2b3c.TMP"), "{e}");
+    assert!(!d.path().join("vault.bin").exists());
+}
+
+#[test]
+fn a_folder_without_a_replaced_vault_file_is_not_touched() {
+    let d = tempfile::tempdir().unwrap();
+    // nothing there, a file with the name that is no vault file, and a new file never moved in
+    assert_eq!(VaultFile::recover_missing(d.path()).unwrap(), None);
+    assert!(files(d.path()).is_empty(), "no lock file is made");
+    assert_eq!(VaultFile::recover_missing(&d.path().join("not-there")).unwrap(), None);
+    std::fs::write(d.path().join("~RF12.TMP"), b"{\"templates\": []}").unwrap();
+    std::fs::write(d.path().join(".vault.bin.tmp-77-00ff"), b"FRVT....").unwrap();
+    assert_eq!(VaultFile::recover_missing(d.path()).unwrap(), None);
+    assert!(!d.path().join("vault.bin").exists());
+    // a vault can still be made here
+    VaultFile::create(d.path(), NewKey::KeyStore(&MemoryKeyStore::new())).unwrap();
+}
+
+/// What an interrupted write left behind is removed once it is old: never a young file,
+/// never one that is not a vault file, never while a write holds the lock.
+#[test]
+fn old_temporary_files_of_a_write_are_removed_and_young_ones_kept() {
+    let d = tempfile::tempdir().unwrap();
+    let ks = MemoryKeyStore::new();
+    let bytes = one_entry_vault(d.path(), &ks);
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+    let put = |name: &str, content: &[u8], aged: bool| {
+        std::fs::write(d.path().join(name), content).unwrap();
+        if aged {
+            std::fs::File::options().write(true).open(d.path().join(name)).unwrap().set_modified(old).unwrap();
+        }
+    };
+    put(".vault.bin.tmp-12-ab", &bytes, true);
+    put("~RF7f.TMP", &bytes, true);
+    put(".vault.bin.tmp-13-cd", &bytes, false);
+    put(".vault.bin.tmp-14-ef", b"not a vault file", true);
+    put(".connections.json.tmp-15-aa", &bytes, true);
+    // held by a writer: nothing is removed, and the call does not wait
+    let lock = std::fs::File::options().read(true).write(true).open(d.path().join("vault.lock")).unwrap();
+    lock.lock().unwrap();
+    let t = Instant::now();
+    assert_eq!(VaultFile::remove_stale_temporaries(d.path()), 0);
+    assert!(t.elapsed() < std::time::Duration::from_secs(2));
+    lock.unlock().unwrap();
+    assert_eq!(VaultFile::remove_stale_temporaries(d.path()), 2);
+    assert_eq!(files(d.path()), vec![".connections.json.tmp-15-aa", ".vault.bin.tmp-13-cd", ".vault.bin.tmp-14-ef", "vault.bin", "vault.lock"]);
+}
