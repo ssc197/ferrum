@@ -247,7 +247,8 @@ Every line describes code that is in the tree today.
     - In WSL, SSH and container windows the terminal runs on that host, and so does the address: a port of
       that host which only programs started in that terminal may use, whatever system you run Ferrum on. What
       they ask comes to your computer, Ferrum adds the key here, and the key never goes to the host. The
-      switch is per folder there too, separate from a folder of the same path on your computer. The address
+      switch is per folder there too, separate from a folder of the same path on your computer. The switch does
+      not protect against the remote host itself, which tells Ferrum which folder it is. The address
       ends when the connection is lost: reconnect, then open a new Vault terminal. An older Ferrum server on
       the host gives none until you reconnect to update it.
 - Add a key with a name, an address (or a pasted `curl` line) and the key.
