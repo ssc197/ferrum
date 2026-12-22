@@ -243,6 +243,8 @@ fn a_program_that_sends_the_real_key_ends_its_terminal_s_address() {
     let srv = server();
     let e = setup(&[key_at(&srv.origin(), NAME, true)], &[on(NAME)]);
     let url = "$FERRUM_VAULT_URL/staging-api/echo";
+    // what the notice's button does
+    let show_log = "cmd vault.showLog {\"key\": \"t:vault_terminals\"}\nwait-for 10000 /vault/log/tabs/0 == \"Vault log: vault_terminals\"\n".to_string();
     let slow = line(&format!("bash {0}/ask.sh {0}/slow.txt GET \"$FERRUM_VAULT_URL/staging-api/slow?ms=8000\" &", e.root.display()));
     let s = format!(
         "{}{slow}wait-for 10000 /vault/terminals/requests == 1\n{}{}{}{}{NEW}{READY}{}{}",
@@ -252,8 +254,7 @@ fn a_program_that_sends_the_real_key_ends_its_terminal_s_address() {
         wait_file(&e, "slow.txt"),
         dump(&e, "ended.json"),
         ask(&e, "new.txt", "GET", url, ""),
-        // what the notice's button does
-        format!("cmd vault.showLog {{\"key\": \"t:vault_terminals\"}}\nwait-for 10000 /vault/log/tabs/0 == \"Vault log: vault_terminals\"\n{}", dump(&e, "new.json")),
+        show_log + &dump(&e, "new.json"),
     );
     passes(run(&e, &s));
     assert_eq!(refusal(&read(&e, "key.txt")), (403, "secret_in_request".into(), say::TERMINAL_KEY_SENT.into()));
