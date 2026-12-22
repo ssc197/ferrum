@@ -22,7 +22,8 @@ const NAME: &str = "staging-api";
 const KEY: &str = "sk-canary-4417-terminal-0123456789";
 /// `ask.sh OUT METHOD URL [header...]`: one request, its whole answer in OUT (complete once OUT is
 /// there).
-const ASK: &str = r#"out=$1; method=$2; url=${3#http://}; shift 3
+const ASK: &str = r#"trap '' PIPE # refused before all of it was written: the answer, or none, still goes to the file
+out=$1; method=$2; url=${3#http://}; shift 3
 at=${url%%/*}; path=/${url#*/}
 { exec 3<>"/dev/tcp/${at%:*}/${at#*:}"; } 2>/dev/null || { echo refused >"$out.part"; mv "$out.part" "$out"; exit; }
 { printf '%s %s HTTP/1.1\r\nHost: %s\r\n' "$method" "$path" "$at"
@@ -661,7 +662,8 @@ fn an_open_vault_terminal_costs_nothing_while_nothing_asks() {
 const FLOOD: &str = r#"out=$1; path=$2; base=${FERRUM_VAULT_URL#http://}; at=${base%%/*}
 one() {
   local n=0 end=$((SECONDS + 3))
-  while [ $SECONDS -lt $end ]; do
+  # (a counted request waits for the disk: enough of them, however slow it is)
+  while [ $SECONDS -lt $end ] || [ $n -lt 20 ]; do
     exec 3<>"/dev/tcp/${at%:*}/${at#*:}" || continue
     printf 'GET /%s%s HTTP/1.1\r\nHost: %s\r\n\r\n' "${base#*/}" "$path" "$at" >&3
     while read -r _ <&3; do :; done

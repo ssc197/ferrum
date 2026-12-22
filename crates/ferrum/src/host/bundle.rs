@@ -289,7 +289,6 @@ mod tests {
 
     #[test]
     fn only_a_mismatch_is_refused_other_trouble_is_unusable() {
-        use std::os::unix::fs::PermissionsExt;
         let d = tempfile::tempdir().unwrap();
         let e = entry_of(b"the server");
         let say = |p: PathBuf| match run(None, &[("store", p)], Some(&e), None).0 {
@@ -299,10 +298,14 @@ mod tests {
         assert_eq!(say(file(&d, "same-size", b"the sErver")), Found::Refused);
         assert_eq!(say(file(&d, "short", b"the")), Found::Refused);
         assert_eq!(say(d.path().to_path_buf()), Found::Unusable, "a directory is not a copy");
-        let locked = file(&d, "locked", b"the server");
-        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o0)).unwrap();
-        if std::fs::read(&locked).is_err() {
-            assert_eq!(say(locked), Found::Unusable, "a read error is not a mismatch");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let locked = file(&d, "locked", b"the server");
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o0)).unwrap();
+            if std::fs::read(&locked).is_err() {
+                assert_eq!(say(locked), Found::Unusable, "a read error is not a mismatch");
+            }
         }
     }
 
