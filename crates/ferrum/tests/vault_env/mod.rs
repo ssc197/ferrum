@@ -440,6 +440,15 @@ fn open_or_create_vault(e: &Env, dir: &VaultDir) -> VaultFile {
     }
 }
 
+/// Change the sealed copy of the vault [`seed`] wrote; `f` gets it and the test folder's name.
+pub fn edit_copy(e: &Env, f: impl FnOnce(&mut Sealed, &str)) {
+    let dir = VaultDir::open(&e.cfg, &ferrum_vault::keystore::MemoryKeyStore::new()).expect("the vault directory");
+    let mut vault = open_or_create_vault(e, &dir);
+    let mut copy = vault.sealed().cloned().unwrap_or_default();
+    f(&mut copy, &e.ws.to_string_lossy());
+    vault.apply_sealed(Vec::new(), Some(copy)).expect("the vault write");
+}
+
 /// A key-store vault whose key is in the test key store in `ks`.
 fn open_or_create_key_store_vault(dir: &VaultDir, ks: &std::path::Path) -> VaultFile {
     let ks = ferrum::vault::test_store::FileKeyStore::new(ks);

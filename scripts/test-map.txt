@@ -29,7 +29,7 @@
 # ---------------------------------------------------------------- groups (one per feature)
 
 # Vault: the library, the app's Vault section, the agents' use of it, the feature switch.
-@vault = ferrum-vault:* ferrum:vault_ui ferrum:vault_canary ferrum:vault_scale ferrum:agent_vault* ferrum:vault_terminal ferrum:features ferrum:lib:vault ferrum-agent:vault_runtime ferrum-agent:claude_bridge
+@vault = ferrum-vault:* ferrum:vault_ui ferrum:vault_canary ferrum:vault_scale ferrum:agent_vault* ferrum:vault_terminal ferrum:vault_terminal_windows ferrum:features ferrum:lib:vault ferrum-agent:vault_runtime ferrum-agent:claude_bridge
 
 # The chat panel and the conversation in it (IDE chat and the pieces Agent Mode shares).
 @chat = ferrum:chat_select ferrum:chat_links ferrum:chat_popups ferrum:chat_pickers ferrum:agent_ux ferrum:agent_energy ferrum:agent_vault_cards ferrum:agent_follow ferrum:agent_review ferrum:agent_history ferrum:agent_slash ferrum:agent_queue ferrum:agent_attach ferrum:agent_ask ferrum:agent_inline ferrum:agent_handoff ferrum:agent_auto_mode ferrum:forge_chat ferrum:agent_cards_extreme ferrum:agent_typing
@@ -109,11 +109,11 @@ crates/ferrum-components/*              -> @components
 crates/ferrum-unpack/*                  -> @components ferrum-server:lsp_store
 crates/ferrum-gfx/*                     -> ferrum-gfx:* @ui ferrum:script_mode ferrum:energy ferrum:agent_typing
 # Wide on purpose: the platform layer sits under every crate; its own tests plus the app's start-up and process suites.
-crates/ferrum-platform/*                -> @platform ferrum-text:lib ferrum-workspace:lib ferrum-agent:lib ferrum:script_mode ferrum:lifecycle ferrum:energy ferrum:terminal ferrum:vault_terminal
+crates/ferrum-platform/*                -> @platform ferrum-text:lib ferrum-workspace:lib ferrum-agent:lib ferrum:script_mode ferrum:lifecycle ferrum:energy ferrum:terminal ferrum:vault_terminal ferrum:vault_terminal_windows
 
 # ---------------------------------------------------------------- rules: the app (crates/ferrum/src)
 
-crates/ferrum/src/vault/*               -> ferrum:vault_ui ferrum:vault_canary ferrum:vault_scale ferrum:agent_vault* ferrum:vault_terminal ferrum:agent_open_file ferrum:features ferrum:lib:vault
+crates/ferrum/src/vault/*               -> ferrum:vault_ui ferrum:vault_canary ferrum:vault_scale ferrum:agent_vault* ferrum:vault_terminal ferrum:vault_terminal_windows ferrum:agent_open_file ferrum:features ferrum:lib:vault
 crates/ferrum/src/agent/open_file.rs    -> ferrum:agent_open_file ferrum:chat_links ferrum:agent_mode_pane
 crates/ferrum/src/agent/chat*           -> @chat
 crates/ferrum/src/agent/customize/*     -> ferrum:agent_customize ferrum:agent_slash ferrum:narrow_text ferrum:lib:agent
@@ -125,7 +125,7 @@ crates/ferrum/src/agent_mode/*          -> @agentmode ferrum:agent_ux ferrum:age
 crates/ferrum/src/routines/*            -> ferrum:agent_routines ferrum:agent_customize ferrum-agent:routines_run
 crates/ferrum/src/collab/*              -> @collab
 crates/ferrum/src/host/*                -> @remote
-crates/ferrum/src/terminal/*            -> @terminal ferrum:vault_terminal
+crates/ferrum/src/terminal/*            -> @terminal ferrum:vault_terminal ferrum:vault_terminal_windows
 crates/ferrum/src/scm/*                 -> @scm
 crates/ferrum/src/search_view/*         -> ferrum:scm_search ferrum:lib:search_view
 crates/ferrum/src/lsp/markdown.rs       -> ferrum:lib:markdown ferrum:chat_links ferrum:chat_select ferrum:forge_chat ferrum:lsp
