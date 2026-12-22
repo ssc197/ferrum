@@ -81,12 +81,21 @@ struct Fx {
 }
 
 fn fx() -> Fx {
+    fx_with(Endpoint::start)
+}
+
+/// The Vault terminals' listener.
+fn fx_terminals() -> Fx {
+    fx_with(Endpoint::start_for_terminals)
+}
+
+fn fx_with(start: fn(ferrum_vault::service::Waker) -> std::io::Result<(Endpoint, Receiver<Incoming>)>) -> Fx {
     let serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let _ = logged();
     let fds = fd_count();
     let wakes = Arc::new(AtomicUsize::new(0));
     let w = wakes.clone();
-    let (ep, rx) = Endpoint::start(Arc::new(move || {
+    let (ep, rx) = start(Arc::new(move || {
         w.fetch_add(1, Ordering::SeqCst);
     }))
     .unwrap_or_else(|e| panic!("start: {e}"));
@@ -1323,5 +1332,143 @@ fn removing_a_chat_ends_its_held_requests() {
     }
     f.wait("the end", |s| s.held == 0 && s.connections_open == 0);
     drop(c);
+    f.finish();
+}
+
+// ------------------------------------------------------------------ the terminals' listener
+
+/// This process as a terminal's shell (its own connections then belong), where there is a check.
+#[cfg(any(target_os = "linux", windows))]
+fn me() -> ferrum_platform::process::ProcId {
+    ferrum_platform::peer_process::identify(std::process::id()).unwrap_or_else(|| panic!("this process"))
+}
+
+fn terminal(f: &Fx, slot: u64) -> String {
+    let t = token_of(&f.ep().url(&f.ep().add_chat(Slot(slot)).unwrap_or_else(|e| panic!("add: {e}"))));
+    #[cfg(any(target_os = "linux", windows))]
+    f.ep().set_shell(Slot(slot), me());
+    t
+}
+
+fn status_of(answer: &[u8]) -> String {
+    String::from_utf8_lossy(answer).lines().next().unwrap_or_default().to_string()
+}
+
+#[test]
+fn a_program_of_the_terminal_is_served() {
+    let f = fx_terminals();
+    let t = terminal(&f, 1);
+    let mut s = send(f.at(), &head(f.at(), "GET", &format!("/k/{t}/orders/items"), "sec-fetch-mode: cors\r\n"));
+    let r = f.incoming();
+    assert_eq!((r.slot, r.name.as_deref()), (Slot(1), Some("orders")));
+    f.ep().answer(r.id, Response { status: 200, content_type: None, extra: Vec::new(), body: b"ok".to_vec() });
+    assert!(status_of(&read_all(&mut s)).contains("200"));
+    drop(s);
+    f.finish();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_program_outside_the_terminal_gets_the_answer_of_an_unknown_token() {
+    let f = fx_terminals();
+    let t = terminal(&f, 1);
+    let mut other = std::process::Command::new("/bin/sleep").arg("30").spawn().unwrap_or_else(|e| panic!("sleep: {e}"));
+    let shell = ferrum_platform::peer_process::identify(other.id()).unwrap_or_else(|| panic!("sleep"));
+    let ask = |t: &str| {
+        let mut s = send(f.at(), &head(f.at(), "POST", &format!("/k/{t}/orders/items"), "Content-Length: 5\r\nExpect: 100-continue\r\n"));
+        read_all(&mut s)
+    };
+    let unknown = ask(&"B".repeat(43));
+    f.ep().set_shell(Slot(1), shell);
+    let stranger = ask(&t);
+    assert_eq!(String::from_utf8_lossy(&stranger), String::from_utf8_lossy(&unknown), "and no body was asked for");
+    assert!(String::from_utf8_lossy(&stranger).contains(NOT_FOUND_BODY));
+    // a shell not known (yet), and one whose pid is another process's, let nobody in
+    let t2 = token_of(&f.ep().url(&f.ep().add_chat(Slot(2)).unwrap_or_else(|e| panic!("add: {e}"))));
+    assert_eq!(ask(&t2), unknown);
+    f.ep().set_shell(Slot(2), ferrum_platform::process::ProcId { start: me().start + 1, ..me() });
+    assert_eq!(ask(&t2), unknown);
+    f.nothing_incoming(Duration::from_millis(100));
+    let s = f.stats();
+    assert_eq!((s.caller_stranger, s.caller_unknown, s.bad_tokens), (1, 2, 1), "{s:?}");
+    let _ = other.kill();
+    let _ = other.wait();
+    f.finish();
+}
+
+#[test]
+fn a_chat_s_token_and_a_terminal_s_never_stand_in_for_each_other() {
+    let f = fx_terminals();
+    let (agents, rx) = Endpoint::start(Arc::new(|| {})).unwrap_or_else(|e| panic!("start: {e}"));
+    let theirs = terminal(&f, 1);
+    let chat = token_of(&agents.url(&agents.add_chat(Slot(1)).unwrap_or_else(|e| panic!("add: {e}"))));
+    for (at, t) in [(f.at(), &chat), (agents.local_addr(), &theirs)] {
+        let mut s = send(at, &head(at, "GET", &format!("/k/{t}/orders"), ""));
+        assert!(String::from_utf8_lossy(&read_all(&mut s)).contains(NOT_FOUND_BODY));
+    }
+    f.nothing_incoming(Duration::from_millis(100));
+    assert!(rx.try_recv().is_err());
+    join_all(agents.stop(), Duration::from_secs(10));
+    drop((agents, rx));
+    f.finish();
+}
+
+/// What a browser sends is refused before the token is looked at: the same bytes for a live
+/// token and for none.
+#[test]
+fn a_browser_is_refused_the_same_whatever_the_token() {
+    let f = fx_terminals();
+    let t = terminal(&f, 1);
+    let at = f.at();
+    let wrong_host = |t: &str| format!("GET /k/{t}/orders HTTP/1.1\r\nHost: localhost:{}\r\n\r\n", at.port());
+    let mut answers = std::collections::BTreeSet::new();
+    for t in [t, "B".repeat(43)] {
+        for h in ["Origin: http://x.example", "Referer: http://x.example/", "Sec-Fetch-Site: same-origin", "Sec-Fetch-Dest: empty", "Sec-Fetch-User: ?1", "Access-Control-Request-Method: GET"] {
+            let mut s = send(at, &head(at, "GET", &format!("/k/{t}/orders"), &format!("Sec-Fetch-Mode: cors\r\n{h}\r\n")));
+            answers.insert(String::from_utf8_lossy(&read_all(&mut s)).into_owned());
+        }
+        answers.insert(String::from_utf8_lossy(&read_all(&mut send(at, &wrong_host(&t)))).into_owned());
+    }
+    assert_eq!(answers.len(), 1, "{answers:?}");
+    assert!(answers.iter().all(|a| a.contains(" 403 ")), "{answers:?}");
+    let s = f.stats();
+    assert_eq!((s.token_compares, s.requests), (0, 0));
+    f.finish();
+}
+
+#[test]
+fn the_terminals_have_sixteen_slots() {
+    let f = fx_terminals();
+    let t = terminal(&f, 1);
+    let at = f.at();
+    let ask = || send(at, &head(at, "GET", &format!("/k/{t}/orders"), ""));
+    let mut open: Vec<TcpStream> = (0..listener::MAX_TERMINAL_CONNECTIONS).map(|_| ask()).collect();
+    let ids: Vec<u64> = open.iter().map(|_| f.incoming().id).collect();
+    let more = String::from_utf8_lossy(&read_all(&mut ask())).into_owned();
+    assert!(more.contains(" 503 ") && more.contains("16 requests of Vault terminals"), "{more}");
+    for id in ids {
+        f.ep().answer(id, Response { status: 200, content_type: None, extra: Vec::new(), body: Vec::new() });
+    }
+    for s in &mut open {
+        assert!(status_of(&read_all(s)).contains("200"));
+    }
+    drop(open);
+    f.finish();
+}
+
+#[test]
+fn a_removed_terminal_is_an_unknown_token_at_once() {
+    let f = fx_terminals();
+    let t = terminal(&f, 1);
+    let at = f.at();
+    let mut waiting = send(at, &head(at, "GET", &format!("/k/{t}/orders"), ""));
+    let id = f.incoming().id;
+    f.ep().remove_chat(Slot(1));
+    f.ep().answer(id, Response { status: 200, content_type: None, extra: Vec::new(), body: b"late".to_vec() });
+    assert!(String::from_utf8_lossy(&read_all(&mut waiting)).contains(NOT_FOUND_BODY));
+    let mut after = send(at, &head(at, "GET", &format!("/k/{t}/orders"), ""));
+    assert!(String::from_utf8_lossy(&read_all(&mut after)).contains(NOT_FOUND_BODY));
+    let _ = f.rx.recv_timeout(Duration::from_secs(5));
+    drop((waiting, after));
     f.finish();
 }

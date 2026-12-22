@@ -166,6 +166,8 @@ pub enum Refusal {
     Version,
     Target,
     NotForAgents,
+    /// As `NotForAgents`, on the address of a Vault terminal.
+    NotForBrowsers,
     Method,
     Chunked,
     Length,
@@ -181,7 +183,7 @@ impl Refusal {
             Refusal::HeadTooLarge => 431,
             Refusal::Malformed | Refusal::Target | Refusal::Length => 400,
             Refusal::Version => 505,
-            Refusal::NotForAgents => 403,
+            Refusal::NotForAgents | Refusal::NotForBrowsers => 403,
             Refusal::Method => 405,
             Refusal::Chunked => 501,
             Refusal::TooLarge => 413,
@@ -210,6 +212,7 @@ impl Refusal {
             Refusal::Version => r#"{"ferrum_error":{"code":"bad_request","message":"only HTTP/1.1 is served here; nothing was sent"}}"#,
             Refusal::Target => r#"{"ferrum_error":{"code":"bad_request","message":"the address must be a path that starts with /; nothing was sent"}}"#,
             Refusal::NotForAgents => r#"{"ferrum_error":{"code":"denied","message":"this address is for the agent's command-line tools only; use curl"}}"#,
+            Refusal::NotForBrowsers => r#"{"ferrum_error":{"code":"denied","message":"this address is for programs in a Ferrum terminal, called at 127.0.0.1 and never by a web page; nothing was sent"}}"#,
             Refusal::Method => r#"{"ferrum_error":{"code":"not_allowed","message":"only GET, HEAD, POST, PUT, PATCH and DELETE are served; nothing was sent"}}"#,
             Refusal::Chunked => r#"{"ferrum_error":{"code":"bad_request","message":"send a Content-Length"}}"#,
             Refusal::Length => r#"{"ferrum_error":{"code":"bad_request","message":"the Content-Length must be one plain number, and a GET or HEAD has no body; nothing was sent"}}"#,
@@ -271,8 +274,25 @@ impl fmt::Debug for Target<'_> {
 /// `expected_host` is the listener's own address (`127.0.0.1:<port>`), compared byte for
 /// byte. Never reads past the head's blank line.
 pub fn read_head(c: &mut dyn Conn, now: &dyn Fn() -> Instant, expected_host: &str) -> Result<Head, Refusal> {
+    read_head_for(c, now, expected_host, Clients::Agents)
+}
+
+/// Whose requests an address takes, for check 4.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Clients {
+    /// An agent's command-line tools: none of a browser's headers.
+    Agents,
+    /// Programs in a Vault terminal. The same, but `Sec-Fetch-Mode` alone passes: Node's
+    /// built-in `fetch` sends it with none of the others. A browser never sends it alone: it
+    /// comes with `Sec-Fetch-Site` and `Sec-Fetch-Dest`, which are refused.
+    Programs,
+}
+
+/// [`read_head`] for the clients of the address. The answer depends on the request's head only,
+/// never on its token.
+pub fn read_head_for(c: &mut dyn Conn, now: &dyn Fn() -> Instant, expected_host: &str, clients: Clients) -> Result<Head, Refusal> {
     let bytes = read_head_bytes(c, now)?;
-    check_head(&bytes, expected_host)
+    check_head(&bytes, expected_host, clients)
 }
 
 /// Check 1 as the bytes arrive: the deadline, the caps, the byte classes and line ends. The
@@ -346,7 +366,7 @@ fn read_some(c: &mut dyn Conn, now: &dyn Fn() -> Instant, deadline: Instant, buf
 
 /// The rest of check 1 (the structure), then checks 2 to 5 and the framing half of 7, in
 /// the contract's order, on a head that is ASCII with `\r\n` line ends.
-fn check_head(bytes: &[u8], expected_host: &str) -> Result<Head, Refusal> {
+fn check_head(bytes: &[u8], expected_host: &str, clients: Clients) -> Result<Head, Refusal> {
     let text = std::str::from_utf8(bytes).map_err(|_| Refusal::Malformed)?;
     let text = text.strip_suffix("\r\n\r\n").ok_or(Refusal::Malformed)?;
     let mut lines = text.split("\r\n");
@@ -387,14 +407,18 @@ fn check_head(bytes: &[u8], expected_host: &str) -> Result<Head, Refusal> {
         return Err(Refusal::Target);
     }
     // 4: a browser's headers, then the one `Host`. Before the token is looked at.
+    let (refusal, mode_passes) = match clients {
+        Clients::Agents => (Refusal::NotForAgents, false),
+        Clients::Programs => (Refusal::NotForBrowsers, true),
+    };
     let browser = |n: &str| n == "origin" || n == "referer" || n.starts_with("sec-fetch-") || n.starts_with("access-control-request-");
-    if headers.iter().any(|(n, _)| browser(n)) {
-        return Err(Refusal::NotForAgents);
+    if headers.iter().any(|(n, _)| browser(n) && !(mode_passes && n == "sec-fetch-mode")) {
+        return Err(refusal);
     }
     let mut hosts = headers.iter().filter(|(n, _)| n == "host");
     match (hosts.next(), hosts.next()) {
         (Some((_, v)), None) if v.as_bytes() == expected_host.as_bytes() => {}
-        _ => return Err(Refusal::NotForAgents),
+        _ => return Err(refusal),
     }
     // 5
     let method = Method::parse(method).ok_or(Refusal::Method)?;
