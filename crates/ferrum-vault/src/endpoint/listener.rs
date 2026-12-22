@@ -110,6 +110,13 @@
 //! an answer of no does is [`CALLER_CHECK`]; a refused caller gets [`not_found`], the bytes of
 //! an unknown token.
 //!
+//! A terminal of a **remote window** has a [`Door`] of its own: its server listens on one port
+//! per terminal and relays only what programs of that terminal's shell send (always enforced
+//! there; the shell is a process of that host, which this one could not look up). So a relayed
+//! stream is not asked about here, and its token works on that terminal's streams only: not on
+//! another terminal's, and not on this listener's own port, whose callers are checked as above. The [`MAX_TERMINAL_CONNECTIONS`] are the only bound: there is no share
+//! per door.
+//!
 //! Nothing from the socket and no token is ever logged, put in an error or a `Debug` output.
 
 use super::http::{self, Clients, Closer, Conn, Method, Response};
@@ -497,8 +504,9 @@ impl Shared {
 
     /// Whether the connection from `peer` may use the token of `slot`: any may on an agents'
     /// address; on a terminals' one the caller is looked up, and [`CALLER_CHECK`] decides.
-    fn caller_ok(&self, slot: Slot, peer: Option<SocketAddr>) -> bool {
-        if self.clients == Clients::Agents {
+    /// A relayed stream came in at its terminal's own port, where the server checked it.
+    fn caller_ok(&self, slot: Slot, door: Door, peer: Option<SocketAddr>) -> bool {
+        if self.clients == Clients::Agents || door != Door::Local {
             return true;
         }
         if CALLER_CHECK == CallerCheck::Missing {
@@ -533,7 +541,8 @@ impl Shared {
         // a request held on a card is not counted (it has bounds of its own)
         let counted = st.conns.values().filter(|o| !o.held).count();
         let of_door = st.conns.values().filter(|o| o.door == door && !o.held).count();
-        if counted >= self.bound().0 || (door != Door::Local && of_door >= MAX_RELAYED_PER_DOOR) {
+        let share = self.clients == Clients::Agents && door != Door::Local;
+        if counted >= self.bound().0 || (share && of_door >= MAX_RELAYED_PER_DOOR) {
             return None;
         }
         let id = st.next_conn;
@@ -662,6 +671,12 @@ impl Endpoint {
     /// (the one its server reported), `http://127.0.0.1:<port>/k/<token>`.
     pub fn url_on(&self, t: &Token, port: u16) -> String {
         format!("http://127.0.0.1:{port}/k/{}", t.expose())
+    }
+
+    /// The token alone, for the terminal of a remote window: that host's server makes the
+    /// address, since only it knows the port. Never logged, as the address.
+    pub fn token_text(&self, t: &Token) -> String {
+        t.expose().to_string()
     }
 
     /// A relayed connection of remote window `relay` (see the module's comment): served by
@@ -887,7 +902,8 @@ impl Streams {
         }
         let Some(id) = sh.take_slot(door, conn.closer()) else {
             add(&sh.n.relayed_busy);
-            let _ = http::write_response(&mut *conn, &refused(503, BUSY_RELAY), false);
+            let busy = if sh.clients == Clients::Agents { BUSY_RELAY } else { BUSY_TERMINALS };
+            let _ = http::write_response(&mut *conn, &refused(503, busy), false);
             let _ = conn.shutdown_write();
             return;
         };
@@ -1128,7 +1144,7 @@ fn handle_one(sh: &Arc<Shared>, s: &mut dyn Conn, host: &str, door: Door, conn: 
         return;
     };
     // The caller of a terminal's token: the same answer as an unknown token.
-    if !sh.caller_ok(slot, peer) {
+    if !sh.caller_ok(slot, door, peer) {
         finish(sh, s, &not_found(), false);
         return;
     }

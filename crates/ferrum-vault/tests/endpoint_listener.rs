@@ -1396,6 +1396,48 @@ fn a_program_outside_the_terminal_gets_the_answer_of_an_unknown_token() {
     f.finish();
 }
 
+/// A terminal of a remote window: its server checked the caller, so its streams are served, up
+/// to the terminals' own bound; its token works at no other door.
+#[test]
+fn a_remote_terminal_is_served_at_its_own_door_only() {
+    let f = fx_terminals();
+    let remote = |slot: u64| f.ep().token_text(&f.ep().add_chat_on(Slot(slot), listener::Door::Relay(slot)).unwrap_or_else(|e| panic!("add: {e}")));
+    let (one, two) = (remote(1), remote(2));
+    let local = terminal(&f, 3);
+    let (agents, rx) = Endpoint::start(Arc::new(|| {})).unwrap_or_else(|e| panic!("start: {e}"));
+    let chat = agents.token_text(&agents.add_chat_on(Slot(1), listener::Door::Relay(1)).unwrap_or_else(|e| panic!("add: {e}")));
+    let get = |t: &str| head_to(&remote_host(), "GET", &format!("/k/{t}/orders/items"));
+    // another terminal's, a local terminal's and an agent's token on this terminal's streams
+    for t in [&two, &local, &chat] {
+        assert_not_found(&text(&read_all(&mut relayed_send(&f, 1, &get(t)))));
+    }
+    // the remote terminal's token at the local port, though this process is a terminal's shell
+    assert_not_found(&text(&read_all(&mut send(f.at(), &head(f.at(), "GET", &format!("/k/{one}/orders"), "")))));
+    f.nothing_incoming(Duration::from_millis(100));
+    // sixteen at once from one terminal; the next is told so
+    let mut open: Vec<TcpStream> = (0..listener::MAX_TERMINAL_CONNECTIONS).map(|_| relayed_send(&f, 1, &get(&one))).collect();
+    let ids: Vec<u64> = open
+        .iter()
+        .map(|_| {
+            let r = f.incoming();
+            assert_eq!((r.slot, r.door), (Slot(1), listener::Door::Relay(1)));
+            r.id
+        })
+        .collect();
+    let busy = text(&read_all(&mut relayed_send(&f, 2, &get(&two))));
+    assert!(busy.starts_with("HTTP/1.1 503 ") && busy.contains("16 requests of Vault terminals"), "{busy}");
+    for id in ids {
+        f.ep().answer(id, ok("read"));
+    }
+    for c in &mut open {
+        assert!(text(&read_all(c)).ends_with("read"));
+    }
+    assert!(rx.try_recv().is_err());
+    join_all(agents.stop(), Duration::from_secs(10));
+    drop((agents, rx, open));
+    f.finish();
+}
+
 #[test]
 fn a_chat_s_token_and_a_terminal_s_never_stand_in_for_each_other() {
     let f = fx_terminals();
