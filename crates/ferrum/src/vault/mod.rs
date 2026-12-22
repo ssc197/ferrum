@@ -21,7 +21,8 @@
 //!   `instances` (adding and editing keys), `testing` (test runs), `import` (key files),
 //!   `log` (the call log), `hub` (Claude Code's tool calls; dump `/vault/hub`), `propose` (keys
 //!   proposed by agents; dump `/vault/propose`), `endpoint` (the local address,
-//!   `FERRUM_VAULT_URL`; dump `/vault/endpoint`), `protect` (the passphrase switch and the status
+//!   `FERRUM_VAULT_URL`; dump `/vault/endpoint`), `terminals` (the Vault terminals and their
+//!   address; dump `/vault/terminals`), `protect` (the passphrase switch and the status
 //!   row; dump `/vault/protect`).
 
 pub mod actions;
@@ -38,6 +39,7 @@ pub mod propose;
 pub mod protect;
 pub mod quick;
 pub mod sidebar;
+pub mod terminals;
 #[cfg(debug_assertions)]
 pub mod test_store;
 pub mod testing;
@@ -123,6 +125,8 @@ pub struct VaultUi {
     /// The local address: the listener (started by the first chat that gets it), the chats'
     /// slots, the local calls in flight (`endpoint`).
     pub endpoint: endpoint::EndpointUi,
+    /// The Vault terminals: their listener, tokens and requests (`terminals`).
+    pub terminals: terminals::TerminalsUi,
     pub log: log::LogUi,
     pub unlock: unlock::UnlockUi,
     svc: Option<Service>,
@@ -339,6 +343,8 @@ pub fn ensure_started(wb: &mut Workbench) {
     c.svc = Some(svc);
     c.rx = Some(rx);
     c.svc_epoch += 1;
+    // (the next service counts its ids from the start)
+    c.terminals.forget_calls();
     fresh_service(c);
     c.started = true;
     load(wb);
@@ -377,7 +383,9 @@ pub fn send(wb: &mut Workbench, c: Command, then: impl FnOnce(&mut Workbench, &m
 
 /// Drain the service's events (never blocks). A snapshot replaces the last one; `Finished`
 /// runs its [`Pending`]; test progress goes to [`testing::on_progress`]. True when anything
-/// arrived.
+/// arrived that may show: not for the calls of a Vault terminal, whose program may ask without a
+/// pause (what they change on the screen, [`terminals::on_wake`] says), nor for a call counted
+/// that moves no budget's count by a hundredth ([`count_shows`]).
 pub fn on_wake(wb: &mut Workbench, cx: &mut Cx) -> bool {
     // Switched off: the service is gone (its channel was dropped with it), nothing to drain.
     if !wb.features.on(crate::features::Feature::Vault) {
@@ -394,7 +402,11 @@ pub fn on_wake(wb: &mut Workbench, cx: &mut Cx) -> bool {
                 break;
             }
         };
-        any = true;
+        any |= match &ev {
+            Event::Finished { id, .. } | Event::HubRecord { call: id, .. } => !terminals::own_call(wb, *id),
+            Event::Snapshot(s) if s.only_counted => ui(wb).snap.as_deref().is_none_or(|old| count_shows(old, s)),
+            _ => true,
+        };
         st(wb).events += 1;
         match ev {
             Event::Snapshot(s) => {
@@ -439,6 +451,7 @@ pub fn on_wake(wb: &mut Workbench, cx: &mut Cx) -> bool {
                 }
             }
             Event::Finished { id, result } => {
+                terminals::call_done(wb, id);
                 if let Some(then) = st(wb).pending.remove(&id) {
                     then(wb, cx, result);
                 }
@@ -452,12 +465,23 @@ pub fn on_wake(wb: &mut Workbench, cx: &mut Cx) -> bool {
     any
 }
 
+/// Whether the count of any budget moved by a hundredth of it, or reached it: a call's own frame
+/// is not worth more. Every frame painted for another reason shows the exact count.
+fn count_shows(old: &Snapshot, new: &Snapshot) -> bool {
+    let step = |s: &Snapshot, name: &str, per_day: u32| {
+        let used = s.budget_used.get(name).copied().unwrap_or(0);
+        (used >= per_day, u64::from(used) * 100 / u64::from(per_day.max(1)))
+    };
+    new.connections.templates.iter().any(|t| t.limits.per_day.is_some_and(|d| step(old, &t.name, d) != step(new, &t.name, d)))
+}
+
 /// Every wake: the service's events, the trash thread's answer, and the spinner's timer of the
 /// running tests (the Agents wake does not run with Agents off, which Vault does not need).
 pub fn on_wake_all(wb: &mut Workbench, cx: &mut Cx) -> bool {
     let mut any = on_wake(wb, cx);
     // the local address's requests (its listener runs only while a chat has the address)
     any |= endpoint::on_wake(wb);
+    any |= terminals::on_wake(wb);
     any |= import::on_wake(wb, cx);
     any |= forms::on_wake(wb);
     if wb.features.on(crate::features::Feature::Vault) {
@@ -613,6 +637,7 @@ pub fn install(wb: &mut Workbench) {
     import::register(wb);
     log::register(wb);
     cards::register(wb);
+    terminals::register(wb);
 }
 
 /// Vault was turned off (alone, or because Agents was): end the service thread (its handle is
@@ -647,6 +672,7 @@ pub fn stop_service(wb: &mut Workbench, cx: &mut Cx) {
     hub::service_gone(wb);
     // the local address closes with Vault (its listener stops; every chat's token goes)
     endpoint::stop(wb);
+    terminals::stop(wb);
 }
 
 /// Who a quick input or a modal belongs to, so that switching Vault off can close them.
@@ -987,6 +1013,7 @@ pub fn dump(wb: &Workbench) -> Value {
         "hub": hub::dump(wb),
         "propose": propose::dump(wb),
         "endpoint": endpoint::dump(wb),
+        "terminals": terminals::dump(wb),
         "log": log::dump(wb),
         "unlock": unlock::dump(wb),
         "protect": protect::dump(wb),
@@ -1125,7 +1152,7 @@ mod tests {
     #[test]
     fn the_dump_shows_the_services_notices() {
         let said = "The vault was replaced by Start Over in another window. Unlock to use the new vault.";
-        let s = Snapshot { rev: 1, connections: Default::default(), folders: Default::default(), covered: Default::default(), vault: VaultState::Locked, kind: None, elsewhere: false, form_changed: false, key_leftover: None, recoverable: false, idle_lock_at: None, auto_lock: None, user_key_offered: false, user_key_hardware: None, budget_used: Default::default(), previous: Default::default(), drift: Vec::new(), agent_mode: None, log_error: None, dir: None, notices: vec![said.into()] }; // the new Snapshot field (and agent_mode) // (the new Snapshot member covered) // (the new Snapshot members form_changed and key_leftover) (recoverable) (idle_lock_at and auto_lock)
+        let s = Snapshot { rev: 1, connections: Default::default(), folders: Default::default(), covered: Default::default(), terminals: Default::default(), vault: VaultState::Locked, kind: None, elsewhere: false, form_changed: false, key_leftover: None, recoverable: false, idle_lock_at: None, auto_lock: None, user_key_offered: false, user_key_hardware: None, budget_used: Default::default(), only_counted: false, previous: Default::default(), drift: Vec::new(), agent_mode: None, log_error: None, dir: None, notices: vec![said.into()] }; // the new Snapshot field (and agent_mode) // (the new Snapshot member covered) // (the new Snapshot members form_changed and key_leftover) (recoverable) (idle_lock_at and auto_lock)
         let f = file_json(Some(&s));
         assert_eq!(f["state"], "locked");
         assert_eq!(f["notices"], json!([said]));
@@ -1137,7 +1164,7 @@ mod tests {
     /// alone never sets it.
     #[test]
     fn the_elsewhere_state_lasts_until_the_vault_opens() {
-        let snap = |elsewhere: bool, vault: VaultState, notices: Vec<String>| Snapshot { rev: 1, connections: Default::default(), folders: Default::default(), covered: Default::default(), vault, kind: None, elsewhere, form_changed: false, key_leftover: None, recoverable: false, idle_lock_at: None, auto_lock: None, user_key_offered: false, user_key_hardware: None, budget_used: Default::default(), previous: Default::default(), drift: Vec::new(), agent_mode: None, log_error: None, dir: None, notices }; // the new Snapshot field (and agent_mode) // (the new Snapshot member covered) // (the new Snapshot members form_changed and key_leftover) (recoverable) (idle_lock_at and auto_lock)
+        let snap = |elsewhere: bool, vault: VaultState, notices: Vec<String>| Snapshot { rev: 1, connections: Default::default(), folders: Default::default(), covered: Default::default(), terminals: Default::default(), vault, kind: None, elsewhere, form_changed: false, key_leftover: None, recoverable: false, idle_lock_at: None, auto_lock: None, user_key_offered: false, user_key_hardware: None, budget_used: Default::default(), only_counted: false, previous: Default::default(), drift: Vec::new(), agent_mode: None, log_error: None, dir: None, notices }; // the new Snapshot field (and agent_mode) // (the new Snapshot member covered) // (the new Snapshot members form_changed and key_leftover) (recoverable) (idle_lock_at and auto_lock)
         let n = vec![ELSEWHERE.to_string()];
         assert!(elsewhere_of(&snap(true, VaultState::Locked, n.clone())));
         assert!(elsewhere_of(&snap(true, VaultState::Locked, Vec::new())), "it stays while locked");
@@ -1159,7 +1186,7 @@ mod tests {
 
     #[test]
     fn a_stopped_service_forgets_its_snapshot() {
-        let mut c = VaultUi { snap: Some(Arc::new(Snapshot { rev: 1, connections: Default::default(), folders: Default::default(), covered: Default::default(), vault: VaultState::Open, kind: None, elsewhere: false, form_changed: false, key_leftover: None, recoverable: false, idle_lock_at: None, auto_lock: None, user_key_offered: false, user_key_hardware: None, budget_used: Default::default(), previous: Default::default(), drift: Vec::new(), agent_mode: None, log_error: None, dir: None, notices: Vec::new() })), ..Default::default() }; // the new Snapshot field (and agent_mode) // (the new Snapshot member covered) // (the new Snapshot members form_changed and key_leftover) (recoverable) (idle_lock_at and auto_lock)
+        let mut c = VaultUi { snap: Some(Arc::new(Snapshot { rev: 1, connections: Default::default(), folders: Default::default(), covered: Default::default(), terminals: Default::default(), vault: VaultState::Open, kind: None, elsewhere: false, form_changed: false, key_leftover: None, recoverable: false, idle_lock_at: None, auto_lock: None, user_key_offered: false, user_key_hardware: None, budget_used: Default::default(), only_counted: false, previous: Default::default(), drift: Vec::new(), agent_mode: None, log_error: None, dir: None, notices: Vec::new() })), ..Default::default() }; // the new Snapshot field (and agent_mode) // (the new Snapshot member covered) // (the new Snapshot members form_changed and key_leftover) (recoverable) (idle_lock_at and auto_lock)
         let _ = stop(&mut c);
         assert!(c.snap.is_none());
     }

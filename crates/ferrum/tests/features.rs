@@ -1684,7 +1684,7 @@ fn vault_on_registers_its_commands() {
     assert!(registered >= 49, "the 49 vault commands (and the test-only ones): {registered}");
     assert_eq!(st["features"]["vault"]["commands"], registered);
     let pinned = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/commands.txt")).unwrap();
-    assert_eq!(pinned.lines().filter(|l| l.starts_with("vault.") && l.ends_with(" vault")).count(), 62);
+    assert_eq!(pinned.lines().filter(|l| l.starts_with("vault.") && l.ends_with(" vault")).count(), 65);
     assert!(!pinned.lines().any(|l| l.starts_with("vault.") && !l.ends_with(" vault")), "every vault command is tagged vault");
 }
 

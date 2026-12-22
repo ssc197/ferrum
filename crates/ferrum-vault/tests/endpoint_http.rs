@@ -1432,3 +1432,27 @@ fn through_the_listener(right: &str) -> Vec<Vec<u8>> {
     }
     out
 }
+
+/// Node's `fetch` sends `Sec-Fetch-Mode` alone; only the terminals' address takes it, and none of
+/// a browser's other headers with it.
+#[test]
+fn only_a_terminals_address_takes_sec_fetch_mode_alone() {
+    use ferrum_vault::endpoint::http::{Clients, read_head_for};
+    let target = format!("/k/{}/orders", token());
+    let ask = |lines: &[&str], who| {
+        let mut p = Pipe::of(&get(&target, lines));
+        let now = p.now();
+        read_head_for(&mut p, &now, HOST, who)
+    };
+    let node = ["Sec-Fetch-Mode: cors", "accept-language: *", "user-agent: node"];
+    assert!(ask(&node, Clients::Programs).is_ok());
+    assert_eq!(ask(&node, Clients::Agents).err(), Some(Refusal::NotForAgents));
+    for h in ["Origin: null", "Referer: http://a/", "Sec-Fetch-Site: none", "Sec-Fetch-Dest: empty", "Sec-Fetch-User: ?1", "Sec-Fetch-Storage-Access: none", "Access-Control-Request-Headers: a"] {
+        assert_eq!(ask(&["Sec-Fetch-Mode: cors", h], Clients::Programs).err(), Some(Refusal::NotForBrowsers), "{h}");
+        assert_eq!(ask(&[h], Clients::Programs).err(), Some(Refusal::NotForBrowsers), "{h}");
+    }
+    let other = format!("GET {target} HTTP/1.1\r\nHost: evil.example\r\n\r\n");
+    let mut p = Pipe::of(other.as_bytes());
+    let now = p.now();
+    assert_eq!(read_head_for(&mut p, &now, HOST, Clients::Programs).err(), Some(Refusal::NotForBrowsers));
+}

@@ -206,6 +206,44 @@ Every line describes code that is in the tree today.
       path for everything: rules cannot tell its operations apart. Leave such a key on "ask".
     - An older Ferrum does not know the rules and does not apply them.
     - The rules are settings of the key, not secrets: an agent can find out which paths ask or are blocked.
+- **Vault terminals: your own programs can read through a key.** Run **New Terminal with Vault** from the
+  command palette, and start your dev server in it. The terminal gets `FERRUM_VAULT_URL`, an address on this
+  computer (`http://127.0.0.1:...`). A request to `$FERRUM_VAULT_URL/<key name>/<path>` goes to the address
+  stored with that key; Ferrum adds the key, so your program and its `.env` file never hold it.
+    1. In the key's menu choose **Allow in Vault Terminals...** This is a switch per key and folder, off by
+       default and separate from the agents' switch. No settings file and no file of a repository can turn
+       it on. It goes off when the key's address changes. The key's details in the Vault view say whether it
+       is on.
+    2. Choose **Use in Dev Server...** and name the variable your app reads the service's address from, for
+       example `STRIPE_BASE_URL`, and, if the app insists on a key, one for a fake key, for example
+       `STRIPE_API_KEY`. Terminals already open keep their old variables.
+    3. Open a new Vault terminal and run, for example, `npm run dev`, or try
+       `curl "$STRIPE_BASE_URL/v1/customers"`.
+
+  What to know:
+    - **Reads only for now.** GET and HEAD run when the key's rules let them run without asking. Everything
+      else is refused and nothing is sent: changes, reads set to ask, paths no rule allows, protected
+      environments, a spent daily budget (agents and terminals share it).
+    - Your app must let you change the API's base URL. It is not for database passwords or anything that is not
+      an HTTP API.
+    - Every program you run in that terminal can read whatever the switch allows, without asking you. An agent
+      you start there has the address too.
+    - **The real key must not be in your app's settings any more.** When a program in the terminal sends a stored
+      key itself, for example from an old `.env` file, that request is refused, the address of that terminal is
+      off for good and Ferrum tells you. Remove the key there and open a new Vault terminal. Without this a
+      program could try out guesses at your keys.
+    - The switch is stored in the vault file. Someone who can replace that file (`vault.bin`) with an older copy of
+      it, from a time when the switch was on, turns the switch on again once you restart Ferrum and unlock.
+    - An answer is cut at 1 MiB, and nothing is streamed.
+    - The address stops working when the terminal's shell ends, when Ferrum closes, when you turn Vault off,
+      leave the folder or remove its trust, and while you share the window. While the vault is locked, requests
+      are refused and Ferrum offers you Unlock.
+    - On Linux only programs started in that terminal are let in; one that detaches itself completely, runs
+      in a container, or runs in a tmux server started elsewhere is refused. A program that Ferrum may not look
+      into, and that shares a connection with a program of the terminal, is not noticed. On Windows a caller
+      from outside is counted, not refused yet. On macOS callers are not checked. There, another program of
+      yours that learns the address can use it.
+    - Local windows only: not in WSL, SSH or container windows yet.
 - Add a key with a name, an address (or a pasted `curl` line) and the key.
 - **Ask the agent to set up a key.** Tell Claude Code or Codex in chat what you need, for example "add a key
   for the staging API". The agent fills in the name, the address and how the key is sent. Ferrum shows this as

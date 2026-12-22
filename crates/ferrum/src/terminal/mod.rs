@@ -155,6 +155,18 @@ pub(crate) struct Tab {
     /// This tab runs one command instead of a shell ([`Task`]): its tag. The exit of the
     /// command is reported to whoever asked for it (`Workbench::task_exits`).
     pub task: Option<String>,
+    /// A Vault terminal's hold on its address (`vault::terminals`): dropped with the tab or when the
+    /// shell ends, and the address ends with it.
+    pub vault: Option<crate::vault::terminals::Lease>,
+}
+
+/// Show the terminal panel, focus it and open a terminal whose programs can use the Vault.
+pub fn new_with_vault(wb: &mut Workbench, cx: &mut Cx) {
+    cmds::show(wb, cx);
+    cmds::with_view(wb, |v, _| {
+        v.want_vault = true;
+        v.request_new();
+    });
 }
 
 /// One command run in a terminal tab of its own, in front of the user (an agent's own
@@ -208,6 +220,12 @@ impl Tab {
     pub fn display_title(&self) -> &str {
         if self.title.is_empty() { &self.shell_name } else { &self.title }
     }
+
+    /// The words before a Vault terminal's title. The program in the terminal sets the title and
+    /// not these.
+    fn vault_label(&self) -> Option<&'static str> {
+        self.vault.as_ref().map(|l| if l.live() { "Vault: " } else { "Vault (ended): " })
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -259,6 +277,8 @@ pub struct TerminalView {
     spawn_failed: bool,
     /// The next new terminal is a LOCAL shell even on a remote host.
     want_local: bool,
+    /// The next terminal is a Vault terminal.
+    want_vault: bool,
     /// The user deliberately opened a terminal (toggle / new / focus command, Enter or a
     /// click on the placeholder). A panel that is merely visible because the layout was
     /// restored never spawns a shell on its own.
@@ -296,6 +316,7 @@ impl TerminalView {
             tasks: Vec::new(),
             spawn_failed: false,
             want_local: false,
+            want_vault: false,
             user_started: false,
             styles: StyleCache::new(),
             geo: Geo::default(),
@@ -388,6 +409,9 @@ impl TerminalView {
 
     fn spawn_tab(&mut self, wb: &mut Workbench, cols: u16, rows: u16) {
         let local = std::mem::take(&mut self.want_local);
+        if std::mem::take(&mut self.want_vault) {
+            return self.spawn_vault_tab(wb, cols, rows);
+        }
         // The window's host: inside WSL the default shell is the distro user's shell, in
         // the remote folder, with the login-shell environment (the server's base).
         if !local && wb.host.is_remote() {
@@ -424,25 +448,15 @@ impl TerminalView {
         let wsl_default = if cfg!(windows) && !local { wsl_folder_default(wb) } else { None };
         let (shell, args, shell_name) = if let Some((p, a, n)) = wsl_default {
             (Some(p), a, n)
-        } else if cfg!(windows) {
-            match windows_shell(wb) {
-                Ok(c) => (Some(c.program), c.args, c.name),
+        } else {
+            match local_shell(wb) {
+                Ok(s) => s,
                 Err(e) => {
                     self.spawn_failed = true;
                     wb.notify(Level::Error, &format!("Could not start the terminal shell: {e}"));
                     return;
                 }
             }
-        } else {
-            let shell = wb.settings.terminal_shell();
-            let shell_name = std::path::Path::new(
-                shell.as_deref().filter(|s| !s.is_empty()).map(str::to_string).or_else(|| std::env::var("SHELL").ok()).as_deref().unwrap_or("bash"),
-            )
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "bash".into());
-            let args = wb.settings.get::<Vec<String>>("terminal.integrated.shellArgs.linux").unwrap_or_default();
-            (shell, args, shell_name)
         };
         let cfg = TerminalConfig {
             shell,
@@ -464,6 +478,55 @@ impl TerminalView {
                 wb.notify(Level::Error, &format!("Could not start the terminal shell: {e:#}"));
             }
         }
+    }
+
+    /// A Vault terminal: this machine's shell with the address and the user's variables. Anything
+    /// that goes wrong starts no terminal at all, never an ordinary one in its place.
+    fn spawn_vault_tab(&mut self, wb: &mut Workbench, cols: u16, rows: u16) {
+        self.spawn_failed = true;
+        // `wsl.exe` starts a shell of the distribution, where this machine's 127.0.0.1 is not
+        if cfg!(windows) && wsl_folder_default(wb).is_some() {
+            wb.notify(Level::Info, "Vault terminals work in local windows only for now, and this folder is inside WSL.");
+            return;
+        }
+        let (shell, args, shell_name) = match local_shell(wb) {
+            Ok(s) => s,
+            Err(e) => {
+                wb.notify(Level::Error, &format!("Could not start the terminal shell: {e}"));
+                return;
+            }
+        };
+        let cwd = wb.workspace.as_ref().and_then(|w| w.local_root()).filter(|p| p.is_dir());
+        let grant = match crate::vault::terminals::grant(wb) {
+            Ok(g) => g,
+            Err(why) => {
+                wb.notify(Level::Info, &why);
+                return;
+            }
+        };
+        let cfg = TerminalConfig { shell, args, cwd, cols, rows, scrollback_lines: self.styles.style.settings.scrollback, env: grant.env, ..TerminalConfig::default() };
+        match HostTerminal::spawn_local(cfg, wb.waker.clone()) {
+            Ok(term) => {
+                crate::vault::terminals::started(wb, &grant.lease, term.pid());
+                term.set_palette(self.styles.style.grid.pal.clone());
+                self.spawn_failed = false;
+                self.push_tab(term, shell_name, cols, rows, 0);
+                if let Some(t) = self.tabs.last_mut() {
+                    t.vault = Some(grant.lease);
+                }
+            }
+            Err(e) => {
+                drop(grant.lease);
+                crate::vault::terminals::check(wb);
+                wb.notify(Level::Error, &format!("Could not start the terminal shell: {e:#}"));
+            }
+        }
+    }
+
+    /// Whether the list of terminals is shown: for two or more, and for one Vault terminal, whose
+    /// label is there.
+    fn listed(&self) -> bool {
+        self.tabs.len() > 1 || self.tabs.iter().any(|t| t.vault.is_some())
     }
 
     /// A tab that runs `task`'s program directly (always on this machine).
@@ -516,6 +579,7 @@ impl TerminalView {
             exited: None,
             bell_until: None,
             task: None,
+            vault: None,
         });
         self.active = self.tabs.len() - 1;
         self.touch();
@@ -532,7 +596,11 @@ impl TerminalView {
             wb.agent.task_exits.push((tag, None));
             (wb.waker)();
         }
+        let vault = t.vault.is_some();
         drop(t);
+        if vault {
+            crate::vault::terminals::check(wb);
+        }
         if self.active > i || self.active >= self.tabs.len() {
             self.active = self.active.saturating_sub(1).min(self.tabs.len().saturating_sub(1));
         }
@@ -588,6 +656,7 @@ impl TerminalView {
         let mut redraw = false;
         let mut to_close: Vec<usize> = Vec::new();
         let mut run: Vec<String> = Vec::new();
+        let mut vault_ended = false;
         // Sessions of an older connection are gone after a reconnect: close their tabs.
         let generation = wb.host.generation();
         for (i, tab) in self.tabs.iter().enumerate() {
@@ -621,6 +690,8 @@ impl TerminalView {
                             Some(_) => {
                                 tab.exited = Some(code);
                                 tab.surface.exited = true;
+                                // the shell is gone: its address goes, whatever it left running
+                                vault_ended |= tab.vault.as_mut().is_some_and(crate::vault::terminals::Lease::end);
                             }
                         }
                     }
@@ -628,6 +699,7 @@ impl TerminalView {
                     // user sees what happened; a reconnect closes it.
                     HostTermEvent::Failed(why) => {
                         tab.lost = Some(why);
+                        vault_ended |= tab.vault.as_mut().is_some_and(crate::vault::terminals::Lease::end);
                         tab.exited = Some(None);
                         tab.surface.exited = true;
                     }
@@ -643,6 +715,9 @@ impl TerminalView {
                     HostTermEvent::Notify { .. } | HostTermEvent::Progress(_) => {}
                 }
             }
+        }
+        if vault_ended {
+            crate::vault::terminals::check(wb);
         }
         to_close.sort_unstable();
         to_close.dedup();
@@ -727,7 +802,7 @@ impl TerminalView {
                 let icon_r = Rect::new(r.x + m.px(8.0), r.y + (row_h - ib) * 0.5, ib, ib);
                 let bell = tab.bell_until.is_some_and(|t| t > Instant::now());
                 icons::draw(scene, if bell { Icon::Bell } else { Icon::Terminal }, icon_r.inset(m.px(3.0)), if bell { th.warning_icon } else { fg });
-                let mut title = tab.display_title().to_string();
+                let mut title = format!("{}{}", tab.vault_label().unwrap_or_default(), tab.display_title());
                 if tab.exited.is_some() {
                     title.push_str(" (exited)");
                 }
@@ -875,6 +950,9 @@ impl PanelView for TerminalView {
                 o["title"] = json!(t.display_title());
                 o["exited"] = json!(t.exited.map(|c| c.unwrap_or(-1)));
                 o["task"] = json!(t.task);
+                if let Some(v) = t.vault_label() {
+                    o["vault"] = json!(v);
+                }
                 o["cwd"] = json!(t.cwd.as_ref().map(|p| p.display()));
                 o
             }).collect::<Vec<_>>(),
@@ -898,7 +976,7 @@ impl PanelView for TerminalView {
         let pad_l = m.px(10.0);
         let pad_t = m.px(4.0);
         let sb_w = m.px(10.0);
-        let list_w = if self.tabs.len() > 1 { m.px(150.0) } else { 0.0 };
+        let list_w = if self.listed() { m.px(150.0) } else { 0.0 };
         let grid_rect = Rect::new(
             rect.x + pad_l,
             rect.y + pad_t,
@@ -932,7 +1010,7 @@ impl PanelView for TerminalView {
                 }
             }
         }
-        let list_w = if self.tabs.len() > 1 { m.px(150.0) } else { 0.0 };
+        let list_w = if self.listed() { m.px(150.0) } else { 0.0 };
 
         let bg = col(self.styles.style.grid.pal.bg);
         scene.fill_rect(Rect::new(rect.x, rect.y, rect.w - list_w, rect.h), bg);
@@ -1055,6 +1133,23 @@ pub fn default_shell_json(wb: &Workbench) -> serde_json::Value {
         };
     }
     json!({ "remote": false, "program": wb.settings.terminal_shell().or_else(|| std::env::var("SHELL").ok()), "wslFolder": false })
+}
+
+/// This machine's shell for a terminal: the program (None: the system's default), its arguments
+/// and the tab's name.
+fn local_shell(wb: &Workbench) -> Result<(Option<String>, Vec<String>, String), String> {
+    if cfg!(windows) {
+        return windows_shell(wb).map(|c| (Some(c.program), c.args, c.name));
+    }
+    let shell = wb.settings.terminal_shell();
+    let shell_name = std::path::Path::new(
+        shell.as_deref().filter(|s| !s.is_empty()).map(str::to_string).or_else(|| std::env::var("SHELL").ok()).as_deref().unwrap_or("bash"),
+    )
+    .file_name()
+    .map(|n| n.to_string_lossy().into_owned())
+    .unwrap_or_else(|| "bash".into());
+    let args = wb.settings.get::<Vec<String>>("terminal.integrated.shellArgs.linux").unwrap_or_default();
+    Ok((shell, args, shell_name))
 }
 
 /// The WSL default of a local window whose folder is inside a distro (see `spawn_tab`).

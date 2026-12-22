@@ -82,6 +82,23 @@ pub const MAY_HAVE_BEEN_SENT: &str = "the call ended in Ferrum while its request
 /// Every card answer above, for the translator's pass list.
 pub const CARD_SENTENCES: [&str; 9] = [NO_CARDS, NOT_SHOWN, FOUR_WAITING, NOT_SENT, STOPPED_WAITING, STOPPED_BY_USER, LIMIT_STOPPED, SWITCHED_TO_PLAN, MAY_HAVE_BEEN_SENT];
 
+/// What a program in a Vault terminal is told for each request that is not a read the key's
+/// rules let run without asking. Fixed sentences, nothing of the request in them.
+pub const TERMINAL_READS_ONLY: &str = "programs in a Vault terminal can only read (GET and HEAD); nothing was sent";
+pub const TERMINAL_ASKS: &str = "this key's settings ask you before a read, and a Vault terminal cannot ask; set its reads to allow in Ferrum's Vault view; nothing was sent";
+pub const TERMINAL_NO_RULE: &str = "no path rule of this key allows this path, and a Vault terminal cannot ask; nothing was sent";
+pub const TERMINAL_PROTECTED: &str = "this key's environment is protected and always asks, and a Vault terminal cannot ask; nothing was sent";
+pub const TERMINAL_BUDGET: &str = "this key's daily budget is used up, and a Vault terminal cannot ask for more; nothing was sent";
+pub const TERMINAL_FIRST_USE: &str = "this key was proposed by an agent and not used yet; its first request needs your approval in a chat; nothing was sent";
+pub const TERMINAL_OFF: &str = "no key of that name is turned on for Vault terminals in this folder; nothing was sent";
+/// A stored key in a program's request ends its terminal's address: a program that could go on
+/// after such an answer could try any number of guesses. The usual cause is an app that still has
+/// the real key, so the sentence says what to do. It never says which key.
+pub const TERMINAL_KEY_SENT: &str = "the program sent a stored key itself, so the address of this terminal is now off; nothing was sent to the service; remove the key from .env or the app's settings, then open a new Vault terminal";
+/// Every other request of such a terminal, whatever it holds.
+pub const TERMINAL_ENDED: &str = "the address of this terminal is off; open a new Vault terminal; nothing was sent";
+pub const TERMINAL_SENTENCES: [&str; 9] = [TERMINAL_READS_ONLY, TERMINAL_ASKS, TERMINAL_NO_RULE, TERMINAL_PROTECTED, TERMINAL_BUDGET, TERMINAL_FIRST_USE, TERMINAL_OFF, TERMINAL_KEY_SENT, TERMINAL_ENDED];
+
 const METHODS: [&str; 6] = ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"];
 const DEFAULT_LIMIT: usize = 50;
 

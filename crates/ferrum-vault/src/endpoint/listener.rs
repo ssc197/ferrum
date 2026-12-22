@@ -100,12 +100,24 @@
 //!   is the relay's (the link's window; the server ends a channel whose socket does not drain
 //!   within its own write deadline).
 //!
+//! **Vault terminals** ([`Endpoint::start_for_terminals`]): a listener of their own, on a port of
+//! its own, with this same code. A terminal's token exists only in its table and a chat's only
+//! in the other's, so neither can act as the other. It differs in four ways: at most
+//! [`MAX_TERMINAL_CONNECTIONS`] at once; the head's rules are `http::Clients::Programs`; nothing
+//! is held on a card; and after the token, still before the body is read, the handler asks
+//! whether the caller is a program of the token's terminal
+//! ([`ferrum_platform::peer_process`], from the shell given to [`Endpoint::set_shell`]). What
+//! an answer of no does is [`CALLER_CHECK`]; a refused caller gets [`not_found`], the bytes of
+//! an unknown token.
+//!
 //! Nothing from the socket and no token is ever logged, put in an error or a `Debug` output.
 
-use super::http::{self, Closer, Conn, Method, Response};
+use super::http::{self, Clients, Closer, Conn, Method, Response};
 use crate::service::Waker;
 use base64::Engine as _;
 use ferrum_platform::loopback_peer::{self, Owner};
+use ferrum_platform::peer_process::{self, Caller};
+use ferrum_platform::process::ProcId;
 use std::collections::HashMap;
 use std::fmt;
 use std::io::{self, ErrorKind, Read};
@@ -118,6 +130,31 @@ use std::time::{Duration, Instant};
 
 /// Connections handled at once; the next one is answered `503` and closed.
 pub const MAX_CONNECTIONS: usize = 8;
+/// The same for the Vault terminals' listener, whose slots are its own. More than an agent's
+/// eight, because the programs of a page load a dozen things at once; the service lets as many
+/// wait (`service::MAX_FETCHES`), and each costs one parked thread for as long as its request
+/// runs.
+pub const MAX_TERMINAL_CONNECTIONS: usize = 16;
+
+/// What the terminals' listener does with a caller that is not a program of the token's terminal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CallerCheck {
+    /// Refused, and so is one that cannot be told.
+    Enforced,
+    /// Counted and served ([`Stats::caller_stranger`], [`Stats::caller_unknown`]).
+    Observed,
+    /// This system has no check.
+    Missing,
+}
+
+pub const CALLER_CHECK: CallerCheck = if cfg!(target_os = "linux") {
+    CallerCheck::Enforced
+} else if cfg!(windows) {
+    CallerCheck::Observed
+} else {
+    CallerCheck::Missing
+};
+
 /// The write deadline of every accepted socket.
 pub const WRITE_SECS: u64 = 10;
 /// After the response, how long the peer's leftover bytes are read and dropped.
@@ -137,6 +174,7 @@ pub const MAX_HELD: usize = 64;
 
 const NOT_FOUND: &str = r#"{"ferrum_error":{"code":"not_found","message":"no such address"}}"#;
 const BUSY: &str = r#"{"ferrum_error":{"code":"busy","message":"Ferrum is answering 8 requests already; nothing was sent; try again"}}"#;
+const BUSY_TERMINALS: &str = r#"{"ferrum_error":{"code":"busy","message":"Ferrum is answering 16 requests of Vault terminals already; nothing was sent; try again"}}"#;
 const BUSY_RELAY: &str = r#"{"ferrum_error":{"code":"busy","message":"Ferrum is answering 4 requests of this remote window already; nothing was sent; try again"}}"#;
 const STOPPED: &str = r#"{"ferrum_error":{"code":"cancelled","message":"Ferrum stopped answering this request; nothing more can be said about it"}}"#;
 
@@ -281,6 +319,10 @@ pub struct Stats {
     pub bad_tokens: u64,
     /// Constant-time comparisons of a token's digest with a table entry.
     pub token_compares: u64,
+    /// Callers with a terminal's token that are no program of its terminal ([`CALLER_CHECK`]).
+    pub caller_stranger: u64,
+    /// Callers with a terminal's token of which it could not be told.
+    pub caller_unknown: u64,
     /// Refused by `read_body`.
     pub refused_body: u64,
     /// Handed on as [`Incoming::Request`].
@@ -313,6 +355,8 @@ struct Counters {
     bad_targets: AtomicU64,
     bad_tokens: AtomicU64,
     token_compares: AtomicU64,
+    caller_stranger: AtomicU64,
+    caller_unknown: AtomicU64,
     refused_body: AtomicU64,
     requests: AtomicU64,
     served: AtomicU64,
@@ -333,6 +377,8 @@ struct Chat {
     slot: Slot,
     door: Door,
     digest: [u8; 32],
+    /// A terminal's: its shell (None until it runs).
+    shell: Option<ProcId>,
 }
 
 /// An open connection: its door (for the per-window share), whether it is held on a card (then
@@ -375,6 +421,7 @@ struct State {
 }
 
 struct Shared {
+    clients: Clients,
     addr: SocketAddr,
     host: String,
     waker: Waker,
@@ -445,7 +492,37 @@ impl Shared {
     fn insert_chat(&self, slot: Slot, door: Door, digest: [u8; 32]) {
         let mut st = lock(&self.st);
         st.chats.retain(|c| c.slot != slot);
-        st.chats.push(Chat { slot, door, digest });
+        st.chats.push(Chat { slot, door, digest, shell: None });
+    }
+
+    /// Whether the connection from `peer` may use the token of `slot`: any may on an agents'
+    /// address; on a terminals' one the caller is looked up, and [`CALLER_CHECK`] decides.
+    fn caller_ok(&self, slot: Slot, peer: Option<SocketAddr>) -> bool {
+        if self.clients == Clients::Agents {
+            return true;
+        }
+        if CALLER_CHECK == CallerCheck::Missing {
+            return true;
+        }
+        let shell = lock(&self.st).chats.iter().find(|c| c.slot == slot).and_then(|c| c.shell);
+        let caller = match (peer, shell) {
+            (Some(peer), Some(shell)) => peer_process::caller_of(peer, self.addr, shell),
+            _ => Caller::Unknown,
+        };
+        match caller {
+            Caller::Belongs => return true,
+            Caller::Stranger => add(&self.n.caller_stranger),
+            Caller::Unknown => add(&self.n.caller_unknown),
+        }
+        CALLER_CHECK != CallerCheck::Enforced
+    }
+
+    /// The bound on connections, and what one more is told.
+    fn bound(&self) -> (usize, &'static str) {
+        match self.clients {
+            Clients::Agents => (MAX_CONNECTIONS, BUSY),
+            Clients::Programs => (MAX_TERMINAL_CONNECTIONS, BUSY_TERMINALS),
+        }
     }
 
     /// A slot for a connection of `door`, with what ends it (None: all taken, or this
@@ -456,7 +533,7 @@ impl Shared {
         // a request held on a card is not counted (it has bounds of its own)
         let counted = st.conns.values().filter(|o| !o.held).count();
         let of_door = st.conns.values().filter(|o| o.door == door && !o.held).count();
-        if counted >= MAX_CONNECTIONS || (door != Door::Local && of_door >= MAX_RELAYED_PER_DOOR) {
+        if counted >= self.bound().0 || (door != Door::Local && of_door >= MAX_RELAYED_PER_DOOR) {
             return None;
         }
         let id = st.next_conn;
@@ -492,10 +569,21 @@ impl Endpoint {
     /// Binds `127.0.0.1` on a port the OS chooses and starts `vault-endpoint-accept`.
     /// `waker` is called after each [`Incoming`] is sent.
     pub fn start(waker: Waker) -> io::Result<(Endpoint, Receiver<Incoming>)> {
+        Endpoint::start_as(Clients::Agents, waker)
+    }
+
+    /// The listener of the Vault terminals (see the module's comment): its slots are
+    /// terminals, its tokens theirs.
+    pub fn start_for_terminals(waker: Waker) -> io::Result<(Endpoint, Receiver<Incoming>)> {
+        Endpoint::start_as(Clients::Programs, waker)
+    }
+
+    fn start_as(clients: Clients, waker: Waker) -> io::Result<(Endpoint, Receiver<Incoming>)> {
         let l = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))?;
         let addr = l.local_addr()?;
         let (tx, rx) = mpsc::channel();
         let shared = Arc::new(Shared {
+            clients,
             addr,
             host: format!("127.0.0.1:{}", addr.port()),
             waker,
@@ -555,6 +643,14 @@ impl Endpoint {
         let d = digest(token.expose()).ok_or_else(|| io::Error::other("no digest for the endpoint's token"))?;
         self.shared.insert_chat(slot, door, d);
         Ok(token)
+    }
+
+    /// The shell of terminal `slot`, as [`peer_process::identify`] gave it right after it was
+    /// started. Until then no caller belongs to the terminal.
+    pub fn set_shell(&self, slot: Slot, shell: ProcId) {
+        if let Some(c) = lock(&self.shared.st).chats.iter_mut().find(|c| c.slot == slot) {
+            c.shell = Some(shell);
+        }
     }
 
     /// The address the agent gets: `http://127.0.0.1:<port>/k/<token>`.
@@ -707,6 +803,8 @@ impl Endpoint {
             bad_targets: g(&n.bad_targets),
             bad_tokens: g(&n.bad_tokens),
             token_compares: g(&n.token_compares),
+            caller_stranger: g(&n.caller_stranger),
+            caller_unknown: g(&n.caller_unknown),
             refused_body: g(&n.refused_body),
             requests: g(&n.requests),
             served: g(&n.served),
@@ -803,7 +901,7 @@ impl Streams {
         let sh2 = sh.clone();
         let spawned = std::thread::Builder::new().name("vault-endpoint-relay".into()).spawn(move || {
             let _guard = guard;
-            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handle_one(&sh2, &mut *conn, &expected_host, door, id))).is_err() {
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handle_one(&sh2, &mut *conn, &expected_host, door, id, None))).is_err() {
                 add(&sh2.n.panics);
                 log::warn!("vault endpoint: a relayed connection's handler panicked");
             }
@@ -860,7 +958,7 @@ fn accept_loop(sh: &Arc<Shared>, l: &TcpListener) {
         let Some(close) = s.closer() else { continue };
         let Some(conn) = sh.take_slot(Door::Local, Some(close)) else {
             add(&sh.n.busy);
-            refuse_now(s, &refused(503, BUSY));
+            refuse_now(s, &refused(503, sh.bound().1));
             continue;
         };
         let guard = ConnGuard::start(sh, conn);
@@ -868,7 +966,7 @@ fn accept_loop(sh: &Arc<Shared>, l: &TcpListener) {
         let mut s = s;
         let spawned = std::thread::Builder::new().name("vault-endpoint-conn".into()).spawn(move || {
             let _guard = guard;
-            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handle_one(&sh2, &mut s, &sh2.host, Door::Local, conn))).is_err() {
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handle_one(&sh2, &mut s, &sh2.host, Door::Local, conn, Some(peer)))).is_err() {
                 add(&sh2.n.panics);
                 log::warn!("vault endpoint: a connection's handler panicked");
             }
@@ -1001,11 +1099,11 @@ fn watch(sh: &Arc<Shared>, s: &dyn Conn, id: u64) {
 }
 
 /// One connection, local or relayed: `host` is the `Host` it must name, `door` the tokens it
-/// may present, `conn` its slot.
-fn handle_one(sh: &Arc<Shared>, s: &mut dyn Conn, host: &str, door: Door, conn: u64) {
+/// may present, `conn` its slot, `peer` the caller's address (None: relayed).
+fn handle_one(sh: &Arc<Shared>, s: &mut dyn Conn, host: &str, door: Door, conn: u64, peer: Option<SocketAddr>) {
     let now = Instant::now;
     // Checks 1 to 5 and the head's framing; the browser checks before any token.
-    let head = match http::read_head(s, &now, host) {
+    let head = match http::read_head_for(s, &now, host, sh.clients) {
         Ok(h) => h,
         Err(r) => {
             add(&sh.n.refused_head);
@@ -1029,6 +1127,11 @@ fn handle_one(sh: &Arc<Shared>, s: &mut dyn Conn, host: &str, door: Door, conn: 
         finish(sh, s, &not_found(), false);
         return;
     };
+    // The caller of a terminal's token: the same answer as an unknown token.
+    if !sh.caller_ok(slot, peer) {
+        finish(sh, s, &not_found(), false);
+        return;
+    }
     // The rest of 7: only now is the body read.
     let body = match http::read_body(s, &head, &now) {
         Ok(b) => b,

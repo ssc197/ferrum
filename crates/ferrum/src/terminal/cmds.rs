@@ -20,7 +20,7 @@ pub fn with_view<R>(wb: &mut Workbench, f: impl FnOnce(&mut TerminalView, &mut W
 }
 
 /// Show the terminal panel and focus it (a deliberate user action: may start a shell).
-fn show(wb: &mut Workbench, cx: &mut Cx) {
+pub(super) fn show(wb: &mut Workbench, cx: &mut Cx) {
     if let Some(i) = wb.panel.index_of(ID) {
         wb.panel.active = i;
         wb.focus_panel(cx);

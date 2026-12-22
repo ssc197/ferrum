@@ -219,6 +219,11 @@ pub fn is_single(t: &Template) -> bool {
     !t.has_projects && t.environments.len() == 1
 }
 
+/// The shape of an environment variable's name that every shell and system takes.
+pub fn env_name_ok(name: &str) -> bool {
+    name.len() <= 64 && !name.starts_with(|c: char| c.is_ascii_digit()) && !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
 /// A quick key's name: a key's shape first (the name box's rule; the text is never repeated),
 /// then Ferrum's own words, then the template name rule. The sentences are fixed.
 pub fn check_quick_name(name: &str) -> Result<(), String> {

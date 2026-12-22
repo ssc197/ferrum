@@ -115,10 +115,20 @@ pub struct Limits {
     cv: Condvar,
 }
 
+/// Whose request a slot is for: Vault terminals have a total of their own, so neither side can
+/// use up the other's.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Class {
+    #[default]
+    Main,
+    Terminal,
+}
+
 /// Holds one slot of the key's and of the global concurrency until dropped.
 pub struct Permit<'a> {
     limits: &'a Limits,
     key: String,
+    class: Class,
 }
 
 impl Limits {
@@ -141,7 +151,17 @@ impl Limits {
         max_wait: Option<Duration>,
         clock: &dyn Clock,
     ) -> Result<Permit<'_>, RateLimited> {
-        let concurrent = spec.concurrent.clamp(1, 8) as usize;
+        self.acquire_as(Class::Main, key, spec, max_wait, clock)
+    }
+
+    /// [`Limits::acquire`] for `class`. The key's own limits hold over both classes together; a
+    /// terminal's request leaves one of the key's slots free when it has two or more, so a
+    /// busy program never keeps every other caller of the key waiting.
+    pub fn acquire_as(&self, class: Class, key: &str, spec: RateSpec, max_wait: Option<Duration>, clock: &dyn Clock) -> Result<Permit<'_>, RateLimited> {
+        let concurrent = match (class, spec.concurrent.clamp(1, 8) as usize) {
+            (Class::Terminal, n) if n > 1 => n - 1,
+            (_, n) => n,
+        };
         // GCRA: the limiter is a "theoretical arrival time"; integer nanoseconds, so waits are
         // exact. Emission interval T = 1 s / rate, tolerance 0 (burst 1): a request is never
         // admitted before the previous one's slot + T, so admissions are >= T apart and any
@@ -153,7 +173,7 @@ impl Limits {
         let mut st = self.lock();
         loop {
             let busy = st.keys.get(key).map_or(0, |k| k.in_flight);
-            if busy < concurrent && st.total < self.global_max {
+            if busy < concurrent && *st.total_of(class) < self.global_max {
                 break;
             }
             st = self.cv.wait(st).unwrap_or_else(|p| p.into_inner());
@@ -167,9 +187,9 @@ impl Limits {
         }
         k.tat = tat + interval;
         k.in_flight += 1;
-        st.total += 1;
+        *st.total_of(class) += 1;
         drop(st);
-        let permit = Permit { limits: self, key: key.to_string() };
+        let permit = Permit { limits: self, key: key.to_string(), class };
         if !wait.is_zero() {
             clock.sleep(wait);
         }
@@ -183,7 +203,8 @@ impl Limits {
 
     /// Requests in progress over all keys.
     pub fn total_in_flight(&self) -> usize {
-        self.lock().total
+        let st = self.lock();
+        st.total + st.terminals
     }
 }
 
@@ -193,7 +214,8 @@ impl Drop for Permit<'_> {
         if let Some(k) = st.keys.get_mut(&self.key) {
             k.in_flight = k.in_flight.saturating_sub(1);
         }
-        st.total = st.total.saturating_sub(1);
+        let n = st.total_of(self.class);
+        *n = n.saturating_sub(1);
         drop(st);
         self.limits.cv.notify_all();
     }
@@ -203,6 +225,17 @@ impl Drop for Permit<'_> {
 struct State {
     keys: HashMap<String, KeyState>,
     total: usize,
+    /// The requests of Vault terminals in progress.
+    terminals: usize,
+}
+
+impl State {
+    fn total_of(&mut self, class: Class) -> &mut usize {
+        match class {
+            Class::Main => &mut self.total,
+            Class::Terminal => &mut self.terminals,
+        }
+    }
 }
 
 #[derive(Default)]

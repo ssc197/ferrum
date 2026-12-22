@@ -126,3 +126,21 @@ fn concurrency_is_clamped_to_eight() {
     let (per_key, _) = run_parallel(l, vec![("a", RateSpec { per_second: 1000, concurrent: 50 })], 16);
     assert!(per_key <= 8, "{per_key}");
 }
+
+#[test]
+fn terminals_have_a_total_of_their_own_and_leave_a_slot_of_each_key() {
+    use ferrum_vault::engine::limits::Class;
+    let l = Limits::new(2);
+    let c = FakeClock::new();
+    let spec = RateSpec { per_second: 100, concurrent: 2 };
+    let take = |class, key: &str| l.acquire_as(class, key, spec, None, &c).unwrap();
+    // two of each side at once, though the total of either is two
+    let held = [take(Class::Terminal, "a"), take(Class::Terminal, "b"), take(Class::Main, "a"), take(Class::Main, "b")];
+    assert_eq!(l.total_in_flight(), 4);
+    // the key's own bound holds over both sides
+    assert_eq!((l.in_flight("a"), l.in_flight("b")), (2, 2));
+    drop(held);
+    assert_eq!(l.total_in_flight(), 0);
+    // a key with one slot is still a terminal's when it is free
+    drop(l.acquire_as(Class::Terminal, "c", RateSpec { per_second: 100, concurrent: 1 }, None, &c).unwrap());
+}
