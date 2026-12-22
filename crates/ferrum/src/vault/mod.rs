@@ -88,6 +88,8 @@ pub struct VaultUi {
     /// Where the Vault in Agent Mode row and its switch were painted last, and whether the row was
     /// the view's selection (the dump's `/vault/agentMode`).
     pub agent_mode_painted: Option<(ferrum_gfx::Rect, ferrum_gfx::Rect, bool)>,
+    /// The view's "New Vault Terminal" button as last painted.
+    pub terminal_button: Option<ferrum_gfx::Rect>,
     /// Switches turned off while the vault was locked: (folder, template). Their copy follows
     /// at the next unlock; until then the template says so. Cleared when the vault opens.
     pub off_locked: std::collections::BTreeSet<(String, String)>,

@@ -185,13 +185,14 @@ impl TerminalView {
             }
         }
         if button == MouseButton::Left
-            && let Some((_, hit)) = self.geo.hits.iter().find(|(r, _)| r.contains(pos)).copied()
+            && let Some((at, hit)) = self.geo.hits.iter().find(|(r, _)| r.contains(pos)).copied()
         {
             match hit {
                 UiHit::Tab(i) => self.switch_to(i, cx),
                 UiHit::Kill(i) => self.close_tab(i, wb, cx),
                 UiHit::KillActive => self.close_tab(self.active, wb, cx),
                 UiHit::New => self.request_new(),
+                UiHit::NewMenu => super::open_new_menu(wb, at),
             }
             return true;
         }

@@ -50,6 +50,9 @@ use std::rc::{Rc, Weak};
 use std::sync::mpsc::Receiver;
 
 pub const VARIABLE: &str = "FERRUM_VAULT_URL";
+/// "New Terminal with Vault": registered while the Vault is on, so the menus and buttons that run it
+/// are there only then.
+pub const NEW_COMMAND: &str = "workbench.action.terminal.newWithVault";
 /// The value of a key's fake-key variable: a program that insists on a key gets this, and Ferrum
 /// drops it from the request.
 pub const FAKE_KEY: &str = "not-a-real-key-ferrum-vault-adds-it";
@@ -523,7 +526,7 @@ fn tell_locked(wb: &mut Workbench) {
 
 pub fn register(wb: &mut Workbench) {
     use crate::commands::Command as Cmd;
-    wb.commands.register(Cmd::new("workbench.action.terminal.newWithVault", "New Terminal with Vault", |wb, cx, _| new_terminal(wb, cx)).category("Terminal"));
+    wb.commands.register(Cmd::new(NEW_COMMAND, "New Terminal with Vault", |wb, cx, _| new_terminal(wb, cx)).category("Terminal"));
     wb.commands.register(Cmd::new("vault.allowInTerminals", "Allow in Vault Terminals...", allow).hidden());
     wb.commands.register(Cmd::new("vault.useInDevServer", "Use in Dev Server...", use_in_dev_server).hidden());
 }
@@ -789,6 +792,7 @@ pub fn dump(wb: &Workbench) -> Value {
         "unknown": s.caller_unknown,
         "badTokens": s.bad_tokens,
         "whyNot": why_not_new(wb),
+        "button": ui(wb).terminal_button.map(|r| [r.x, r.y, r.w, r.h]),
         "toldLocked": t.told_locked,
     })
 }

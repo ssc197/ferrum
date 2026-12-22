@@ -722,6 +722,7 @@ impl Surface {
                     MenuEntry::item("Clear", "workbench.action.terminal.clear"),
                     MenuEntry::Separator,
                     MenuEntry::item("New Terminal", "workbench.action.terminal.new"),
+                    MenuEntry::item("New Terminal with Vault", crate::vault::terminals::NEW_COMMAND),
                     MenuEntry::item("Kill Terminal", "workbench.action.terminal.kill"),
                 ];
                 wb.open_context_menu(pos, entries);

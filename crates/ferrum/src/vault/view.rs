@@ -23,6 +23,8 @@ use serde_json::{Value, json};
 pub enum CHit {
     /// One of the view's action buttons (on the filter row).
     HeaderAct(&'static str),
+    /// The "New Vault Terminal" button above the list.
+    NewTerminal,
     /// A row (its key).
     Row(String),
     Twistie(String),
@@ -497,6 +499,7 @@ pub fn tooltip(wb: &Workbench, h: &CHit) -> Option<String> {
             Some(if on { "On for this folder" } else { "Off for this folder" }.into())
         }
         CHit::HeaderAct(_) => tooltip_of(None, h).map(str::to_string),
+        CHit::NewTerminal => Some("New Terminal with Vault: programs in it can read with the keys you allow, and never see them".into()),
         CHit::AgentModeSwitch => Some(if super::hub::agent_mode_allowed(wb) { "On for Agent Mode chats" } else { "Off for Agent Mode chats" }.into()),
         _ => None,
     }
@@ -772,6 +775,23 @@ pub fn paint_actions(wb: &mut Workbench, scene: &mut Scene, _cx: &mut Cx, row: R
     hits
 }
 
+/// The label of the view's terminal button.
+pub const NEW_TERMINAL_LABEL: &str = "New Vault Terminal";
+
+/// Paint the "New Vault Terminal" button in `r`. None in an Agent Mode window, which has no
+/// terminal panel, and none while a form is open: the form gets the view's height.
+pub fn paint_terminal_button(wb: &mut Workbench, scene: &mut Scene, cx: &mut Cx, r: Rect, hover: Option<&CHit>) -> Option<(Rect, CHit)> {
+    let form = super::quick::is_open(wb) || wb.agent.custom.vault.form.is_some();
+    let shown = !form && wb.commands.exists(super::terminals::NEW_COMMAND) && !crate::agent_mode::is_agent(wb);
+    super::st(wb).terminal_button = shown.then_some(r);
+    if !shown {
+        return None;
+    }
+    let (m, th) = (wb.m, wb.theme.clone());
+    view_kit::paint_secondary_button(scene, cx, &th, &m, r, NEW_TERMINAL_LABEL, hover == Some(&CHit::NewTerminal));
+    Some((r, CHit::NewTerminal))
+}
+
 /// Paint row `i` in `rr`; returns its hit rectangles (later ones win).
 #[allow(clippy::too_many_arguments)]
 pub fn paint_row(wb: &Workbench, scene: &mut Scene, cx: &mut Cx, i: usize, rr: Rect, hover: Option<&CHit>, selected: bool, focused: bool) -> Vec<(Rect, CHit)> {
@@ -884,6 +904,9 @@ pub fn click(wb: &mut Workbench, cx: &mut Cx, h: &CHit, pos: Point, clicks: u32,
         }
         CHit::HeaderAct(cmd) => {
             wb.run_command(cx, cmd, &json!({}));
+        }
+        CHit::NewTerminal => {
+            wb.run_command(cx, super::terminals::NEW_COMMAND, &json!({}));
         }
         CHit::Row(k) => {
             *selected = Some(k.clone());
@@ -1056,7 +1079,7 @@ pub fn right_click(wb: &mut Workbench, h: &CHit, pos: Point, selected: &mut Opti
             open_menu(wb, pos, k);
         }
         CHit::AgentModeRow | CHit::AgentModeSwitch => *selected = Some(AGENT_MODE_KEY.into()),
-        CHit::Link(..) => {}
+        CHit::Link(..) | CHit::NewTerminal => {}
     }
 }
 
