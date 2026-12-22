@@ -373,6 +373,29 @@ fn an_address_moved_while_the_key_has_no_environment_saved_turns_the_switch_off(
     ok(f.terminal(get("/echo")));
 }
 
+/// The agents' switch, in the vault and in `folders.json`, goes with the address too when no
+/// environment is saved as it moves.
+#[test]
+fn an_address_moved_with_no_environment_saved_turns_the_agents_switch_off_too() {
+    let other = FakeServer::start(Script::default()).unwrap();
+    let base = format!("{}/api", other.origin());
+    let steps: [&dyn Fn(&mut Value); 2] = [&|t| t["base_url"] = json!(base), &|t| t["environments"][0]["base_url"] = json!(base)];
+    for step in steps {
+        let mut f = Fx::new(|_| {}, false, true);
+        let on = |f: &Fx| (f.copy().folders.get("/w").is_some_and(|s| s.on.iter().any(|t| t == NAME)), std::fs::read_to_string(f.file("folders.json")).unwrap().contains(NAME));
+        ok(f.ask(HubWindow::Editor, get("/echo")));
+        delete_instance(&mut f);
+        // another change keeps it
+        f.save(|t| t["notes"] = json!("a note"));
+        assert_eq!(on(&f), (true, true));
+        f.save(step);
+        assert_eq!(on(&f), (false, false));
+        add_instance(&mut f, "another-key-0987654321");
+        assert_eq!(err(f.ask(HubWindow::Editor, get("/echo"))).0, "unknown_connection");
+        assert_eq!((other.requests().len(), f.server.requests().len()), (0, 1));
+    }
+}
+
 /// The same with the environment deleted while the vault is locked.
 #[test]
 fn a_key_deleted_while_locked_takes_the_switch_along() {

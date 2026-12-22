@@ -4939,8 +4939,16 @@ fn key_sent(window: HubWindow) -> &'static str {
 
 /// Does the template's effective base (the whole normalised base URL, path included: a path
 /// is a boundary the agent cannot leave) change for any of its sealed instances?
+/// Or that of an environment without one: its keys may have been deleted a moment ago, to be
+/// saved again for the new address.
 fn bases_moved(copy: &Sealed, old: Option<&Template>, new: &Template) -> bool {
     let Some(old) = old else { return false };
+    let saved: BTreeSet<String> = copy.instances.keys().filter_map(|r| Reference::parse(r).ok()).filter(|r| r.template == new.name).map(|r| r.environment).collect();
+    let base = |t: &Template, env: &str| t.environment(env).map(|e| e.base_url.as_deref().unwrap_or(&t.base_url).to_string());
+    let differ = |a: &str, b: &str| a != b && (seal::normalise_base(a).is_none() || seal::normalise_base(a) != seal::normalise_base(b));
+    if old.environments.iter().filter(|e| !saved.contains(&e.name)).any(|e| matches!((base(old, &e.name), base(new, &e.name)), (Some(a), Some(b)) if differ(&a, &b))) {
+        return true;
+    }
     copy.instances.iter().filter(|(r, _)| r.split('/').next() == Some(new.name.as_str())).any(|(r, i)| {
         let Ok(r) = Reference::parse(r) else { return true };
         let i = i.to_instance(&r);
