@@ -1125,7 +1125,7 @@ mod tests {
     #[test]
     fn the_dump_shows_the_services_notices() {
         let said = "The vault was replaced by Start Over in another window. Unlock to use the new vault.";
-        let s = Snapshot { rev: 1, connections: Default::default(), folders: Default::default(), covered: Default::default(), vault: VaultState::Locked, kind: None, elsewhere: false, form_changed: false, key_leftover: None, recoverable: false, idle_lock_at: None, auto_lock: None, user_key_offered: false, user_key_hardware: None, budget_used: Default::default(), previous: Default::default(), drift: Vec::new(), agent_mode: None, log_error: None, dir: None, notices: vec![said.into()] }; // the new Snapshot field (and agent_mode) // (the new Snapshot member covered) // (the new Snapshot members form_changed and key_leftover) (recoverable) (idle_lock_at and auto_lock)
+        let s = Snapshot { rev: 1, connections: Default::default(), folders: Default::default(), covered: Default::default(), terminals: Default::default(), vault: VaultState::Locked, kind: None, elsewhere: false, form_changed: false, key_leftover: None, recoverable: false, idle_lock_at: None, auto_lock: None, user_key_offered: false, user_key_hardware: None, budget_used: Default::default(), previous: Default::default(), drift: Vec::new(), agent_mode: None, log_error: None, dir: None, notices: vec![said.into()] }; // the new Snapshot field (and agent_mode) // (the new Snapshot member covered) // (the new Snapshot members form_changed and key_leftover) (recoverable) (idle_lock_at and auto_lock)
         let f = file_json(Some(&s));
         assert_eq!(f["state"], "locked");
         assert_eq!(f["notices"], json!([said]));
@@ -1137,7 +1137,7 @@ mod tests {
     /// alone never sets it.
     #[test]
     fn the_elsewhere_state_lasts_until_the_vault_opens() {
-        let snap = |elsewhere: bool, vault: VaultState, notices: Vec<String>| Snapshot { rev: 1, connections: Default::default(), folders: Default::default(), covered: Default::default(), vault, kind: None, elsewhere, form_changed: false, key_leftover: None, recoverable: false, idle_lock_at: None, auto_lock: None, user_key_offered: false, user_key_hardware: None, budget_used: Default::default(), previous: Default::default(), drift: Vec::new(), agent_mode: None, log_error: None, dir: None, notices }; // the new Snapshot field (and agent_mode) // (the new Snapshot member covered) // (the new Snapshot members form_changed and key_leftover) (recoverable) (idle_lock_at and auto_lock)
+        let snap = |elsewhere: bool, vault: VaultState, notices: Vec<String>| Snapshot { rev: 1, connections: Default::default(), folders: Default::default(), covered: Default::default(), terminals: Default::default(), vault, kind: None, elsewhere, form_changed: false, key_leftover: None, recoverable: false, idle_lock_at: None, auto_lock: None, user_key_offered: false, user_key_hardware: None, budget_used: Default::default(), previous: Default::default(), drift: Vec::new(), agent_mode: None, log_error: None, dir: None, notices }; // the new Snapshot field (and agent_mode) // (the new Snapshot member covered) // (the new Snapshot members form_changed and key_leftover) (recoverable) (idle_lock_at and auto_lock)
         let n = vec![ELSEWHERE.to_string()];
         assert!(elsewhere_of(&snap(true, VaultState::Locked, n.clone())));
         assert!(elsewhere_of(&snap(true, VaultState::Locked, Vec::new())), "it stays while locked");
@@ -1159,7 +1159,7 @@ mod tests {
 
     #[test]
     fn a_stopped_service_forgets_its_snapshot() {
-        let mut c = VaultUi { snap: Some(Arc::new(Snapshot { rev: 1, connections: Default::default(), folders: Default::default(), covered: Default::default(), vault: VaultState::Open, kind: None, elsewhere: false, form_changed: false, key_leftover: None, recoverable: false, idle_lock_at: None, auto_lock: None, user_key_offered: false, user_key_hardware: None, budget_used: Default::default(), previous: Default::default(), drift: Vec::new(), agent_mode: None, log_error: None, dir: None, notices: Vec::new() })), ..Default::default() }; // the new Snapshot field (and agent_mode) // (the new Snapshot member covered) // (the new Snapshot members form_changed and key_leftover) (recoverable) (idle_lock_at and auto_lock)
+        let mut c = VaultUi { snap: Some(Arc::new(Snapshot { rev: 1, connections: Default::default(), folders: Default::default(), covered: Default::default(), terminals: Default::default(), vault: VaultState::Open, kind: None, elsewhere: false, form_changed: false, key_leftover: None, recoverable: false, idle_lock_at: None, auto_lock: None, user_key_offered: false, user_key_hardware: None, budget_used: Default::default(), previous: Default::default(), drift: Vec::new(), agent_mode: None, log_error: None, dir: None, notices: Vec::new() })), ..Default::default() }; // the new Snapshot field (and agent_mode) // (the new Snapshot member covered) // (the new Snapshot members form_changed and key_leftover) (recoverable) (idle_lock_at and auto_lock)
         let _ = stop(&mut c);
         assert!(c.snap.is_none());
     }

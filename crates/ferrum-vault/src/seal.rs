@@ -92,6 +92,12 @@ pub struct Sealed {
     /// Folder key → its switches and read grants.
     #[serde(default)]
     pub folders: BTreeMap<String, FolderSeal>,
+    /// Folder key → template → what the programs of that folder's Vault terminals may use. Here
+    /// only: no plain file holds any of it, so an edit of one turns nothing on. Absent (all
+    /// off) in every copy written before it; a build that does not know it drops it with its
+    /// next write of the copy, which turns the switches off.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub terminals: BTreeMap<String, BTreeMap<String, TerminalUse>>,
     /// Reference (as text) → the normalised bound its keys had when their previous values were
     /// stored. Restore Previous Keys refuses an instance whose
     /// entry is missing (a vault written before this was recorded) or is not its bound now.
@@ -141,6 +147,26 @@ impl SealedInstance {
     }
 }
 
+/// One key's settings for the Vault terminals of one folder.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TerminalUse {
+    /// Programs in Vault terminals may use the key.
+    #[serde(default)]
+    pub on: bool,
+    /// The environment variable a new Vault terminal gets the key's address in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub address: Option<String>,
+    /// The environment variable that gets a fixed fake key, for a program that wants one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dummy: Option<String>,
+}
+
+impl TerminalUse {
+    fn is_empty(&self) -> bool {
+        *self == TerminalUse::default()
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FolderSeal {
     #[serde(default)]
@@ -181,10 +207,28 @@ impl Sealed {
         self.templates.remove(name);
         self.instances.retain(|r, _| r.split('/').next() != Some(name));
         self.drop_switches(name);
+        for f in self.terminals.values_mut() {
+            f.remove(name);
+        }
+        self.terminals.retain(|_, f| !f.is_empty());
+    }
+
+    /// Change the template's settings for the Vault terminals of `folder`; empty entries go.
+    pub fn edit_terminal(&mut self, folder: &str, template: &str, edit: impl FnOnce(&mut TerminalUse)) {
+        let f = self.terminals.entry(folder.to_string()).or_default();
+        let u = f.entry(template.to_string()).or_default();
+        edit(u);
+        if u.is_empty() {
+            f.remove(template);
+        }
+        if f.is_empty() {
+            self.terminals.remove(folder);
+        }
     }
 
     /// Drop the template's folder switches and read grants (a moved base URL or a
-    /// deleted template), and the grants' covered lists. Empty folders go.
+    /// deleted template), and the grants' covered lists. Empty folders go. Its switch for
+    /// Vault terminals goes off too; the names of its variables stay (they give nothing).
     pub fn drop_switches(&mut self, name: &str) {
         for f in self.folders.values_mut() {
             f.on.retain(|t| t != name);
@@ -192,6 +236,13 @@ impl Sealed {
             f.covered.retain(|g, _| g.split('/').next() != Some(name));
         }
         self.folders.retain(|_, f| !f.on.is_empty() || !f.grants.is_empty());
+        for f in self.terminals.values_mut() {
+            if let Some(u) = f.get_mut(name) {
+                u.on = false;
+            }
+            f.retain(|_, u| !u.is_empty());
+        }
+        self.terminals.retain(|_, f| !f.is_empty());
     }
 
     /// Remove the instance `reference` (as text) and take it out of every grant's covered list:
@@ -1371,6 +1422,19 @@ pub fn effective(sealed: &Sealed, files: &Connections, folders: &Folders) -> (Co
     (c, f)
 }
 
+/// The folder switches of Vault terminals, in the shape [`effective`] gives the agents': only
+/// the copy's own, and with no read grant (one given on an agent's card is for agents).
+pub fn terminal_folders(sealed: &Sealed) -> Folders {
+    let mut f = Folders::default();
+    for (k, keys) in &sealed.terminals {
+        let on: Vec<String> = keys.iter().filter(|(t, u)| u.on && sealed.templates.contains_key(*t)).map(|(t, _)| t.clone()).collect();
+        if !on.is_empty() {
+            f.0.insert(k.clone(), FolderState { on, ..FolderState::default() });
+        }
+    }
+    f
+}
+
 /// The read of `r` in `folder` asks only because the instance came after the grant: a grant on in both the copy and `folders.json` matches it, and its recorded covered
 /// list does not hold it. The card says so.
 pub fn added_after_grant(sealed: &Sealed, folders: &Folders, folder: &str, r: &Reference) -> bool {
@@ -1498,6 +1562,13 @@ pub fn of_files(files: &Connections, folders: &Folders, old: Option<&Sealed>, li
         }
     }
     if let Some(o) = old {
+        // the terminals' settings are the copy's own: kept for each template still in it
+        for (k, f) in &o.terminals {
+            let kept: BTreeMap<String, TerminalUse> = f.iter().filter(|(t, _)| s.templates.contains_key(*t)).map(|(t, u)| (t.clone(), u.clone())).collect();
+            if !kept.is_empty() {
+                s.terminals.insert(k.clone(), kept);
+            }
+        }
         let moved = moved_templates(o, files);
         if !moved.is_empty() {
             for t in &moved {

@@ -118,6 +118,9 @@ pub struct Snapshot {
     /// reads without asking (`seal::covered_lists`). Empty while the vault is
     /// not open.
     pub covered: BTreeMap<String, BTreeMap<String, BTreeSet<String>>>,
+    /// Each folder's settings for Vault terminals, by key (`Sealed::terminals`). Empty while the
+    /// vault is not open: nothing but the vault holds them.
+    pub terminals: BTreeMap<String, BTreeMap<String, seal::TerminalUse>>,
     pub vault: VaultState,
     pub kind: Option<KeyKind>,
     /// A vault made by Start Over in another window waits for the user's Unlock (the vault is
@@ -309,6 +312,12 @@ pub enum Command {
     ForgetPrevious { template: String, project: Option<String>, environment: Option<String> },
     /// Turn a template on or off for a folder (`folders.json`).
     SetFolder { folder: String, template: String, seen: Option<String>, on: bool },
+    /// Let the programs in Vault terminals of a folder use a key, or stop them. In the vault
+    /// only (both ways need it open: a locked vault serves no program meanwhile).
+    SetTerminal { folder: String, template: String, seen: Option<String>, on: bool },
+    /// Name (or, with None, forget) the environment variables a new Vault terminal of the folder
+    /// gets for a key: its address, and a fixed fake key. Turns nothing on.
+    SetTerminalNames { folder: String, template: String, address: Option<String>, dummy: Option<String> },
     /// Turn Vault in Agent Mode on or off: the sealed choice and its plain
     /// reflection `agent_mode` in `connections.json`. On: the vault open (else
     /// [`UNLOCK_TO_CHANGE`]), a copy there (else [`NOTHING_CONFIRMED`]: a vault written before
@@ -643,6 +652,10 @@ pub enum HubWindow {
     /// A window in Agent Mode: refused ([`AGENT_MODE_OFF`]) unless Vault in Agent Mode is on
     /// (`seal::agent_mode_on`) at the call and again at its card's answer.
     AgentMode,
+    /// A program in a Vault terminal, no agent: judged by the switches of Vault terminals
+    /// (`seal::terminal_folders`) and never by the agents'. It only reads, and a request that
+    /// would need a card is refused with one of `hub::TERMINAL_SENTENCES`.
+    Terminal,
 }
 
 /// The service's answer (`denied`) to a call of an Agent Mode window while Vault in Agent Mode is
@@ -1427,6 +1440,8 @@ fn needs_the_open_vault(c: &Command) -> bool {
         | Command::RestorePrevious { .. }
         | Command::ForgetPrevious { .. }
         | Command::SetFolder { .. }
+        | Command::SetTerminal { .. }
+        | Command::SetTerminalNames { .. }
         | Command::SetAgentMode { .. }
         | Command::ConfirmSettings { .. }
         | Command::RestoreSettings { .. }
@@ -2237,6 +2252,8 @@ impl State {
             }
             Command::ForgetPrevious { template, project, environment } => done(self.forget_previous(&template, project.as_deref(), environment.as_deref())),
             Command::SetFolder { folder, template, seen, on } => Some(self.set_folder(&folder, &template, on, seen.as_deref()).map(|o| o.unwrap_or(Outcome::Done))),
+            Command::SetTerminal { folder, template, seen, on } => Some(self.set_terminal(&folder, &template, on, seen.as_deref()).map(|o| o.unwrap_or(Outcome::Done))),
+            Command::SetTerminalNames { folder, template, address, dummy } => done(self.set_terminal_names(&folder, &template, address, dummy)),
             Command::SetAgentMode { on } => done(self.set_agent_mode(on)),
             Command::ConfirmSettings { allow, seen } => done(self.confirm_settings(&seen, &allow)),
             Command::RestoreSettings { seen } => done(self.restore_settings(&seen)),
@@ -2785,6 +2802,7 @@ impl State {
         let mut drift = Vec::new();
         let mut agent_mode = None;
         let mut covered = BTreeMap::new();
+        let mut terminals = BTreeMap::new();
         // the copy as commands read it (the records taken out), so the list a Confirm or a
         // Restore is checked against is the one shown
         let view = self.copy_now();
@@ -2799,6 +2817,7 @@ impl State {
             drift = self.drift_now(view.as_ref(), Some(&keyed), &|p| seal::read_ca(Path::new(p)).ok()).rows;
             if let Some(c) = &view {
                 covered = seal::covered_lists(c, &self.folders);
+                terminals = c.terminals.clone();
             }
         }
         Snapshot {
@@ -2806,6 +2825,7 @@ impl State {
             connections: self.conns.clone(),
             folders: self.folders.clone(),
             covered,
+            terminals,
             vault: self.vault_state(),
             kind: self.kind,
             elsewhere: self.elsewhere,
@@ -4944,6 +4964,13 @@ fn rename_in_copy(c: &mut Sealed, template: &str, project: Option<(&str, &str)>,
     // by the write: `seal::previous_rule`)
     c.prev_bounds = std::mem::take(&mut c.prev_bounds).into_iter().map(|(r, b)| (renamed(r), b)).collect();
     c.instances = std::mem::take(&mut c.instances).into_iter().map(|(r, i)| (renamed(r), i)).collect();
+    if project.is_none() {
+        for f in c.terminals.values_mut() {
+            if let Some(u) = f.remove(template) {
+                f.insert(to_template.to_string(), u);
+            }
+        }
+    }
     for f in c.folders.values_mut() {
         if project.is_none() {
             for t in f.on.iter_mut().filter(|t| *t == template) {
@@ -5512,12 +5539,13 @@ impl State {
             return Some(HubReply::of(Err(hub_tools::tool_error(ToolCode::Denied, AGENT_MODE_OFF))));
         }
         // A turn whose request held a stored key answers nothing more, whatever the tool.
-        if self.spent.get(&call.chat) == Some(&call.turn) {
+        if call.window != HubWindow::Terminal && self.spent.get(&call.chat) == Some(&call.turn) {
             return Some(HubReply::of(Err(hub_tools::tool_error(ToolCode::Denied, TURN_SPENT))));
         }
         // A vault written before the sealed copy existed has no copy: nothing is on until the user confirmed once.
         let copy = self.copy_now().unwrap_or_default();
         let (model, folders) = seal::effective(&copy, &self.conns, &self.folders);
+        let folders = if call.window == HubWindow::Terminal { seal::terminal_folders(&copy) } else { folders };
         let folder = call.folder.as_deref();
         // Every string the agent gave to the two read tools, before they run
         // (and every header name and value of a local address's index request: as `fetch` checks every header as sent)
@@ -5599,11 +5627,25 @@ impl State {
         }))
     }
 
+    /// The rest of the call's turn sends nothing. A terminal's program has no turn: its one
+    /// request is refused.
+    fn spend(&mut self, call: &HubCall) {
+        if call.window != HubWindow::Terminal {
+            self.spent.insert(call.chat.clone(), call.turn);
+        }
+    }
+
+    /// The most `fetch` calls at once are counted apart for Vault terminals.
+    fn running_of(&self, window: HubWindow) -> usize {
+        let terminal = window == HubWindow::Terminal;
+        self.fetches.values().filter(|r| (r.window == HubWindow::Terminal) == terminal).count()
+    }
+
     /// A stored key in the arguments of a read tool: the turn is spent and the call-log line
     /// is written under each template on for the folder (the connections this agent can see;
     /// none on: no line), with no path and no argument.
     fn key_in_arguments(&mut self, call: &HubCall, tool: &str, on: &[String]) {
-        self.spent.insert(call.chat.clone(), call.turn);
+        self.spend(call);
         let Ok(log) = self.call_log() else { return };
         for t in on {
             let entry = crate::log::LogEntry {
@@ -5636,7 +5678,8 @@ impl State {
         let err = |code: ToolCode, message: String| Some(HubReply::of(Err(hub_tools::tool_error(code, message))));
         // (1. a spent turn was refused in `hub_call`, for every tool)
         // 2. The connection: a template on for the folder in the copy, and its instance.
-        let unknown = || format!("{} is not a connection turned on for this folder.", shown(&a.connection));
+        let terminal = call.window == HubWindow::Terminal;
+        let unknown = || if terminal { crate::hub::TERMINAL_OFF.to_string() } else { format!("{} is not a connection turned on for this folder.", shown(&a.connection)) };
         // A stored key sent as the connection's name is a key in
         // the request, before an answer could repeat it (the name only: a Plan chat's write is
         // still refused first, whatever its other arguments hold).
@@ -5672,7 +5715,15 @@ impl State {
         let access = Engine::access_of(&target, &a.request) == Access::Write;
         self.hub_record = Some(CallRecord { write: access, ..CallRecord::bare(RecordTool::Fetch, &target.reference) });
         let Ok(engine) = self.engine() else { return err(ToolCode::VaultLocked, HUB_LOCKED.to_string()) };
-        let why = |w: &str| CallContext { who: clean(&call.who), why: w.to_string(), single_fetch: true, ..CallContext::default() };
+        let why = |w: &str| CallContext { who: clean(&call.who), why: w.to_string(), single_fetch: true, terminal, ..CallContext::default() };
+        // A terminal's program only reads, whatever the key allows: only GET and HEAD (not a
+        // POST the key counts as a read), refused as a chat's in Plan is, before anything else
+        // is looked at.
+        if terminal && (access || !(a.request.method.eq_ignore_ascii_case("GET") || a.request.method.eq_ignore_ascii_case("HEAD"))) {
+            let e = CallError::new(Code::Denied, crate::hub::TERMINAL_READS_ONLY);
+            self.hub_record = Some(CallRecord::of_entry(&engine.log_refused(&target, &a.request, &why("refused: Vault terminals only read"), &e), access));
+            return Some(engine_error(&e, false));
+        }
         // A write in a chat that changes nothing is refused first, from the request as the
         // agent gave it, so the answer is the same whatever its arguments hold
         if call.mode == ChatMode::ReadOnly && Engine::access_of(&target, &a.request) == Access::Write {
@@ -5684,7 +5735,7 @@ impl State {
         if engine.holds_secret(Some(&a.request), &[a.connection.as_str(), a.reason.as_deref().unwrap_or("")]) {
             let e = CallError::new(Code::SecretInRequest, crate::engine::SECRET_IN_REQUEST);
             self.hub_record = Some(CallRecord::of_entry(&engine.log_refused(&target, &a.request, &why("refused"), &e), access));
-            self.spent.insert(call.chat.clone(), call.turn);
+            self.spend(call);
             return Some(engine_error(&e, false));
         }
         // 3. The request as it will be sent, checked against the sealed base, CA and keys.
@@ -5700,7 +5751,7 @@ impl State {
                 // A key in the request: the rest of the turn sends nothing; the app tells
                 // the user once per turn.
                 if e.code == Code::SecretInRequest {
-                    self.spent.insert(call.chat.clone(), call.turn);
+                    self.spend(call);
                 }
                 return Some(engine_error(&e, false));
             }
@@ -5715,6 +5766,12 @@ impl State {
             let e = CallError::new(Code::ReadOnlyMode, READ_ONLY);
             self.hub_record = Some(CallRecord::of_entry(&engine.log_refused(&target, &a.request, &why("read-only mode"), &e), write));
             return Some(engine_error(&e, true));
+        }
+        // (the request as it will be sent, for a terminal's program: a write by any reading)
+        if terminal && (write || !matches!(prepared.method.as_str(), "GET" | "HEAD")) {
+            let e = CallError::new(Code::Denied, crate::hub::TERMINAL_READS_ONLY);
+            self.hub_record = Some(CallRecord::of_entry(&engine.log_refused(&target, &a.request, &why("refused: Vault terminals only read"), &e), write));
+            return Some(engine_error(&e, false));
         }
         // 5. The key's path rules (the sealed copy's), on the request as it will be sent. A
         // path a rule blocks is refused here, read or write, before any card: nothing is sent,
@@ -5740,7 +5797,7 @@ impl State {
         // 7. A read the sealed rule allows runs now: counted first, when there is room for one
         // more request to run (a call that is counted is sent).
         if budget.is_none() && !first_of_proposed && runs {
-            if self.fetches.len() >= MAX_FETCHES {
+            if self.running_of(call.window) >= MAX_FETCHES {
                 return err(ToolCode::RateLimited, format!("{MAX_FETCHES} requests are already running; wait for one to finish"));
             }
             match self.count_call(&t.name, t.limits.per_day, false, None) {
@@ -5759,6 +5816,23 @@ impl State {
                     budget = self.spent_budget(&t.name, t.limits.per_day).or(Some(Budget { used: n, per_day: n, more: crate::usage::more_for(n) }));
                 }
             }
+        }
+        // A terminal has nobody to answer a card in time: refused, nothing sent.
+        if terminal {
+            let (words, sentence) = if first_of_proposed {
+                ("refused: first use of a proposed key", crate::hub::TERMINAL_FIRST_USE)
+            } else if budget.is_some() {
+                ("refused: the daily budget is used up", crate::hub::TERMINAL_BUDGET)
+            } else if prepared.protected {
+                ("refused: protected environment", crate::hub::TERMINAL_PROTECTED)
+            } else if asks_by_rule == Some(PathRuleAsk::NoRuleAllows) {
+                ("refused: no path rule allows this read", crate::hub::TERMINAL_NO_RULE)
+            } else {
+                ("refused: this read asks", crate::hub::TERMINAL_ASKS)
+            };
+            let e = CallError::new(Code::Denied, sentence);
+            self.hub_record = Some(CallRecord::of_entry(&engine.log_refused(&target, &a.request, &why(words), &e), write));
+            return Some(engine_error(&e, false));
         }
         {
             if self.cards.len() >= MAX_CARDS {
@@ -5898,7 +5972,7 @@ impl State {
     /// answers) finishes when the worker does. None: submitted; Some: refused.
     #[allow(clippy::too_many_arguments)]
     fn submit_fetch(&mut self, id: u64, call: u64, (chat, window): (String, HubWindow), engine: &Arc<Engine>, target: Target, request: AgentRequest, ctx: CallContext, approved: Prepared) -> Option<HubReply> {
-        if self.fetches.len() >= MAX_FETCHES {
+        if self.running_of(window) >= MAX_FETCHES {
             return Some(HubReply::of(Err(hub_tools::tool_error(ToolCode::RateLimited, format!("{MAX_FETCHES} requests are already running; wait for one to finish")))));
         }
         let cancel = Arc::new(AtomicBool::new(false));
@@ -6002,7 +6076,7 @@ impl State {
             self.hub_record = Some(CallRecord::of_entry(&engine.log_refused(&target, &w.request, &ctx(BLOCKED_BY_PATH_RULE), &CallError::new(Code::Denied, CHANGED_SINCE)), w_write));
             return err(ToolCode::Denied, CHANGED_SINCE);
         }
-        if self.fetches.len() >= MAX_FETCHES {
+        if self.running_of(w.window) >= MAX_FETCHES {
             // before any grant is written: a refused send leaves nothing behind
             return err(ToolCode::RateLimited, &format!("{MAX_FETCHES} requests are already running; wait for one to finish"));
         }
@@ -6551,6 +6625,10 @@ fn check_folder(folder: &str, on: bool) -> Result<(), Failure> {
         return Err(invalid("not a folder path"));
     }
     Ok(())
+}
+
+fn no_vault() -> Failure {
+    fail(FailureCode::NoVault, "the vault is not set up yet")
 }
 
 /// One switch in the sealed copy (an entry with nothing left goes).
@@ -7188,6 +7266,55 @@ impl State {
         }
         self.write_copy(copy)?;
         Ok(None)
+    }
+
+    /// The switch of a folder's Vault terminals, in the vault only. As `set_folder`: on needs
+    /// the template in the copy (or reviewed) and no changed entry, off is never refused for
+    /// changed files.
+    fn set_terminal(&mut self, folder: &str, template: &str, on: bool, seen: Option<&str>) -> Result<Option<Outcome>, Failure> {
+        check_folder(folder, on)?;
+        if on {
+            self.template_or_gone(template)?;
+        }
+        let Some(mut copy) = self.copy_to_change(on)? else { return Err(no_vault()) };
+        if on && let Some(o) = self.reviewed(&mut copy, template, &[], seen) {
+            return Ok(Some(o));
+        }
+        copy.edit_terminal(folder, template, |u| u.on = on);
+        self.write_copy(copy)?;
+        Ok(None)
+    }
+
+    /// The names are checked again here: the shape, and that no two variables of a folder's keys
+    /// share one (whatever the case: Windows has one variable for both).
+    fn set_terminal_names(&mut self, folder: &str, template: &str, address: Option<String>, dummy: Option<String>) -> Result<(), Failure> {
+        check_folder(folder, true)?;
+        let names: Vec<&String> = [&address, &dummy].into_iter().flatten().collect();
+        if names.iter().any(|n| !model::env_name_ok(n)) {
+            return Err(invalid("a variable name has only letters, digits and _, does not start with a digit, and has at most 64 characters"));
+        }
+        if address.is_none() && dummy.is_some() {
+            return Err(invalid("name the variable for the address first"));
+        }
+        if !names.is_empty() {
+            self.template_or_gone(template)?;
+        }
+        let Some(mut copy) = self.copy_to_change(false)? else { return Err(no_vault()) };
+        if !names.is_empty() && !copy.templates.contains_key(template) {
+            return Err(invalid(CHANGED));
+        }
+        if let [a, b] = names[..]
+            && a.eq_ignore_ascii_case(b)
+        {
+            return Err(invalid(format!("{a} is named twice")));
+        }
+        for (other, u) in copy.terminals.get(folder).into_iter().flatten().filter(|(t, _)| *t != template) {
+            if let Some(n) = names.iter().find(|n| [&u.address, &u.dummy].into_iter().flatten().any(|x| x.eq_ignore_ascii_case(n))) {
+                return Err(invalid(format!("{n} is already used for {other} in this folder")));
+            }
+        }
+        copy.edit_terminal(folder, template, |u| (u.address, u.dummy) = (address, dummy));
+        self.write_copy(copy)
     }
 
     fn call_log(&mut self) -> Result<CallLog, Failure> {

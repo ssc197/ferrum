@@ -82,6 +82,17 @@ pub const MAY_HAVE_BEEN_SENT: &str = "the call ended in Ferrum while its request
 /// Every card answer above, for the translator's pass list.
 pub const CARD_SENTENCES: [&str; 9] = [NO_CARDS, NOT_SHOWN, FOUR_WAITING, NOT_SENT, STOPPED_WAITING, STOPPED_BY_USER, LIMIT_STOPPED, SWITCHED_TO_PLAN, MAY_HAVE_BEEN_SENT];
 
+/// What a program in a Vault terminal is told for each request that is not a read the key's
+/// rules let run without asking. Fixed sentences, nothing of the request in them.
+pub const TERMINAL_READS_ONLY: &str = "programs in a Vault terminal can only read (GET and HEAD); nothing was sent";
+pub const TERMINAL_ASKS: &str = "this key's settings ask you before a read, and a Vault terminal cannot ask; set its reads to allow in Ferrum's Vault view; nothing was sent";
+pub const TERMINAL_NO_RULE: &str = "no path rule of this key allows this path, and a Vault terminal cannot ask; nothing was sent";
+pub const TERMINAL_PROTECTED: &str = "this key's environment is protected and always asks, and a Vault terminal cannot ask; nothing was sent";
+pub const TERMINAL_BUDGET: &str = "this key's daily budget is used up, and a Vault terminal cannot ask for more; nothing was sent";
+pub const TERMINAL_FIRST_USE: &str = "this key was proposed by an agent and not used yet; its first request needs your approval in a chat; nothing was sent";
+pub const TERMINAL_OFF: &str = "no key of that name is turned on for Vault terminals in this folder; nothing was sent";
+pub const TERMINAL_SENTENCES: [&str; 7] = [TERMINAL_READS_ONLY, TERMINAL_ASKS, TERMINAL_NO_RULE, TERMINAL_PROTECTED, TERMINAL_BUDGET, TERMINAL_FIRST_USE, TERMINAL_OFF];
+
 const METHODS: [&str; 6] = ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"];
 const DEFAULT_LIMIT: usize = 50;
 

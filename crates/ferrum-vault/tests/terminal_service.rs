@@ -1,0 +1,554 @@
+//! What a program in a Vault terminal may use, as the vault service decides it: by the switch of
+//! Vault terminals only (kept in the vault, off by default, apart from the agents' switch), only
+//! reads the key's rules let run without asking, and every other request refused with a fixed
+//! sentence and nothing sent. No plain file turns the switch on.
+
+#[path = "opened/mod.rs"]
+mod opened;
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::Receiver;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
+
+use ferrum_vault::endpoint::translate::of_rpc;
+use ferrum_vault::engine::SystemClock;
+use ferrum_vault::fake_http::{FakeServer, Script};
+use ferrum_vault::hub::{self, Route, ToolCall};
+use ferrum_vault::keystore::MemoryKeyStore;
+use ferrum_vault::model::{Instance, Reads, Reference, Template};
+use ferrum_vault::seal::{Sealed, TerminalUse};
+use ferrum_vault::secret::SecretValue;
+use ferrum_vault::service::*;
+use ferrum_vault::vault_file::{KdfParams, Unlock, VaultFile};
+use serde_json::{Value, json};
+
+const PASS: &str = "correct horse battery staple";
+const KDF: KdfParams = KdfParams { m_kib: 64, t: 1, p: 1 };
+const KEY: &str = "tk-terminal-01/23+45";
+const NAME: &str = "orders";
+
+fn serial() -> MutexGuard<'static, ()> {
+    static LOCK: Mutex<()> = Mutex::new(());
+    LOCK.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+fn sv(s: &str) -> SecretValue {
+    SecretValue::from_str_copy(s)
+}
+
+fn orders(origin: &str) -> Value {
+    json!({
+        "name": NAME,
+        "base_url": format!("{origin}/api"),
+        "has_projects": false,
+        "environments": [{"name": "default", "reads": "allow"}],
+        "auth": {"scheme": "bearer", "token": "token"},
+        "methods": ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"],
+        "read_posts": ["/search"],
+        "agent_headers": ["x-http-method-override"],
+        "limits": {"per_second": 100, "concurrent": 8, "timeout_secs": 20}
+    })
+}
+
+fn tool(name: &str, args: Value) -> ToolCall {
+    match hub::route(&json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": args}})) {
+        Route::Call { call, .. } => call,
+        other => panic!("not a call: {other:?}"),
+    }
+}
+
+struct Fx {
+    _g: MutexGuard<'static, ()>,
+    _d: tempfile::TempDir,
+    cfg: PathBuf,
+    server: FakeServer,
+    s: Service,
+    rx: Receiver<Event>,
+    template: Value,
+    last: Option<Arc<Snapshot>>,
+}
+
+fn service(cfg: &Path) -> (Service, Receiver<Event>) {
+    let ks = Arc::new(MemoryKeyStore::unavailable("no keyring"));
+    let config = ServiceConfig { config_dir: cfg.to_path_buf(), keystore: ks, clock: Arc::new(SystemClock::new()), wall: Arc::new(std::time::SystemTime::now), kdf: KDF, protection_switch: false, os_roots: false, version: "test".into(), user_key: None };
+    Service::start(config, Arc::new(|| {}))
+}
+
+impl Fx {
+    /// The key saved through the service, with the terminals' switch and the agents' as asked.
+    fn new(edit: impl FnOnce(&mut Value), terminals: bool, agents: bool) -> Fx {
+        let g = serial();
+        let server = FakeServer::start(Script::default()).unwrap();
+        let d = tempfile::tempdir().unwrap();
+        let cfg = d.path().join("config");
+        std::fs::create_dir_all(&cfg).unwrap();
+        let (s, rx) = service(&cfg);
+        let mut template = orders(&server.origin());
+        edit(&mut template);
+        let mut f = Fx { _g: g, _d: d, cfg, server, s, rx, template, last: None };
+        f.run(Command::Load).unwrap();
+        f.run(Command::SetPassphrase { new: sv(PASS) }).unwrap();
+        f.add(f.template.clone());
+        if terminals {
+            f.switch(NAME, true).unwrap();
+        }
+        if agents {
+            f.run(Command::SetFolder { folder: "/w".into(), template: NAME.into(), seen: None, on: true }).unwrap();
+        }
+        f
+    }
+
+    fn on() -> Fx {
+        Fx::new(|_| {}, true, false)
+    }
+
+    fn add(&mut self, t: Value) {
+        let t: Template = serde_json::from_value(t).unwrap();
+        self.run(Command::SaveTemplate { based_on: None, template: t.clone(), ca_seen: None, seen: None, replaces: None }).unwrap();
+        for e in &t.environments {
+            let i = Instance::new(&Reference::parse(&format!("{}/{}", t.name, e.name)).unwrap());
+            self.run(Command::SaveInstance { based_on: None, instance: i, secrets: vec![("token".into(), sv(KEY))], keep_previous: false, seen: None, test_first: false }).unwrap();
+        }
+    }
+
+    fn save(&mut self, edit: impl FnOnce(&mut Value)) {
+        edit(&mut self.template);
+        let t: Template = serde_json::from_value(self.template.clone()).unwrap();
+        self.run(Command::SaveTemplate { based_on: None, template: t, ca_seen: None, seen: None, replaces: Some(NAME.into()) }).unwrap();
+    }
+
+    fn switch(&mut self, name: &str, on: bool) -> Result<Outcome, Failure> {
+        self.run(Command::SetTerminal { folder: "/w".into(), template: name.into(), seen: None, on })
+    }
+
+    fn names(&mut self, name: &str, address: Option<&str>, dummy: Option<&str>) -> Result<Outcome, Failure> {
+        self.run(Command::SetTerminalNames { folder: "/w".into(), template: name.into(), address: address.map(Into::into), dummy: dummy.map(Into::into) })
+    }
+
+    fn run(&mut self, c: Command) -> Result<Outcome, Failure> {
+        let c = opened::opened(&self.cfg, c);
+        let id = self.s.send(c);
+        loop {
+            match self.rx.recv_timeout(Duration::from_secs(30)).expect("no event within 30 s") {
+                Event::Finished { id: got, result } if got == id => return result,
+                Event::Snapshot(s) => self.last = Some(s),
+                _ => {}
+            }
+        }
+    }
+
+    fn call(window: HubWindow, turn: u64, tool: ToolCall) -> Command {
+        let (chat, who) = if window == HubWindow::Terminal { ("vault-terminal:1", "Vault terminal") } else { ("chat-1", "Claude Code") };
+        Command::HubCall(Box::new(HubCall { chat: chat.into(), who: who.into(), turn, folder: Some("/w".into()), window, mode: ChatMode::Asking, tool }))
+    }
+
+    fn ask(&mut self, window: HubWindow, args: Value) -> HubReply {
+        static TURN: AtomicU64 = AtomicU64::new(1);
+        match self.run(Fx::call(window, TURN.fetch_add(1, Ordering::SeqCst), tool("fetch", args))) {
+            Ok(Outcome::Hub(r)) => r,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn terminal(&mut self, args: Value) -> HubReply {
+        self.ask(HubWindow::Terminal, args)
+    }
+
+    /// The request is refused with exactly `sentence` (as the address would say it), logged as
+    /// a terminal's, and nothing reaches the service.
+    fn refused(&mut self, args: Value, sentence: &str) {
+        let sent = self.server.requests().len();
+        let said = err(self.terminal(args.clone()));
+        assert_eq!(said, ("denied".to_string(), sentence.to_string()), "{args}");
+        assert_eq!(self.server.requests().len(), sent, "nothing was sent: {args}");
+        let log = self.log();
+        let line = log.last().expect("a line of the log");
+        assert!(line.contains("Vault terminal") && line.contains("refused"), "{line}");
+        // and the local address passes the sentence on as it is
+        let body = of_rpc(&hub::tool_error(&json!(1), "denied", sentence), false).body;
+        assert!(String::from_utf8_lossy(&body).contains(sentence), "{}", String::from_utf8_lossy(&body));
+    }
+
+    fn log(&mut self) -> Vec<String> {
+        match self.run(Command::ReadLog { template: NAME.into(), project: None, environment: None, last: 200 }) {
+            Ok(Outcome::Log(l)) => l,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn file(&self, name: &str) -> PathBuf {
+        self.cfg.join(ferrum_vault::store::DIR_NAME).join(name)
+    }
+
+    fn vault(&self) -> VaultFile {
+        VaultFile::open(&self.cfg.join(ferrum_vault::store::DIR_NAME), Unlock::Passphrase(&sv(PASS))).unwrap()
+    }
+
+    fn copy(&self) -> Sealed {
+        self.vault().sealed().cloned().unwrap_or_default()
+    }
+
+    fn used(&self, name: &str) -> Option<TerminalUse> {
+        self.copy().terminals.get("/w").and_then(|f| f.get(name)).cloned()
+    }
+
+    fn restart(&mut self) {
+        (self.s, self.rx) = service(&self.cfg);
+        self.run(Command::Load).unwrap();
+        self.run(Command::Unlock { passphrase: sv(PASS) }).unwrap();
+    }
+}
+
+fn err(r: HubReply) -> (String, String) {
+    match r {
+        HubReply::Error { code, message } => (code, message),
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+}
+
+fn ok(r: HubReply) -> Value {
+    match r {
+        HubReply::Result(v) => v,
+        other => panic!("expected a result, got {other:?}"),
+    }
+}
+
+fn get(path: &str) -> Value {
+    json!({"connection": NAME, "method": "GET", "path": path})
+}
+
+const OFF: &str = hub::TERMINAL_OFF;
+
+// ------------------------------------------------------------------ the switch
+
+#[test]
+fn a_read_runs_with_the_switch_on_and_the_log_names_the_terminal() {
+    let mut f = Fx::on();
+    assert_eq!(ok(f.terminal(get("/echo")))["status"], 200);
+    ok(f.terminal(json!({"connection": NAME, "method": "HEAD", "path": "/echo"})));
+    let got = f.server.requests();
+    assert_eq!(got.len(), 2);
+    assert_eq!(got[0].header("authorization"), Some(format!("Bearer {KEY}").as_str()));
+    let log = f.log();
+    assert!(log.iter().all(|l| l.contains("Vault terminal") && l.contains("read (allowed by rule)") && !l.contains("Claude")), "{log:?}");
+}
+
+#[test]
+fn the_switch_is_off_until_the_user_turns_it_on_and_apart_from_the_agents() {
+    let mut f = Fx::new(|_| {}, false, true);
+    assert_eq!(err(f.terminal(get("/echo"))), ("unknown_connection".into(), OFF.into()));
+    assert_eq!(f.server.requests().len(), 0, "the agents' switch lets no terminal in");
+    ok(f.ask(HubWindow::Editor, get("/echo")));
+    // and the other way round
+    f.switch(NAME, true).unwrap();
+    f.run(Command::SetFolder { folder: "/w".into(), template: NAME.into(), seen: None, on: false }).unwrap();
+    ok(f.terminal(get("/echo")));
+    assert_eq!(err(f.ask(HubWindow::Editor, get("/echo"))).0, "unknown_connection");
+    // off takes effect at the next request
+    f.switch(NAME, false).unwrap();
+    assert_eq!(err(f.terminal(get("/echo"))).1, OFF);
+    assert_eq!(f.server.requests().len(), 2);
+    assert!(f.copy().terminals.is_empty(), "nothing is left behind");
+}
+
+#[test]
+fn a_read_grant_given_on_an_agents_card_lets_no_terminal_read() {
+    let mut f = Fx::new(|t| t["environments"][0]["reads"] = json!("ask"), true, true);
+    let HubReply::NeedsCard(c) = f.ask(HubWindow::Editor, get("/echo")) else { panic!("a card") };
+    let Ok(Outcome::Hub(r)) = f.run(Command::HubDecide { call: c.call, decision: CardDecision::AllowReadsInFolder }) else { panic!("an answer") };
+    ok(r);
+    ok(f.ask(HubWindow::Editor, get("/echo")));
+    f.refused(get("/echo"), hub::TERMINAL_ASKS);
+}
+
+#[test]
+fn no_plain_file_turns_the_switch_on() {
+    let mut f = Fx::new(|_| {}, false, false);
+    // every member another program could think of, in both plain files
+    let forged = json!({"/w": {"on": [NAME], "reads": {(format!("{NAME}/default")): "allow"}, "terminals": {(NAME): {"on": true}}, "terminal": [NAME]}, "terminals": {"on": [NAME]}});
+    std::fs::write(f.file("folders.json"), forged.to_string()).unwrap();
+    let mut doc: Value = serde_json::from_slice(&std::fs::read(f.file("connections.json")).unwrap()).unwrap();
+    doc["terminals"] = json!({"/w": {(NAME): {"on": true}}});
+    doc["templates"][0]["terminals"] = json!(true);
+    std::fs::write(f.file("connections.json"), doc.to_string()).unwrap();
+    f.run(Command::Load).unwrap();
+    assert_eq!(err(f.terminal(get("/echo"))).0, "unknown_connection");
+    // nor does the user's answer to the changed files, either way
+    let d = f.last.clone().unwrap().drift.clone();
+    let all: Vec<String> = d.iter().map(|d| d.hash.clone()).collect();
+    f.run(Command::ConfirmSettings { allow: all, seen: ferrum_vault::seal::drift_digest(&d) }).unwrap();
+    assert_eq!(err(f.terminal(get("/echo"))).0, "unknown_connection");
+    f.restart();
+    assert_eq!(err(f.terminal(get("/echo"))).0, "unknown_connection");
+    assert_eq!(f.server.requests().len(), 0);
+    assert!(f.copy().terminals.is_empty());
+}
+
+#[test]
+fn the_settings_are_in_the_vault_only_and_last_a_restart() {
+    let mut f = Fx::on();
+    f.names(NAME, Some("ORDERS_BASE_URL"), Some("ORDERS_API_KEY")).unwrap();
+    for n in ["folders.json", "connections.json"] {
+        let t = std::fs::read_to_string(f.file(n)).unwrap_or_default();
+        assert!(!t.contains("ORDERS_") && !t.contains("terminal"), "{n}: {t}");
+    }
+    f.restart();
+    let shown = f.last.clone().unwrap().terminals.clone();
+    assert_eq!(shown["/w"][NAME], TerminalUse { on: true, address: Some("ORDERS_BASE_URL".into()), dummy: Some("ORDERS_API_KEY".into()) });
+    ok(f.terminal(get("/echo")));
+    // the snapshot of a locked vault shows none
+    f.run(Command::Lock).unwrap();
+    assert!(f.last.as_ref().unwrap().terminals.is_empty());
+    assert_eq!(err(f.terminal(get("/echo"))).0, "vault_locked");
+    assert_eq!(f.switch(NAME, false).unwrap_err().code, FailureCode::VaultLocked);
+}
+
+#[test]
+fn a_copy_written_before_it_reads_with_every_switch_off() {
+    let old: Sealed = serde_json::from_str(r#"{"templates":{},"instances":{},"agent_mode":false,"folders":{"/w":{"on":["orders"],"grants":[],"covered":{}}},"prev_bounds":{},"ca":{}}"#).unwrap();
+    assert!(old.terminals.is_empty());
+    // and a copy with none is written as before
+    assert!(!serde_json::to_string(&old).unwrap().contains("terminals"));
+}
+
+#[test]
+fn a_moved_address_turns_the_switch_off_and_a_deleted_key_leaves_nothing() {
+    let mut f = Fx::on();
+    f.names(NAME, Some("ORDERS_BASE_URL"), None).unwrap();
+    let origin = f.server.origin();
+    f.save(|t| t["base_url"] = json!(format!("{origin}/other")));
+    let u = f.used(NAME).expect("the names stay");
+    assert_eq!((u.on, u.address.as_deref()), (false, Some("ORDERS_BASE_URL")));
+    assert_eq!(err(f.terminal(get("/echo"))).1, OFF);
+    f.switch(NAME, true).unwrap();
+    f.run(Command::DeleteTemplate { name: NAME.into() }).unwrap();
+    assert!(f.copy().terminals.is_empty());
+    // a new key of that name starts with the switch off
+    f.add(f.template.clone());
+    assert_eq!(err(f.terminal(get("/echo"))).1, OFF);
+    assert_eq!(f.server.requests().len(), 0);
+}
+
+#[test]
+fn a_base_moved_in_the_file_and_confirmed_turns_the_switch_off() {
+    let mut f = Fx::on();
+    let mut doc: Value = serde_json::from_slice(&std::fs::read(f.file("connections.json")).unwrap()).unwrap();
+    doc["templates"][0]["base_url"] = json!(format!("{}/moved", f.server.origin()));
+    std::fs::write(f.file("connections.json"), doc.to_string()).unwrap();
+    f.run(Command::Load).unwrap();
+    // until then the vault's own address is used, not the file's
+    ok(f.terminal(get("/echo")));
+    assert!(f.server.requests()[0].target.starts_with("/api/"));
+    let d = f.last.clone().unwrap().drift.clone();
+    f.run(Command::ConfirmSettings { allow: Vec::new(), seen: ferrum_vault::seal::drift_digest(&d) }).unwrap();
+    assert_eq!(err(f.terminal(get("/echo"))).1, OFF);
+}
+
+#[test]
+fn a_confirm_of_other_changes_keeps_the_switch_and_a_rename_takes_it_along() {
+    let mut f = Fx::on();
+    let mut doc: Value = serde_json::from_slice(&std::fs::read(f.file("connections.json")).unwrap()).unwrap();
+    doc["templates"][0]["notes"] = json!("other notes");
+    std::fs::write(f.file("connections.json"), doc.to_string()).unwrap();
+    f.run(Command::Load).unwrap();
+    let d = f.last.clone().unwrap().drift.clone();
+    assert!(!d.is_empty());
+    f.run(Command::ConfirmSettings { allow: Vec::new(), seen: ferrum_vault::seal::drift_digest(&d) }).unwrap();
+    ok(f.terminal(get("/echo")));
+    f.run(Command::RenameTemplate { from: NAME.into(), seen: None, to: "bills".into() }).unwrap();
+    assert!(f.used("bills").is_some_and(|u| u.on) && f.used(NAME).is_none());
+    // a copy of the key starts off
+    f.run(Command::DuplicateTemplate { from: "bills".into(), seen: None, to: "bills-2".into() }).unwrap();
+    assert!(f.used("bills-2").is_none());
+}
+
+#[test]
+fn the_switch_needs_a_real_key_and_folder() {
+    let mut f = Fx::on();
+    assert!(f.switch("missing", true).is_err());
+    assert!(f.run(Command::SetTerminal { folder: String::new(), template: NAME.into(), seen: None, on: true }).is_err());
+}
+
+// ------------------------------------------------------------------ the names
+
+#[test]
+fn names_are_checked_and_turn_nothing_on() {
+    let mut f = Fx::new(|_| {}, false, false);
+    let mut other = f.template.clone();
+    other["name"] = json!("other");
+    f.add(other);
+    f.names(NAME, Some("ORDERS_BASE_URL"), Some("ORDERS_API_KEY")).unwrap();
+    assert!(!f.used(NAME).unwrap().on);
+    assert_eq!(err(f.terminal(get("/echo"))).1, OFF);
+    for (a, d) in [
+        (Some("orders_base_url"), None),
+        (Some("X"), Some("ORDERS_API_KEY")),
+        (Some("ORDERS_api_key"), None),
+        (Some("SAME"), Some("same")),
+        (Some(""), None),
+        (Some("1ABC"), None),
+        (Some("A-B"), None),
+        (Some("A=B"), None),
+        (Some("A B"), None),
+        (Some("A\nB"), None),
+        (Some("\u{c4}B"), None),
+        (None, Some("ONLY_DUMMY")),
+    ] {
+        assert!(f.names("other", a, d).is_err(), "{a:?} {d:?}");
+    }
+    let long = "A".repeat(65);
+    assert!(f.names("other", Some(&long), None).is_err());
+    assert!(f.used("other").is_none());
+    f.names("other", Some("OTHER_BASE_URL"), None).unwrap();
+    // a key can keep or change its own names, and forget them
+    f.names(NAME, Some("ORDERS_API_KEY"), Some("ORDERS_BASE_URL")).unwrap();
+    f.names(NAME, None, None).unwrap();
+    assert!(f.used(NAME).is_none());
+}
+
+// ------------------------------------------------------------------ what is refused
+
+#[test]
+fn every_write_is_refused_and_nothing_is_sent() {
+    let mut f = Fx::on();
+    for m in ["POST", "PUT", "PATCH", "DELETE"] {
+        f.refused(json!({"connection": NAME, "method": m, "path": "/items", "body": {"a": 1}}), hub::TERMINAL_READS_ONLY);
+    }
+    // a POST the key counts as a read is no GET
+    f.refused(json!({"connection": NAME, "method": "POST", "path": "/search", "body": {"q": 1}}), hub::TERMINAL_READS_ONLY);
+    // a read that names another method
+    f.refused(json!({"connection": NAME, "method": "GET", "path": "/items", "headers": {"x-http-method-override": "DELETE"}}), hub::TERMINAL_READS_ONLY);
+    f.refused(json!({"connection": NAME, "method": "GET", "path": "/items", "query": {"_method": "DELETE"}}), hub::TERMINAL_READS_ONLY);
+}
+
+#[test]
+fn a_read_that_asks_is_refused_and_nothing_is_sent() {
+    let mut f = Fx::new(|t| t["environments"][0]["reads"] = json!("ask"), true, false);
+    f.refused(get("/echo"), hub::TERMINAL_ASKS);
+    assert_eq!(f.copy().templates[NAME].environments[0].reads, Reads::Ask);
+}
+
+#[test]
+fn a_protected_environment_is_refused_and_nothing_is_sent() {
+    let mut f = Fx::new(|t| t["environments"][0]["protected"] = json!(true), true, false);
+    f.refused(get("/echo"), hub::TERMINAL_PROTECTED);
+}
+
+#[test]
+fn path_rules_decide_as_for_agents() {
+    let mut f = Fx::new(
+        |t| t["path_rules"] = json!([{"method": "GET", "path": "/echo", "then": "allow"}, {"method": "GET", "path": "/ask", "then": "ask"}, {"method": "*", "path": "/no/*", "then": "block"}]),
+        true,
+        false,
+    );
+    ok(f.terminal(get("/echo")));
+    f.refused(get("/list"), hub::TERMINAL_NO_RULE);
+    f.refused(get("/ask"), hub::TERMINAL_ASKS);
+    assert_eq!(err(f.terminal(get("/no/x"))).0, "not_allowed");
+    assert_eq!(f.server.requests().len(), 1);
+}
+
+#[test]
+fn a_spent_budget_is_refused_and_agents_and_terminals_share_it() {
+    let mut f = Fx::new(|t| t["limits"]["per_day"] = json!(2), true, true);
+    ok(f.terminal(get("/echo")));
+    ok(f.ask(HubWindow::Editor, get("/echo")));
+    f.refused(get("/echo"), hub::TERMINAL_BUDGET);
+    assert!(matches!(f.ask(HubWindow::Editor, get("/echo")), HubReply::NeedsCard(_)));
+}
+
+#[test]
+fn a_proposed_key_not_used_yet_is_refused() {
+    let mut f = Fx::new(|t| t["proposed"] = json!({"agent": "codex", "on": "2026-01-02", "used": false}), true, false);
+    f.refused(get("/echo"), hub::TERMINAL_FIRST_USE);
+}
+
+#[test]
+fn a_stored_key_in_a_request_ends_that_request_only() {
+    let mut f = Fx::on();
+    let sent = |f: &Fx| f.server.requests().len();
+    for args in [
+        json!({"connection": NAME, "method": "GET", "path": "/echo", "query": {"k": KEY}}),
+        json!({"connection": KEY, "method": "GET", "path": "/echo"}),
+    ] {
+        // the same turn number on purpose: a terminal has no turn to end
+        let Ok(Outcome::Hub(r)) = f.run(Fx::call(HubWindow::Terminal, 7, tool("fetch", args))) else { panic!("an answer") };
+        assert_eq!(err(r).0, "secret_in_request");
+        assert_eq!(sent(&f), 0);
+    }
+    let Ok(Outcome::Hub(r)) = f.run(Fx::call(HubWindow::Terminal, 7, tool("fetch", get("/echo")))) else { panic!("an answer") };
+    ok(r);
+    assert_eq!(sent(&f), 1);
+}
+
+#[test]
+fn the_names_a_terminal_can_list_are_its_own() {
+    let mut f = Fx::new(|_| {}, false, true);
+    let mut list = |w| match f.run(Fx::call(w, 900, tool("list_connections", json!({})))) {
+        Ok(Outcome::Hub(HubReply::Result(v))) => v.to_string(),
+        other => panic!("{other:?}"),
+    };
+    assert!(list(HubWindow::Editor).contains(NAME));
+    assert!(!list(HubWindow::Terminal).contains(NAME));
+}
+
+// ------------------------------------------------------------------ room for each side
+
+/// `n` slow reads of `window` sent without waiting.
+fn slow(f: &Fx, window: HubWindow, n: u64) -> Vec<u64> {
+    (0..n).map(|i| f.s.send(Fx::call(window, 5000 + i, tool("fetch", json!({"connection": NAME, "method": "GET", "path": "/slow", "query": {"ms": "1500"}}))))).collect()
+}
+
+fn answered_first(f: &mut Fx, id: u64) -> usize {
+    let mut before = 0;
+    loop {
+        match f.rx.recv_timeout(Duration::from_secs(30)).expect("an answer") {
+            Event::Finished { id: got, result } if got == id => {
+                assert!(matches!(result, Ok(Outcome::Hub(HubReply::Result(_)))), "{result:?}");
+                return before;
+            }
+            Event::Finished { result: Ok(Outcome::Hub(HubReply::Result(_))), .. } => before += 1,
+            _ => {}
+        }
+    }
+}
+
+#[test]
+fn a_busy_terminal_leaves_the_agents_room_and_the_other_way_round() {
+    let mut f = Fx::new(|_| {}, true, true);
+    slow(&f, HubWindow::Terminal, 16);
+    std::thread::sleep(Duration::from_millis(300));
+    // one more of the terminals' is refused at once; the agents' runs beside them
+    assert_eq!(err(f.terminal(get("/echo"))).0, "rate_limited");
+    let id = f.s.send(Fx::call(HubWindow::Editor, 1, tool("fetch", get("/echo"))));
+    assert_eq!(answered_first(&mut f, id), 0, "the agent's read waited for a terminal's");
+
+    drop(f);
+    let mut f = Fx::new(|_| {}, true, true);
+    let mut other = f.template.clone();
+    other["name"] = json!("other");
+    f.add(other);
+    f.switch("other", true).unwrap();
+    slow(&f, HubWindow::Editor, 16);
+    std::thread::sleep(Duration::from_millis(300));
+    let id = f.s.send(Fx::call(HubWindow::Terminal, 1, tool("fetch", json!({"connection": "other", "method": "GET", "path": "/echo"}))));
+    assert_eq!(answered_first(&mut f, id), 0, "the terminal's read waited for an agent's");
+}
+
+#[test]
+fn a_closed_terminal_ends_its_running_requests() {
+    let f = Fx::on();
+    let ids = slow(&f, HubWindow::Terminal, 1);
+    std::thread::sleep(Duration::from_millis(200));
+    f.s.send(Command::HubChatClosed { chat: "vault-terminal:1".into() });
+    loop {
+        if let Event::Finished { id, result: Ok(Outcome::Hub(r)) } = f.rx.recv_timeout(Duration::from_secs(5)).unwrap()
+            && id == ids[0]
+        {
+            assert_eq!(err(r).0, "cancelled");
+            break;
+        }
+    }
+}

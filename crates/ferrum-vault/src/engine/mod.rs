@@ -339,6 +339,8 @@ pub struct CallContext {
     /// A single `fetch`: give up with `rate_limited` rather than wait more than 10 s for a
     /// rate token. Plans and tests wait.
     pub single_fetch: bool,
+    /// The request of a program in a Vault terminal: it runs on workers of its own.
+    pub terminal: bool,
     /// Plans and bulk tests: on `429` / `503` with `Retry-After`, wait what it says (at most
     /// 60 s) and try again, at most 3 times.
     pub retry_rate_limited: bool,
@@ -392,6 +394,10 @@ impl Job {
         matches!(self, Job::Call { ctx, .. } if ctx.single_fetch)
     }
 
+    fn terminal(&self) -> bool {
+        matches!(self, Job::Call { ctx, .. } if ctx.terminal)
+    }
+
     fn run(self, engine: &Engine) {
         match self {
             Job::Call { target, req, ctx, gate, done } => {
@@ -418,6 +424,10 @@ struct PoolState {
 /// calls never take them, so a user's call starts at once however many agent calls run or wait.
 pub const USER_WORKERS: usize = 2;
 
+/// The most requests of Vault terminals running at once, on workers beside the pool: as many as
+/// one key can have at once. None of them is a worker of an agent or of the user's.
+pub const TERMINAL_WORKERS: usize = 8;
+
 /// The most agents' calls running at once in a pool of `workers` (at least 1).
 fn agent_workers(workers: usize) -> usize {
     workers.saturating_sub(USER_WORKERS).max(1)
@@ -442,6 +452,8 @@ pub struct Engine {
     log_error: Mutex<Option<String>>,
     masker: Mutex<Option<(u64, Arc<Masker>)>>,
     pool: Mutex<PoolState>,
+    /// The Vault terminals' queue and workers.
+    terminals: Mutex<PoolState>,
 }
 
 impl Engine {
@@ -457,6 +469,7 @@ impl Engine {
             config,
             masker: Mutex::new(None),
             pool: Mutex::new(PoolState::default()),
+            terminals: Mutex::new(PoolState::default()),
         })
     }
 
@@ -810,7 +823,7 @@ impl Engine {
         let max_wait = ctx.single_fetch.then_some(Duration::from_secs(10));
         let _permit = self
             .limits
-            .acquire(&target.template, target.limits, max_wait, &*self.clock)
+            .acquire_as(if ctx.terminal { limits::Class::Terminal } else { limits::Class::Main }, &target.template, target.limits, max_wait, &*self.clock)
             .map_err(|_| CallError::new(Code::RateLimited, format!("{} is rate limited; try again later", target.template)))?;
 
         let mut url = Zeroizing::new(prepared.url.clone());
@@ -1037,11 +1050,18 @@ impl Engine {
         self.queue(Job::Task(Box::new(f)));
     }
 
+    /// The queue of a class of work, and its most workers.
+    fn pool_of(&self, terminal: bool) -> (&Mutex<PoolState>, usize) {
+        if terminal { (&self.terminals, TERMINAL_WORKERS) } else { (&self.pool, pool_size(self.config.workers)) }
+    }
+
     fn queue(self: &Arc<Self>, job: Job) {
+        let terminal = job.terminal();
+        let (pool, size) = self.pool_of(terminal);
         let spawn = {
-            let mut p = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+            let mut p = pool.lock().unwrap_or_else(|e| e.into_inner());
             p.queue.push_back(job);
-            if p.workers < pool_size(self.config.workers) {
+            if p.workers < size {
                 p.workers += 1;
                 true
             } else {
@@ -1050,10 +1070,10 @@ impl Engine {
         };
         if spawn {
             let me = self.clone();
-            let started = std::thread::Builder::new().name("vault-worker".into()).spawn(move || me.work());
+            let started = std::thread::Builder::new().name("vault-worker".into()).spawn(move || me.work(terminal));
             if started.is_err() {
                 // No thread: run what is queued here rather than lose it.
-                let mut p = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+                let mut p = pool.lock().unwrap_or_else(|e| e.into_inner());
                 p.workers -= 1;
                 let jobs: Vec<Job> = p.queue.drain(..).collect();
                 drop(p);
@@ -1067,11 +1087,12 @@ impl Engine {
     /// A worker: the first queued job it may run (an agent's call only while fewer than
     /// [`agent_workers`] run), until none is left; then it ends. An agent's call left queued
     /// is taken by the worker of the next agent's call that ends.
-    fn work(&self) {
-        let most = agent_workers(pool_size(self.config.workers));
+    fn work(&self, terminal: bool) {
+        let (pool, size) = self.pool_of(terminal);
+        let most = if terminal { size } else { agent_workers(size) };
         loop {
             let (job, agents) = {
-                let mut p = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+                let mut p = pool.lock().unwrap_or_else(|e| e.into_inner());
                 let free = p.agents < most;
                 match p.queue.iter().position(|j| free || !j.agents()).and_then(|i| p.queue.remove(i)) {
                     Some(j) => {
@@ -1089,7 +1110,7 @@ impl Engine {
             };
             job.run(self);
             if agents {
-                let mut p = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+                let mut p = pool.lock().unwrap_or_else(|e| e.into_inner());
                 p.agents -= 1;
             }
         }
