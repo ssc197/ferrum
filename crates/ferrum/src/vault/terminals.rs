@@ -523,15 +523,26 @@ fn turn_on(wb: &mut Workbench, folder: String, name: String) {
 /// The question before the switch goes on; `first` is said before it.
 fn ask_on(wb: &mut Workbench, folder: String, name: String, first: &str) {
     let message = format!("Let programs in Vault terminals of '{}' use {name}?", crate::agent_mode::nav::folder_name(&folder));
-    let detail = format!(
-        "{first}Any program you run in a terminal opened with New Terminal with Vault in this folder, an agent started there included, can then read from this service with your key, without asking you. It cannot change anything and never gets the key."
-    );
+    let detail = question(first, CALLER_CHECK);
     let m = Modal::new(&message, &detail, &["Turn On", "Not Now"], 1, move |wb, _, c| {
         if c == 0 {
             turn_on(wb, folder, name);
         }
     });
     super::show_modal(wb, m);
+}
+
+/// What turning the switch on means. Where a caller from outside the terminal is let in, it says so.
+fn question(first: &str, check: CallerCheck) -> String {
+    let mut s = format!(
+        "{first}Any program you run in a terminal opened with New Terminal with Vault in this folder, an agent started there included, can then read from this service with your key, without asking you. It cannot change anything and never gets the key."
+    );
+    if check != CallerCheck::Enforced {
+        s.push_str("\n\n");
+        s.push_str(check_line(check));
+        s.push('.');
+    }
+    s
 }
 
 /// Why `name` cannot be a variable of a Vault terminal. Names that say where a service is
@@ -729,6 +740,15 @@ mod tests {
         assert!(check_line(CallerCheck::Observed).contains("observed, not enforced yet"));
         assert!(check_line(CallerCheck::Missing).contains("not checked"));
         assert_eq!(check_line(CALLER_CHECK).contains("only programs started in the terminal"), cfg!(target_os = "linux"));
+    }
+
+    /// Turning the switch on is asked with what this system does not check.
+    #[test]
+    fn the_question_says_where_callers_are_not_checked() {
+        assert!(question("Saved. ", CallerCheck::Observed).starts_with("Saved. Any program"));
+        assert!(question("", CallerCheck::Observed).ends_with("is observed, not enforced yet."));
+        assert!(question("", CallerCheck::Missing).ends_with("any program of yours that has the address can use it."));
+        assert!(question("", CallerCheck::Enforced).ends_with("never gets the key."));
     }
 
     #[test]
