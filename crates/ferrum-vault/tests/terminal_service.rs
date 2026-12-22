@@ -331,6 +331,88 @@ fn a_moved_address_turns_the_switch_off_and_a_deleted_key_leaves_nothing() {
     assert_eq!(f.server.requests().len(), 0);
 }
 
+/// Give the key its one environment and a key value (again).
+fn add_instance(f: &mut Fx, value: &str) {
+    let i = Instance::new(&Reference::parse("orders/default").unwrap());
+    f.run(Command::SaveInstance { based_on: None, instance: i, secrets: vec![("token".into(), sv(value))], keep_previous: false, seen: None, test_first: false }).unwrap();
+}
+
+fn delete_instance(f: &mut Fx) {
+    f.run(Command::DeleteInstance { reference: Reference::parse("orders/default").unwrap() }).unwrap();
+}
+
+/// The switch was given for one service: it does not follow the name to another one, whatever
+/// the order of the steps.
+#[test]
+fn an_address_moved_while_the_key_has_no_environment_saved_turns_the_switch_off() {
+    let other = FakeServer::start(Script::default()).unwrap();
+    let base = format!("{}/api", other.origin());
+    // the environment goes: so does the switch, the names stay
+    let mut f = Fx::on();
+    f.names(NAME, Some("ORDERS_BASE_URL"), None).unwrap();
+    delete_instance(&mut f);
+    let u = f.used(NAME).expect("the names stay");
+    assert_eq!((u.on, u.address.as_deref()), (false, Some("ORDERS_BASE_URL")));
+    f.save(|t| t["base_url"] = json!(base));
+    add_instance(&mut f, "another-key-0987654321");
+    assert_eq!(err(f.terminal(get("/echo"))).1, OFF);
+    // turned on with no environment saved, then the address moves
+    delete_instance(&mut f);
+    f.switch(NAME, true).unwrap();
+    f.save(|t| t["base_url"] = json!(format!("{base}/v2")));
+    assert!(!f.used(NAME).unwrap().on);
+    f.switch(NAME, true).unwrap();
+    f.save(|t| t["environments"][0]["base_url"] = json!(base));
+    assert!(!f.used(NAME).unwrap().on, "an environment's own address too");
+    add_instance(&mut f, "another-key-0987654321");
+    assert_eq!(err(f.terminal(get("/echo"))).1, OFF);
+    assert_eq!((other.requests().len(), f.server.requests().len()), (0, 0));
+    // other changes keep it
+    f.switch(NAME, true).unwrap();
+    f.save(|t| t["notes"] = json!("a note"));
+    ok(f.terminal(get("/echo")));
+}
+
+/// The same with the environment deleted while the vault is locked.
+#[test]
+fn a_key_deleted_while_locked_takes_the_switch_along() {
+    let mut f = Fx::on();
+    // (a removal of an instance with keys opens the vault first: it has none here)
+    f.run(Command::RemoveKeys { reference: Reference::parse("orders/default").unwrap() }).unwrap();
+    f.run(Command::Lock).unwrap();
+    delete_instance(&mut f);
+    f.run(Command::Unlock { passphrase: sv(PASS) }).unwrap();
+    assert!(f.used(NAME).is_none_or(|u| !u.on));
+}
+
+/// The switch lives in the vault: an older vault file put in its place while Ferrum runs is not
+/// taken for the one that is open.
+#[test]
+fn an_older_vault_file_put_back_turns_nothing_on_while_ferrum_runs() {
+    let mut f = Fx::on();
+    let old = std::fs::read(f.file("vault.bin")).unwrap();
+    f.switch(NAME, false).unwrap();
+    std::fs::write(f.file("vault.bin"), old).unwrap();
+    err(f.terminal(get("/echo")));
+    assert_eq!(f.server.requests().len(), 0);
+}
+
+#[test]
+fn requests_at_once_never_pass_the_daily_budget() {
+    let f = Fx::new(|t| t["limits"]["per_day"] = json!(3), true, false);
+    let ids: Vec<u64> = (0..40).map(|i| f.s.send(Fx::call(HubWindow::Terminal, i, tool("fetch", get("/echo"))))).collect();
+    let (mut left, mut ran) = (ids.len(), 0);
+    while left > 0 {
+        if let Event::Finished { id, result } = f.rx.recv_timeout(Duration::from_secs(30)).expect("an answer")
+            && ids.contains(&id)
+        {
+            left -= 1;
+            ran += usize::from(matches!(result, Ok(Outcome::Hub(HubReply::Result(_)))));
+        }
+    }
+    assert_eq!((ran, f.server.requests().len()), (3, 3));
+}
+
 #[test]
 fn a_base_moved_in_the_file_and_confirmed_turns_the_switch_off() {
     let mut f = Fx::on();
