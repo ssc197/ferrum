@@ -207,9 +207,10 @@ Every line describes code that is in the tree today.
     - An older Ferrum does not know the rules and does not apply them.
     - The rules are settings of the key, not secrets: an agent can find out which paths ask or are blocked.
 - **Vault terminals: your own programs can read through a key.** Run **New Terminal with Vault** from the
-  command palette, and start your dev server in it. The terminal gets `FERRUM_VAULT_URL`, an address on this
-  computer (`http://127.0.0.1:...`). A request to `$FERRUM_VAULT_URL/<key name>/<path>` goes to the address
-  stored with that key; Ferrum adds the key, so your program and its `.env` file never hold it.
+  command palette, and start your dev server in it. The terminal gets `FERRUM_VAULT_URL`, an address on the
+  computer the terminal runs on (`http://127.0.0.1:...`). A request to
+  `$FERRUM_VAULT_URL/<key name>/<path>` goes to the address stored with that key; Ferrum adds the key, so
+  your program and its `.env` file never hold it.
     1. In the key's menu choose **Allow in Vault Terminals...** This is a switch per key and folder, off by
        default and separate from the agents' switch. No settings file and no file of a repository can turn
        it on. It goes off when the key's address changes. The key's details in the Vault view say whether it
@@ -243,7 +244,12 @@ Every line describes code that is in the tree today.
       into, and that shares a connection with a program of the terminal, is not noticed. On Windows a caller
       from outside is counted, not refused yet. On macOS callers are not checked. There, another program of
       yours that learns the address can use it.
-    - Local windows only: not in WSL, SSH or container windows yet.
+    - In WSL, SSH and container windows the terminal runs on that host, and so does the address: a port of
+      that host which only programs started in that terminal may use, whatever system you run Ferrum on. What
+      they ask comes to your computer, Ferrum adds the key here, and the key never goes to the host. The
+      switch is per folder there too, separate from a folder of the same path on your computer. The address
+      ends when the connection is lost: reconnect, then open a new Vault terminal. An older Ferrum server on
+      the host gives none until you reconnect to update it.
 - Add a key with a name, an address (or a pasted `curl` line) and the key.
 - **Ask the agent to set up a key.** Tell Claude Code or Codex in chat what you need, for example "add a key
   for the staging API". The agent fills in the name, the address and how the key is sent. Ferrum shows this as
