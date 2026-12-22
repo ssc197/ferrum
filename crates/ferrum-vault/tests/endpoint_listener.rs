@@ -1438,6 +1438,67 @@ fn a_remote_terminal_is_served_at_its_own_door_only() {
     f.finish();
 }
 
+/// With remote terminals only, what connects to this machine's own port is closed before it takes
+/// a slot: however many idle connections local programs hold, the terminals are served.
+#[test]
+fn local_connections_take_no_slot_while_only_remote_terminals_have_an_address() {
+    let f = fx_terminals();
+    let t = f.ep().token_text(&f.ep().add_chat_on(Slot(1), listener::Door::Relay(1)).unwrap_or_else(|e| panic!("add: {e}")));
+    let mut idle: Vec<TcpStream> = (0..2 * listener::MAX_TERMINAL_CONNECTIONS).map(|_| connect(f.at())).collect();
+    for c in &mut idle {
+        assert!(read_to_close(c).0.is_empty(), "closed with nothing");
+    }
+    let s = f.stats();
+    assert_eq!((s.no_local, s.connections_open, s.handlers_started, s.busy), (idle.len() as u64, 0, 0, 0), "{s:?}");
+    let mut c = relayed_send(&f, 1, &head_to(&remote_host(), "GET", &format!("/k/{t}/orders/items")));
+    f.ep().answer(f.incoming().id, ok("read"));
+    assert!(text(&read_all(&mut c)).ends_with("read"));
+    // a local terminal beside it is served at the port; gone again, the port is closed again
+    let local = terminal(&f, 2);
+    c = send(f.at(), &head(f.at(), "GET", &format!("/k/{local}/orders"), ""));
+    f.ep().answer(f.incoming().id, ok("local"));
+    assert!(text(&read_all(&mut c)).ends_with("local"));
+    f.ep().remove_chat(Slot(2));
+    assert!(read_to_close(&mut connect(f.at())).0.is_empty());
+    drop((idle, c));
+    f.finish();
+}
+
+/// A terminal's refused request reaches the app marked, whole enough to find a key in it; an
+/// unknown token's does not, nor does one on the agents' address.
+#[test]
+fn a_terminal_s_refused_request_is_handed_on_with_its_refusal() {
+    let f = fx_terminals();
+    let t = terminal(&f, 1);
+    let at = f.at();
+    let cases = |t: &str| {
+        [
+            (head(at, "OPTIONS", &format!("/k/{t}/orders/x"), "X-K: needle\r\n"), 405),
+            (head(at, "GET", &format!("/k/{t}/Orders/x"), "X-K: needle\r\n"), 404),
+            (head(at, "GET", &format!("/k/{t}/orders/x"), "Origin: http://x\r\nX-K: needle\r\n"), 403),
+            (head(at, "POST", &format!("/k/{t}/orders/x"), "Transfer-Encoding: chunked\r\n") + "3\r\nnee\r\n3;x=y\r\ndle\r\n0\r\n\r\n", 501),
+            (head(at, "GET", &format!("/k/{t}/orders/x"), "Content-Length: 6\r\n") + "needle", 400),
+            (head(at, "GET", &format!("/k/{t}/orders/x"), "X-Tab: a\tb\r\nX-K: needle\r\n"), 400),
+            (format!("GET /k/{t}/orders HTTP/1.1\nHost: {at}\nX-K: needle\n\n"), 400),
+        ]
+    };
+    for (req, status) in cases(&t) {
+        let mut c = send(at, &req);
+        let r = f.incoming();
+        let refused = r.refused.clone().unwrap_or_else(|| panic!("marked: {req}"));
+        assert_eq!((r.slot, refused.status), (Slot(1), status), "{req}");
+        assert!(r.headers.iter().any(|(k, v)| k == "x-k" && v == "needle") || r.body.as_deref() == Some("needle"), "{req}");
+        assert!(!format!("{r:?}").contains("needle"));
+        f.ep().answer(r.id, refused);
+        assert!(text(&read_all(&mut c)).starts_with(&format!("HTTP/1.1 {status} ")), "{req}");
+    }
+    for (req, status) in cases(&"Q".repeat(43)) {
+        assert!(text(&read_all(&mut send(at, &req))).starts_with(&format!("HTTP/1.1 {status} ")), "{req}");
+    }
+    f.nothing_incoming(Duration::from_millis(50));
+    f.finish();
+}
+
 #[test]
 fn a_chat_s_token_and_a_terminal_s_never_stand_in_for_each_other() {
     let f = fx_terminals();
@@ -1455,8 +1516,8 @@ fn a_chat_s_token_and_a_terminal_s_never_stand_in_for_each_other() {
     f.finish();
 }
 
-/// What a browser sends is refused before the token is looked at: the same bytes for a live
-/// token and for none.
+/// What a browser sends is refused with the same bytes for a live token and for none. With a live
+/// one the app only looks at it for a stored key, and gives the refusal it had.
 #[test]
 fn a_browser_is_refused_the_same_whatever_the_token() {
     let f = fx_terminals();
@@ -1464,17 +1525,23 @@ fn a_browser_is_refused_the_same_whatever_the_token() {
     let at = f.at();
     let wrong_host = |t: &str| format!("GET /k/{t}/orders HTTP/1.1\r\nHost: localhost:{}\r\n\r\n", at.port());
     let mut answers = std::collections::BTreeSet::new();
-    for t in [t, "B".repeat(43)] {
-        for h in ["Origin: http://x.example", "Referer: http://x.example/", "Sec-Fetch-Site: same-origin", "Sec-Fetch-Dest: empty", "Sec-Fetch-User: ?1", "Access-Control-Request-Method: GET"] {
-            let mut s = send(at, &head(at, "GET", &format!("/k/{t}/orders"), &format!("Sec-Fetch-Mode: cors\r\n{h}\r\n")));
+    for (t, live) in [(t, true), ("B".repeat(43), false)] {
+        let mut answer = |mut s: TcpStream| {
+            if live {
+                let r = f.incoming();
+                f.ep().answer(r.id, r.refused.clone().unwrap_or_else(|| panic!("marked as refused")));
+            }
             answers.insert(String::from_utf8_lossy(&read_all(&mut s)).into_owned());
+        };
+        for h in ["Origin: http://x.example", "Referer: http://x.example/", "Sec-Fetch-Site: same-origin", "Sec-Fetch-Dest: empty", "Sec-Fetch-User: ?1", "Access-Control-Request-Method: GET"] {
+            answer(send(at, &head(at, "GET", &format!("/k/{t}/orders"), &format!("Sec-Fetch-Mode: cors\r\n{h}\r\n"))));
         }
-        answers.insert(String::from_utf8_lossy(&read_all(&mut send(at, &wrong_host(&t)))).into_owned());
+        answer(send(at, &wrong_host(&t)));
     }
     assert_eq!(answers.len(), 1, "{answers:?}");
     assert!(answers.iter().all(|a| a.contains(" 403 ")), "{answers:?}");
-    let s = f.stats();
-    assert_eq!((s.token_compares, s.requests), (0, 0));
+    assert_eq!(f.stats().requests, 7, "the live token's only");
+    f.nothing_incoming(Duration::from_millis(50));
     f.finish();
 }
 

@@ -115,7 +115,15 @@
 //! there; the shell is a process of that host, which this one could not look up). So a relayed
 //! stream is not asked about here, and its token works on that terminal's streams only: not on
 //! another terminal's, and not on this listener's own port, whose callers are checked as above. The [`MAX_TERMINAL_CONNECTIONS`] are the only bound: there is no share
-//! per door.
+//! per door. While remote terminals are the only ones, no token works on this listener's own
+//! port, and what connects there is closed on the accept thread, before anything is read and
+//! before it takes a slot from them.
+//!
+//! **A refused request of a terminal is handed on too** ([`Request::refused`]), once its token is
+//! a live terminal's and its caller is let in: a stored key in it ends the terminal's address
+//! whatever the request was refused for, and only the app's service can tell. The rest of its
+//! head and its body are read for that, within bounds (`http::rest_of_refused`). Its
+//! answer is the refusal it had. One that finds every slot taken is not read at all.
 //!
 //! Nothing from the socket and no token is ever logged, put in an error or a `Debug` output.
 
@@ -265,6 +273,10 @@ pub struct Request {
     /// user's key notice. Judged here, the one place that holds the token; a flag only.
     pub key_in_header: bool,
     pub body: Option<String>,
+    /// A terminal's request the listener refuses, with its answer: only to be looked at for a
+    /// stored key (`translate::to_check`), never served. `rest` is then the target or the
+    /// whole request line, and the texts are what arrived, unchecked.
+    pub refused: Option<Response>,
 }
 
 /// The shape only: the rest, the query and the body by length, the headers by name.
@@ -282,6 +294,7 @@ impl fmt::Debug for Request {
             .field("headers", &names.len())
             .field("key_in_header", &self.key_in_header)
             .field("body", &self.body.as_ref().map(String::len))
+            .field("refused", &self.refused.as_ref().map(|r| r.status))
             .finish()
     }
 }
@@ -294,6 +307,8 @@ pub struct Stats {
     pub accepts: u64,
     /// Connections answered `503` because [`MAX_CONNECTIONS`] were open.
     pub busy: u64,
+    /// Connections to the terminals' own port closed because no token works there.
+    pub no_local: u64,
     /// Relayed connections handed to [`Endpoint::serve_stream`] (counted apart: the caller's
     /// user was checked by the server on its host).
     pub relayed: u64,
@@ -347,6 +362,7 @@ struct Counters {
     accept_returns: AtomicU64,
     accepts: AtomicU64,
     busy: AtomicU64,
+    no_local: AtomicU64,
     relayed: AtomicU64,
     relayed_busy: AtomicU64,
     connections_open: AtomicU64,
@@ -419,6 +435,8 @@ struct Pending {
 
 struct State {
     chats: Vec<Chat>,
+    /// A token of this listener's own port was given once.
+    had_local: bool,
     pending: HashMap<u64, Pending>,
     /// Every open connection, to count it and to end it on `stop`.
     conns: HashMap<u64, Open>,
@@ -499,6 +517,7 @@ impl Shared {
     fn insert_chat(&self, slot: Slot, door: Door, digest: [u8; 32]) {
         let mut st = lock(&self.st);
         st.chats.retain(|c| c.slot != slot);
+        st.had_local |= door == Door::Local;
         st.chats.push(Chat { slot, door, digest, shell: None });
     }
 
@@ -523,6 +542,23 @@ impl Shared {
             Caller::Unknown => add(&self.n.caller_unknown),
         }
         CALLER_CHECK != CallerCheck::Enforced
+    }
+
+    /// Whether a connection to the terminals' own port can only be a stranger's: no token works
+    /// there. (With the last local terminal's address just over and no remote one left, a program
+    /// of it still gets the `404`: there is nobody whose slots it could take.)
+    fn nobody_local(&self) -> bool {
+        let st = lock(&self.st);
+        self.clients == Clients::Programs && !st.chats.iter().any(|c| c.door == Door::Local) && !(st.chats.is_empty() && st.had_local)
+    }
+
+    /// The terminal of a request that is refused, from its `head`: None for an agents' address,
+    /// an unknown token or a caller that is not let in.
+    fn refused_of(&self, head: &[u8], door: Door, peer: Option<SocketAddr>) -> Option<Slot> {
+        if self.clients == Clients::Agents {
+            return None;
+        }
+        self.lookup(http::token_in(head)?, door).filter(|slot| self.caller_ok(*slot, door, peer))
     }
 
     /// The bound on connections, and what one more is told.
@@ -600,6 +636,7 @@ impl Endpoint {
             stopping: AtomicBool::new(false),
             st: Mutex::new(State {
                 chats: Vec::new(),
+                had_local: false,
                 pending: HashMap::new(),
                 conns: HashMap::new(),
                 handlers: Vec::new(),
@@ -803,6 +840,7 @@ impl Endpoint {
             accept_returns: g(&n.accept_returns),
             accepts: g(&n.accepts),
             busy: g(&n.busy),
+            no_local: g(&n.no_local),
             relayed: g(&n.relayed),
             relayed_busy: g(&n.relayed_busy),
             connections_open: g(&n.connections_open),
@@ -948,6 +986,11 @@ fn accept_loop(sh: &Arc<Shared>, l: &TcpListener) {
             }
         };
         add(&sh.n.accepts);
+        if sh.nobody_local() {
+            add(&sh.n.no_local);
+            let _ = s.shutdown(Shutdown::Both);
+            continue;
+        }
         // The caller's user, before a slot is taken and before any byte is read: another
         // user can never hold a slot. Linux fails closed when it cannot tell.
         let refuse = match sh.owner(peer) {
@@ -1114,18 +1157,44 @@ fn watch(sh: &Arc<Shared>, s: &dyn Conn, id: u64) {
     }
 }
 
-/// One connection, local or relayed: `host` is the `Host` it must name, `door` the tokens it
-/// may present, `conn` its slot, `peer` the caller's address (None: relayed).
-fn handle_one(sh: &Arc<Shared>, s: &mut dyn Conn, host: &str, door: Door, conn: u64, peer: Option<SocketAddr>) {
+/// A request to hand on, as read from its connection.
+struct Taken {
+    slot: Slot,
+    method: Method,
+    name: Option<String>,
+    rest: Option<String>,
+    raw_query: Option<String>,
+    headers: Vec<(String, String)>,
+    key_in_header: bool,
+    body: Option<String>,
+    refused: Option<Response>,
+}
+
+impl Taken {
+    /// A terminal's request refused with `r`. (A `GET`: the listener's refusals are written whole.)
+    fn refused(slot: Slot, r: Response, target: String, headers: Vec<(String, String)>, body: &[u8]) -> Taken {
+        let body = (!body.is_empty()).then(|| String::from_utf8_lossy(body).into_owned());
+        Taken { slot, method: Method::Get, name: None, rest: Some(target), raw_query: None, headers, key_in_header: false, body, refused: Some(r) }
+    }
+}
+
+/// Reads one request. None: it was refused and answered here.
+fn read_one(sh: &Shared, s: &mut dyn Conn, host: &str, door: Door, peer: Option<SocketAddr>) -> Option<Taken> {
     let now = Instant::now;
-    // Checks 1 to 5 and the head's framing; the browser checks before any token.
-    let head = match http::read_head_for(s, &now, host, sh.clients) {
+    // Checks 1 to 5 and the head's framing; the browser checks before any token. The
+    // answer to a refused head is the same whatever its token.
+    let head = match http::read_head_kept(s, &now, host, sh.clients) {
         Ok(h) => h,
-        Err(r) => {
+        Err((r, mut bytes)) => {
             add(&sh.n.refused_head);
+            if let Some(slot) = sh.refused_of(&bytes, door, peer) {
+                let body = http::rest_of_refused(s, &mut bytes, &now);
+                let (line, headers) = http::lines_of(&bytes);
+                return Some(Taken::refused(slot, r.response(), line, headers, &body));
+            }
             // A 408 after a read timeout may fail to write on Windows: ignored.
             finish(sh, s, &r.response(), false);
-            return;
+            return None;
         }
     };
     #[cfg(feature = "test-hooks")]
@@ -1135,28 +1204,53 @@ fn handle_one(sh: &Arc<Shared>, s: &mut dyn Conn, host: &str, door: Door, conn: 
     // Check 6.
     let Some(target) = http::split_target(&head.target) else {
         add(&sh.n.bad_targets);
+        if let Some(slot) = sh.refused_of(head.target.as_bytes(), door, peer) {
+            let body = http::read_body_kept(s, &head, &now).map_or_else(|(_, b)| b, |b| b.unwrap_or_default().into_bytes());
+            return Some(Taken::refused(slot, not_found(), head.target.clone(), head.headers.clone(), &body));
+        }
         finish(sh, s, &not_found(), false);
-        return;
+        return None;
     };
     let Some(slot) = sh.lookup(target.token, door) else {
         add(&sh.n.bad_tokens);
         finish(sh, s, &not_found(), false);
-        return;
+        return None;
     };
     // The caller of a terminal's token: the same answer as an unknown token.
     if !sh.caller_ok(slot, door, peer) {
         finish(sh, s, &not_found(), false);
-        return;
+        return None;
     }
     // The rest of 7: only now is the body read.
-    let body = match http::read_body(s, &head, &now) {
+    let body = match http::read_body_kept(s, &head, &now) {
         Ok(b) => b,
-        Err(r) => {
+        Err((r, bytes)) => {
             add(&sh.n.refused_body);
+            if sh.clients == Clients::Programs {
+                return Some(Taken::refused(slot, r.response(), head.target.clone(), head.headers.clone(), &bytes));
+            }
             finish(sh, s, &r.response(), false);
-            return;
+            return None;
         }
     };
+    Some(Taken {
+        slot,
+        method: head.method,
+        name: target.name.map(str::to_string),
+        rest: target.rest.map(str::to_string),
+        raw_query: target.raw_query.map(str::to_string),
+        headers: head.headers.clone(),
+        key_in_header: target.name == Some(crate::propose::SEGMENT) && super::translate::key_in_credential_header(&head.headers, target.token),
+        body,
+        refused: None,
+    })
+}
+
+/// One connection, local or relayed: `host` is the `Host` it must name, `door` the tokens it
+/// may present, `conn` its slot, `peer` the caller's address (None: relayed).
+fn handle_one(sh: &Arc<Shared>, s: &mut dyn Conn, host: &str, door: Door, conn: u64, peer: Option<SocketAddr>) {
+    let Some(read) = read_one(sh, s, host, door, peer) else { return };
+    let (slot, method) = (read.slot, read.method);
     let (tx, rx) = mpsc::sync_channel(2);
     let id = {
         let mut st = lock(&sh.st);
@@ -1174,18 +1268,8 @@ fn handle_one(sh: &Arc<Shared>, s: &mut dyn Conn, host: &str, door: Door, conn: 
         finish(sh, s, &not_found(), false);
         return;
     };
-    let req = Request {
-        id,
-        slot,
-        door,
-        method: head.method,
-        name: target.name.map(str::to_string),
-        rest: target.rest.map(str::to_string),
-        raw_query: target.raw_query.map(str::to_string),
-        headers: head.headers.clone(),
-        key_in_header: target.name == Some(crate::propose::SEGMENT) && super::translate::key_in_credential_header(&head.headers, target.token),
-        body,
-    };
+    let Taken { name, rest, raw_query, headers, key_in_header, body, refused: refusal, .. } = read;
+    let req = Request { id, slot, door, method, name, rest, raw_query, headers, key_in_header, body, refused: refusal };
     add(&sh.n.requests);
     if sh.incoming.send(Incoming::Request(Box::new(req))).is_err() {
         lock(&sh.st).pending.remove(&id);
@@ -1208,7 +1292,7 @@ fn handle_one(sh: &Arc<Shared>, s: &mut dyn Conn, host: &str, door: Door, conn: 
             }
             Ok(Reply::Answer(r)) => {
                 add(&sh.n.served);
-                break (r, head.method == Method::Head);
+                break (r, method == Method::Head);
             }
             // The chat was removed (counted there): the unknown-token answer.
             Ok(Reply::Unknown) => break (not_found(), false),

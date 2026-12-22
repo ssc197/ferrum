@@ -450,13 +450,28 @@ fn request(wb: &mut Workbench, r: Request) {
     let Some(folder) = t.slots.get(&r.slot.0).filter(|o| !o.over).map(|o| o.folder.clone()) else {
         return answer(wb, epoch, id, not_found());
     };
-    let tool = match translate::to_call_flagged(r.method, r.name.as_deref(), r.rest.as_deref(), r.raw_query.as_deref(), &r.headers, r.body, r.key_in_header) {
-        // a terminal proposes no key
-        Ok(ToolCall::Propose(_)) => return answer(wb, epoch, id, refuse("denied", vhub::TERMINAL_READS_ONLY)),
-        Ok(t) => t,
-        Err(refusal) => return answer(wb, epoch, id, refusal),
+    let call = match r.refused {
+        Some(refusal) => Err(refusal),
+        None => match translate::to_call_flagged(r.method, r.name.as_deref(), r.rest.as_deref(), r.raw_query.as_deref(), &r.headers, r.body.clone(), r.key_in_header) {
+            // a terminal proposes no key
+            Ok(ToolCall::Propose(_)) => Err(refuse("denied", vhub::TERMINAL_READS_ONLY)),
+            call => call,
+        },
+    };
+    // A request refused here still goes to the service, which can tell a stored key in it: that
+    // ends the address whatever the request asked for. Nothing of it can be sent.
+    let (tool, refusal) = match call {
+        Ok(t) => (t, None),
+        Err(refusal) => {
+            let target = format!("/{}{}?{}", r.name.unwrap_or_default(), r.rest.unwrap_or_default(), r.raw_query.unwrap_or_default());
+            (translate::to_check(target, r.headers, r.body), Some(refusal))
+        }
     };
     if !vault_open(wb) {
+        // (the stored keys are not known now)
+        if let Some(refusal) = refusal {
+            return answer(wb, epoch, id, refusal);
+        }
         answer(wb, epoch, id, refuse("vault_locked", ""));
         return tell_locked(wb);
     }
@@ -464,11 +479,13 @@ fn request(wb: &mut Workbench, r: Request) {
     let turn = ui(wb).terminals.next_rpc;
     let slot = r.slot.0;
     let call = HubCall { chat: chat_of(slot), who: WHO.into(), turn, folder: Some(folder), window: HubWindow::Terminal, mode: ChatMode::Asking, tool };
+    let instead = refusal.clone();
     let sent = super::send(wb, Command::HubCall(Box::new(call)), move |wb, _, res| {
         let is = |c: &str| matches!(&res, Ok(Outcome::Hub(HubReply::Error { code, .. })) if code == c);
         let (locked, key) = (is("vault_locked"), is("secret_in_request"));
-        answer(wb, epoch, id, translate::of_rpc(&rpc_of(&rpc, res), head_only));
-        if locked {
+        let checked_only = instead.is_some();
+        answer(wb, epoch, id, instead.filter(|_| !key).unwrap_or_else(|| translate::of_rpc(&rpc_of(&rpc, res), head_only)));
+        if locked && !checked_only {
             tell_locked(wb);
         }
         // (after the answer: it is the last one this terminal's address gives)
@@ -479,7 +496,7 @@ fn request(wb: &mut Workbench, r: Request) {
     if sent != 0 {
         tui(wb).calls.insert(sent);
     } else {
-        answer(wb, epoch, id, translate::of_rpc(&vhub::tool_error(&json!(turn), "vault_locked", ""), head_only));
+        answer(wb, epoch, id, refusal.unwrap_or_else(|| translate::of_rpc(&vhub::tool_error(&json!(turn), "vault_locked", ""), head_only)));
     }
 }
 

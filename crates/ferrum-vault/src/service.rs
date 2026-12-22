@@ -587,6 +587,28 @@ fn basic_targets(model: &Connections, folders: &Folders, folder: Option<&str>) -
     on.flat_map(|t| model.instances_of(&t.name).filter_map(|i| target_of(t, i, &BTreeMap::new()).ok())).collect()
 }
 
+/// The connection a `fetch` names, on for the folder, and what it is sent to; or the refusal.
+#[allow(clippy::type_complexity)]
+fn fetch_target<'a>(folder: Option<&'a str>, a: &FetchArgs, copy: &Sealed, model: &'a Connections, folders: &Folders, unknown: &dyn Fn() -> String) -> Result<(&'a str, Reference, &'a Template, Target), (ToolCode, String)> {
+    let missing = || (ToolCode::UnknownConnection, unknown());
+    let folder = folder.ok_or_else(missing)?;
+    // A one-segment name names a single connection only: never
+    // a guess among environments. A template on for the folder that has more says why; one
+    // that is off answers as a missing one.
+    let r = match model.template(&a.connection) {
+        Some(t) if model::is_single(t) => Reference::new(&t.name, None, &t.environments[0].name),
+        Some(t) if folders.is_on(folder, &t.name) && t.environments.len() >= 2 => return Err((ToolCode::UnknownConnection, ONE_ENVIRONMENT_ONLY.replace("{name}", &t.name))),
+        _ => Reference::parse(&a.connection),
+    }
+    .map_err(|_| missing())?;
+    let (Some(t), Some(i)) = (model.template(&r.template), model.instance(&r)) else { return Err(missing()) };
+    if !folders.is_on(folder, &t.name) {
+        return Err(missing());
+    }
+    let target = target_of(t, i, &copy.ca).map_err(|e| (ToolCode::BadRequest, clean(&e)))?;
+    Ok((folder, r, t, target))
+}
+
 /// The secrets of a save: fields of the template, each once, each a value that can be kept.
 fn check_secrets(t: &Template, r: &Reference, secrets: &[(String, SecretValue)]) -> Result<(), Failure> {
     let fields = t.secret_fields();
@@ -5727,25 +5749,17 @@ impl State {
             self.key_in_arguments(call, "fetch", &on);
             return err(ToolCode::SecretInRequest, key_sent(call.window).to_string());
         }
-        let Some(folder) = call.folder.as_deref() else { return err(ToolCode::UnknownConnection, unknown()) };
-        // A one-segment name names a single connection only: never
-        // a guess among environments. A template on for the folder that has more says why; one
-        // that is off answers as a missing one.
-        let parsed = match model.template(&a.connection) {
-            Some(t) if model::is_single(t) => Reference::new(&t.name, None, &t.environments[0].name),
-            Some(t) if folders.is_on(folder, &t.name) && t.environments.len() >= 2 => return err(ToolCode::UnknownConnection, ONE_ENVIRONMENT_ONLY.replace("{name}", &t.name)),
-            _ => Reference::parse(&a.connection),
-        };
-        let Ok(r) = parsed else { return err(ToolCode::UnknownConnection, unknown()) };
-        let (Some(t), Some(i)) = (model.template(&r.template), model.instance(&r)) else {
-            return err(ToolCode::UnknownConnection, unknown());
-        };
-        if !folders.is_on(folder, &t.name) {
-            return err(ToolCode::UnknownConnection, unknown());
-        }
-        let target = match target_of(t, i, &copy.ca) {
-            Ok(target) => target,
-            Err(e) => return err(ToolCode::BadRequest, clean(&e)),
+        // A terminal's request that holds a stored key is refused for that, before any other
+        // reason to refuse it: each of them would leave the terminal's address working.
+        let held = terminal
+            && self.engine().is_ok_and(|e| e.holds_secret_in(&basic_targets(model, folders, call.folder.as_deref()), Some(&a.request), &[a.connection.as_str(), a.reason.as_deref().unwrap_or("")]));
+        let (folder, r, t, target) = match fetch_target(call.folder.as_deref(), a, copy, model, folders, &unknown) {
+            Ok(found) => found,
+            Err(_) if held => {
+                self.key_in_arguments(call, "fetch", &[]);
+                return err(ToolCode::SecretInRequest, key_sent(call.window).to_string());
+            }
+            Err((code, message)) => return err(code, message),
         };
         // the record from here on names the connection (the copy's reference) and says whether
         // the request is a write, as the read-only check below judges it
@@ -5754,9 +5768,9 @@ impl State {
         let Ok(engine) = self.engine() else { return err(ToolCode::VaultLocked, HUB_LOCKED.to_string()) };
         let why = |w: &str| CallContext { who: clean(&call.who), why: w.to_string(), single_fetch: true, terminal, ..CallContext::default() };
         // A terminal's program only reads, whatever the key allows: only GET and HEAD (not a
-        // POST the key counts as a read), refused as a chat's in Plan is, before anything else
-        // is looked at.
-        if terminal && (access || !(a.request.method.eq_ignore_ascii_case("GET") || a.request.method.eq_ignore_ascii_case("HEAD"))) {
+        // POST the key counts as a read), refused as a chat's in Plan is, before anything but a
+        // stored key in it is looked at.
+        if terminal && !held && (access || !(a.request.method.eq_ignore_ascii_case("GET") || a.request.method.eq_ignore_ascii_case("HEAD"))) {
             let e = CallError::new(Code::Denied, crate::hub::TERMINAL_READS_ONLY);
             self.hub_record = Some(CallRecord::of_entry(&engine.log_refused(&target, &a.request, &why("refused: Vault terminals only read"), &e), access));
             return Some(engine_error(&e, false));
@@ -5769,7 +5783,7 @@ impl State {
             return Some(engine_error(&e, true));
         }
         // Then every string the agent gave, before the request is built from it
-        if engine.holds_secret(Some(&a.request), &[a.connection.as_str(), a.reason.as_deref().unwrap_or("")]) {
+        if held || engine.holds_secret(Some(&a.request), &[a.connection.as_str(), a.reason.as_deref().unwrap_or("")]) {
             let e = CallError::new(Code::SecretInRequest, key_sent(call.window));
             self.hub_record = Some(CallRecord::of_entry(&engine.log_refused(&target, &a.request, &why("refused"), &e), access));
             self.spend(call);
