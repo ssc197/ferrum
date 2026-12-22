@@ -1,0 +1,13 @@
+# Limits of scripts/size-limits.py. A limit is the baseline plus the margin.
+# To allow growth on purpose, replace the baseline with the newly measured value (the failing check prints the line)
+# and commit it with the change that needs it.
+#
+# Baselines: x86_64 Linux, Rust 1.100.0, the build the Linux packages ship. The two times are those of one
+# 8-thread machine; their margin is wide because a busy machine can double them.
+#
+# name              baseline   margin
+binary_bytes        45074056   10%
+memory_folder_kb    11128      10%
+memory_file_kb      12088      10%
+start_cpu_ms        20         200%
+redraw_ms           2.3        200%
