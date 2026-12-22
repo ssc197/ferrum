@@ -206,8 +206,9 @@ Every line describes code that is in the tree today.
       path for everything: rules cannot tell its operations apart. Leave such a key on "ask".
     - An older Ferrum does not know the rules and does not apply them.
     - The rules are settings of the key, not secrets: an agent can find out which paths ask or are blocked.
-- **Vault terminals: your own programs can read through a key.** Run **New Terminal with Vault** from the
-  command palette, and start your dev server in it. The terminal gets `FERRUM_VAULT_URL`, an address on the
+- **Vault terminals: your own programs can read through a key.** Run **New Terminal with Vault** and start
+  your dev server in it. It is behind the arrow beside **+** in the terminal panel, the **New Vault Terminal**
+  button of the Vault view, the Terminal menu, the terminal's right-click menu and the command palette. The terminal gets `FERRUM_VAULT_URL`, an address on the
   computer the terminal runs on (`http://127.0.0.1:...`). A request to
   `$FERRUM_VAULT_URL/<key name>/<path>` goes to the address stored with that key; Ferrum adds the key, so
   your program and its `.env` file never hold it.

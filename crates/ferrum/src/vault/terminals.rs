@@ -50,6 +50,9 @@ use std::rc::{Rc, Weak};
 use std::sync::mpsc::Receiver;
 
 pub const VARIABLE: &str = "FERRUM_VAULT_URL";
+/// "New Terminal with Vault": registered while the Vault is on, so the menus and buttons that run it
+/// are there only then.
+pub const NEW_COMMAND: &str = "workbench.action.terminal.newWithVault";
 /// The value of a key's fake-key variable: a program that insists on a key gets this, and Ferrum
 /// drops it from the request.
 pub const FAKE_KEY: &str = "not-a-real-key-ferrum-vault-adds-it";
@@ -60,6 +63,8 @@ const LOCKED_TEXT: &str = "A program in a Vault terminal asked for a key. The va
 const KEY_SENT_TOAST: &str = "vault.terminal.key";
 /// The program sent a key it should not have. It names no key: nor does the call log's line.
 pub const KEY_SENT_TEXT: &str = "A program in a Vault terminal sent a stored key itself. Nothing was sent to the service, and the address of that terminal is off now. Remove the key from .env or the app's settings, then open a new Vault terminal.";
+/// Said when a Vault terminal opens and no key may be used in it.
+pub const NO_KEY_ALLOWED: &str = "No key is allowed in Vault terminals for this folder yet. In the Vault view, open the key's ... menu and choose Allow in Vault Terminals...";
 /// Said wherever the variables change.
 pub const OPEN_ONES_KEEP: &str = "Terminals already open keep their old variables.";
 
@@ -275,6 +280,18 @@ pub fn grant(wb: &mut Workbench) -> Result<Grant, String> {
     let live = Rc::new(Cell::new(true));
     t.slots.insert(slot, Open { folder, root, live: Rc::downgrade(&live), generation, closer: None, over: false });
     Ok(Grant { env, remote, lease: Lease { slot, live } })
+}
+
+/// A Vault terminal just opened: says how to allow a key when this folder has none for it. A vault
+/// that is not open says nothing: its switches are not known.
+pub fn opened(wb: &mut Workbench) {
+    let Some(folder) = super::folder_key(wb) else { return };
+    let Some(snap) = ui(wb).snap.as_deref().filter(|s| matches!(s.vault, VaultState::Open)) else { return };
+    // (a switch of a key that is gone, or that has environments now, lets nothing through)
+    let usable = |name: &str| snap.connections.template(name).is_some_and(ferrum_vault::model::is_single);
+    if !snap.terminals.get(&folder).into_iter().flatten().any(|(name, u)| u.on && usable(name)) {
+        wb.notify(Level::Info, NO_KEY_ALLOWED);
+    }
 }
 
 /// The terminal was asked for on the remote host; `closer` ends its address there.
@@ -523,7 +540,7 @@ fn tell_locked(wb: &mut Workbench) {
 
 pub fn register(wb: &mut Workbench) {
     use crate::commands::Command as Cmd;
-    wb.commands.register(Cmd::new("workbench.action.terminal.newWithVault", "New Terminal with Vault", |wb, cx, _| new_terminal(wb, cx)).category("Terminal"));
+    wb.commands.register(Cmd::new(NEW_COMMAND, "New Terminal with Vault", |wb, cx, _| new_terminal(wb, cx)).category("Terminal"));
     wb.commands.register(Cmd::new("vault.allowInTerminals", "Allow in Vault Terminals...", allow).hidden());
     wb.commands.register(Cmd::new("vault.useInDevServer", "Use in Dev Server...", use_in_dev_server).hidden());
 }
@@ -789,6 +806,7 @@ pub fn dump(wb: &Workbench) -> Value {
         "unknown": s.caller_unknown,
         "badTokens": s.bad_tokens,
         "whyNot": why_not_new(wb),
+        "button": ui(wb).terminal_button.map(|r| [r.x, r.y, r.w, r.h]),
         "toldLocked": t.told_locked,
     })
 }

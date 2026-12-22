@@ -734,3 +734,152 @@ fn a_program_that_asks_without_a_pause_does_not_repaint_the_window() {
         assert!(painted <= 20, "{path}: {painted} redraws for {n} requests");
     }
 }
+
+// ------------------------------------------------------------------ the ways to open one
+
+const WITH_VAULT: &str = "New Terminal with Vault";
+const ARROW: &str = "New Terminal Options";
+const TIPS: &str = "/panelViews/1/state/tips";
+/// The Terminal menu of the menu bar, by the keyboard: from the editor, back three parts to the
+/// title bar, two left of the command centre.
+const TERMINAL_MENU: &str = "cmd workbench.action.focusFirstEditorGroup\ncmd workbench.action.focusPreviousPart\ncmd workbench.action.focusPreviousPart\ncmd workbench.action.focusPreviousPart\nkey left\nkey left\nkey enter\nsettle\n";
+
+/// The labels of the open popup menu (null: none).
+fn menu(e: &Env, name: &str) -> Value {
+    state(e, name)["contextMenu"].clone()
+}
+
+/// The terminal panel's buttons as last painted: (tooltip, rect pointer).
+fn buttons(s: &Value) -> Vec<String> {
+    s.pointer(TIPS).and_then(Value::as_array).into_iter().flatten().filter_map(|t| t["tip"].as_str().map(str::to_string)).collect()
+}
+
+fn tools_shell() -> Env {
+    setup(&[key_at("http://127.0.0.1:9", NAME, true)], &[on(NAME)])
+}
+
+/// Two ordinary terminals, so that the list with its buttons is shown.
+const TWO: &str = "cmd workbench.action.terminal.new\nwait-term 20000 $\ncmd workbench.action.terminal.new\nwait-for 20000 /panelViews/1/state/tabs/1 != null\nwait-term 20000 $\nsettle\n";
+
+#[test]
+fn the_arrow_beside_new_opens_a_menu_at_the_button() {
+    let e = tools_shell();
+    let first = format!("{SHOWN}{}{TWO}{}", unlock(), dump(&e, "panel.json"));
+    passes(run(&e, &first));
+    let found = buttons(&state(&e, "panel.json"));
+    let i = found.iter().position(|t| t == ARROW).unwrap_or_else(|| panic!("no arrow: {found:?}"));
+    assert_eq!(found.iter().position(|t| t == "New Terminal"), Some(i - 1), "beside New");
+    let s = format!(
+        "{SHOWN}{}{TWO}click-at {TIPS}/{i}/rect\nsettle\n{}key down\nkey down\nkey enter\n{READY}wait-for 10000 /vault/terminals/open == 1\n{}",
+        unlock(),
+        dump(&e, "menu.json"),
+        dump(&e, "s.json"),
+    );
+    passes(run(&e, &s));
+    assert_eq!(menu(&e, "menu.json"), json!(["New Terminal", WITH_VAULT]));
+    let open = state(&e, "menu.json");
+    let n = |v: &Value, i: usize| v[i].as_f64().unwrap();
+    let (arrow, shown) = (&open.pointer(TIPS).unwrap()[i]["rect"], &open["popupMenu"]["rect"]);
+    // its left edge at the arrow's, or moved left only as far as the window needs
+    assert!(n(shown, 0) <= n(arrow, 0) + 1.0 && n(shown, 0) + n(shown, 2) >= n(arrow, 0), "{shown} {arrow}");
+    assert!((n(shown, 1) - (n(arrow, 1) + n(arrow, 3))).abs() <= n(shown, 3) + n(arrow, 3) + 4.0, "{shown} {arrow}");
+    let s = state(&e, "s.json");
+    assert_eq!((tabs(&s).len(), &tabs(&s)[2]["vault"]), (3, &json!("Vault: ")));
+}
+
+#[test]
+fn the_terminals_right_click_menu_and_the_terminal_menu_open_one() {
+    let e = tools_shell();
+    let s = format!(
+        "{SHOWN}{}cmd workbench.action.terminal.new\nwait-term 20000 $\nsettle\ntrclick 0 0\nsettle\n{}key escape\n{TERMINAL_MENU}{}",
+        unlock(),
+        dump(&e, "right.json"),
+        dump(&e, "bar.json"),
+    );
+    passes(run(&e, &s));
+    let right = menu(&e, "right.json");
+    assert!(right.as_array().is_some_and(|a| a.iter().any(|l| l == WITH_VAULT)), "{right}");
+    let bar = state(&e, "bar.json");
+    assert_eq!(bar["menuOpen"], "Terminal", "{}", bar["chromeFocus"]);
+    assert_eq!(bar["popupMenu"]["rows"].as_array().map(Vec::len), Some(3), "New, New with Vault, Toggle");
+    // each menu's entry, chosen, opens a Vault terminal
+    for (name, open, row) in [("right", "trclick 0 0\nsettle\n".to_string(), 5), ("bar", TERMINAL_MENU.to_string(), 1)] {
+        let s = format!("{SHOWN}{}cmd workbench.action.terminal.new\nwait-term 20000 $\nsettle\n{open}click-at /popupMenu/rows/{row}\nwait-for 10000 /vault/terminals/open == 1\n{}", unlock(), dump(&e, "s.json"));
+        passes(run(&e, &s));
+        assert_eq!(tabs(&state(&e, "s.json"))[1]["vault"], "Vault: ", "{name}");
+    }
+}
+
+#[test]
+fn the_vault_view_s_button_opens_one() {
+    let e = tools_shell();
+    let s = format!("{SHOWN}{}settle\n{}click-at /vault/terminals/button\n{READY}wait-for 10000 /vault/terminals/open == 1\n{}", unlock(), dump(&e, "view.json"), dump(&e, "s.json"));
+    passes(run(&e, &s));
+    let view = state(&e, "view.json");
+    assert!(view["vault"]["terminals"]["button"][1].as_f64().is_some(), "{}", view["vault"]["terminals"]);
+    // a form has the view's height to itself
+    passes(run(&e, &format!("{SHOWN}{}cmd vault.addKey\nsettle\n{}", unlock(), dump(&e, "form.json"))));
+    assert!(state(&e, "form.json")["vault"]["terminals"]["button"].is_null());
+    assert_eq!(tabs(&state(&e, "s.json"))[0]["vault"], "Vault: ");
+    // Restricted Mode: the button is there, and says why it opens none
+    ferrum::trust::record_to(&e.cfg.join("workspace-trust.json"), &e.ws, false).unwrap();
+    passes(run(&e, &format!("{SHOWN}settle\nclick-at /vault/terminals/button\nsettle\nwait 300\n{}", dump(&e, "r.json"))));
+    let r = state(&e, "r.json");
+    assert!(tabs(&r).is_empty() && r["notifications"].to_string().contains("Restricted Mode"), "{}", r["notifications"]);
+}
+
+/// From a button with no vault yet: where to start is said, and no terminal is opened.
+#[test]
+fn the_button_without_a_vault_says_to_add_a_key_first() {
+    let e = env();
+    settings(&e, shell_settings());
+    passes(run(&e, &format!("{SHOWN}settle\nclick-at /vault/terminals/button\nsettle\nwait 500\n{}", dump(&e, "s.json"))));
+    let s = state(&e, "s.json");
+    assert!(tabs(&s).is_empty(), "{:?}", tabs(&s));
+    let said = format!("{}{}", s["notifications"], s["quickInput"]);
+    assert!(said.contains("There is no vault yet") || said.contains("passphrase"), "{said}");
+}
+
+#[test]
+fn with_the_vault_off_there_is_no_way_to_one() {
+    let e = tools_shell();
+    let mut off = shell_settings();
+    off["ferrum.features.vault"] = json!(false);
+    settings(&e, off);
+    let s = format!(
+        "{TWO}{}trclick 0 0\nsettle\n{}key escape\ntry-cmd workbench.view.vault\nsettle\n{TERMINAL_MENU}{}",
+        dump(&e, "panel.json"),
+        dump(&e, "right.json"),
+        dump(&e, "bar.json"),
+    );
+    passes(run(&e, &s));
+    let panel = state(&e, "panel.json");
+    assert!(buttons(&panel).iter().any(|t| t == "New Terminal"), "{:?}", buttons(&panel));
+    assert!(!buttons(&panel).iter().any(|t| t == ARROW), "{:?}", buttons(&panel));
+    let right = menu(&e, "right.json");
+    assert!(right.as_array().is_some_and(|a| a.iter().any(|l| l == "New Terminal") && !a.iter().any(|l| l == WITH_VAULT)), "{right}");
+    let bar = state(&e, "bar.json");
+    assert_eq!((&bar["menuOpen"], bar["popupMenu"]["rows"].as_array().map(Vec::len)), (&json!("Terminal"), Some(2)));
+    assert!(bar["vault"]["terminals"]["button"].is_null(), "{}", bar["vault"]["terminals"]);
+}
+
+/// With no key allowed for the folder's Vault terminals the terminal opens and says how to allow
+/// one; with one allowed, or a vault that is not open, nothing is said.
+#[test]
+fn a_vault_terminal_with_no_key_allowed_says_how_to_allow_one() {
+    let said = ferrum::vault::terminals::NO_KEY_ALLOWED;
+    let key = key_at("http://127.0.0.1:9", NAME, true);
+    for (what, terminals, want) in [("none", vec![], 1), ("off", vec![(NAME, false, Some("STRIPE_BASE_URL"), None)], 1), ("allowed", vec![on(NAME)], 0)] {
+        let e = setup(std::slice::from_ref(&key), &terminals);
+        passes(run(&e, &format!("{}wait 300\n{}", opened(), dump(&e, "s.json"))));
+        let s = state(&e, "s.json");
+        assert_eq!((tabs(&s).len(), t(&s, "open")), (1, &json!(1)), "{what}: the terminal opens");
+        assert_eq!(notices(&s, said), want, "{what}: {}", s["notifications"]);
+    }
+    // a locked vault: today's passphrase question and no more; Escape opens nothing
+    let e = setup(&[key], &[]);
+    let prompt = "wait-for 10000 /quickInput/mode == \"secret\"\n";
+    passes(run(&e, &format!("{NEW}{prompt}key escape\nsettle\nwait 300\n{}", dump(&e, "s.json"))));
+    let s = state(&e, "s.json");
+    assert!(tabs(&s).is_empty() && notices(&s, said) == 0, "{}", s["notifications"]);
+}

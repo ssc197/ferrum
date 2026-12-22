@@ -123,7 +123,7 @@ impl VaultView {
     /// the form); the view's action buttons sit above the list.
     fn live(&self, h: &Hit, pos: Point) -> bool {
         match h {
-            Hit::C(i) => self.list_rect.contains(pos) || matches!(self.chits.get(*i as usize), Some(view::CHit::HeaderAct(_) | view::CHit::AgentModeRow | view::CHit::AgentModeSwitch)),
+            Hit::C(i) => self.list_rect.contains(pos) || matches!(self.chits.get(*i as usize), Some(view::CHit::HeaderAct(_) | view::CHit::NewTerminal | view::CHit::AgentModeRow | view::CHit::AgentModeSwitch)),
             _ => true,
         }
     }
@@ -223,6 +223,12 @@ impl SidebarView for VaultView {
             _ => None,
         };
         self.chits.clear();
+        // ---- the way to a Vault terminal
+        if let Some((r, h)) = view::paint_terminal_button(wb, scene, cx, Rect::new(row.x, y, row.w, m.px(26.0)), chover.as_ref()) {
+            self.hits.push((r, Hit::C(self.chits.len() as u16)));
+            self.chits.push(h);
+            y = r.bottom() + m.px(6.0);
+        }
         // ---- Vault in Agent Mode: the view's top row, above the form and the list (always in
         // view)
         let agent_sel = self.selected.as_deref() == Some(view::AGENT_MODE_KEY);

@@ -36,6 +36,7 @@ pub use cmds::{DEFAULT_COMMANDS_TO_SKIP_SHELL, add_default_bindings, cell_center
 
 use crate::icons::{self, Icon};
 use crate::keymap::ContextKeys;
+use crate::menu::MenuEntry;
 use crate::notify::Level;
 use crate::workbench::views::PanelView;
 use crate::workbench::{Focus, TIMER_USER_BASE, Workbench};
@@ -233,6 +234,8 @@ pub(crate) enum UiHit {
     Tab(usize),
     Kill(usize),
     New,
+    /// The arrow beside New: its menu, at the button.
+    NewMenu,
     KillActive,
 }
 
@@ -241,6 +244,7 @@ impl UiHit {
     fn tip(self) -> Option<(&'static str, &'static str)> {
         match self {
             UiHit::New => Some(("New Terminal", "workbench.action.terminal.new")),
+            UiHit::NewMenu => Some(("New Terminal Options", "")),
             UiHit::Kill(_) | UiHit::KillActive => Some(("Kill Terminal", "workbench.action.terminal.kill")),
             UiHit::Tab(_) => None,
         }
@@ -506,6 +510,7 @@ impl TerminalView {
                 if let Some(t) = self.tabs.last_mut() {
                     t.vault = Some(grant.lease);
                 }
+                crate::vault::terminals::opened(wb);
             }
             Err(e) => {
                 drop(grant.lease);
@@ -538,6 +543,7 @@ impl TerminalView {
         if let Some(t) = self.tabs.last_mut() {
             t.vault = Some(grant.lease);
         }
+        crate::vault::terminals::opened(wb);
     }
 
     /// Whether the list of terminals is shown: for two or more, and for one Vault terminal, whose
@@ -792,18 +798,28 @@ impl TerminalView {
         let row_h = m.px(24.0);
         let ib = m.px(20.0);
         let sb_w = m.px(10.0);
+        // the arrow beside New is there while its menu has more than New (the Vault is on)
+        let menu_w = if wb.commands.exists(crate::vault::terminals::NEW_COMMAND) { m.px(14.0) } else { 0.0 };
         if list_w > 0.0 {
             let lr = Rect::new(rect.right() - list_w, rect.y, list_w, rect.h);
             scene.fill_rect(lr, th.panel_bg);
             scene.fill_rect(Rect::new(lr.x, lr.y, 1.0, lr.h), th.panel_border);
             // Header row with the new-terminal button.
             let hdr = Rect::new(lr.x, lr.y, lr.w, row_h);
-            let nb = Rect::new(hdr.right() - ib - m.px(6.0), hdr.y + (row_h - ib) * 0.5, ib, ib);
+            let nb = Rect::new(hdr.right() - ib - menu_w - m.px(6.0), hdr.y + (row_h - ib) * 0.5, ib, ib);
             if mouse.is_some_and(|p| nb.contains(p)) {
                 scene.fill_rounded(nb, m.px(6.0), th.status_hover_bg);
             }
             draw_plus(scene, nb.inset(m.px(5.0)), th.icon_fg);
             self.geo.hits.push((nb, UiHit::New));
+            if menu_w > 0.0 {
+                let ar = Rect::new(nb.right(), nb.y, menu_w, ib);
+                if mouse.is_some_and(|p| ar.contains(p)) {
+                    scene.fill_rounded(ar, m.px(4.0), th.status_hover_bg);
+                }
+                draw_arrow(scene, ar, m.px(12.0), th.icon_fg);
+                self.geo.hits.push((ar, UiHit::NewMenu));
+            }
             let lt = cx.text().shape("Terminals", crate::workbench::UI_SEMIBOLD, m.ui_small, th.panel_title_inactive_fg);
             scene.draw_text_line(&lt, Point::new(hdr.x + m.px(10.0), hdr.y), row_h);
             for (i, tab) in self.tabs.iter().enumerate() {
@@ -842,15 +858,20 @@ impl TerminalView {
             }
         } else if mouse.is_some_and(|p| rect.contains(p)) {
             // Single terminal: floating new / kill buttons at the top right (hover only).
-            let x = rect.right() - sb_w - ib * 2.0 - m.px(10.0);
+            let x = rect.right() - sb_w - ib * 2.0 - menu_w - m.px(10.0);
             let y = rect.y + m.px(4.0);
-            for (k, hit) in [UiHit::New, UiHit::KillActive].into_iter().enumerate() {
-                let r = Rect::new(x + k as f32 * (ib + m.px(4.0)), y, ib, ib);
+            let new = Rect::new(x, y, ib, ib);
+            let arrow = Rect::new(new.right(), y, menu_w, ib);
+            let kill = Rect::new(arrow.right() + m.px(4.0), y, ib, ib);
+            for (r, hit) in [(new, UiHit::New), (arrow, UiHit::NewMenu), (kill, UiHit::KillActive)] {
+                if r.w == 0.0 {
+                    continue;
+                }
                 scene.fill_rounded(r, m.px(6.0), if mouse.is_some_and(|p| r.contains(p)) { th.status_hover_bg } else { th.panel_bg.with_alpha(0.85) });
-                if hit == UiHit::New {
-                    draw_plus(scene, r.inset(m.px(5.0)), th.icon_fg);
-                } else {
-                    draw_trash(scene, r.inset(m.px(4.0)), th.icon_fg);
+                match hit {
+                    UiHit::New => draw_plus(scene, r.inset(m.px(5.0)), th.icon_fg),
+                    UiHit::NewMenu => draw_arrow(scene, r, m.px(12.0), th.icon_fg),
+                    _ => draw_trash(scene, r.inset(m.px(4.0)), th.icon_fg),
                 }
                 self.geo.hits.push((r, hit));
             }
@@ -863,6 +884,17 @@ fn draw_plus(scene: &mut Scene, r: Rect, c: Color) {
     let cy = r.y + r.h * 0.5;
     scene.fill_rect(Rect::new(r.x, cy - 0.5, r.w, 1.0), c);
     scene.fill_rect(Rect::new(cx - 0.5, r.y, 1.0, r.h), c);
+}
+
+/// A small down arrow of side `side`, centred in `r`.
+fn draw_arrow(scene: &mut Scene, r: Rect, side: f32, c: Color) {
+    icons::draw(scene, Icon::ChevronDown, Rect::new(r.x + (r.w - side) * 0.5, r.y + (r.h - side) * 0.5, side, side), c);
+}
+
+/// The menu of the arrow beside New, under the arrow.
+pub(crate) fn open_new_menu(wb: &mut Workbench, button: Rect) {
+    let at = Point::new(button.x, button.bottom() + wb.m.px(2.0));
+    wb.open_context_menu(at, vec![MenuEntry::item("New Terminal", "workbench.action.terminal.new"), MenuEntry::item("New Terminal with Vault", crate::vault::terminals::NEW_COMMAND)]);
 }
 
 fn draw_trash(scene: &mut Scene, r: Rect, c: Color) {

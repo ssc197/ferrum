@@ -175,6 +175,7 @@ pub fn menubar() -> Vec<MenuDef> {
             title: "Terminal",
             entries: vec![
                 it("New Terminal", "workbench.action.terminal.new"),
+                it("New Terminal with Vault", crate::vault::terminals::NEW_COMMAND),
                 it("Toggle Terminal", "workbench.action.terminal.toggleTerminal"),
             ],
         },
