@@ -268,6 +268,7 @@ fn chat_open(t: &T, shell: Option<&Path>, args: &[&str]) -> OpenTerminal {
         notify: true,
         expect_launch: LaunchW::default(),
         chat: true,
+        vault: None,
     }
 }
 

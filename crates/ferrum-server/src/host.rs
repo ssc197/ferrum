@@ -100,6 +100,9 @@ pub struct Host {
     /// The Vault relay of this connection (protocol 17; off until the editor asks): stopped
     /// when the link drops and at shutdown.
     pub vault_relay: crate::relay::Relay,
+    /// The Vault addresses of this connection's terminals (protocol 24): each ends with its
+    /// shell or its channel, all of them when the link drops and at shutdown.
+    pub term_relays: crate::term_relay::TermRelays,
     /// Channels (finder / git opened with `server_events`) fed with the fs events of every
     /// watcher channel of this connection, in process: no client round trip.
     fs_subs: Mutex<Vec<FsSub>>,
@@ -127,7 +130,7 @@ pub type FsBatch = Arc<[FsEvent]>;
 
 impl Host {
     /// Route the client's messages on server channel `chan` (one the server opened itself:
-    /// the Vault relay's) to `tx`, as a worker's inbox.
+    /// the Vault relay's, a Vault terminal's) to `tx`, as a worker's inbox.
     pub fn route(&self, chan: u32, tx: Sender<Ev>) {
         lock(&self.chans).insert(chan, tx);
     }
@@ -249,6 +252,7 @@ impl Handler for HostHandler {
         // The editor is gone: nothing may reach it through the relay any more (this runs on a
         // link thread: the accept thread is woken, not joined).
         self.0.vault_relay.stop(false);
+        self.0.term_relays.stop_all(false);
         let _ = self.0.shutdown.send(reason.to_string());
     }
 }
@@ -363,6 +367,7 @@ pub fn run() -> i32 {
         stopping: AtomicBool::new(false),
         temps: Mutex::new(Vec::new()),
         vault_relay: Default::default(),
+        term_relays: Default::default(),
         fs_subs: Mutex::new(Vec::new()),
         agent_hosts: Mutex::new(HashMap::new()),
         lsp_transfer: Mutex::new(None),
@@ -397,6 +402,7 @@ pub fn run() -> i32 {
 fn shutdown(host: &Arc<Host>, link: &Link) {
     host.stopping.store(true, Ordering::SeqCst);
     host.vault_relay.stop(true);
+    host.term_relays.stop_all(true);
     let senders: Vec<Sender<Ev>> = lock(&host.chans).values().cloned().collect();
     for s in senders {
         let _ = s.send(Ev::Stop);
@@ -437,6 +443,7 @@ impl Host {
             stopping: AtomicBool::new(false),
             temps: Mutex::new(Vec::new()),
             vault_relay: Default::default(),
+            term_relays: Default::default(),
             fs_subs: Mutex::new(Vec::new()),
             agent_hosts: Mutex::new(HashMap::new()),
             lsp_transfer: Mutex::new(None),

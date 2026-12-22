@@ -155,6 +155,11 @@ pub(crate) struct Conn {
     pub(crate) relay_accept: Mutex<Option<crate::vault_relay::Acceptor>>,
     /// Relay channels closed at once because too many streams were waiting.
     pub(crate) relay_overflow: std::sync::atomic::AtomicU64,
+    /// Where the connections of each Vault terminal go (protocol 24), by the terminal's
+    /// channel: in place before the terminal opens, gone with its channel, with its address
+    /// ([`crate::vault_relay::VaultTermCloser`]) and with the connection. A relay channel that
+    /// names any other terminal is closed at once.
+    pub(crate) term_accept: Mutex<HashMap<u32, crate::vault_relay::TermAcceptor>>,
     next_chan: AtomicU32,
     next_id: AtomicU64,
     state: Mutex<ConnState>,
@@ -192,8 +197,13 @@ impl Handler for ConnHandler {
         let sink = lock(&c.sinks).get(&chan).cloned();
         match sink {
             Some(s) => s.deliver(link, chan, m, size),
-            // the one channel kind the server opens (protocol 17), on its own id space
+            // the channel kinds the server opens (protocols 17 and 24), on its own id space
             None if chan & SERVER_CHAN_BIT != 0 && matches!(m, Msg::OpenVaultRelay(_)) => c.open_vault_relay(link, chan, size),
+            None if chan & SERVER_CHAN_BIT != 0
+                && let Msg::OpenVaultTermRelay(o) = &m =>
+            {
+                c.open_term_relay(link, chan, o, size)
+            }
             None => link.consumed(chan, size),
         }
     }
@@ -294,6 +304,7 @@ impl Conn {
         for s in sinks {
             s.disconnect(&reason);
         }
+        lock(&self.term_accept).clear();
         for (id, p) in lock(&self.pending).drain() {
             let e = Msg::Error(msg::Error { id, code: code::DISCONNECTED, message: reason.clone() });
             match p {
@@ -418,6 +429,7 @@ impl Connection {
             sinks: Mutex::new(HashMap::new()),
             relay_accept: Mutex::new(None),
             relay_overflow: std::sync::atomic::AtomicU64::new(0),
+            term_accept: Mutex::new(HashMap::new()),
             next_chan: AtomicU32::new(1),
             next_id: AtomicU64::new(1),
             state: Mutex::new(ConnState::Connecting),
@@ -516,6 +528,7 @@ impl Connection {
         }
         self.kill();
         lock(&self.inner.sinks).clear();
+        lock(&self.inner.term_accept).clear();
         self.start()
     }
 
@@ -585,6 +598,7 @@ impl Connection {
 
     pub(crate) fn unregister(&self, chan: u32) {
         lock(&self.inner.sinks).remove(&chan);
+        lock(&self.inner.term_accept).remove(&chan);
         self.clear_chan_deadlines(chan);
         if let Some(l) = self.link() {
             l.forget(chan);
@@ -821,6 +835,22 @@ impl Chan {
     pub fn open(conn: &Connection, open: Msg, waker: Waker, window: Option<u32>) -> Chan {
         let q = Arc::new(ChanQueue { q: Mutex::new(QState::default()), waker });
         Self::open_with(conn, open, q.clone(), q, window)
+    }
+
+    /// [`Chan::open`] of a Vault terminal: `accept` takes its connections, in place before the
+    /// server knows of the terminal.
+    pub fn open_vault_terminal(conn: &Connection, open: Msg, waker: Waker, accept: crate::vault_relay::TermAcceptor) -> Chan {
+        let q = Self::new_queue(waker);
+        let (id, link) = conn.register(q.clone(), None);
+        if let Some(l) = &link {
+            lock(&conn.inner.term_accept).insert(id, accept);
+            l.send(id, &open);
+            // `disconnected` clears the map after it set the state: one of the two sees this one
+            if matches!(conn.state(), ConnState::Disconnected(_)) {
+                lock(&conn.inner.term_accept).remove(&id);
+            }
+        }
+        Chan { conn: conn.clone(), id, link, q, closed: AtomicBool::new(false), sent: AtomicU64::new(0) }
     }
 
     pub fn open_with(conn: &Connection, open: Msg, q: Arc<ChanQueue>, sink: Arc<dyn Sink>, window: Option<u32>) -> Chan {

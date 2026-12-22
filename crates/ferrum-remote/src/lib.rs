@@ -55,7 +55,7 @@ pub use lsp::{RemoteLsp, RemoteManagerEvent, RemoteServerKey, RemoteSupervisionE
 pub use lspstore::{HostFile, HostRow, RemoteLspStore, StoreEvent, StoreFailure};
 pub use term::{RemoteTermAgent, RemoteTermEvent, RemoteTerminal, RemoteTerminalConfig};
 pub use tree::{RemoteEntry, RemoteFileTree, RemoteOpOutcome};
-pub use vault_relay::{VaultRelayCloser, VaultRelayState, VaultRelayStream, VaultRelayWatch};
+pub use vault_relay::{RemoteTermVault, TermStream, VaultRelayCloser, VaultRelayState, VaultRelayStream, VaultRelayWatch, VaultTermCloser};
 pub use watch::{RemoteFsEvent, RemoteWatcher};
 
 /// Called from background threads after they enqueue something.

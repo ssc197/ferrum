@@ -33,6 +33,7 @@ fn plain() -> msg::OpenTerminal {
         notify: false,
         expect_launch: msg::LaunchW::default(),
         chat: false,
+        vault: None,
     }
 }
 
@@ -144,8 +145,8 @@ fn the_old_bytes_are_unchanged_and_the_new_fields_trail() {
     assert!(body(&new).starts_with(body(&old)));
     // agent_host u32 0, expect None, gate None, notify false, expect_launch: no items
     // (`expect_launch` added, four more zero bytes; protocol 20: `chat` false,
-    // one more)
-    assert_eq!(&body(&new)[body(&old).len()..], &[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    // one more; protocol 24: no `vault`, one more)
+    assert_eq!(&body(&new)[body(&old).len()..], &[0; 13]);
     let e = msg::TermEventW { kind: 0, text: "t".into(), code: Some(3), bytes: 1, path: None, title: String::new() };
     let (new, old) = (wire::to_vec(&e), wire::to_vec(&OldTermEventW { kind: 0, text: "t".into(), code: Some(3), bytes: 1, path: None }));
     assert!(body(&new).starts_with(body(&old)));
@@ -235,13 +236,14 @@ record! {
 
 /// `expect_launch` (the launch prefix the user was shown: interpreter, its arguments, the
 /// script) is the last field of the record, so a decoder that does not know it skips it, and
-/// it round-trips exactly. (Protocol 20: only `chat`, one byte, follows it.)
+/// it round-trips exactly. (Only `chat` and `vault`, one
+/// byte each here, follow it.)
 #[test]
 fn expect_launch_is_the_last_field_and_an_older_decoder_skips_it() {
     let o = agent();
     let enc = wire::to_vec(&o);
-    assert_eq!(enc.last(), Some(&0), "`chat` false, the one byte after it");
-    assert!(enc[..enc.len() - 1].ends_with(&wire::to_vec(&o.expect_launch)), "strictly trailing, before `chat`");
+    assert_eq!(enc[enc.len() - 2..], [0, 0], "`chat` false and no `vault`, the two bytes after it");
+    assert!(enc[..enc.len() - 2].ends_with(&wire::to_vec(&o.expect_launch)), "strictly trailing, before `chat`");
     let back: msg::OpenTerminal = wire::from_slice(&enc).unwrap();
     assert_eq!(back.expect_launch, o.expect_launch);
     let older: OpenTerminalNoLaunch = wire::from_slice(&enc).unwrap();
@@ -340,8 +342,8 @@ fn open_terminal_chat_round_trips() {
     // a `chat` byte that is not a bool makes the whole message invalid, never half-read
     let mut b = Msg::OpenTerminal(chat()).encode();
     let n = b.len();
-    assert_eq!(b[n - 1], 1);
-    b[n - 1] = 2;
+    assert_eq!(b[n - 2..], [1, 0]);
+    b[n - 2] = 2; // (the last byte: no `vault`)
     assert!(matches!(Msg::decode(&b), Msg::Invalid { .. }), "{:?}", Msg::decode(&b));
 }
 
@@ -363,14 +365,14 @@ fn an_older_decoder_skips_chat() {
     assert_eq!(Msg::decode(&enc), Msg::OpenTerminal(msg::OpenTerminal { chat: false, ..chat() }));
 }
 
-/// The protocol 19 bytes are unchanged: a new encoding is the old one with `chat` (one byte)
-/// appended inside the record (only the record's length prefix grows, by one).
+/// The protocol 19 bytes are unchanged: a new encoding is the old one with `chat` and the absent
+/// `vault` (one byte each) appended inside the record (only the record's length prefix grows).
 #[test]
 fn the_old_bytes_are_unchanged_and_chat_trails() {
     for (o, byte) in [(chat(), 1u8), (msg::OpenTerminal { chat: true, ..agent() }, 1), (plain(), 0), (agent(), 0)] {
         let (new, old) = (wire::to_vec(&o), wire::to_vec(&v19_of(&o)));
-        assert_eq!(&new[4..], [&old[4..], &[byte][..]].concat());
+        assert_eq!(&new[4..], [&old[4..], &[byte, 0][..]].concat());
         let len = |b: &[u8]| u32::from_le_bytes(b[..4].try_into().unwrap());
-        assert_eq!(len(&new), len(&old) + 1);
+        assert_eq!(len(&new), len(&old) + 2);
     }
 }

@@ -12,7 +12,8 @@ use crate::conn::{Chan, Connection};
 use crate::Waker;
 use ferrum_remote_proto::msg::{self, Msg, TERM_TEXT_MAX};
 use ferrum_remote_proto::term::{ColorW, decode_row};
-use ferrum_remote_proto::wire::Bytes;
+use crate::vault_relay::{RemoteTermVault, VaultTermCloser};
+use ferrum_remote_proto::wire::{Bytes, Opaque};
 use ferrum_remote_proto::RemotePath;
 use ferrum_term::{
     Cell, CellFlags, CursorShape, KeyModes, MouseButton, MouseEvent, MouseKind, Osc52Policy, Palette, Progress, RenderBuf, SearchDirection,
@@ -37,6 +38,9 @@ pub struct RemoteTerminalConfig {
     pub chat: bool,
     /// Start a terminal agent under the server's agent rules (capability `terminal-agents`).
     pub agent: Option<RemoteTermAgent>,
+    /// Give the terminal an address of the editor's Vault (`OpenTerminal.vault`; capability
+    /// `vault-terminals`). Never sent to a server without the capability.
+    pub vault: Option<RemoteTermVault>,
     pub cols: u16,
     pub rows: u16,
     pub scrollback_lines: usize,
@@ -66,6 +70,11 @@ pub const NO_CAPABILITY: &str = "Reconnect to update the Ferrum server to use te
 /// and would start a plain terminal).
 pub const NO_CHAT_CAPABILITY: &str = "Reconnect to update the Ferrum server to use Terminal here.";
 
+/// Why a Vault terminal ([`RemoteTerminalConfig::vault`]) does not start on a server without the
+/// capability `vault-terminals` (nothing is sent to it: such a server would not read the field and
+/// would start a plain terminal).
+pub const NO_VAULT_CAPABILITY: &str = "Reconnect to update the Ferrum server to use Vault terminals here.";
+
 impl Default for RemoteTerminalConfig {
     /// As `TerminalConfig::default()`: the server's default shell, 80x24, 10 000 lines of
     /// scrollback, OSC 52 denied.
@@ -78,6 +87,7 @@ impl Default for RemoteTerminalConfig {
             notify: false,
             chat: false,
             agent: None,
+            vault: None,
             cols: 80,
             rows: 24,
             scrollback_lines: 10_000,
@@ -284,8 +294,9 @@ impl RemoteTerminal {
             notify: cfg.notify,
             expect_launch,
             chat: cfg.chat,
+            vault: cfg.vault.as_ref().map(|v| msg::VaultTermW { token: Opaque(v.token.clone().into_bytes()), names: v.names.clone() }),
         };
-        RemoteTerminal::open(conn, open, waker)
+        RemoteTerminal::open_with(conn, open, cfg.vault.map(|v| v.streams), waker)
     }
 
     /// The terminal of an `OpenTerminal` message exactly as given ([`RemoteTerminal::spawn`]
@@ -295,14 +306,29 @@ impl RemoteTerminal {
     /// `terminal-agents`. A message with `chat` is not sent to a server without
     /// `terminal-chat` (on its own; with `notify` both are needed): [`NO_CHAT_CAPABILITY`].
     /// Asked on every open: a channel is never replayed on another connection.
+    /// The same for `vault` and `vault-terminals` ([`NO_VAULT_CAPABILITY`]); connections of such
+    /// a terminal opened here are closed at once (only [`RemoteTerminal::spawn`] takes them).
     pub fn open(conn: &Connection, open: msg::OpenTerminal, waker: Waker) -> RemoteTerminal {
+        RemoteTerminal::open_with(conn, open, None, waker)
+    }
+
+    fn open_with(conn: &Connection, open: msg::OpenTerminal, streams: Option<crate::vault_relay::TermAcceptor>, waker: Waker) -> RemoteTerminal {
         let wants = open.notify || open.agent_host != 0 || open.expect.is_some() || open.gate.is_some() || !open.expect_launch.0.is_empty();
         let no_agents = wants && !conn.server_has(ferrum_remote_proto::version::CAP_TERMINAL_AGENTS);
         let no_chat = open.chat && !conn.server_has(ferrum_remote_proto::version::CAP_TERMINAL_CHAT);
-        let refused = (no_agents || no_chat).then(|| if open.chat { NO_CHAT_CAPABILITY } else { NO_CAPABILITY }.to_string());
+        let no_vault = open.vault.is_some() && !conn.server_has(ferrum_remote_proto::version::CAP_VAULT_TERMINALS);
+        let refused = if no_vault {
+            Some(NO_VAULT_CAPABILITY.to_string())
+        } else {
+            (no_agents || no_chat).then(|| if open.chat { NO_CHAT_CAPABILITY } else { NO_CAPABILITY }.to_string())
+        };
         let (cols, rows, notify) = (open.cols.max(2), open.rows.max(1), open.notify);
         let osc52 = if open.osc52 == Osc52Policy::Allow as u8 { Osc52Policy::Allow } else { Osc52Policy::Deny };
-        let chan = if refused.is_some() { Chan::detached(conn, waker) } else { Chan::open(conn, Msg::OpenTerminal(open), waker, None) };
+        let chan = match streams {
+            _ if refused.is_some() => Chan::detached(conn, waker),
+            Some(s) => Chan::open_vault_terminal(conn, Msg::OpenTerminal(open), waker, s),
+            None => Chan::open(conn, Msg::OpenTerminal(open), waker, None),
+        };
         let mut mirror = RenderBuf::new();
         resize_buf(&mut mirror, cols as usize, rows as usize);
         RemoteTerminal {
@@ -321,6 +347,11 @@ impl RemoteTerminal {
             refused,
             info: String::new(),
         }
+    }
+
+    /// Ends this terminal's Vault address while the terminal runs on (`None`: it was not opened).
+    pub fn vault_closer(&self) -> Option<VaultTermCloser> {
+        (!self.chan.is_detached()).then(|| VaultTermCloser { conn: std::sync::Arc::downgrade(&self.chan.conn.inner), chan: self.chan.id })
     }
 
     /// Shell pid inside the distro (0 until [`RemoteTermEvent::Started`]).
@@ -969,6 +1000,21 @@ mod tests {
         assert_eq!(NO_CAPABILITY, "Reconnect to update the Ferrum server to use terminal agents here.");
     }
 
+    /// A server without `vault-terminals` never hears of a Vault terminal (it would start a
+    /// plain one and leave the user without the check); nothing is sent, the reason is said.
+    #[test]
+    fn a_vault_terminal_is_never_sent_to_a_server_without_the_capability() {
+        let p = connect(&["terminal", CAP_TERMINAL_AGENTS, "vault-relay"]);
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let cfg = RemoteTerminalConfig { vault: Some(RemoteTermVault { token: "zq7token".into(), names: vec![("FERRUM_VAULT_URL".into(), String::new())], streams: tx }), ..Default::default() };
+        assert!(!format!("{cfg:?}").contains("zq7token"));
+        let mut t = RemoteTerminal::spawn(&p.conn, cfg, Arc::new(|| {}));
+        assert!(t.vault_closer().is_none());
+        assert_eq!(t.poll(), vec![RemoteTermEvent::Failed(NO_VAULT_CAPABILITY.into())]);
+        assert_eq!(got(&p, 0), Vec::<Msg>::new());
+        assert!(rx.recv_timeout(Duration::from_secs(5)).is_err_and(|e| e.is_disconnected()), "no sender is kept");
+    }
+
     #[test]
     fn a_server_with_the_capability_receives_the_agent_fields() {
         let p = connect(&["terminal", CAP_TERMINAL_AGENTS]);
@@ -1002,6 +1048,7 @@ mod tests {
             notify,
             expect_launch: msg::LaunchW::default(),
             chat: true,
+            vault: None,
         }
     }
 

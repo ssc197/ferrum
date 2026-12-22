@@ -421,8 +421,25 @@ record! {
         /// client sends it only to a server with the capability: an older one ignores the
         /// field and would start a plain terminal.
         chat: bool = false,
+        /// Capability `vault-terminals` (protocol 24): this terminal gets an address of the
+        /// editor's Vault, a loopback port of the host that only programs of its shell may use
+        /// ([`VaultTermW`]). Refused together with `chat` and with any terminal-agent field. A
+        /// client sends it only to a server with the capability: an older one ignores the
+        /// field and would start a plain terminal.
+        vault: Option<VaultTermW> = None,
     }
 }
+
+record! {
+    /// The Vault address of one terminal (`OpenTerminal.vault`). The server sets each variable
+    /// of `names` to `http://127.0.0.1:<port>/k/<token><path>`, `path` being empty or starting
+    /// with `/`. No key is here or in any other message: `token` only names the terminal to the
+    /// editor, which answers its requests.
+    pub struct VaultTermW { token: Opaque, names: Vec<(String, String)> }
+}
+
+/// [`VaultTermW`]: at most this many variables.
+pub const VAULT_TERM_MAX_NAMES: usize = 256;
 
 /// [`LaunchW`]: at most this many items (the count of `ferrum_agent::terminal_agent::MAX_ARGS`).
 pub const LAUNCH_MAX_ITEMS: usize = 64;
@@ -840,6 +857,12 @@ record! {
     /// frame instead of queueing).
     pub struct TermAck { seq: u64 }
 }
+record! {
+    /// Client: the terminal's Vault address is over (protocol 24). The server relays no new
+    /// connection of it; the port stays taken until the shell ends, so nobody else on the host
+    /// gets the requests its programs still send there.
+    pub struct TermVaultEnd {}
+}
 
 // ---- agents (protocol 5, capability `agents`) ------------------------------------------------
 //
@@ -1052,6 +1075,14 @@ record! {
     /// editor's write side shut down): the receiver shuts down its write side. The channel ends
     /// when both sides sent it, or at a `Close` / `Closed` of either side.
     pub struct VaultRelayEof {}
+}
+record! {
+    /// Server (protocol 24, capability `vault-terminals`): a program of the terminal on channel
+    /// `terminal` connected to that terminal's `port`; the server checked that it belongs to
+    /// the terminal's shell. Its bytes follow as [`VaultRelayData`], on a channel of its own as
+    /// [`OpenVaultRelay`]'s. A type of its own: an agent's connection and a terminal's are never
+    /// taken for each other.
+    pub struct OpenVaultTermRelay { terminal: u32, port: u16 }
 }
 
 // ---- collaboration (protocol 13, capability `collab`) -----------------
@@ -1341,6 +1372,7 @@ messages! {
     0x0112 => OpenCollabDocs,
     0x0113 => OpenVaultRelay,
     0x0114 => OpenLspStore,
+    0x0115 => OpenVaultTermRelay,
 
     0x8201 => DocLoad,
     0x0202 => DocHead,
@@ -1434,6 +1466,7 @@ messages! {
     0x0920 => TermFrame,
     0x0921 => TermEvents,
     0x0922 => TermAck,
+    0x0923 => TermVaultEnd,
 
     0x8A01 => AgentResolve,
     0x0A02 => AgentResolved,

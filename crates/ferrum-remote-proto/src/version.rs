@@ -138,7 +138,16 @@
 /// names no such file to it (the server would refuse the archive's name), offers no such
 /// server there, and takes the trailing fields it does not get as "not said". A protocol 22
 /// client never sends the field. Nothing branches on this number.
-pub const PROTOCOL_VERSION: u16 = 23;
+/// 24 = Vault terminals (additive, behind [`CAP_VAULT_TERMINALS`]): `OpenTerminal.vault`,
+/// trailing: the server listens on a loopback port of its host for this one terminal, names it
+/// in the shell's environment and lets in only programs of that shell; `OpenVaultTermRelay`, a
+/// channel the SERVER opens per accepted connection (its bytes in `VaultRelayData` /
+/// `VaultRelayEof`, as the Vault relay's); `TermVaultEnd`, the terminal's address is over. A
+/// protocol 23 server does not list the capability and would read the record without `vault` (a
+/// plain terminal): the client sends no `vault` to it and a Vault terminal does not start in
+/// that window (reconnect to update). A protocol 23 client never sends the field: no such port
+/// is opened and no such channel comes. Nothing branches on this number.
+pub const PROTOCOL_VERSION: u16 = 24;
 pub const MIN_COMPATIBLE: u16 = 1;
 
 /// What a server of this version implements (sent in `Welcome.caps`; the client hides
@@ -182,7 +191,15 @@ pub const CAPABILITIES: &[&str] = &[
     CAP_GIT_WORKTREES,
     CAP_LSP_INSTALL,
     CAP_LSP_TREES,
+    CAP_VAULT_TERMINALS,
 ];
+
+/// The server gives a terminal an address of the editor's Vault (protocol 24, see
+/// [`PROTOCOL_VERSION`]): it starts an `OpenTerminal` with `vault` with a loopback port of its
+/// own and checks that every caller belongs to that terminal's shell (`ferrum-server`'s
+/// `term_relay`; announced only together with that check). A client sends no `vault` to a
+/// server that does not list it.
+pub const CAP_VAULT_TERMINALS: &str = "vault-terminals";
 
 /// The server unpacks a language server of several files that the editor sends as one archive
 /// (protocol 23, see [`PROTOCOL_VERSION`]): `LspFileW.tree`. A client names no such file to a

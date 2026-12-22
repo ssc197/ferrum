@@ -16,6 +16,12 @@
 //! 3. [`Connection::vault_relay_listen`] (`false`) when no chat of the window has an address:
 //!    the listener and every relayed connection close. The link's end closes them too.
 //!
+//! **Vault terminals** (protocol 24, capability `vault-terminals`) use the same streams, on
+//! channels of another kind: the server names the terminal whose program connected, and the
+//! stream goes to that terminal's receiver only ([`RemoteTermVault`]), never to the agents'
+//! above, nor an agent's to a terminal's. One of a terminal that has none (its address is over,
+//! its channel closed, never a Vault terminal) is closed at once.
+//!
 //! Nothing here logs, keeps or parses a relayed byte; [`VaultRelayStream`]'s `Debug` prints
 //! its channel only.
 //!
@@ -69,6 +75,53 @@ pub const MAX_WAITING: usize = 16;
 
 /// Where accepted relay streams go (set by [`Connection::vault_relay_accept`]).
 pub(crate) type Acceptor = (crossbeam_channel::Sender<VaultRelayStream>, Waker);
+
+/// One connection of a Vault terminal's program, and the port of the host it came in on.
+pub type TermStream = (VaultRelayStream, u16);
+
+/// Where one Vault terminal's connections go.
+pub(crate) type TermAcceptor = crossbeam_channel::Sender<TermStream>;
+
+/// The Vault address of a remote terminal ([`crate::RemoteTerminalConfig::vault`]).
+#[derive(Clone)]
+pub struct RemoteTermVault {
+    /// Names the terminal in its address; no key, and only this terminal's.
+    pub token: String,
+    /// The variables that hold the address, each with the path after the token (empty, or
+    /// starting with `/`): only the server knows the port.
+    pub names: Vec<(String, String)>,
+    /// Takes the connections of the terminal's programs. Every sender is gone, and the
+    /// receiver ends, when the address is over or the terminal's channel or connection ended.
+    pub streams: crossbeam_channel::Sender<TermStream>,
+}
+
+impl std::fmt::Debug for RemoteTermVault {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RemoteTermVault").field("names", &self.names).finish_non_exhaustive()
+    }
+}
+
+/// Ends a terminal's Vault address and leaves the terminal running
+/// ([`crate::RemoteTerminal::vault_closer`]). It does not keep the connection.
+#[derive(Clone)]
+pub struct VaultTermCloser {
+    pub(crate) conn: std::sync::Weak<Conn>,
+    pub(crate) chan: u32,
+}
+
+impl VaultTermCloser {
+    /// From now on no connection of the terminal is taken, and the server relays none (it keeps
+    /// the port until the shell ends). Streams already taken are the caller's to end. Once the
+    /// terminal or the connection ended it does nothing.
+    pub fn close(&self) {
+        let Some(c) = self.conn.upgrade() else { return };
+        if lock(&c.term_accept).remove(&self.chan).is_some()
+            && let Some(l) = (Connection { inner: c }).link()
+        {
+            l.send(self.chan, &Msg::TermVaultEnd(msg::TermVaultEnd {}));
+        }
+    }
+}
 
 impl Connection {
     /// Take the relay's accepted connections from now on (replacing an earlier receiver).
@@ -131,15 +184,36 @@ impl Conn {
             refuse(link, chan);
             return;
         }
-        let st = Arc::new(St { m: Mutex::new(Q::default()), cv: Condvar::new(), link: link.clone(), chan, conn: Connection { inner: self.clone() }, closed: AtomicBool::new(false) });
-        lock(&self.sinks).insert(chan, st.clone());
-        let stream = VaultRelayStream { st: st.clone(), cur: Vec::new(), pos: 0, read_timeout: None, write_timeout: None };
-        if tx.send(stream).is_err() {
+        if tx.send(self.stream(link, chan)).is_err() {
             // the receiver is gone: the stream's drop closed the channel
             *lock(&self.relay_accept) = None;
             return;
         }
         waker();
+    }
+
+    /// The server opened relay channel `chan` for a program of a Vault terminal: a stream for
+    /// that terminal's receiver, or closed at once. On the link's reader thread, as above.
+    pub(crate) fn open_term_relay(self: &Arc<Conn>, link: &Link, chan: u32, o: &msg::OpenVaultTermRelay, size: u32) {
+        link.consumed(chan, size);
+        let Some(tx) = lock(&self.term_accept).get(&o.terminal).cloned() else {
+            refuse(link, chan);
+            return;
+        };
+        if tx.len() >= MAX_WAITING {
+            refuse(link, chan);
+            return;
+        }
+        if tx.send((self.stream(link, chan), o.port)).is_err() {
+            // the receiver is gone: the stream's drop closed the channel
+            lock(&self.term_accept).remove(&o.terminal);
+        }
+    }
+
+    fn stream(self: &Arc<Conn>, link: &Link, chan: u32) -> VaultRelayStream {
+        let st = Arc::new(St { m: Mutex::new(Q::default()), cv: Condvar::new(), link: link.clone(), chan, conn: Connection { inner: self.clone() }, closed: AtomicBool::new(false) });
+        lock(&self.sinks).insert(chan, st.clone());
+        VaultRelayStream { st, cur: Vec::new(), pos: 0, read_timeout: None, write_timeout: None }
     }
 }
 
@@ -534,6 +608,48 @@ mod tests {
         // a channel of the client's own id space is never taken for one
         server.send(3, &Msg::OpenVaultRelay(msg::OpenVaultRelay {}));
         assert!(lock(&conn.inner.sinks).is_empty());
+    }
+
+    /// A Vault terminal's connection goes to that terminal's receiver only: not to the agents',
+    /// not once its address is over, not once its channel closed; and an agent's never to it.
+    #[test]
+    fn a_terminal_s_connections_reach_only_that_terminal() {
+        let (conn, server, rx) = pair();
+        let agents = conn.vault_relay_accept(Arc::new(|| {}));
+        let open = |name: &str| {
+            let (tx, streams) = crossbeam_channel::unbounded();
+            let c = crate::conn::Chan::open_vault_terminal(&conn, Msg::OpenFs(msg::OpenFs {}), Arc::new(|| {}), tx);
+            assert!(matches!(next_on(&rx, c.id), Msg::OpenFs(_)), "{name}");
+            (c, streams)
+        };
+        let ((a, for_a), (b, for_b)) = (open("a"), open("b"));
+        let mut n = 0;
+        let mut call = |m: Msg| {
+            n += 1;
+            server.send(SERVER_CHAN_BIT | n, &m);
+            SERVER_CHAN_BIT | n
+        };
+        let to = |t: u32| Msg::OpenVaultTermRelay(msg::OpenVaultTermRelay { terminal: t, port: 4242 });
+        call(to(b.id));
+        assert_eq!(for_b.recv_timeout(Duration::from_secs(10)).unwrap().1, 4242);
+        call(Msg::OpenVaultRelay(msg::OpenVaultRelay {}));
+        agents.recv_timeout(Duration::from_secs(10)).unwrap();
+        // a terminal nobody opened
+        assert!(matches!(next_on(&rx, call(to(99))), Msg::Close(_)));
+        // the address of `b` is over: its terminal stays, its connections do not come
+        let closer = VaultTermCloser { conn: Arc::downgrade(&conn.inner), chan: b.id };
+        closer.close();
+        assert!(matches!(next_on(&rx, b.id), Msg::TermVaultEnd(_)));
+        assert!(matches!(next_on(&rx, call(to(b.id))), Msg::Close(_)));
+        // the channel of `a` closes: so does its door, and its closer says nothing any more
+        let closer = VaultTermCloser { conn: Arc::downgrade(&conn.inner), chan: a.id };
+        let id = a.id;
+        drop(a);
+        assert!(matches!(next_on(&rx, id), Msg::Close(_)));
+        closer.close();
+        assert!(matches!(next_on(&rx, call(to(id))), Msg::Close(_)));
+        assert!(for_a.try_recv().is_err() && for_b.try_recv().is_err() && agents.try_recv().is_err());
+        assert!(!rx.try_iter().any(|(c, _)| c == id), "nothing on the closed channel");
     }
 
     /// A stream dropped with more than a window unread gives

@@ -1015,6 +1015,7 @@ fn terminal_runs_the_hosts_shell_in_the_hosts_folder() {
         notify: true,
         expect_launch: Default::default(),
         chat: true,
+        vault: None,
     };
     assert_eq!(o, &want);
     // the title: the host's name (`<where> — Terminal`)

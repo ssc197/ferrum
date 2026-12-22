@@ -36,6 +36,8 @@ mod switches;
 #[cfg(unix)]
 mod term;
 #[cfg(unix)]
+mod term_relay;
+#[cfg(unix)]
 mod tree;
 
 use std::io::Write;
