@@ -862,3 +862,24 @@ fn with_the_vault_off_there_is_no_way_to_one() {
     assert_eq!((&bar["menuOpen"], bar["popupMenu"]["rows"].as_array().map(Vec::len)), (&json!("Terminal"), Some(2)));
     assert!(bar["vault"]["terminals"]["button"].is_null(), "{}", bar["vault"]["terminals"]);
 }
+
+/// With no key allowed for the folder's Vault terminals the terminal opens and says how to allow
+/// one; with one allowed, or a vault that is not open, nothing is said.
+#[test]
+fn a_vault_terminal_with_no_key_allowed_says_how_to_allow_one() {
+    let said = ferrum::vault::terminals::NO_KEY_ALLOWED;
+    let key = key_at("http://127.0.0.1:9", NAME, true);
+    for (what, terminals, want) in [("none", vec![], 1), ("off", vec![(NAME, false, Some("STRIPE_BASE_URL"), None)], 1), ("allowed", vec![on(NAME)], 0)] {
+        let e = setup(std::slice::from_ref(&key), &terminals);
+        passes(run(&e, &format!("{}wait 300\n{}", opened(), dump(&e, "s.json"))));
+        let s = state(&e, "s.json");
+        assert_eq!((tabs(&s).len(), t(&s, "open")), (1, &json!(1)), "{what}: the terminal opens");
+        assert_eq!(notices(&s, said), want, "{what}: {}", s["notifications"]);
+    }
+    // a locked vault: today's passphrase question and no more; Escape opens nothing
+    let e = setup(&[key], &[]);
+    let prompt = "wait-for 10000 /quickInput/mode == \"secret\"\n";
+    passes(run(&e, &format!("{NEW}{prompt}key escape\nsettle\nwait 300\n{}", dump(&e, "s.json"))));
+    let s = state(&e, "s.json");
+    assert!(tabs(&s).is_empty() && notices(&s, said) == 0, "{}", s["notifications"]);
+}

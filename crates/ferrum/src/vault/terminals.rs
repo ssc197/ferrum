@@ -63,6 +63,8 @@ const LOCKED_TEXT: &str = "A program in a Vault terminal asked for a key. The va
 const KEY_SENT_TOAST: &str = "vault.terminal.key";
 /// The program sent a key it should not have. It names no key: nor does the call log's line.
 pub const KEY_SENT_TEXT: &str = "A program in a Vault terminal sent a stored key itself. Nothing was sent to the service, and the address of that terminal is off now. Remove the key from .env or the app's settings, then open a new Vault terminal.";
+/// Said when a Vault terminal opens and no key may be used in it.
+pub const NO_KEY_ALLOWED: &str = "No key is allowed in Vault terminals for this folder yet. In the Vault view, open the key's ... menu and choose Allow in Vault Terminals...";
 /// Said wherever the variables change.
 pub const OPEN_ONES_KEEP: &str = "Terminals already open keep their old variables.";
 
@@ -278,6 +280,18 @@ pub fn grant(wb: &mut Workbench) -> Result<Grant, String> {
     let live = Rc::new(Cell::new(true));
     t.slots.insert(slot, Open { folder, root, live: Rc::downgrade(&live), generation, closer: None, over: false });
     Ok(Grant { env, remote, lease: Lease { slot, live } })
+}
+
+/// A Vault terminal just opened: says how to allow a key when this folder has none for it. A vault
+/// that is not open says nothing: its switches are not known.
+pub fn opened(wb: &mut Workbench) {
+    let Some(folder) = super::folder_key(wb) else { return };
+    let Some(snap) = ui(wb).snap.as_deref().filter(|s| matches!(s.vault, VaultState::Open)) else { return };
+    // (a switch of a key that is gone, or that has environments now, lets nothing through)
+    let usable = |name: &str| snap.connections.template(name).is_some_and(ferrum_vault::model::is_single);
+    if !snap.terminals.get(&folder).into_iter().flatten().any(|(name, u)| u.on && usable(name)) {
+        wb.notify(Level::Info, NO_KEY_ALLOWED);
+    }
 }
 
 /// The terminal was asked for on the remote host; `closer` ends its address there.

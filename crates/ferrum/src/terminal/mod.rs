@@ -510,6 +510,7 @@ impl TerminalView {
                 if let Some(t) = self.tabs.last_mut() {
                     t.vault = Some(grant.lease);
                 }
+                crate::vault::terminals::opened(wb);
             }
             Err(e) => {
                 drop(grant.lease);
@@ -542,6 +543,7 @@ impl TerminalView {
         if let Some(t) = self.tabs.last_mut() {
             t.vault = Some(grant.lease);
         }
+        crate::vault::terminals::opened(wb);
     }
 
     /// Whether the list of terminals is shown: for two or more, and for one Vault terminal, whose

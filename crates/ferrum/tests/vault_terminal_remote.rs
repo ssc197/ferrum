@@ -345,6 +345,8 @@ fn the_switch_of_a_local_folder_is_not_the_remote_one_s() {
     assert!(read(&e, "on.txt").contains(" 200 "), "{}", read(&e, "on.txt"));
     let details = |f: &str| state(&e, f)["vault"]["tree"]["list"].as_array().into_iter().flatten().filter_map(|r| r["text"].as_str().map(str::to_string)).collect::<Vec<_>>().join(" ");
     assert!(details("off.json").contains("may use it: off for this folder"), "{}", details("off.json"));
+    // the terminal opened in the folder on the host with no key allowed there said how to allow one
+    assert_eq!(said(&state(&e, "off.json"), ferrum::vault::terminals::NO_KEY_ALLOWED), 1);
     assert!(details("on.json").contains("only programs started in the terminal are let in"), "{}", details("on.json"));
     assert_eq!(srv.requests().len(), 1);
 }
