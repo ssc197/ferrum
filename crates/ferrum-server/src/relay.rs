@@ -43,6 +43,9 @@
 //! **A channel's end frees everything**: its unsent queue is
 //! dropped and `vault-relay-in`, if blocked on a full window, wakes and ends
 //! ([`Link::end_channel`]); the editor need not read or give credit back.
+//!
+//! The Vault address of a terminal ([`crate::term_relay`]) carries its connections with the same
+//! two threads ([`Carrier`]), over listeners, channels and a limit of its own.
 
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing, clippy::panic, clippy::arithmetic_side_effects))]
 
@@ -69,12 +72,12 @@ pub const CHUNK: usize = 32 * 1024;
 /// The write deadline of every relayed socket.
 pub const WRITE_SECS: u64 = 10;
 
-fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 #[derive(Default)]
-struct Counts {
+pub(crate) struct Counts {
     other: AtomicU64,
     /// `vault-relay-in` threads running (one per relayed connection until its end).
     readers: AtomicU64,
@@ -87,7 +90,9 @@ fn add(c: &AtomicU64) {
 }
 
 /// One relayed connection, as the accept thread, its two threads and [`Relay::stop`] see it.
-struct Conn {
+pub(crate) struct Conn {
+    /// Whose it is: a terminal's channel, or 0 (the agents' relay).
+    of: u32,
     /// A handle of the socket, to shut it down from another thread.
     sock: TcpStream,
     /// The channel's inbox (the host routes the editor's messages here).
@@ -100,7 +105,17 @@ struct Conn {
     failed: AtomicBool,
 }
 
-type Conns = Arc<Mutex<HashMap<u32, Arc<Conn>>>>;
+pub(crate) type Conns = Arc<Mutex<HashMap<u32, Arc<Conn>>>>;
+
+/// End every connection of `of` in `conns`: its socket shut down both ways, its threads woken.
+pub(crate) fn end_of(conns: &Conns, of: u32) {
+    let all: Vec<Arc<Conn>> = lock(conns).values().filter(|c| c.of == of).cloned().collect();
+    for c in all {
+        c.failed.store(true, Ordering::SeqCst);
+        let _ = c.sock.shutdown(Shutdown::Both);
+        let _ = c.tx.send(Ev::Wake);
+    }
+}
 
 /// The listener while it is on.
 struct Listening {
@@ -123,6 +138,12 @@ pub struct Relay {
 }
 
 impl Relay {
+    /// The numbers of the channels this server opens, for its other listeners: one count for
+    /// all, so an id is never given twice.
+    pub(crate) fn channel_numbers(&self) -> Arc<AtomicU32> {
+        self.next.clone()
+    }
+
     /// The port the relay listens on (`None`: it does not). The launch guard passes the
     /// Vault address of a spawn request only for this port.
     pub fn port(&self) -> Option<u16> {
@@ -159,7 +180,8 @@ impl Relay {
             _ => {}
         }
         let hook = *lock(&self.hook);
-        let a = Accept { host: host.clone(), link: link.clone(), addr, stop: stop.clone(), conns: conns.clone(), n: self.n.clone(), next: self.next.clone(), hook };
+        let carrier = Carrier { host: host.clone(), link: link.clone(), stop: stop.clone(), conns: conns.clone(), readers: self.n.clone(), next: self.next.clone(), max: MAX_CONNECTIONS, of: 0 };
+        let a = Accept { carrier, addr, n: self.n.clone(), hook };
         let accept = std::thread::Builder::new().name("vault-relay-accept".into()).spawn(move || a.run(&l))?;
         log::info!("vault relay: listening on {addr}");
         *on = Some(Listening { addr, stop, conns, accept: Some(accept) });
@@ -182,12 +204,7 @@ impl Relay {
             }
             Err(e) => log::warn!("vault relay: cannot wake the accept thread: {}", e.kind()),
         }
-        let conns: Vec<Arc<Conn>> = lock(&l.conns).values().cloned().collect();
-        for c in conns {
-            c.failed.store(true, Ordering::SeqCst);
-            let _ = c.sock.shutdown(Shutdown::Both);
-            let _ = c.tx.send(Ev::Wake);
-        }
+        end_of(&l.conns, 0);
         log::info!("vault relay: stopped");
     }
 
@@ -220,14 +237,27 @@ pub fn listen(host: &Arc<Host>, link: &Link, q: &msg::VaultRelayListen) -> Msg {
 
 /// What the accept thread owns.
 struct Accept {
-    host: Arc<Host>,
-    link: Link,
+    carrier: Carrier,
     addr: SocketAddr,
-    stop: Arc<AtomicBool>,
-    conns: Conns,
     n: Arc<Counts>,
-    next: Arc<AtomicU32>,
     hook: Option<Owner>,
+}
+
+/// What carries the accepted connections of one listener to the editor.
+pub(crate) struct Carrier {
+    pub host: Arc<Host>,
+    pub link: Link,
+    /// The listener stopped.
+    pub stop: Arc<AtomicBool>,
+    pub conns: Conns,
+    /// Counts the `vault-relay-in` threads.
+    pub readers: Arc<Counts>,
+    /// The next server channel number ([`Relay::channel_numbers`]).
+    pub next: Arc<AtomicU32>,
+    /// Connections in `conns` at once.
+    pub max: usize,
+    /// Whose the connections are ([`Conn::of`]).
+    pub of: u32,
 }
 
 /// The level of the two lines about a caller's user: info on
@@ -243,7 +273,7 @@ impl Accept {
     fn run(self, l: &TcpListener) {
         loop {
             let r = l.accept();
-            if self.stop.load(Ordering::SeqCst) || self.link.is_closed() {
+            if self.carrier.stopped() {
                 return;
             }
             let (s, peer) = match r {
@@ -281,51 +311,67 @@ impl Accept {
                 let _ = s.shutdown(Shutdown::Both);
                 continue;
             }
-            if lock(&self.conns).len() >= MAX_CONNECTIONS {
+            if !self.carrier.carry(s, &Msg::OpenVaultRelay(msg::OpenVaultRelay {})) {
                 add(&self.n.busy);
-                let _ = s.shutdown(Shutdown::Both);
-                continue;
             }
-            self.relay(s);
         }
     }
+}
 
-    /// Open the channel of an accepted connection and start its two threads.
-    fn relay(&self, s: TcpStream) {
+impl Carrier {
+    pub(crate) fn stopped(&self) -> bool {
+        self.stop.load(Ordering::SeqCst) || self.link.is_closed()
+    }
+
+    /// Open the channel of an accepted connection with `open` and start its two threads. False:
+    /// [`Carrier::max`] connections are open, and this one was closed with nothing relayed.
+    pub(crate) fn carry(&self, s: TcpStream, open: &Msg) -> bool {
+        if lock(&self.conns).len() >= self.max {
+            let _ = s.shutdown(Shutdown::Both);
+            return false;
+        }
         let n = self.next.fetch_add(1, Ordering::SeqCst);
         // `n` from 0: the id is never 0 nor reused; past 2^31 connections nothing more opens
         if n >= SERVER_CHAN_BIT.wrapping_sub(1) {
             let _ = s.shutdown(Shutdown::Both);
-            return;
+            return true;
         }
         let chan = SERVER_CHAN_BIT | n.wrapping_add(1);
-        let (Ok(r), Ok(handle)) = (s.try_clone(), s.try_clone()) else { return };
+        let (Ok(r), Ok(handle)) = (s.try_clone(), s.try_clone()) else { return true };
         if s.set_write_timeout(Some(Duration::from_secs(WRITE_SECS))).is_err() || s.set_nodelay(true).is_err() {
-            return;
+            return true;
         }
         let (tx, rx) = unbounded();
-        let c = Arc::new(Conn { sock: handle, tx: tx.clone(), in_done: AtomicBool::new(false), out_done: AtomicBool::new(false), failed: AtomicBool::new(false) });
-        lock(&self.conns).insert(chan, c.clone());
+        let c = Arc::new(Conn { of: self.of, sock: handle, tx: tx.clone(), in_done: AtomicBool::new(false), out_done: AtomicBool::new(false), failed: AtomicBool::new(false) });
+        {
+            // several listeners may share `conns`: counted and taken in one step
+            let mut conns = lock(&self.conns);
+            if conns.len() >= self.max {
+                let _ = s.shutdown(Shutdown::Both);
+                return false;
+            }
+            conns.insert(chan, c.clone());
+        }
         self.host.route(chan, tx);
         // `stop` sets its flag, then ends what is in `conns`: one of the two sees this one
         if self.stop.load(Ordering::SeqCst) {
             end(&self.host, &self.link, &self.conns, chan, &c, &rx, "stopped");
-            return;
+            return true;
         }
-        if !self.link.send(chan, &Msg::OpenVaultRelay(msg::OpenVaultRelay {})) {
+        if !self.link.send(chan, open) {
             end(&self.host, &self.link, &self.conns, chan, &c, &rx, "link closed");
-            return;
+            return true;
         }
-        let (link, c2, n) = (self.link.clone(), c.clone(), self.n.clone());
+        let (link, c2, n) = (self.link.clone(), c.clone(), self.readers.clone());
         add(&n.readers);
         let reader = std::thread::Builder::new().name("vault-relay-in".into()).spawn(move || {
             socket_to_link(r, &link, chan, &c2);
             n.readers.fetch_sub(1, Ordering::SeqCst);
         });
         if reader.is_err() {
-            self.n.readers.fetch_sub(1, Ordering::SeqCst);
+            self.readers.readers.fetch_sub(1, Ordering::SeqCst);
             end(&self.host, &self.link, &self.conns, chan, &c, &rx, "no thread");
-            return;
+            return true;
         }
         let (host, link, conns, c2) = (self.host.clone(), self.link.clone(), self.conns.clone(), c.clone());
         let worker = std::thread::Builder::new().name("vault-relay-out".into()).spawn(move || link_to_socket(&host, &link, &conns, chan, &c2, s, &rx));
@@ -339,6 +385,7 @@ impl Accept {
                 end(&self.host, &self.link, &self.conns, chan, &c, &rx, "no thread");
             }
         }
+        true
     }
 }
 
