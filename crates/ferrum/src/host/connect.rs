@@ -302,7 +302,8 @@ pub fn task_exited(wb: &mut Workbench, tag: &str, code: Option<i32>) -> bool {
     true
 }
 
-#[cfg(test)]
+// (Unix: the installer's commands run in a `sh` with a `PATH` of links)
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use ferrum_components::hash::{Sha256, to_hex};
