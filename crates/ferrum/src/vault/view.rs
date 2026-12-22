@@ -224,6 +224,7 @@ pub fn details(wb: &Workbench, key: &str) -> Vec<String> {
         }
         // what the local address's listener could not serve (counts only)
         d.extend(super::endpoint::view_lines(wb));
+        d.extend(super::terminals::view_lines(wb, name));
         // why agents cannot use it in this window (the switch still works); in a scripted run
         // of a release build the local address may still be open, and then its sentence above
         // is the true one
@@ -510,6 +511,8 @@ pub fn menu_items(kind: CKind, previous: bool, on: bool) -> Vec<(&'static str, &
     if kind == CKind::Key {
         let mut v = vec![("Change key...", "vault.changeKey"), ("Test", "vault.test"), ("Advanced...", "vault.edit"), ("Path Rules...", "vault.pathRules"), ("", ""), ("Rename...", "vault.rename")];
         v.push((if on { "Turn Off for This Folder" } else { "Turn On for This Folder..." }, "vault.turnOnForFolder"));
+        v.push(("Allow in Vault Terminals...", "vault.allowInTerminals"));
+        v.push(("Use in Dev Server...", "vault.useInDevServer"));
         v.push(("", ""));
         if previous {
             v.push(("Restore Previous Keys", "vault.restorePrevious"));
@@ -569,10 +572,14 @@ pub fn context_menu(wb: &Workbench, key: &str) -> Vec<MenuEntry> {
     let Some((kind, on)) = wb.agent.custom.vault.tree.cached().iter().find(|r| r.key == key).map(|r| (r.kind, r.on == Some(true))) else { return Vec::new() };
     let previous = wb.agent.custom.vault.snap.as_deref().is_some_and(|s| super::actions::refs_of(s, key).iter().any(|r| s.previous.contains(&r.to_string())));
     let testable = kind != CKind::Key || key_testable(wb, key);
+    let in_terminals = key.strip_prefix("t:").is_some_and(|n| super::terminals::is_on(wb, n) == Some(true));
+    // what the entry says is what it does, also when the vault opens in between
+    let args = |c: &str| if c == "vault.allowInTerminals" { json!({"key": key, "on": !in_terminals}) } else { json!({"key": key}) };
     menu_items(kind, previous, on)
         .into_iter()
+        .map(|(l, c)| if in_terminals && c == "vault.allowInTerminals" { ("Stop in Vault Terminals", c) } else { (l, c) })
         .filter(|(_, c)| testable || *c != "vault.test")
-        .map(|(label, cmd)| if cmd.is_empty() { MenuEntry::Separator } else { MenuEntry::with_args(label, cmd, json!({"key": key})) })
+        .map(|(label, cmd)| if cmd.is_empty() { MenuEntry::Separator } else { MenuEntry::with_args(label, cmd, args(cmd)) })
         .collect()
 }
 

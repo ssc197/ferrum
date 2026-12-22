@@ -21,7 +21,8 @@
 //!   `instances` (adding and editing keys), `testing` (test runs), `import` (key files),
 //!   `log` (the call log), `hub` (Claude Code's tool calls; dump `/vault/hub`), `propose` (keys
 //!   proposed by agents; dump `/vault/propose`), `endpoint` (the local address,
-//!   `FERRUM_VAULT_URL`; dump `/vault/endpoint`), `protect` (the passphrase switch and the status
+//!   `FERRUM_VAULT_URL`; dump `/vault/endpoint`), `terminals` (the Vault terminals and their
+//!   address; dump `/vault/terminals`), `protect` (the passphrase switch and the status
 //!   row; dump `/vault/protect`).
 
 pub mod actions;
@@ -38,6 +39,7 @@ pub mod propose;
 pub mod protect;
 pub mod quick;
 pub mod sidebar;
+pub mod terminals;
 #[cfg(debug_assertions)]
 pub mod test_store;
 pub mod testing;
@@ -123,6 +125,8 @@ pub struct VaultUi {
     /// The local address: the listener (started by the first chat that gets it), the chats'
     /// slots, the local calls in flight (`endpoint`).
     pub endpoint: endpoint::EndpointUi,
+    /// The Vault terminals: their listener, tokens and requests (`terminals`).
+    pub terminals: terminals::TerminalsUi,
     pub log: log::LogUi,
     pub unlock: unlock::UnlockUi,
     svc: Option<Service>,
@@ -458,6 +462,7 @@ pub fn on_wake_all(wb: &mut Workbench, cx: &mut Cx) -> bool {
     let mut any = on_wake(wb, cx);
     // the local address's requests (its listener runs only while a chat has the address)
     any |= endpoint::on_wake(wb);
+    any |= terminals::on_wake(wb);
     any |= import::on_wake(wb, cx);
     any |= forms::on_wake(wb);
     if wb.features.on(crate::features::Feature::Vault) {
@@ -613,6 +618,7 @@ pub fn install(wb: &mut Workbench) {
     import::register(wb);
     log::register(wb);
     cards::register(wb);
+    terminals::register(wb);
 }
 
 /// Vault was turned off (alone, or because Agents was): end the service thread (its handle is
@@ -647,6 +653,7 @@ pub fn stop_service(wb: &mut Workbench, cx: &mut Cx) {
     hub::service_gone(wb);
     // the local address closes with Vault (its listener stops; every chat's token goes)
     endpoint::stop(wb);
+    terminals::stop(wb);
 }
 
 /// Who a quick input or a modal belongs to, so that switching Vault off can close them.
@@ -987,6 +994,7 @@ pub fn dump(wb: &Workbench) -> Value {
         "hub": hub::dump(wb),
         "propose": propose::dump(wb),
         "endpoint": endpoint::dump(wb),
+        "terminals": terminals::dump(wb),
         "log": log::dump(wb),
         "unlock": unlock::dump(wb),
         "protect": protect::dump(wb),

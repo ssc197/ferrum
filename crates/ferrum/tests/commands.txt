@@ -420,6 +420,7 @@ undo.showBranches core
 vault.addInstance vault
 vault.addKey vault
 vault.addTemplate vault
+vault.allowInTerminals vault
 vault.cancelTests vault
 vault.changeKey vault
 vault.changePassphrase vault
@@ -479,6 +480,7 @@ vault.test.toggle vault
 vault.turnOnForFolder vault
 vault.unlock vault
 vault.unlockWithRecoveryKey vault
+vault.useInDevServer vault
 vault.useKeyStoreVault vault
 workbench.action.chat.addAgent agents
 workbench.action.chat.addTerminalAgent terminalAgents
@@ -586,6 +588,7 @@ workbench.action.terminal.hideFind core
 workbench.action.terminal.kill core
 workbench.action.terminal.new core
 workbench.action.terminal.newLocal core
+workbench.action.terminal.newWithVault vault
 workbench.action.terminal.paste core
 workbench.action.terminal.runSelectedText core
 workbench.action.terminal.scrollDown core

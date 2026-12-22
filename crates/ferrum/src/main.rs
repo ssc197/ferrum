@@ -68,9 +68,15 @@ fn main() {
         // before the agent reaper above: the reaper is the supervisor of one agent process
         // Ferrum started, and passes on the environment Ferrum gave it (that agent's own
         // address); it never returns.
+        // Started from a Vault terminal it inherited that terminal's address the same way, and the
+        // user's own variables that hold it: they go too.
         // SAFETY: single-threaded here (no thread has been started: the argument vector above
         // is all that ran), so nothing reads the environment concurrently.
-        unsafe { std::env::remove_var("FERRUM_VAULT_URL") };
+        unsafe {
+            for name in ferrum::vault::terminals::inherited(std::env::vars_os()) {
+                std::env::remove_var(name);
+            }
+        }
         // macOS: started from Finder / the Dock, the PATH is launchd's, without the folders
         // the user's shell adds (`~/.local/bin`, Homebrew): take the login shell's, so agents
         // (Claude Code, Codex), language servers and tools are found as in the terminal.

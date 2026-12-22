@@ -1949,6 +1949,8 @@ fn end_calls(wb: &mut Workbench, how: Ending, hit: impl Fn(&str, &str, bool) -> 
 /// ends calls in [`refresh`] already). Cheap: nothing unless a local call waits. Called by
 /// [`refresh`] and when the agent's settings change.
 pub fn local_doors_check(wb: &mut Workbench) {
+    // the Vault terminals' addresses obey the same changes of the window
+    super::terminals::check(wb);
     let h = hub(wb);
     let conns: BTreeSet<String> = h.calls.iter().filter(|(_, c)| c.local && c.card.is_some()).map(|((c, _), _)| c.clone()).chain(h.limits.iter().filter(|(_, l)| l.local).map(|((c, _), _)| c.clone())).collect();
     for conn in conns {
