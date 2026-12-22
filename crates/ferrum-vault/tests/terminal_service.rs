@@ -451,6 +451,21 @@ fn a_base_moved_in_the_file_and_confirmed_turns_the_switch_off() {
     assert_eq!(err(f.terminal(get("/echo"))).1, OFF);
 }
 
+/// The same with no environment saved: the address a file brought is another service's too.
+#[test]
+fn an_address_moved_in_the_file_with_no_environment_saved_turns_the_switch_off() {
+    let mut f = Fx::on();
+    delete_instance(&mut f);
+    f.switch(NAME, true).unwrap();
+    let mut doc: Value = serde_json::from_slice(&std::fs::read(f.file("connections.json")).unwrap()).unwrap();
+    doc["templates"][0]["base_url"] = json!(format!("{}/moved", f.server.origin()));
+    std::fs::write(f.file("connections.json"), doc.to_string()).unwrap();
+    f.run(Command::Load).unwrap();
+    let d = f.last.clone().unwrap().drift.clone();
+    f.run(Command::ConfirmSettings { allow: Vec::new(), seen: ferrum_vault::seal::drift_digest(&d) }).unwrap();
+    assert!(f.used(NAME).is_none_or(|u| !u.on));
+}
+
 #[test]
 fn a_confirm_of_other_changes_keeps_the_switch_and_a_rename_takes_it_along() {
     let mut f = Fx::on();
