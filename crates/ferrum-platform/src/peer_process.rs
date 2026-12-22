@@ -13,7 +13,11 @@
 //!   belong, and at least one must be found. Whatever cannot be told is
 //!   [`Caller::Unknown`], which the caller of this module refuses. A process that left the
 //!   terminal altogether (a daemon that made its own session and lost its parent, a program
-//!   started by a server that was running before) does not belong.
+//!   started by a server that was running before) does not belong. A process this user cannot
+//!   look into (another user's, or one that made itself non-dumpable) is passed over: when it
+//!   shares the socket with a program of the terminal, it is not noticed. When it holds the
+//!   socket alone, the answer is [`Caller::Unknown`]: sharing takes a program of the terminal
+//!   that keeps the socket open too.
 //! * **Windows**: the pid the TCP table names as the socket's owner, and its chain of parents
 //!   from one snapshot of the processes, each checked by its creation time.
 //! * **Elsewhere**: no check ([`Caller::Unknown`]).
@@ -56,6 +60,7 @@ pub fn caller_of(peer: SocketAddr, listener: SocketAddr, shell: ProcId) -> Calle
 }
 
 /// What is read of one process.
+#[cfg(any(target_os = "linux", windows, test))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Proc {
     parent: u32,
@@ -66,6 +71,7 @@ struct Proc {
 
 /// Whether `p` (process `pid`) belongs to `shell`, by its session or its parents, each read
 /// with `look`.
+#[cfg(any(target_os = "linux", windows, test))]
 fn belongs(pid: u32, p: Proc, shell: ProcId, look: &dyn Fn(u32) -> Option<Proc>) -> Caller {
     let (mut pid, mut p) = (pid, p);
     for _ in 0..MAX_DEPTH {
