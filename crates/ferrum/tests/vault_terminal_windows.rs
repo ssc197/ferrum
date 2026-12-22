@@ -140,9 +140,9 @@ fn a_caller_from_outside_is_counted() {
     assert_eq!((t(&s, "strangers"), t(&s, "unknown")), (&json!(1), &json!(0)));
 }
 
-/// The switch off: one answer, whether the request holds a stored key or not. Nothing is sent.
+/// The switch off: nothing is sent, and a stored key in a request still ends the address.
 #[test]
-fn a_key_that_is_off_answers_the_same_whatever_was_sent() {
+fn a_key_that_is_off_still_ends_the_address_when_the_real_key_is_sent() {
     let srv = FakeServer::start(Script::default()).expect("the fake server");
     let e = setup(&srv, false);
     let url = "\"%FERRUM_VAULT_URL%/staging-api/echo\"";
@@ -153,7 +153,7 @@ fn a_key_that_is_off_answers_the_same_whatever_was_sent() {
     );
     passes(run(&e, &s));
     assert_eq!(refusal(&read(&e, "off.txt")).0, 404);
-    assert_eq!(read(&e, "off.txt"), read(&e, "key.txt"));
+    assert_eq!(refusal(&read(&e, "key.txt")), (403, "secret_in_request".into(), say::TERMINAL_KEY_SENT.into()));
     assert!(srv.requests().is_empty());
 }
 

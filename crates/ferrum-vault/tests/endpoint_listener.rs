@@ -1009,7 +1009,9 @@ fn relayed_streams_count_in_the_eight_and_one_window_holds_at_most_four() {
     }
     let mut ids: Vec<u64> = (0..listener::MAX_RELAYED_PER_DOOR).map(|_| f.incoming().id).collect();
     // a fifth of the same window: busy at once, nothing handed on
-    let mut c = relayed_send(&f, 1, &head_to(&remote_host(), "GET", &format!("/k/{one}/a/b")));
+    // (nothing is sent: busy is said before a byte is read, and Windows drops an answer
+    // on a socket closed with a request unread; the link a real stream runs on does not)
+    let mut c = relayed(&f, 1);
     let got = text(&read_all(&mut c));
     assert!(got.starts_with("HTTP/1.1 503 "), "{}", status_line(&got));
     drop(c);
@@ -1424,13 +1426,16 @@ fn a_remote_terminal_is_served_at_its_own_door_only() {
             r.id
         })
         .collect();
-    let busy = text(&read_all(&mut relayed_send(&f, 2, &get(&two))));
+    // (nothing is sent: busy is said before a byte is read, and Windows drops an answer
+    // on a socket closed with a request unread; the link a real stream runs on does not)
+    let busy = text(&read_all(&mut relayed(&f, 2)));
     assert!(busy.starts_with("HTTP/1.1 503 ") && busy.contains("16 requests of Vault terminals"), "{busy}");
     for id in ids {
         f.ep().answer(id, ok("read"));
     }
     for c in &mut open {
-        assert!(text(&read_all(c)).ends_with("read"));
+        let got = text(&read_all(c));
+        assert!(got.ends_with("read"), "{got:?}");
     }
     assert!(rx.try_recv().is_err());
     join_all(agents.stop(), Duration::from_secs(10));
