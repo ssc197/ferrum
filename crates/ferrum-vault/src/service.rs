@@ -151,6 +151,8 @@ pub struct Snapshot {
     /// Agents' calls in the last 24 hours, by template, for each template with a budget
     /// (`Limits::per_day`; the vault's count, read when the snapshot is made).
     pub budget_used: BTreeMap<String, u32>,
+    /// Nothing but `budget_used` changed since the last snapshot: a call was counted.
+    pub only_counted: bool,
     /// References (as text) that have a previous value to restore. Empty while the vault is not open.
     pub previous: BTreeSet<String>,
     /// Every difference between the files and the sealed copy (`seal::drift`), for the
@@ -1850,6 +1852,8 @@ struct State {
     rev: u64,
     /// Something a snapshot shows changed during this command.
     dirty: bool,
+    /// A call was counted since the last snapshot.
+    counted: bool,
     /// The engine's last call-log failure as the last snapshot showed it.
     log_error: Option<String>,
     /// `Load` ran (or was run implicitly): until then `conns` is not the file's content.
@@ -2051,6 +2055,7 @@ impl State {
             failed: None,
             rev: 0,
             dirty: false,
+            counted: false,
             log_error: None,
             loaded: false,
             #[cfg(test)]
@@ -2162,10 +2167,12 @@ impl State {
             self.log_error = log_error;
             self.dirty = true;
         }
-        if self.dirty || before != (self.vault_state(), self.kind) {
-            self.dirty = false;
+        let changed = self.dirty || before != (self.vault_state(), self.kind);
+        if changed || self.counted {
+            (self.dirty, self.counted) = (false, false);
             self.rev += 1;
-            let _ = self.events.send(Event::Snapshot(Arc::new(self.snapshot())));
+            let s = Snapshot { only_counted: !changed, ..self.snapshot() };
+            let _ = self.events.send(Event::Snapshot(Arc::new(s)));
             sent = true;
         }
         for e in std::mem::take(&mut self.out) {
@@ -2838,6 +2845,7 @@ impl State {
             user_key_offered: self.cfg.user_key.is_some(),
             user_key_hardware: if self.kind == Some(KeyKind::UserKey) { self.hardware } else { None },
             budget_used: self.budget_used(),
+            only_counted: false,
             previous,
             drift,
             agent_mode,
@@ -5945,6 +5953,7 @@ impl State {
         };
         let in_file = u.used(template, now);
         let mut fits = true;
+        let was = self.dirty;
         let written = self.write_vault_now(false, |v| {
             v.edit_usage_locked(
                 |u| {
@@ -5967,6 +5976,8 @@ impl State {
             log::warn!("vault: a call could not be counted in vault.bin: {}", e.message);
             return Count::Failed;
         }
+        // this write changed the count only, which the Vault view shows
+        (self.dirty, self.counted) = (was, true);
         if !fits {
             return Count::Spent;
         }
@@ -5977,8 +5988,6 @@ impl State {
         if let Err(e) = crate::usage::save(&root, &u, now) {
             log::warn!("vault: {} could not be written: {e}", crate::usage::USAGE_FILE);
         }
-        // the Vault view shows the count
-        self.dirty = true;
         Count::Counted
     }
 

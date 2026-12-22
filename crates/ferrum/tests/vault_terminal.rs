@@ -655,3 +655,45 @@ fn an_open_vault_terminal_costs_nothing_while_nothing_asks() {
     assert_eq!(t(&a, "accepts"), t(&b, "accepts"));
     assert_eq!(a["redraws"], b["redraws"]);
 }
+
+/// `flood.sh`: six programs ask again and again for three seconds; the count of answers.
+const FLOOD: &str = r#"out=$1; path=$2; base=${FERRUM_VAULT_URL#http://}; at=${base%%/*}
+one() {
+  local n=0 end=$((SECONDS + 3))
+  while [ $SECONDS -lt $end ]; do
+    exec 3<>"/dev/tcp/${at%:*}/${at#*:}" || continue
+    printf 'GET /%s%s HTTP/1.1\r\nHost: %s\r\n\r\n' "${base#*/}" "$path" "$at" >&3
+    while read -r _ <&3; do :; done
+    exec 3>&-; n=$((n + 1))
+  done
+  echo $n >>"$out.n"
+}
+for i in 1 2 3 4 5 6; do one & done
+wait
+mv "$out.n" "$out"
+"#;
+
+/// A program that asks without a pause keeps no window busy painting: an answer to it changes
+/// nothing on the screen. A daily budget's count is painted as it moves by a hundredth.
+#[test]
+fn a_program_that_asks_without_a_pause_does_not_repaint_the_window() {
+    let srv = server();
+    let mut budget = key_at(&srv.origin(), "counted", true);
+    budget.limits.per_day = Some(50_000);
+    for (path, sent) in [("", false), ("/staging-api/echo", true), ("/counted/echo", true), ("/off/x", false)] {
+        let e = setup(&[key_at(&srv.origin(), NAME, true), budget.clone()], &[on(NAME), on("counted")]);
+        std::fs::write(e.root.join("flood.sh"), FLOOD).unwrap();
+        let before = srv.requests().len();
+        let start = line(&format!("sleep 2; bash {0}/flood.sh {0}/n.txt '{path}' >/dev/null 2>&1", e.root.display()));
+        let s = format!("{}{start}wait 700\n{}{}{}", opened(), dump(&e, "a.json"), "wait-for 60000 /vault/terminals/requests >= 100\nwait 5000\n", dump(&e, "b.json"));
+        passes(run(&e, &s));
+        let n: u64 = read(&e, "n.txt").lines().map(|l| l.parse::<u64>().unwrap()).sum();
+        let (a, b) = (state(&e, "a.json"), state(&e, "b.json"));
+        assert!(n >= 100 && t(&b, "requests").as_u64().unwrap() >= n, "{path}: {n} requests");
+        assert_eq!(srv.requests().len() - before >= 100, sent, "{path}");
+        let painted = b["redraws"].as_u64().unwrap() - a["redraws"].as_u64().unwrap();
+        println!("{path}: {painted} redraws for {n} requests");
+        // the prompt that comes back, the cursor, a few hundredths of the budget
+        assert!(painted <= 20, "{path}: {painted} redraws for {n} requests");
+    }
+}

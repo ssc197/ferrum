@@ -36,7 +36,7 @@ use ferrum_vault::hub::{self as vhub, ToolCall};
 use ferrum_vault::service::{ChatMode, Command, Failure, HubCall, HubReply, HubWindow, Outcome, Snapshot, VaultState};
 use serde_json::{Value, json};
 use std::cell::Cell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::rc::{Rc, Weak};
 use std::sync::mpsc::Receiver;
 
@@ -104,6 +104,10 @@ pub struct TerminalsUi {
     /// The user was told that the vault is locked, and it was not open since.
     told_locked: bool,
     requests: u64,
+    /// The service's calls of the terminals still to be answered ([`own_call`]).
+    calls: BTreeSet<u64>,
+    /// Something on the screen changed since the last wake.
+    shows: bool,
     stoppers: Vec<std::thread::JoinHandle<()>>,
 }
 
@@ -263,6 +267,7 @@ pub fn check(wb: &mut Workbench) {
 /// The token of `slot` stops working now; what it still runs is cancelled.
 fn revoke(wb: &mut Workbench, slot: u64) {
     let t = tui(wb);
+    t.shows = true;
     if let Some(live) = t.slots.remove(&slot).and_then(|o| o.live.upgrade()) {
         live.set(false);
     }
@@ -315,23 +320,42 @@ fn stop_listener(wb: &mut Workbench) {
 
 // ------------------------------------------------------------------ requests
 
-/// Every wake: ends what must end, then the waiting requests. Never blocks. True when any came.
-pub fn on_wake(wb: &mut Workbench) -> bool {
-    if ui(wb).terminals.slots.is_empty() {
-        return false;
+/// Whether the service's call `id` is a terminal's request.
+pub fn own_call(wb: &Workbench, id: u64) -> bool {
+    ui(wb).terminals.calls.contains(&id)
+}
+
+pub fn call_done(wb: &mut Workbench, id: u64) {
+    tui(wb).calls.remove(&id);
+}
+
+impl TerminalsUi {
+    pub fn forget_calls(&mut self) {
+        self.calls.clear();
     }
+}
+
+/// Every wake: ends what must end, then the waiting requests. Never blocks. True when something
+/// on the screen changed, which a request alone never does: a program may ask without a pause.
+pub fn on_wake(wb: &mut Workbench) -> bool {
+    if !ui(wb).terminals.slots.is_empty() {
+        take_requests(wb);
+    }
+    let t = &mut st(wb).terminals;
+    std::mem::take(&mut t.shows)
+}
+
+fn take_requests(wb: &mut Workbench) {
     check(wb);
     if vault_open(wb) && std::mem::take(&mut tui(wb).told_locked) {
         wb.toasts.dismiss_key(LOCKED_TOAST);
+        tui(wb).shows = true;
     }
-    let mut any = false;
     while let Some(m) = ui(wb).terminals.rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
-        any = true;
         if let Incoming::Request(r) = m {
             request(wb, *r);
         }
     }
-    any
 }
 
 fn vault_open(wb: &Workbench) -> bool {
@@ -383,7 +407,9 @@ fn request(wb: &mut Workbench, r: Request) {
             key_sent(wb, slot);
         }
     });
-    if sent == 0 {
+    if sent != 0 {
+        tui(wb).calls.insert(sent);
+    } else {
         answer(wb, epoch, id, translate::of_rpc(&vhub::tool_error(&json!(turn), "vault_locked", ""), head_only));
     }
 }
@@ -402,6 +428,7 @@ fn rpc_of(rpc: &Value, r: Result<Outcome, Failure>) -> Value {
 /// The Unlock notice, once until the vault was open again. Only its button opens the vault.
 fn tell_locked(wb: &mut Workbench) {
     if !std::mem::replace(&mut tui(wb).told_locked, true) {
+        tui(wb).shows = true;
         wb.toasts.push_keyed(LOCKED_TOAST, Level::Info, LOCKED_TEXT, vec![ToastAction::new("Unlock...", super::hub::UNLOCK_VAULT, Value::Null)], true);
     }
 }
