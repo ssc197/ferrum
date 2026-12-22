@@ -76,7 +76,7 @@ pub fn scan_both<R: Read>(tcp: impl Read, open_tcp6: impl FnOnce() -> io::Result
     };
     let judge = |uid: Option<u32>| if uid == Some(my_uid) { Owner::Me } else { Owner::Other };
     match find(tcp, peer, listener, Family::V4) {
-        Found::Row(uid) => return judge(uid),
+        Found::Row(r) => return judge(r.uid),
         Found::Unknown => return Owner::Unknown,
         Found::NoRow => {}
     }
@@ -86,7 +86,7 @@ pub fn scan_both<R: Read>(tcp: impl Read, open_tcp6: impl FnOnce() -> io::Result
         Err(_) => return Owner::Unknown,
     };
     match find(tcp6, peer, listener, Family::Mapped) {
-        Found::Row(uid) => judge(uid),
+        Found::Row(r) => judge(r.uid),
         Found::NoRow => Owner::Other,
         Found::Unknown => Owner::Unknown,
     }
@@ -101,10 +101,29 @@ enum Family {
 }
 
 enum Found {
-    /// The row; `None` when its uid column is not a number.
-    Row(Option<u32>),
+    Row(Row),
     NoRow,
     Unknown,
+}
+
+/// The two columns of a connection's row that are used; `None` where one is not a number.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Row {
+    pub(crate) uid: Option<u32>,
+    /// The socket's inode, as `/proc/<pid>/fd` names it (`socket:[<inode>]`).
+    pub(crate) inode: Option<u64>,
+}
+
+/// The row of the connection `peer` → `listener` in `/proc/net/tcp`, or in `/proc/net/tcp6` as
+/// its IPv4-mapped address. None: no such row, or a table that could not be read.
+#[cfg(target_os = "linux")]
+pub(crate) fn row_of(peer: SocketAddr, listener: SocketAddr) -> Option<Row> {
+    let (SocketAddr::V4(peer), SocketAddr::V4(listener)) = (peer, listener) else { return None };
+    let look = |path: &str, family| match std::fs::File::open(path).map(|f| find(f, peer, listener, family)) {
+        Ok(Found::Row(r)) => Some(r),
+        _ => None,
+    };
+    look("/proc/net/tcp", Family::V4).or_else(|| look("/proc/net/tcp6", Family::Mapped))
 }
 
 fn find(r: impl Read, peer: SocketAddrV4, listener: SocketAddrV4, family: Family) -> Found {
@@ -123,19 +142,18 @@ fn find(r: impl Read, peer: SocketAddrV4, listener: SocketAddrV4, family: Family
         if total > MAX_TABLE {
             return Found::Unknown;
         }
-        if let Some(uid) = row_uid(&line, peer, listener, family) {
+        if let Some(row) = row_of_line(&line, peer, listener, family) {
             // A matching row whose uid column does not parse is not ours (fail closed).
-            return Found::Row(uid);
+            return Found::Row(row);
         }
     }
 }
 
-/// `Some(uid)` when `line` is a row of the connection `peer` → `listener` (`Some(None)`:
-/// it matches but its uid column is not a number); `None` for any other line (the header,
+/// The row when `line` is that of the connection `peer` → `listener`; `None` for any other line (the header,
 /// another connection, a row of the other family, a line of another shape).
-fn row_uid(line: &[u8], peer: SocketAddrV4, listener: SocketAddrV4, family: Family) -> Option<Option<u32>> {
+fn row_of_line(line: &[u8], peer: SocketAddrV4, listener: SocketAddrV4, family: Family) -> Option<Row> {
     let line = std::str::from_utf8(line).ok()?;
-    // sl local_address rem_address st tx_queue:rx_queue tr:tm->when retrnsmt uid ...
+    // sl local_address rem_address st tx_queue:rx_queue tr:tm->when retrnsmt uid timeout inode ...
     let mut f = line.split_ascii_whitespace();
     let sl = f.next()?;
     if !sl.ends_with(':') {
@@ -151,7 +169,8 @@ fn row_uid(line: &[u8], peer: SocketAddrV4, listener: SocketAddrV4, family: Fami
         return None;
     }
     let uid = f.nth(4).and_then(|u| u.parse::<u32>().ok());
-    Some(uid)
+    let inode = f.nth(1).and_then(|i| i.parse::<u64>().ok());
+    Some(Row { uid, inode })
 }
 
 fn hex_ok(s: &str) -> bool {

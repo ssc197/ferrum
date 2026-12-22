@@ -37,6 +37,7 @@ pub mod loopback_peer;
 pub mod net;
 pub mod open;
 pub mod paths;
+pub mod peer_process;
 pub mod private;
 pub mod process;
 pub mod program;
