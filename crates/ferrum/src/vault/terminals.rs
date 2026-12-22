@@ -11,10 +11,18 @@
 //!   agents': it starts with the first Vault terminal and stops with the last. After the token
 //!   it asks whether the caller is a program of that terminal, from the shell given in
 //!   [`started`].
+//! * **A remote window** (WSL, SSH, a container): the shell runs on the host, and so does the
+//!   port. [`grant`] gives the token and the names, the host's Ferrum server opens a port for
+//!   this one terminal, puts the address in the shell's environment, and lets in only programs
+//!   of that shell, enforced on every host. What they send comes over the window's link, for
+//!   this terminal only, to a thread of the terminal (`vault-terminal-pump`, blocked in its
+//!   receiver) and into the same listener, at a door of its own. The key is added here: it is in
+//!   nothing that goes to the host. A server without `vault-terminals` gets no such terminal.
 //! * **Lifetime.** The tab holds a [`Lease`]; when it is dropped (the tab closed, the shell
 //!   ended, the app quits) the token dies. [`check`] looks at that, and at the window: another
-//!   folder, trust removed, Vault off, a collaboration session: every token dies, and none
-//!   comes back. It runs on every wake while a Vault terminal is open, and before every request.
+//!   folder, trust removed, Vault off, a collaboration session, the connection to the host gone
+//!   or another one: every token dies, and none comes back. It runs on every wake while a Vault terminal is open, and before every
+//!   request.
 //! * **A request** ([`on_wake`]) is judged by the vault service as a `HubWindow::Terminal`: by the
 //!   terminals' own switch, reads only, never with a card. A locked vault answers `423`, and the
 //!   user is offered Unlock once until it was open again; nothing here ever opens the vault.
@@ -30,7 +38,8 @@ use crate::workbench::Workbench;
 use ferrum_gfx::Cx;
 use ferrum_platform::peer_process;
 use ferrum_vault::endpoint::http::Method;
-use ferrum_vault::endpoint::listener::{CALLER_CHECK, CallerCheck, Endpoint, Incoming, Request, Slot, not_found};
+use ferrum_remote::{RemoteTermVault, VaultTermCloser};
+use ferrum_vault::endpoint::listener::{CALLER_CHECK, CallerCheck, Door, Endpoint, Incoming, Request, Slot, not_found};
 use ferrum_vault::endpoint::translate;
 use ferrum_vault::hub::{self as vhub, ToolCall};
 use ferrum_vault::service::{ChatMode, Command, Failure, HubCall, HubReply, HubWindow, Outcome, Snapshot, VaultState};
@@ -77,6 +86,8 @@ impl Lease {
 /// What a new Vault terminal starts with. No `Debug`: the variables hold the token.
 pub struct Grant {
     pub env: Vec<(String, String)>,
+    /// In a remote window: what the host's server makes the address of. `env` has none of it.
+    pub remote: Option<RemoteTermVault>,
     pub lease: Lease,
 }
 
@@ -87,6 +98,10 @@ struct Open {
     /// The window's root then: [`check`] compares it on every wake, without touching the disk.
     root: Option<crate::host::HostPath>,
     live: Weak<Cell<bool>>,
+    /// The connection it was opened on (0: a local window); no later one brings it back.
+    generation: u64,
+    /// Tells a remote host's server that the address is over.
+    closer: Option<VaultTermCloser>,
     /// Its token is gone already ([`key_sent`]); the listener stays until the terminal closes, so
     /// the last answer is written whole and the old address answers as an unknown one.
     over: bool,
@@ -146,8 +161,10 @@ pub fn why_not(wb: &Workbench) -> Option<&'static str> {
     if wb.collab.host.is_some() {
         return Some("Vault terminals are off while you share this window.");
     }
-    if crate::agent::hostfs::folder_is_remote(wb) || wb.host.is_remote() {
-        return Some("Vault terminals work in local windows only for now, not in WSL, SSH or container windows.");
+    if (crate::agent::hostfs::folder_is_remote(wb) || wb.host.is_remote())
+        && let Some(why) = remote_why_not(wb)
+    {
+        return Some(why);
     }
     if wb.trust.scratch || wb.workspace.is_none() {
         return Some("Open a folder first: a Vault terminal uses the keys turned on for its folder.");
@@ -156,6 +173,22 @@ pub fn why_not(wb: &Workbench) -> Option<&'static str> {
         return Some("This folder is in Restricted Mode. Trust it to open a Vault terminal.");
     }
     None
+}
+
+/// Why this remote window's host gives none. There is no other way than the server's own check of
+/// the callers: an older server gets no terminal with an address at all.
+fn remote_why_not(wb: &Workbench) -> Option<&'static str> {
+    match wb.host.conn().filter(|c| c.is_connected()) {
+        None => Some("There is no connection to this window's host. Reconnect, then open a new Vault terminal."),
+        Some(c) if !c.server_has(ferrum_remote::version::CAP_VAULT_TERMINALS) => Some(ferrum_remote::term::NO_VAULT_CAPABILITY),
+        Some(_) => None,
+    }
+}
+
+/// What is done about a caller from outside a terminal of this window: a remote host's server
+/// refuses it, whatever this system can do.
+fn callers(wb: &Workbench) -> CallerCheck {
+    if wb.host.is_remote() { CallerCheck::Enforced } else { CALLER_CHECK }
 }
 
 /// Why no new one can be opened now.
@@ -197,27 +230,58 @@ pub fn grant(wb: &mut Workbench) -> Result<Grant, String> {
         t.epoch += 1;
     }
     let root = root_of(wb);
+    let (remote, generation) = (wb.host.is_remote(), wb.host.generation());
     let t = tui(wb);
     t.next_slot += 1;
     let slot = t.next_slot;
     let ep = t.ep.as_ref().ok_or("The local address could not be opened.")?;
-    let token = ep.add_chat(Slot(slot)).map_err(|e| e.to_string())?;
-    let url = ep.url(&token);
+    let door = if remote { Door::Relay(slot) } else { Door::Local };
+    let token = ep.add_chat_on(Slot(slot), door).map_err(|e| e.to_string())?;
+    // the variables with an address: each with its path after the token
+    let mut names = vec![(VARIABLE.to_string(), String::new())];
     let mut env = vec![];
     for (name, u) in snap.terminals.get(&folder).into_iter().flatten() {
         // names saved by another build, or edited since the rules changed, are checked again
         let ok = |n: &&String| name_problem(n).is_none();
         if let Some(a) = u.address.as_ref().filter(ok) {
-            env.push((a.clone(), format!("{url}/{name}")));
+            names.push((a.clone(), format!("/{name}")));
             if let Some(d) = u.dummy.as_ref().filter(ok) {
                 env.push((d.clone(), FAKE_KEY.to_string()));
             }
         }
     }
-    env.push((VARIABLE.to_string(), url));
+    let remote = if remote {
+        // (its own end, when no sender is left: the address over, the terminal or the link gone)
+        let (tx, rx) = crossbeam_channel::unbounded::<ferrum_remote::TermStream>();
+        let streams = ep.streams();
+        let pump = std::thread::Builder::new().name("vault-terminal-pump".into()).spawn(move || {
+            while let Ok((stream, port)) = rx.recv() {
+                streams.serve_stream(Box::new(super::endpoint::Relayed(stream)), format!("127.0.0.1:{port}"), slot);
+            }
+        });
+        if let Err(e) = pump {
+            ep.remove_chat(Slot(slot));
+            if t.slots.is_empty() {
+                stop_listener(wb);
+            }
+            return Err(format!("The address could not be opened: {}", e.kind()));
+        }
+        Some(RemoteTermVault { token: ep.token_text(&token), names, streams: tx })
+    } else {
+        let url = ep.url(&token);
+        env.extend(names.into_iter().map(|(n, path)| (n, format!("{url}{path}"))));
+        None
+    };
     let live = Rc::new(Cell::new(true));
-    t.slots.insert(slot, Open { folder, root, live: Rc::downgrade(&live), over: false });
-    Ok(Grant { env, lease: Lease { slot, live } })
+    t.slots.insert(slot, Open { folder, root, live: Rc::downgrade(&live), generation, closer: None, over: false });
+    Ok(Grant { env, remote, lease: Lease { slot, live } })
+}
+
+/// The terminal was asked for on the remote host; `closer` ends its address there.
+pub fn started_remote(wb: &mut Workbench, lease: &Lease, closer: Option<VaultTermCloser>) {
+    if let Some(o) = tui(wb).slots.get_mut(&lease.slot) {
+        o.closer = closer;
+    }
 }
 
 /// The terminal's shell runs as `pid` (just started: the pid is its own). Without it no program is
@@ -243,10 +307,11 @@ pub fn check(wb: &mut Workbench) {
         return;
     }
     let why = why_not(wb);
-    let root = root_of(wb);
+    let (root, generation) = (root_of(wb), wb.host.generation());
     let t = tui(wb);
     let gone: Vec<u64> = t.slots.iter().filter(|(_, o)| o.live.strong_count() == 0).map(|(s, _)| *s).collect();
-    let ended: Vec<u64> = t.slots.iter().filter(|(s, o)| !gone.contains(s) && (why.is_some() || root != o.root)).map(|(s, _)| *s).collect();
+    let ended: Vec<u64> = t.slots.iter().filter(|(s, o)| !gone.contains(s) && (why.is_some() || root != o.root || generation != o.generation)).map(|(s, _)| *s).collect();
+    let root_changed = t.slots.values().any(|o| root != o.root);
     let over: Vec<u64> = t.slots.iter().filter(|(_, o)| o.over).map(|(s, _)| *s).collect();
     for s in gone.iter().chain(&ended) {
         if over.contains(s) {
@@ -256,7 +321,7 @@ pub fn check(wb: &mut Workbench) {
         }
     }
     if ended.iter().any(|s| !over.contains(s)) {
-        let why = why.unwrap_or("The window shows another folder.");
+        let why = why.unwrap_or(if root_changed { "The window shows another folder." } else { "The window has a new connection. Open a new Vault terminal." });
         wb.notify(Level::Info, &format!("The Vault address of your open terminals stopped working. {why}"));
     }
     if ui(wb).terminals.slots.is_empty() {
@@ -268,8 +333,12 @@ pub fn check(wb: &mut Workbench) {
 fn revoke(wb: &mut Workbench, slot: u64) {
     let t = tui(wb);
     t.shows = true;
-    if let Some(live) = t.slots.remove(&slot).and_then(|o| o.live.upgrade()) {
+    let open = t.slots.remove(&slot);
+    if let Some(live) = open.as_ref().and_then(|o| o.live.upgrade()) {
         live.set(false);
+    }
+    if let Some(c) = open.and_then(|o| o.closer) {
+        c.close();
     }
     if let Some(ep) = &t.ep {
         ep.remove_chat(Slot(slot));
@@ -283,9 +352,9 @@ fn revoke(wb: &mut Workbench, slot: u64) {
 /// waiting requests too, and the user is told once.
 fn key_sent(wb: &mut Workbench, slot: u64) {
     let Some(o) = tui(wb).slots.get(&slot).filter(|o| !o.over) else { return };
-    let (folder, root, live) = (o.folder.clone(), o.root.clone(), o.live.clone());
+    let (folder, root, live, generation) = (o.folder.clone(), o.root.clone(), o.live.clone(), o.generation);
     revoke(wb, slot);
-    tui(wb).slots.insert(slot, Open { folder, root, live, over: true });
+    tui(wb).slots.insert(slot, Open { folder, root, live, generation, closer: None, over: true });
     let show = ToastAction::new("Show Log", "vault.showLog", json!({"key": format!("t:{}", ferrum_vault::log::TERMINALS)}));
     wb.toasts.push_keyed(KEY_SENT_TOAST, Level::Warning, KEY_SENT_TEXT, vec![show], true);
 }
@@ -523,7 +592,7 @@ fn turn_on(wb: &mut Workbench, folder: String, name: String) {
 /// The question before the switch goes on; `first` is said before it.
 fn ask_on(wb: &mut Workbench, folder: String, name: String, first: &str) {
     let message = format!("Let programs in Vault terminals of '{}' use {name}?", crate::agent_mode::nav::folder_name(&folder));
-    let detail = question(first, CALLER_CHECK);
+    let detail = question(first, callers(wb));
     let m = Modal::new(&message, &detail, &["Turn On", "Not Now"], 1, move |wb, _, c| {
         if c == 0 {
             turn_on(wb, folder, name);
@@ -676,7 +745,7 @@ pub fn view_lines(wb: &Workbench, template: &str) -> Vec<String> {
             out.push(format!("Vault terminals: its address in {a}{fake}"));
         }
         if u.on {
-            out.push(check_line(CALLER_CHECK).to_string());
+            out.push(check_line(callers(wb)).to_string());
         }
     }
     if let Some(s) = ui(wb).terminals.ep.as_ref().map(Endpoint::stats) {

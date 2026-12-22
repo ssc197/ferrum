@@ -61,6 +61,14 @@ impl HostTerminal {
         Terminal::spawn(cfg, waker).map(HostTerminal::Local)
     }
 
+    /// Ends a remote Vault terminal's address while it runs on (`vault::terminals`).
+    pub fn vault_closer(&self) -> Option<ferrum_remote::VaultTermCloser> {
+        match self {
+            HostTerminal::Local(_) => None,
+            HostTerminal::Remote { t, .. } => t.vault_closer(),
+        }
+    }
+
     pub fn spawn_remote(conn: &Connection, cfg: RemoteTerminalConfig, waker: Waker) -> HostTerminal {
         HostTerminal::Remote { t: RemoteTerminal::spawn(conn, cfg, waker), frames: 0, started: false }
     }

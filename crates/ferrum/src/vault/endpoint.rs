@@ -550,7 +550,7 @@ pub fn stop(wb: &mut Workbench) {
 /// A relayed connection as the listener reads it: the stream's bytes, its read deadline (the
 /// listener sets one before every read: 5 s for the head, 30 s for the body; the server sets
 /// none), its write side and its closer.
-struct Relayed(VaultRelayStream);
+pub(super) struct Relayed(pub(super) VaultRelayStream);
 
 impl std::io::Read for Relayed {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {

@@ -421,19 +421,8 @@ impl TerminalView {
                 wb.notify(Level::Warning, &format!("Cannot start a terminal: {why}"));
                 return;
             };
-            let r = wb.host.remote();
-            let env_shell = r.and_then(|r| r.env.as_ref()).map(|e| e.shell.clone()).filter(|s| !s.is_empty());
-            // `terminal.integrated.shell.linux` / `shellArgs.linux` apply inside the distro
-            // (restricted keys: the user's values only while the folder is untrusted).
-            let shell = wb.settings.terminal_shell().filter(|s| s.starts_with('/'));
-            let args = wb.settings.get::<Vec<String>>("terminal.integrated.shellArgs.linux").unwrap_or_default();
-            let shell_name = shell
-                .clone()
-                .or(env_shell)
-                .map(|s| s.rsplit('/').next().unwrap_or("sh").to_string())
-                .unwrap_or_else(|| "sh".into());
-            let cwd = wb.workspace.as_ref().and_then(|w| w.root.as_remote().cloned());
-            let cfg = ferrum_remote::RemoteTerminalConfig { shell, args, cwd, env: Vec::new(), cols, rows, scrollback_lines: self.styles.style.settings.scrollback, ..Default::default() };
+            let (shell, shell_name) = remote_shell(wb);
+            let cfg = ferrum_remote::RemoteTerminalConfig { cols, rows, scrollback_lines: self.styles.style.settings.scrollback, ..shell };
             let term = HostTerminal::spawn_remote(&conn, cfg, wb.waker.clone());
             term.set_palette(self.styles.style.grid.pal.clone());
             let generation = wb.host.generation();
@@ -480,13 +469,16 @@ impl TerminalView {
         }
     }
 
-    /// A Vault terminal: this machine's shell with the address and the user's variables. Anything
-    /// that goes wrong starts no terminal at all, never an ordinary one in its place.
+    /// A Vault terminal: the shell of the window's host with the address and the user's variables.
+    /// Anything that goes wrong starts no terminal at all, never an ordinary one in its place.
     fn spawn_vault_tab(&mut self, wb: &mut Workbench, cols: u16, rows: u16) {
         self.spawn_failed = true;
+        if wb.host.is_remote() {
+            return self.spawn_remote_vault_tab(wb, cols, rows);
+        }
         // `wsl.exe` starts a shell of the distribution, where this machine's 127.0.0.1 is not
         if cfg!(windows) && wsl_folder_default(wb).is_some() {
-            wb.notify(Level::Info, "Vault terminals work in local windows only for now, and this folder is inside WSL.");
+            wb.notify(Level::Info, "This folder is inside WSL, and this window is not. Open the folder in a WSL window to use a Vault terminal there.");
             return;
         }
         let (shell, args, shell_name) = match local_shell(wb) {
@@ -520,6 +512,31 @@ impl TerminalView {
                 crate::vault::terminals::check(wb);
                 wb.notify(Level::Error, &format!("Could not start the terminal shell: {e:#}"));
             }
+        }
+    }
+
+    /// [`TerminalView::spawn_vault_tab`] in a remote window: the shell starts on the host, whose
+    /// server makes the address and lets in only that shell's programs.
+    fn spawn_remote_vault_tab(&mut self, wb: &mut Workbench, cols: u16, rows: u16) {
+        let grant = match crate::vault::terminals::grant(wb) {
+            Ok(g) => g,
+            Err(why) => {
+                wb.notify(Level::Info, &why);
+                return;
+            }
+        };
+        // (`grant` gives none without a connection)
+        let Some(conn) = wb.host.conn().cloned() else { return };
+        let (shell, shell_name) = remote_shell(wb);
+        let cfg = ferrum_remote::RemoteTerminalConfig { env: grant.env, vault: grant.remote, cols, rows, scrollback_lines: self.styles.style.settings.scrollback, ..shell };
+        let term = HostTerminal::spawn_remote(&conn, cfg, wb.waker.clone());
+        crate::vault::terminals::started_remote(wb, &grant.lease, term.vault_closer());
+        term.set_palette(self.styles.style.grid.pal.clone());
+        self.spawn_failed = false;
+        let generation = wb.host.generation();
+        self.push_tab(term, shell_name, cols, rows, generation);
+        if let Some(t) = self.tabs.last_mut() {
+            t.vault = Some(grant.lease);
         }
     }
 
@@ -699,6 +716,8 @@ impl TerminalView {
                     // user sees what happened; a reconnect closes it.
                     HostTermEvent::Failed(why) => {
                         tab.lost = Some(why);
+                        // (first: with the connection gone it tells the user)
+                        crate::vault::terminals::check(wb);
                         vault_ended |= tab.vault.as_mut().is_some_and(crate::vault::terminals::Lease::end);
                         tab.exited = Some(None);
                         tab.surface.exited = true;
@@ -1150,6 +1169,18 @@ fn local_shell(wb: &Workbench) -> Result<(Option<String>, Vec<String>, String), 
     .unwrap_or_else(|| "bash".into());
     let args = wb.settings.get::<Vec<String>>("terminal.integrated.shellArgs.linux").unwrap_or_default();
     Ok((shell, args, shell_name))
+}
+
+/// The shell of a terminal on the remote host, and its name: `terminal.integrated.shell.linux` /
+/// `shellArgs.linux` apply inside the distro (restricted keys: the user's values only while the
+/// folder is untrusted), in the window's folder.
+fn remote_shell(wb: &Workbench) -> (ferrum_remote::RemoteTerminalConfig, String) {
+    let env_shell = wb.host.remote().and_then(|r| r.env.as_ref()).map(|e| e.shell.clone()).filter(|s| !s.is_empty());
+    let shell = wb.settings.terminal_shell().filter(|s| s.starts_with('/'));
+    let args = wb.settings.get::<Vec<String>>("terminal.integrated.shellArgs.linux").unwrap_or_default();
+    let name = shell.clone().or(env_shell).map(|s| s.rsplit('/').next().unwrap_or("sh").to_string()).unwrap_or_else(|| "sh".into());
+    let cwd = wb.workspace.as_ref().and_then(|w| w.root.as_remote().cloned());
+    (ferrum_remote::RemoteTerminalConfig { shell, args, cwd, ..Default::default() }, name)
 }
 
 /// The WSL default of a local window whose folder is inside a distro (see `spawn_tab`).
