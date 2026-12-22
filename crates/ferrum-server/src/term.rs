@@ -18,8 +18,12 @@
 //! rules ([`TermSvc::open_chat`]): no `FERRUM_` name and no `FERRUM_REMOTE` in its environment,
 //! no client variable, OSC 52 denied, `die_with_parent` (on Linux its background jobs, in its
 //! session, stop with it too), no frame while hidden.
+//!
+//! A Vault terminal (`OpenTerminal.vault`, capability `vault-terminals`) is a plain terminal
+//! with an address of the editor's Vault on a port of its own ([`crate::term_relay`]).
 
 use crate::host::{Cx, Service};
+use crate::term_relay;
 use ferrum_remote_proto::msg::{self, Msg, TermEventW, TermRowW, code};
 use ferrum_remote_proto::term::{CellRef, ColorW, encode_row};
 use ferrum_remote_proto::wire::Bytes;
@@ -67,6 +71,20 @@ pub struct TermSvc {
     guarded: bool,
     /// `Opened.info`: a terminal agent's real program, `exec` then `pre`, one per line.
     info: String,
+    /// The Vault address of this terminal; dropped, it is over.
+    vault: Option<VaultAddress>,
+}
+
+/// The port of one Vault terminal: closed when this is dropped.
+struct VaultAddress {
+    host: std::sync::Arc<crate::host::Host>,
+    chan: u32,
+}
+
+impl Drop for VaultAddress {
+    fn drop(&mut self) {
+        self.host.term_relays.stop(self.chan, false);
+    }
 }
 
 pub fn color(c: TermColor) -> ColorW {
@@ -120,6 +138,13 @@ fn chat_spawn_error(e: &anyhow::Error) -> String {
     }
 }
 
+/// Open the port of the Vault terminal whose shell `pid` just started, for that shell alone.
+/// None: the shell could not be identified, or the link is gone.
+fn vault_address(cx: &Cx, b: term_relay::Bound, pid: u32) -> Option<VaultAddress> {
+    let shell = ferrum_platform::peer_process::identify(pid)?;
+    cx.host.term_relays.start(&cx.host, &cx.link, cx.chan, b, shell).then(|| VaultAddress { host: cx.host.clone(), chan: cx.chan })
+}
+
 fn mods(m: u8) -> TermMods {
     TermMods { shift: m & 1 != 0, ctrl: m & 2 != 0, alt: m & 4 != 0 }
 }
@@ -134,6 +159,12 @@ fn button(b: u8) -> MouseButton {
 
 impl TermSvc {
     pub fn open(cx: &Cx, o: msg::OpenTerminal) -> Result<TermSvc, (u16, String)> {
+        // (a test switch hides `vault-terminals`: the field is then not read, as an older
+        // server does not)
+        let vault = o.vault.as_ref().filter(|_| !crate::switches::without_cap(ferrum_remote_proto::version::CAP_VAULT_TERMINALS));
+        if vault.is_some() && (o.chat || o.agent_host != 0 || o.gate.is_some() || o.expect.is_some() || !o.expect_launch.0.is_empty()) {
+            return Err((code::REFUSED, term_relay::NOT_PLAIN.into()));
+        }
         // with `terminal-chat` hidden by the debug switch this server
         // answers like a protocol 19 one: `chat` is not read (a plain terminal)
         if o.chat && !crate::switches::without_cap(ferrum_remote_proto::version::CAP_TERMINAL_CHAT) {
@@ -149,6 +180,18 @@ impl TermSvc {
         let mut env: Vec<(String, String)> = login.iter().filter(|(k, _)| !o.env.iter().any(|(c, _)| c == k)).cloned().collect();
         env.extend(o.env.iter().cloned());
         env.push(("FERRUM_REMOTE".into(), "1".into()));
+        // The port first: the shell's environment names it. Its variables win over all others.
+        let bound = match vault {
+            Some(_) if !term_relay::available() => return Err((code::REFUSED, term_relay::NOT_HERE.into())),
+            Some(v) => {
+                let b = term_relay::bind().ok_or((code::IO, term_relay::NO_PORT.to_string()))?;
+                let vars = b.env(v).ok_or((code::REFUSED, term_relay::BAD_VAULT.to_string()))?;
+                env.retain(|(k, _)| !vars.iter().any(|(n, _)| n == k));
+                env.extend(vars);
+                Some(b)
+            }
+            None => None,
+        };
         let cfg = TerminalConfig {
             shell: o.shell.clone(),
             args: o.args.clone(),
@@ -164,8 +207,19 @@ impl TermSvc {
             osc52: if o.osc52 == 1 { Osc52Policy::Allow } else { Osc52Policy::Deny },
         };
         let t = Terminal::spawn(cfg, cx.waker.clone()).map_err(|e| (code::IO, spawn_error(&e, false)))?;
+        let vault = match bound {
+            Some(b) => match vault_address(cx, b, t.pid()) {
+                Some(a) => Some(a),
+                None => {
+                    // no address without the check of its callers, and no shell without it
+                    t.shutdown_blocking(Duration::from_secs(2));
+                    return Err((code::IO, term_relay::NO_SHELL.into()));
+                }
+            },
+            None => None,
+        };
         apply_visibility(&t, o.visibility, o.notify);
-        Ok(TermSvc { t: Some(t), buf: RenderBuf::new(), seq: 0, acked: 0, notify: o.notify, guarded: false, info: String::new() })
+        Ok(TermSvc { t: Some(t), buf: RenderBuf::new(), seq: 0, acked: 0, notify: o.notify, guarded: false, info: String::new(), vault })
     }
 
     /// A terminal in a chat (`OpenTerminal.chat`): the host user's shell, by these rules, each
@@ -215,7 +269,7 @@ impl TermSvc {
         };
         let t = Terminal::spawn(cfg, cx.waker.clone()).map_err(|e| (code::IO, chat_spawn_error(&e)))?;
         apply_visibility(&t, o.visibility, o.notify);
-        Ok(TermSvc { t: Some(t), buf: RenderBuf::new(), seq: 0, acked: 0, notify: o.notify, guarded: true, info: String::new() })
+        Ok(TermSvc { t: Some(t), buf: RenderBuf::new(), seq: 0, acked: 0, notify: o.notify, guarded: true, info: String::new(), vault: None })
     }
 
     /// A terminal agent: the server's checks (`agent::check_terminal_agent`), then the real
@@ -256,7 +310,7 @@ impl TermSvc {
         };
         let t = Terminal::spawn(cfg, cx.waker.clone()).map_err(|e| (code::IO, spawn_error(&e, true)))?;
         apply_visibility(&t, o.visibility, o.notify);
-        Ok(TermSvc { t: Some(t), buf: RenderBuf::new(), seq: 0, acked: 0, notify: o.notify, guarded: true, info })
+        Ok(TermSvc { t: Some(t), buf: RenderBuf::new(), seq: 0, acked: 0, notify: o.notify, guarded: true, info, vault: None })
     }
 
     pub fn pid(&self) -> u32 {
@@ -382,6 +436,10 @@ impl TermSvc {
                 Some(w)
             })
             .collect();
+        // the shell is gone, and its address with it
+        if evs.iter().any(|e| e.kind == 2) {
+            self.vault = None;
+        }
         if !evs.is_empty() {
             cx.send(msg::TermEvents { events: evs });
         }
@@ -390,6 +448,10 @@ impl TermSvc {
 
 impl Service for TermSvc {
     fn on_msg(&mut self, cx: &Cx, m: Msg) {
+        if let Msg::TermVaultEnd(_) = m {
+            cx.host.term_relays.over(cx.chan);
+            return;
+        }
         let Some(t) = &self.t else { return };
         match m {
             Msg::TermInput(i) => {
@@ -487,6 +549,7 @@ impl Service for TermSvc {
     }
 
     fn shutdown(&mut self, _cx: &Cx) {
+        self.vault = None;
         if let Some(t) = self.t.take() {
             t.shutdown_blocking(Duration::from_secs(2));
         }

@@ -272,6 +272,40 @@ fn a_program_that_sends_the_real_key_ends_its_terminal_s_address() {
     assert_eq!(srv.requests().iter().filter(|r| r.target.contains("echo")).count(), 1, "only the new terminal's read was sent");
 }
 
+/// Whatever a request is refused for, one with a stored key in it ends the address for good; the
+/// same request without the key ends nothing.
+#[test]
+fn a_stored_key_ends_the_address_on_every_route_and_method() {
+    let srv = server();
+    let e = setup(&[key_at(&srv.origin(), NAME, true)], &[on(NAME)]);
+    std::fs::write(e.root.join("raw.sh"), RAW).unwrap();
+    let raw = |name: &str| line(&format!("bash {0}/raw.sh {0}/{name}.txt {0}/{name}.req", e.root.display())) + &wait_file(&e, &format!("{name}.txt"));
+    let mut s = opened();
+    let (with, without) = (refused_with(KEY), refused_with("not-a-stored-key"));
+    for (name, req, _) in &without {
+        std::fs::write(e.root.join(format!("plain-{name}.req")), req).unwrap();
+        s += &raw(&format!("plain-{name}"));
+    }
+    s += "assert-state /vault/terminals/open 1\n";
+    for (name, req, _) in &with {
+        std::fs::write(e.root.join(format!("{name}.req")), req).unwrap();
+        s += &format!("{NEW}{READY}wait-for 10000 /vault/terminals/open == 2\n{}wait-for 10000 /vault/terminals/open == 1\n", raw(name));
+        s += &ask(&e, &format!("after-{name}.txt"), "GET", "$FERRUM_VAULT_URL/staging-api/echo", "");
+        s += "cmd workbench.action.terminal.kill\nsettle\n";
+    }
+    passes(run(&e, &s));
+    for (name, _, status) in &without {
+        let r = refusal(&read(&e, &format!("plain-{name}.txt")));
+        assert!(r.0 == *status && r.1 != "secret_in_request", "{name}: {r:?}");
+    }
+    for (name, _, _) in &with {
+        let r = refusal(&read(&e, &format!("{name}.txt")));
+        assert_eq!(r, (403, "secret_in_request".into(), say::TERMINAL_KEY_SENT.into()), "{name}");
+        assert!(!read(&e, &format!("after-{name}.txt")).contains(" 200 "), "{name}: the address is over");
+    }
+    assert!(srv.requests().is_empty(), "nothing was sent");
+}
+
 /// `guess.sh`: 60 requests at once, some with the stored key among their headers.
 const GUESS: &str = r#"for i in $(seq 60); do
   g="guess-$i-$i-$i"; [ $((i % 3)) = 0 ] && g=$KEY

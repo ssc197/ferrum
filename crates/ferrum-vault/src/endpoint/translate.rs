@@ -160,6 +160,15 @@ pub fn to_call_flagged(
     })))
 }
 
+/// The call for a request of a Vault terminal that is refused before the service sees it: a
+/// `fetch` of no connection (the empty name is none's), so it can send nothing. The service
+/// answers `secret_in_request` when any part of the request holds a stored key, as for every
+/// `fetch` of a terminal, and then ends the terminal's address; its other answer is not used.
+pub fn to_check(target: String, headers: Vec<(String, String)>, body: Option<String>) -> ToolCall {
+    let request = AgentRequest { headers, body_text: body, lenient_headers: true, ..AgentRequest::new("GET", &target) };
+    ToolCall::Fetch(Box::new(FetchArgs { connection: String::new(), request, reason: None }))
+}
+
 /// The headers the proposal's route takes besides the [`CONSUMED`] ones.
 const PROPOSE_HEADERS: [&str; 2] = ["content-type", "accept"];
 

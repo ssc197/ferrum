@@ -291,15 +291,102 @@ pub enum Clients {
 /// [`read_head`] for the clients of the address. The answer depends on the request's head only,
 /// never on its token.
 pub fn read_head_for(c: &mut dyn Conn, now: &dyn Fn() -> Instant, expected_host: &str, clients: Clients) -> Result<Head, Refusal> {
-    let bytes = read_head_bytes(c, now)?;
-    check_head(&bytes, expected_host, clients)
+    read_head_kept(c, now, expected_host, clients).map_err(|(r, _)| r)
+}
+
+/// [`read_head_for`], and with a refusal the bytes of the head that arrived.
+pub fn read_head_kept(c: &mut dyn Conn, now: &dyn Fn() -> Instant, expected_host: &str, clients: Clients) -> Result<Head, (Refusal, Vec<u8>)> {
+    let mut bytes: Vec<u8> = Vec::with_capacity(1024);
+    match read_head_bytes(c, now, &mut bytes).and_then(|()| check_head(&bytes, expected_host, clients)) {
+        Ok(h) => Ok(h),
+        Err(r) => Err((r, bytes)),
+    }
+}
+
+/// At most this much of a refused head is read ([`rest_of_refused`]).
+const MAX_REFUSED_HEAD: usize = 4 * MAX_HEAD;
+/// A refused request that sends nothing for this long is taken to be over.
+const REFUSED_QUIET: Duration = Duration::from_secs(2);
+
+/// The text after `/k/` in the request line of a head that was refused, when it has a token's
+/// shape. Lenient: the target may be of a form [`split_target`] refuses.
+pub fn token_in(head: &[u8]) -> Option<&str> {
+    let line = head.split(|b| *b == b'\n').next()?;
+    let at = line.windows(3).position(|w| w == b"/k/")?.checked_add(3)?;
+    let token = line.get(at..at.checked_add(43)?)?;
+    token.iter().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')).then(|| std::str::from_utf8(token).ok())?
+}
+
+/// The request line and the header lines of a head that was refused, as far as they can be told
+/// apart. Never served: only looked at for a stored key.
+pub fn lines_of(head: &[u8]) -> (String, Vec<(String, String)>) {
+    let text = String::from_utf8_lossy(head);
+    let mut lines = text.split('\n').map(|l| l.trim_end_matches('\r'));
+    let first = lines.next().unwrap_or_default().to_string();
+    let headers = lines.filter(|l| !l.is_empty()).map(|l| l.split_once(':').map_or((l.to_string(), String::new()), |(n, v)| (n.trim().to_ascii_lowercase(), v.trim().to_string())));
+    (first, headers.collect())
+}
+
+/// Reads on after a refusal: the rest of the head into `head`, then the body the head announces
+/// (by a length or in chunks), returned with the chunks joined, at most [`MAX_BODY`] of it. It
+/// ends early when the client closes, sends nothing for [`REFUSED_QUIET`] or takes longer than
+/// [`HEAD_SECS`] and [`BODY_SECS`]. A client that waits for a `100 Continue` has sent no body.
+pub fn rest_of_refused(c: &mut dyn Conn, head: &mut Vec<u8>, now: &dyn Fn() -> Instant) -> Vec<u8> {
+    let mut body = Vec::new();
+    let whole = |h: &[u8]| h.ends_with(b"\r\n\r\n") || h.ends_with(b"\n\n");
+    let Some(until) = now().checked_add(Duration::from_secs(HEAD_SECS)) else { return body };
+    while !whole(head) {
+        if head.len() >= MAX_REFUSED_HEAD || !more(c, now, until, head, 1) {
+            return body;
+        }
+    }
+    let (_, headers) = lines_of(head);
+    let has = |n: &str| headers.iter().any(|(k, _)| k == n);
+    let Some(until) = now().checked_add(Duration::from_secs(BODY_SECS)) else { return body };
+    if has("expect") {
+        return body;
+    }
+    if !has("transfer-encoding") {
+        let length = headers.iter().filter(|(k, _)| k == "content-length").filter_map(|(_, v)| v.parse::<usize>().ok()).max().unwrap_or(0).min(MAX_BODY);
+        more(c, now, until, &mut body, length);
+        return body;
+    }
+    while body.len() < MAX_BODY {
+        let mut size = Vec::new();
+        while !size.ends_with(b"\n") {
+            if size.len() >= 1024 || !more(c, now, until, &mut size, 1) {
+                return body;
+            }
+        }
+        let text = String::from_utf8_lossy(&size);
+        let n = usize::from_str_radix(text.split(';').next().unwrap_or_default().trim(), 16).unwrap_or(0);
+        // the end of a chunk's data is a line of its own: read with it, then dropped
+        let left = MAX_BODY.saturating_sub(body.len());
+        if n == 0 || !more(c, now, until, &mut body, n.min(left)) || n > left || !more(c, now, until, &mut Vec::new(), 2) {
+            return body;
+        }
+    }
+    body
+}
+
+/// `n` more bytes into `into`, or as many as come; false when fewer came.
+fn more(c: &mut dyn Conn, now: &dyn Fn() -> Instant, until: Instant, into: &mut Vec<u8>, n: usize) -> bool {
+    let mut left = n;
+    let mut chunk = [0u8; 16 * 1024];
+    while left > 0 {
+        let quiet = now().checked_add(REFUSED_QUIET).map_or(until, |q| q.min(until));
+        let Some(room) = chunk.get_mut(..left.min(16 * 1024)) else { return false };
+        let Ok(got) = read_some(c, now, quiet, room) else { return false };
+        into.extend_from_slice(room.get(..got).unwrap_or_default());
+        left = left.saturating_sub(got);
+    }
+    true
 }
 
 /// Check 1 as the bytes arrive: the deadline, the caps, the byte classes and line ends. The
-/// result is ASCII and ends with the head's blank line.
-fn read_head_bytes(c: &mut dyn Conn, now: &dyn Fn() -> Instant) -> Result<Vec<u8>, Refusal> {
+/// result is ASCII and ends with the head's blank line; a refused byte is the last in `buf`.
+fn read_head_bytes(c: &mut dyn Conn, now: &dyn Fn() -> Instant, buf: &mut Vec<u8>) -> Result<(), Refusal> {
     let deadline = now().checked_add(Duration::from_secs(HEAD_SECS)).ok_or(Refusal::Slow)?;
-    let mut buf: Vec<u8> = Vec::with_capacity(1024);
     let mut header_lines = 0usize;
     loop {
         if buf.len() >= MAX_HEAD {
@@ -308,17 +395,18 @@ fn read_head_bytes(c: &mut dyn Conn, now: &dyn Fn() -> Instant) -> Result<Vec<u8
         let mut one = [0u8; 1];
         read_some(c, now, deadline, &mut one)?;
         let b = one[0];
+        let prev = buf.last().copied();
+        buf.push(b);
         if !(b == b'\r' || b == b'\n' || (0x20..0x7f).contains(&b)) {
             return Err(Refusal::Malformed);
         }
-        let prev = buf.last().copied();
         if prev == Some(b'\r') && b != b'\n' {
             return Err(Refusal::Malformed);
         }
         if b == b'\n' && prev != Some(b'\r') {
             return Err(Refusal::Malformed);
         }
-        if buf.is_empty() && (b == b'\r' || b == b' ') {
+        if prev.is_none() && (b == b'\r' || b == b' ') {
             // An empty or indented request line.
             return Err(Refusal::Malformed);
         }
@@ -334,9 +422,8 @@ fn read_head_bytes(c: &mut dyn Conn, now: &dyn Fn() -> Instant) -> Result<Vec<u8
                 }
             }
         }
-        buf.push(b);
         if b == b'\n' && buf.ends_with(b"\r\n\r\n") {
-            return Ok(buf);
+            return Ok(());
         }
     }
 }
@@ -516,8 +603,22 @@ pub fn split_target(target: &str) -> Option<Target<'_>> {
 /// `Expect: 100-continue`. The body arrives within [`BODY_SECS`] of this call; it must be
 /// UTF-8. Never reads past the body.
 pub fn read_body(c: &mut dyn Conn, head: &Head, now: &dyn Fn() -> Instant) -> Result<Option<String>, Refusal> {
+    read_body_kept(c, head, now).map_err(|(r, _)| r)
+}
+
+/// [`read_body`], and with a refusal the bytes of the body that arrived.
+pub fn read_body_kept(c: &mut dyn Conn, head: &Head, now: &dyn Fn() -> Instant) -> Result<Option<String>, (Refusal, Vec<u8>)> {
+    let mut body: Vec<u8> = Vec::new();
+    match read_body_bytes(c, head, now, &mut body) {
+        Ok(()) if head.content_length == 0 => Ok(None),
+        Ok(()) => String::from_utf8(body).map(Some).map_err(|e| (Refusal::NotText, e.into_bytes())),
+        Err(r) => Err((r, body)),
+    }
+}
+
+fn read_body_bytes(c: &mut dyn Conn, head: &Head, now: &dyn Fn() -> Instant, body: &mut Vec<u8>) -> Result<(), Refusal> {
     if head.content_length == 0 {
-        return Ok(None);
+        return Ok(());
     }
     if head.content_length > MAX_BODY {
         return Err(Refusal::TooLarge);
@@ -526,7 +627,6 @@ pub fn read_body(c: &mut dyn Conn, head: &Head, now: &dyn Fn() -> Instant) -> Re
     if head.expect_continue && c.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").and_then(|()| c.flush()).is_err() {
         return Err(Refusal::Malformed);
     }
-    let mut body: Vec<u8> = Vec::new();
     let mut chunk = [0u8; 16 * 1024];
     while body.len() < head.content_length {
         let want = head.content_length.saturating_sub(body.len()).min(chunk.len());
@@ -534,7 +634,7 @@ pub fn read_body(c: &mut dyn Conn, head: &Head, now: &dyn Fn() -> Instant) -> Re
         let n = read_some(c, now, deadline, into)?;
         body.extend_from_slice(into.get(..n).ok_or(Refusal::Malformed)?);
     }
-    String::from_utf8(body).map(Some).map_err(|_| Refusal::NotText)
+    Ok(())
 }
 
 /// Writes one response and flushes. Always `Content-Length`, `Cache-Control: no-store`,

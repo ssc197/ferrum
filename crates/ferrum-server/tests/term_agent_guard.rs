@@ -238,6 +238,7 @@ fn raw_open(t: &T, h: &RemoteAgentHost, command: &str, args: &[&str]) -> OpenTer
         notify: false,
         expect_launch: LaunchW::default(),
         chat: false,
+        vault: None,
     }
 }
 
@@ -259,6 +260,7 @@ fn plain_open(t: &T, script: &str) -> OpenTerminal {
         notify: false,
         expect_launch: LaunchW::default(),
         chat: false,
+        vault: None,
     }
 }
 

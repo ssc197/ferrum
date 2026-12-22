@@ -615,6 +615,13 @@ fn a_stored_key_in_a_request_ends_the_terminal() {
         at_address(Some("/echo"), &[("x-api-key", KEY.into())]),
         tool("describe_connection", json!({"template": KEY})),
         index(&[("x-g", format!("aaaaaaaa {KEY} bbbbbbbb"))]),
+        // refused for another reason too: that one would leave the address working
+        tool("fetch", json!({"connection": NAME, "method": "POST", "path": "/echo", "headers": {"x-api-key": KEY}})),
+        tool("fetch", json!({"connection": NAME, "method": "DELETE", "path": "/echo", "body": {"a": [KEY]}})),
+        tool("fetch", json!({"connection": "no-such", "method": "GET", "path": "/echo", "headers": {"x-api-key": KEY}})),
+        ferrum_vault::endpoint::translate::to_check(format!("/_propose?k={}", KEY.replace('/', "%2F")), Vec::new(), None),
+        ferrum_vault::endpoint::translate::to_check("/_propose".into(), vec![("authorization".into(), format!("Bearer {KEY}"))], None),
+        ferrum_vault::endpoint::translate::to_check("/_propose".into(), Vec::new(), Some(json!({"note": KEY}).to_string())),
     ];
     for hit in hits {
         let mut f = Fx::on();
@@ -643,6 +650,18 @@ fn a_stored_key_in_a_request_ends_the_terminal() {
         assert!(String::from_utf8_lossy(&body).contains(s), "the address passes it on as it is");
     }
     assert!(hub::TERMINAL_KEY_SENT.contains(".env") && hub::TERMINAL_KEY_SENT.contains("new Vault terminal"));
+}
+
+/// A request that is only looked at names no connection: it is never sent and ends nothing.
+#[test]
+fn a_checked_request_without_a_key_ends_nothing() {
+    let mut f = Fx::on();
+    let check = ferrum_vault::endpoint::translate::to_check("/orders/echo".into(), vec![("a".into(), "b".into())], Some("text".into()));
+    for t in [check, tool("fetch", get("/echo"))].into_iter().enumerate() {
+        let Ok(Outcome::Hub(r)) = f.run(Fx::call(HubWindow::Terminal, 1 + t.0 as u64, t.1)) else { panic!("an answer") };
+        if t.0 == 0 { assert_eq!(err(r).0, "unknown_connection") } else { ok(r); }
+    }
+    assert_eq!(f.server.requests().len(), 1);
 }
 
 /// The fake key a Vault terminal gives programs is no stored one: it ends nothing.

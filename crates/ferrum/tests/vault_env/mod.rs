@@ -579,3 +579,40 @@ pub fn answer_unlock() -> String {
         format!("wait-for 5000 /quickInput/mode == \"secret\"\ntext {PASS}\nkey enter\n")
     }
 }
+
+/// `raw.sh OUT FILE`: the request in FILE, `@T@` its address's path and `@H@` its host, sent as it
+/// is by a program of a Vault terminal; the whole answer in OUT, complete once OUT is there.
+pub const RAW: &str = r#"out=$1; url=${FERRUM_VAULT_URL#http://}; at=${url%%/*}; path=/${url#*/}
+req=$(cat "$2"; echo .); req=${req%.}; req=${req//@T@/$path}; req=${req//@H@/$at}
+trap '' PIPE
+exec 3<>"/dev/tcp/${at%:*}/${at#*:}"
+printf '%s' "$req" >&3 2>/dev/null
+cat <&3 >"$out.part" 2>/dev/null
+mv "$out.part" "$out"
+"#;
+
+/// Requests of a Vault terminal that are refused for a reason of their own, each with `key` in
+/// it: (a name for its files, the request, the status without the key).
+pub fn refused_with(key: &str) -> Vec<(&'static str, String, u16)> {
+    let head = |line: &str, more: &str| format!("{line} HTTP/1.1\r\nHost: @H@\r\n{more}\r\n");
+    let auth = format!("Authorization: Bearer {key}\r\n");
+    let body = format!("{{\"name\":\"x\",\"note\":\"{key}\"}}");
+    let n = body.len();
+    vec![
+        ("propose-header", head("POST @T@/_propose", &auth), 403),
+        ("propose-body", head("POST @T@/_propose", &format!("Content-Type: application/json\r\nContent-Length: {n}\r\n")) + &body, 403),
+        ("propose-get", head(&format!("GET @T@/_propose?k={key}"), ""), 403),
+        ("propose-rest", head("POST @T@/_propose/x", &auth), 404),
+        ("write", head("POST @T@/staging-api/echo", &auth), 403),
+        ("write-body", head("DELETE @T@/staging-api/echo", &format!("Content-Length: {n}\r\n")) + &body, 403),
+        ("unknown-key", head("GET @T@/no-such/echo", &auth), 404),
+        ("index-post", head("POST @T@", &auth), 405),
+        ("bad-query", head("GET @T@/staging-api/echo?flag", &auth), 400),
+        ("bad-name", head("GET @T@/Staging/echo", &auth), 404),
+        ("method", head("OPTIONS @T@/staging-api/echo", &auth), 405),
+        ("browser", head("GET @T@/staging-api/echo", &format!("Origin: http://localhost:3000\r\n{auth}")), 403),
+        ("chunked", head("POST @T@/staging-api/echo", "Transfer-Encoding: chunked\r\n") + &format!("{n:x}\r\n{body}\r\n0\r\n\r\n"), 501),
+        ("too-large", head("POST @T@/staging-api/echo", &format!("Content-Length: 99999999\r\n{auth}")), 413),
+        ("not-ascii", head("GET @T@/staging-api/echo", &format!("X-User: Zo\u{eb}\r\n{auth}")), 400),
+    ]
+}

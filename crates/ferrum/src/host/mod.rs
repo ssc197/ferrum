@@ -661,6 +661,8 @@ fn disconnected(wb: &mut Workbench, cx: &mut Cx, reason: String) {
     r.phase = Phase::Disconnected(reason.clone());
     r.pending.clear();
     let label = r.label();
+    // so did the address of every Vault terminal: a new connection brings none of them back
+    crate::vault::terminals::check(wb);
     // Open remote documents stay open and editable (their journals keep protecting them);
     // whatever was waiting for the server fails now (saves stay dirty).
     wb.docs.detach_remote(&reason);
