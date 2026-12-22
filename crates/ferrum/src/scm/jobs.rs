@@ -211,6 +211,20 @@ pub(crate) fn norm(s: &str) -> String {
     if s.contains('\r') { s.replace("\r\n", "\n") } else { s.to_string() }
 }
 
+/// [`norm`] of a text we own: no copy when there is nothing to replace.
+fn norm_owned(s: String) -> String {
+    if s.contains('\r') { norm(&s) } else { s }
+}
+
+/// The gutter's hunks of `rope` against the HEAD text. An unchanged file (every file just
+/// opened) is compared where it is: a copy of a large one stays in the worker's heap.
+fn gutter_hunks(head: &str, rope: &Rope) -> Vec<Hunk> {
+    if rope.len_bytes() > GUTTER_MAX_BYTES || head.len() > GUTTER_MAX_BYTES || *rope == head {
+        return Vec::new();
+    }
+    git::diff_hunks(head, &rope.to_string())
+}
+
 /// Blob contents the gutter worker keeps (keyed by blob id, so a commit that leaves a
 /// file's blob alone costs no content read). Bounded by total bytes; the oldest go first.
 const BLOB_CACHE_BYTES: usize = 8 * 1024 * 1024;
@@ -289,7 +303,7 @@ fn gutter_worker(rx: Receiver<GutterMsg>, tx: Sender<GutterRes>, waker: Waker, c
                     Some(oid) => match blobs.get(&oid) {
                         Some(t) => Some(t),
                         None => git::blob_content(root, &oid).map(|h| {
-                            let t = Arc::new(norm(&h));
+                            let t = Arc::new(norm_owned(h));
                             blobs.put(oid, t.clone());
                             t
                         }),
@@ -298,15 +312,37 @@ fn gutter_worker(rx: Receiver<GutterMsg>, tx: Sender<GutterRes>, waker: Waker, c
                 heads.insert(doc, HeadEntry { path: req.path.clone(), commit: req.commit.clone(), head });
             }
             let head = heads.get(&doc).and_then(|h| h.head.clone());
-            let hunks = match &head {
-                Some(h) if req.rope.len_bytes() <= GUTTER_MAX_BYTES && h.len() <= GUTTER_MAX_BYTES => {
-                    git::diff_hunks(h, &req.rope.to_string())
-                }
-                _ => Vec::new(),
-            };
+            let hunks = head.as_deref().map_or_else(Vec::new, |h| gutter_hunks(h, &req.rope));
             let _ = tx.send(GutterRes { doc, path: req.path.clone(), version: req.version, epoch: req.epoch, hunks, head });
         }
         cached.store(heads.len(), std::sync::atomic::Ordering::SeqCst);
         waker();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gutter_hunks_are_empty_for_an_unchanged_file_and_found_for_a_changed_one() {
+        // Long enough that the rope has several chunks.
+        let head = "a line of text\n".repeat(2000);
+        assert!(gutter_hunks(&head, &Rope::from_str(&head)).is_empty());
+        let changed = format!("{head}one more\n");
+        let hunks = gutter_hunks(&head, &Rope::from_str(&changed));
+        assert_eq!(hunks.len(), 1);
+        assert_eq!((hunks[0].new_start, hunks[0].new_lines), (2000, 1));
+        let big = "x\n".repeat(GUTTER_MAX_BYTES / 2 + 1);
+        assert!(gutter_hunks(&big, &Rope::from_str("y\n")).is_empty(), "over the size limit");
+    }
+
+    #[test]
+    fn an_owned_head_loses_its_carriage_returns_and_is_otherwise_kept() {
+        assert_eq!(norm_owned("a\r\nb\n".to_string()), "a\nb\n");
+        let lf = "a\nb\n".to_string();
+        let at = lf.as_ptr();
+        let kept = norm_owned(lf);
+        assert_eq!((kept.as_str(), kept.as_ptr()), ("a\nb\n", at), "not copied");
     }
 }

@@ -1016,7 +1016,7 @@ pub fn blob_content(root: &Path, oid: &str) -> Option<String> {
     CONTENT_READS.fetch_add(1, Ordering::Relaxed);
     let args = [os("cat-file"), os("blob"), os(oid)];
     let out = exec(root, &args, Mode::AUTO).ok()?;
-    Some(String::from_utf8_lossy(&out).into_owned())
+    Some(String::from_utf8(out).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()))
 }
 
 /// Blocking: the staged (index) content of `path` (`git show :path`; `None` when the index
