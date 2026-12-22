@@ -31,6 +31,10 @@ pub struct LogEntry {
     pub why: String,
 }
 
+/// The log of what concerns the Vault terminals and no single key, beside the templates' own. No
+/// template can have this name.
+pub const TERMINALS: &str = "vault_terminals";
+
 /// The default size of one log file.
 pub const MAX_FILE_BYTES: u64 = 4 << 20;
 
@@ -54,7 +58,7 @@ impl CallLog {
     }
     /// The current file of a template.
     pub fn path(&self, template: &str) -> io::Result<PathBuf> {
-        if !valid_template(template) {
+        if !valid_template(template) && template != TERMINALS {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a template name"));
         }
         Ok(self.dir.join(format!("{template}.jsonl")))

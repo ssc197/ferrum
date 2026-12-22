@@ -547,22 +547,125 @@ fn a_proposed_key_not_used_yet_is_refused() {
     f.refused(get("/echo"), hub::TERMINAL_FIRST_USE);
 }
 
-#[test]
-fn a_stored_key_in_a_request_ends_that_request_only() {
-    let mut f = Fx::on();
-    let sent = |f: &Fx| f.server.requests().len();
-    for args in [
-        json!({"connection": NAME, "method": "GET", "path": "/echo", "query": {"k": KEY}}),
-        json!({"connection": KEY, "method": "GET", "path": "/echo"}),
-    ] {
-        // the same turn number on purpose: a terminal has no turn to end
-        let Ok(Outcome::Hub(r)) = f.run(Fx::call(HubWindow::Terminal, 7, tool("fetch", args))) else { panic!("an answer") };
-        assert_eq!(err(r).0, "secret_in_request");
-        assert_eq!(sent(&f), 0);
+/// The lines of the terminals' own log.
+fn own_log(f: &mut Fx) -> Vec<String> {
+    match f.run(Command::ReadLog { template: ferrum_vault::log::TERMINALS.into(), project: None, environment: None, last: 200 }) {
+        Ok(Outcome::Log(l)) => l,
+        other => panic!("{other:?}"),
     }
-    let Ok(Outcome::Hub(r)) = f.run(Fx::call(HubWindow::Terminal, 7, tool("fetch", get("/echo")))) else { panic!("an answer") };
-    ok(r);
-    assert_eq!(sent(&f), 1);
+}
+
+/// The index request of a terminal's program, with `headers`.
+fn index(headers: &[(&str, String)]) -> ToolCall {
+    at_address(None, headers)
+}
+
+/// `GET <address>[/orders<path>]` with `headers`, as the address takes it.
+fn at_address(path: Option<&str>, headers: &[(&str, String)]) -> ToolCall {
+    let headers: Vec<(String, String)> = headers.iter().map(|(n, v)| (n.to_string(), v.clone())).collect();
+    ferrum_vault::endpoint::translate::to_call(ferrum_vault::endpoint::http::Method::Get, path.map(|_| NAME), path, None, &headers, None).unwrap()
+}
+
+/// Every place a request can hold a key: the first one is the last answer the terminal gets.
+#[test]
+fn a_stored_key_in_a_request_ends_the_terminal() {
+    let hits = [
+        tool("fetch", json!({"connection": NAME, "method": "GET", "path": "/echo", "query": {"k": KEY}})),
+        tool("fetch", json!({"connection": KEY, "method": "GET", "path": "/echo"})),
+        // an app that still sends the real key, as it would without the terminal
+        at_address(Some("/echo"), &[("authorization", format!("Bearer {KEY}"))]),
+        at_address(Some("/echo"), &[("x-api-key", KEY.into())]),
+        tool("describe_connection", json!({"template": KEY})),
+        index(&[("x-g", format!("aaaaaaaa {KEY} bbbbbbbb"))]),
+    ];
+    for hit in hits {
+        let mut f = Fx::on();
+        let mut ask = |turn, t| match f.run(Fx::call(HubWindow::Terminal, turn, t)) {
+            Ok(Outcome::Hub(r)) => r,
+            other => panic!("{other:?}"),
+        };
+        ok(ask(1, index(&[])));
+        assert_eq!(err(ask(2, hit.clone())), ("secret_in_request".to_string(), hub::TERMINAL_KEY_SENT.to_string()), "{hit:?}");
+        // whatever comes next, the same key again or none, has the same answer
+        for t in [hit.clone(), tool("fetch", get("/echo")), index(&[]), tool("describe_connection", json!({"template": NAME})), tool("fetch", json!({"connection": NAME, "method": "POST", "path": "/echo"}))] {
+            assert_eq!(err(ask(3, t)), ("denied".to_string(), hub::TERMINAL_ENDED.to_string()));
+        }
+        assert_eq!(f.server.requests().len(), 0, "nothing was sent");
+        // an agent's chat is not touched
+        let Ok(Outcome::Hub(r)) = f.run(Fx::call(HubWindow::Editor, 3, index(&[]))) else { panic!("an answer") };
+        ok(r);
+        // one line, which says no key
+        let log = own_log(&mut f);
+        assert_eq!(log.len(), 1, "{log:?}");
+        assert!(log[0].contains("secret_in_request") && log[0].contains("Vault terminal"), "{log:?}");
+        assert!(!log[0].contains(NAME) && !log[0].contains(KEY), "{log:?}");
+    }
+    for s in [hub::TERMINAL_KEY_SENT, hub::TERMINAL_ENDED] {
+        let body = of_rpc(&hub::tool_error(&json!(1), "secret_in_request", s), false).body;
+        assert!(String::from_utf8_lossy(&body).contains(s), "the address passes it on as it is");
+    }
+    assert!(hub::TERMINAL_KEY_SENT.contains(".env") && hub::TERMINAL_KEY_SENT.contains("new Vault terminal"));
+}
+
+/// The fake key a Vault terminal gives programs is no stored one: it ends nothing.
+#[test]
+fn a_fake_key_in_a_request_ends_nothing() {
+    let mut f = Fx::on();
+    for _ in 0..3 {
+        let t = at_address(Some("/echo"), &[("authorization", "Bearer not-a-real-key-ferrum-vault-adds-it".into())]);
+        let Ok(Outcome::Hub(r)) = f.run(Fx::call(HubWindow::Terminal, 1, t)) else { panic!("an answer") };
+        ok(r);
+    }
+}
+
+/// No key is on for the terminal: a guess at one still ends it, and leaves a line.
+#[test]
+fn a_guess_at_a_key_that_is_not_on_ends_the_terminal_and_is_logged() {
+    let mut f = Fx::new(|_| {}, false, false);
+    let mut list = |turn, v: String| match f.run(Fx::call(HubWindow::Terminal, turn, index(&[("x-g", v)]))) {
+        Ok(Outcome::Hub(r)) => r,
+        other => panic!("{other:?}"),
+    };
+    ok(list(1, "guess-0001 guess-0002".into()));
+    assert_eq!(err(list(2, KEY.into())).0, "secret_in_request");
+    assert_eq!(err(list(3, "guess-0003".into())), ("denied".to_string(), hub::TERMINAL_ENDED.to_string()));
+    assert_eq!(err(list(4, KEY.into())), ("denied".to_string(), hub::TERMINAL_ENDED.to_string()));
+    assert_eq!(own_log(&mut f).len(), 1);
+    assert!(f.log().is_empty(), "no key is named");
+}
+
+/// Many guesses at once, some of them right, and slow requests under way: one hit is learned, and
+/// after it no answer depends on what a request held.
+#[test]
+fn many_guesses_at_once_teach_one_hit() {
+    let mut f = Fx::on();
+    let running = slow(&f, HubWindow::Terminal, 4);
+    let guesses: Vec<(u64, bool)> = (0..400u64)
+        .map(|i| {
+            let right = i % 7 == 3;
+            let v = if right { format!("guess {KEY}") } else { format!("guess-{i:06}-guess") };
+            let t = if i % 2 == 0 { index(&[("x-g", v)]) } else { tool("fetch", json!({"connection": NAME, "method": "GET", "path": "/no", "query": {"g": v}})) };
+            (f.s.send(Fx::call(HubWindow::Terminal, i, t)), right)
+        })
+        .collect();
+    let mut answers = std::collections::BTreeMap::new();
+    while guesses.iter().any(|(id, _)| !answers.contains_key(id)) || running.iter().any(|id| !answers.contains_key(id)) {
+        if let Event::Finished { id, result: Ok(Outcome::Hub(r)) } = f.rx.recv_timeout(Duration::from_secs(30)).expect("an answer") {
+            answers.insert(id, r);
+        }
+    }
+    let hits = guesses.iter().filter(|(id, _)| matches!(&answers[id], HubReply::Error { code, .. } if code == "secret_in_request")).count();
+    assert_eq!(hits, 1);
+    let first = guesses.iter().position(|(_, right)| *right).unwrap();
+    for (id, _) in &guesses[first + 1..] {
+        assert_eq!(err(answers.remove(id).unwrap()), ("denied".to_string(), hub::TERMINAL_ENDED.to_string()));
+    }
+    for id in running {
+        assert_eq!(err(answers.remove(&id).unwrap()).0, "cancelled");
+    }
+    // the terminal closes: another one is not held to it
+    f.run(Command::HubChatClosed { chat: "vault-terminal:1".into() }).unwrap();
+    ok(f.terminal(get("/echo")));
 }
 
 #[test]

@@ -91,7 +91,13 @@ pub const TERMINAL_PROTECTED: &str = "this key's environment is protected and al
 pub const TERMINAL_BUDGET: &str = "this key's daily budget is used up, and a Vault terminal cannot ask for more; nothing was sent";
 pub const TERMINAL_FIRST_USE: &str = "this key was proposed by an agent and not used yet; its first request needs your approval in a chat; nothing was sent";
 pub const TERMINAL_OFF: &str = "no key of that name is turned on for Vault terminals in this folder; nothing was sent";
-pub const TERMINAL_SENTENCES: [&str; 7] = [TERMINAL_READS_ONLY, TERMINAL_ASKS, TERMINAL_NO_RULE, TERMINAL_PROTECTED, TERMINAL_BUDGET, TERMINAL_FIRST_USE, TERMINAL_OFF];
+/// A stored key in a program's request ends its terminal's address: a program that could go on
+/// after such an answer could try any number of guesses. The usual cause is an app that still has
+/// the real key, so the sentence says what to do. It never says which key.
+pub const TERMINAL_KEY_SENT: &str = "the program sent a stored key itself, so the address of this terminal is now off; nothing was sent to the service; remove the key from .env or the app's settings, then open a new Vault terminal";
+/// Every other request of such a terminal, whatever it holds.
+pub const TERMINAL_ENDED: &str = "the address of this terminal is off; open a new Vault terminal; nothing was sent";
+pub const TERMINAL_SENTENCES: [&str; 9] = [TERMINAL_READS_ONLY, TERMINAL_ASKS, TERMINAL_NO_RULE, TERMINAL_PROTECTED, TERMINAL_BUDGET, TERMINAL_FIRST_USE, TERMINAL_OFF, TERMINAL_KEY_SENT, TERMINAL_ENDED];
 
 const METHODS: [&str; 6] = ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"];
 const DEFAULT_LIMIT: usize = 50;

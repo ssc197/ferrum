@@ -1876,8 +1876,9 @@ struct State {
     cards: BTreeMap<u64, Waiting>,
     /// Chats whose prompt turn (the value) had a `fetch` refused for holding a stored key:
     /// every later `fetch` of that turn is refused with [`TURN_SPENT`] and
-    /// sends nothing, so each answer about a guessed key costs a turn the user sees. Dropped
-    /// with the chat.
+    /// sends nothing, so each answer about a guessed key costs a turn the user sees. A
+    /// Vault terminal in it is refused everything, whatever the number ([`State::spend`]).
+    /// Dropped with the chat.
     spent: BTreeMap<String, u64>,
     /// The record facts the hub command running now gathered: sent with its
     /// answer by `send_record`, and cleared before every hub command.
@@ -4923,6 +4924,11 @@ fn merge_onto(mut base: Instance, carried: Instance) -> Instance {
     base
 }
 
+/// The answer to a request that held a stored key.
+fn key_sent(window: HubWindow) -> &'static str {
+    if window == HubWindow::Terminal { crate::hub::TERMINAL_KEY_SENT } else { crate::engine::SECRET_IN_REQUEST }
+}
+
 /// Does the template's effective base (the whole normalised base URL, path included: a path
 /// is a boundary the agent cannot leave) change for any of its sealed instances?
 fn bases_moved(copy: &Sealed, old: Option<&Template>, new: &Template) -> bool {
@@ -5530,6 +5536,11 @@ impl State {
     /// say so). The vault key must already be in memory: nothing is opened, nothing asked.
     /// None: a `fetch` was submitted; it finishes when its worker does (`fetched`).
     fn hub_call(&mut self, id: u64, call: &HubCall) -> Option<HubReply> {
+        // A Vault terminal whose program sent a stored key once: nothing more, before anything of
+        // the request is looked at.
+        if call.window == HubWindow::Terminal && self.spent.contains_key(&call.chat) {
+            return Some(HubReply::of(Err(hub_tools::tool_error(ToolCode::Denied, crate::hub::TERMINAL_ENDED))));
+        }
         if !self.is_open() {
             return Some(HubReply::of(Err(hub_tools::tool_error(ToolCode::VaultLocked, HUB_LOCKED))));
         }
@@ -5539,7 +5550,7 @@ impl State {
             return Some(HubReply::of(Err(hub_tools::tool_error(ToolCode::Denied, AGENT_MODE_OFF))));
         }
         // A turn whose request held a stored key answers nothing more, whatever the tool.
-        if call.window != HubWindow::Terminal && self.spent.get(&call.chat) == Some(&call.turn) {
+        if self.spent.get(&call.chat) == Some(&call.turn) {
             return Some(HubReply::of(Err(hub_tools::tool_error(ToolCode::Denied, TURN_SPENT))));
         }
         // A vault written before the sealed copy existed has no copy: nothing is on until the user confirmed once.
@@ -5561,7 +5572,7 @@ impl State {
             let tool = if matches!(call.tool, ToolCall::List(_)) { "list_connections" } else { "describe_connection" };
             let on: Vec<String> = folder.and_then(|f| folders.0.get(f)).map(|s| s.on.clone()).unwrap_or_default();
             self.key_in_arguments(call, tool, &on);
-            return Some(HubReply::of(Err(hub_tools::tool_error(ToolCode::SecretInRequest, crate::engine::SECRET_IN_REQUEST))));
+            return Some(HubReply::of(Err(hub_tools::tool_error(ToolCode::SecretInRequest, key_sent(call.window)))));
         }
         // the local address describes single connections only: a template on for the folder
         // with more environments says why, as its `fetch` does (an off one is missing)
@@ -5621,17 +5632,21 @@ impl State {
                     let tool = if matches!(call.tool, ToolCall::List(_)) { "list_connections" } else { "describe_connection" };
                     let on: Vec<String> = folder.and_then(|f| folders.0.get(f)).map(|s| s.on.clone()).unwrap_or_default();
                     self.key_in_arguments(call, tool, &on);
-                    Err((hub_tools::ToolCode::SecretInRequest.as_str().to_string(), crate::engine::SECRET_IN_REQUEST.to_string()))
+                    Err((hub_tools::ToolCode::SecretInRequest.as_str().to_string(), key_sent(call.window).to_string()))
                 }
             },
         }))
     }
 
-    /// The rest of the call's turn sends nothing. A terminal's program has no turn: its one
-    /// request is refused.
+    /// The rest of the call's turn sends nothing. A terminal's program has no turn: nothing of
+    /// the terminal is answered any more, the requests waiting behind this one included, and
+    /// what it still runs ends now. Every answer about a guess would otherwise be free.
     fn spend(&mut self, call: &HubCall) {
-        if call.window != HubWindow::Terminal {
-            self.spent.insert(call.chat.clone(), call.turn);
+        self.spent.insert(call.chat.clone(), call.turn);
+        if call.window == HubWindow::Terminal {
+            self.hub_cancel(|_, ch| ch == call.chat);
+            // one line whether or not a key is on here; it names none
+            self.log_key_sent(crate::log::TERMINALS, "-".into(), call);
         }
     }
 
@@ -5646,24 +5661,30 @@ impl State {
     /// none on: no line), with no path and no argument.
     fn key_in_arguments(&mut self, call: &HubCall, tool: &str, on: &[String]) {
         self.spend(call);
-        let Ok(log) = self.call_log() else { return };
         for t in on {
-            let entry = crate::log::LogEntry {
-                at: crate::log::now_utc(),
-                connection: format!("{t} ({tool})"),
-                method: "-".into(),
-                path: crate::engine::REFUSED_PATH.into(),
-                status: None,
-                outcome: "secret_in_request".into(),
-                ms: None,
-                bytes: None,
-                masked: 0,
-                who: clean(&call.who),
-                why: "refused".into(),
-            };
-            if let Err(e) = log.append(t, &entry) {
-                log::warn!("vault: the call log could not be written: {e}");
-            }
+            self.log_key_sent(t, format!("{t} ({tool})"), call);
+        }
+    }
+
+    /// The call-log line of a request that held a stored key, in the log `file`: no path, no
+    /// argument.
+    fn log_key_sent(&mut self, file: &str, connection: String, call: &HubCall) {
+        let Ok(log) = self.call_log() else { return };
+        let entry = crate::log::LogEntry {
+            at: crate::log::now_utc(),
+            connection,
+            method: "-".into(),
+            path: crate::engine::REFUSED_PATH.into(),
+            status: None,
+            outcome: "secret_in_request".into(),
+            ms: None,
+            bytes: None,
+            masked: 0,
+            who: clean(&call.who),
+            why: "refused".into(),
+        };
+        if let Err(e) = log.append(file, &entry) {
+            log::warn!("vault: the call log could not be written: {e}");
         }
     }
 
@@ -5688,7 +5709,7 @@ impl State {
         {
             let on: Vec<String> = call.folder.as_deref().and_then(|f| folders.0.get(f)).map(|s| s.on.clone()).unwrap_or_default();
             self.key_in_arguments(call, "fetch", &on);
-            return err(ToolCode::SecretInRequest, crate::engine::SECRET_IN_REQUEST.to_string());
+            return err(ToolCode::SecretInRequest, key_sent(call.window).to_string());
         }
         let Some(folder) = call.folder.as_deref() else { return err(ToolCode::UnknownConnection, unknown()) };
         // A one-segment name names a single connection only: never
@@ -5733,7 +5754,7 @@ impl State {
         }
         // Then every string the agent gave, before the request is built from it
         if engine.holds_secret(Some(&a.request), &[a.connection.as_str(), a.reason.as_deref().unwrap_or("")]) {
-            let e = CallError::new(Code::SecretInRequest, crate::engine::SECRET_IN_REQUEST);
+            let e = CallError::new(Code::SecretInRequest, key_sent(call.window));
             self.hub_record = Some(CallRecord::of_entry(&engine.log_refused(&target, &a.request, &why("refused"), &e), access));
             self.spend(call);
             return Some(engine_error(&e, false));
@@ -5746,7 +5767,10 @@ impl State {
                 self.hub_record = Some(CallRecord::of_entry(&engine.log_refused(&target, &a.request, &why("read-only mode"), &e), access));
                 return Some(engine_error(&e, true));
             }
-            Err(e) => {
+            Err(mut e) => {
+                if e.code == Code::SecretInRequest {
+                    e.message = key_sent(call.window).into();
+                }
                 self.hub_record = Some(CallRecord::of_entry(&engine.log_refused(&target, &a.request, &why("refused"), &e), access));
                 // A key in the request: the rest of the turn sends nothing; the app tells
                 // the user once per turn.

@@ -140,11 +140,14 @@ fn pick_template(wb: &mut Workbench, title: &str, then: impl Fn(&mut Workbench, 
         super::ensure_started(wb);
         return;
     };
-    let items: Vec<QuickItem> = snap.connections.templates.iter().map(|t| QuickItem { label: t.name.clone(), id: t.name.clone(), ..QuickItem::default() }).collect();
+    let mut items: Vec<QuickItem> = snap.connections.templates.iter().map(|t| QuickItem { label: t.name.clone(), id: t.name.clone(), ..QuickItem::default() }).collect();
     if items.is_empty() {
         wb.notify(Level::Info, "There are no templates yet.");
         return;
     }
+    // what concerns no single key
+    let terminals = ferrum_vault::log::TERMINALS;
+    items.push(QuickItem { label: "Vault terminals".into(), id: terminals.into(), ..QuickItem::default() });
     super::pick(wb, title, items, move |wb, _cx, item| then(wb, item.id.clone()));
 }
 

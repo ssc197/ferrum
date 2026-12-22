@@ -18,6 +18,9 @@
 //! * **A request** ([`on_wake`]) is judged by the vault service as a `HubWindow::Terminal`: by the
 //!   terminals' own switch, reads only, never with a card. A locked vault answers `423`, and the
 //!   user is offered Unlock once until it was open again; nothing here ever opens the vault.
+//! * **A stored key in a request** ends the address of that terminal for good ([`key_sent`]):
+//!   the answer to such a request says that a text is a stored key, and a program that got more
+//!   than one could guess.
 
 use super::actions::{Reviewed, send_reviewed};
 use super::{fail, st, ui};
@@ -45,6 +48,9 @@ pub const FAKE_KEY: &str = "not-a-real-key-ferrum-vault-adds-it";
 const WHO: &str = "Vault terminal";
 const LOCKED_TOAST: &str = "vault.terminal.locked";
 const LOCKED_TEXT: &str = "A program in a Vault terminal asked for a key. The vault is locked.";
+const KEY_SENT_TOAST: &str = "vault.terminal.key";
+/// The program sent a key it should not have. It names no key: nor does the call log's line.
+pub const KEY_SENT_TEXT: &str = "A program in a Vault terminal sent a stored key itself. Nothing was sent to the service, and the address of that terminal is off now. Remove the key from .env or the app's settings, then open a new Vault terminal.";
 /// Said wherever the variables change.
 pub const OPEN_ONES_KEEP: &str = "Terminals already open keep their old variables.";
 
@@ -81,6 +87,9 @@ struct Open {
     /// The window's root then: [`check`] compares it on every wake, without touching the disk.
     root: Option<crate::host::HostPath>,
     live: Weak<Cell<bool>>,
+    /// Its token is gone already ([`key_sent`]); the listener stays until the terminal closes, so
+    /// the last answer is written whole and the old address answers as an unknown one.
+    over: bool,
 }
 
 #[derive(Default)]
@@ -203,7 +212,7 @@ pub fn grant(wb: &mut Workbench) -> Result<Grant, String> {
     }
     env.push((VARIABLE.to_string(), url));
     let live = Rc::new(Cell::new(true));
-    t.slots.insert(slot, Open { folder, root, live: Rc::downgrade(&live) });
+    t.slots.insert(slot, Open { folder, root, live: Rc::downgrade(&live), over: false });
     Ok(Grant { env, lease: Lease { slot, live } })
 }
 
@@ -234,10 +243,15 @@ pub fn check(wb: &mut Workbench) {
     let t = tui(wb);
     let gone: Vec<u64> = t.slots.iter().filter(|(_, o)| o.live.strong_count() == 0).map(|(s, _)| *s).collect();
     let ended: Vec<u64> = t.slots.iter().filter(|(s, o)| !gone.contains(s) && (why.is_some() || root != o.root)).map(|(s, _)| *s).collect();
+    let over: Vec<u64> = t.slots.iter().filter(|(_, o)| o.over).map(|(s, _)| *s).collect();
     for s in gone.iter().chain(&ended) {
-        revoke(wb, *s);
+        if over.contains(s) {
+            tui(wb).slots.remove(s);
+        } else {
+            revoke(wb, *s);
+        }
     }
-    if !ended.is_empty() {
+    if ended.iter().any(|s| !over.contains(s)) {
         let why = why.unwrap_or("The window shows another folder.");
         wb.notify(Level::Info, &format!("The Vault address of your open terminals stopped working. {why}"));
     }
@@ -260,6 +274,17 @@ fn revoke(wb: &mut Workbench, slot: u64) {
     }
 }
 
+/// A program of terminal `slot` sent a stored key: its token stops working for good, for its
+/// waiting requests too, and the user is told once.
+fn key_sent(wb: &mut Workbench, slot: u64) {
+    let Some(o) = tui(wb).slots.get(&slot).filter(|o| !o.over) else { return };
+    let (folder, root, live) = (o.folder.clone(), o.root.clone(), o.live.clone());
+    revoke(wb, slot);
+    tui(wb).slots.insert(slot, Open { folder, root, live, over: true });
+    let show = ToastAction::new("Show Log", "vault.showLog", json!({"key": format!("t:{}", ferrum_vault::log::TERMINALS)}));
+    wb.toasts.push_keyed(KEY_SENT_TOAST, Level::Warning, KEY_SENT_TEXT, vec![show], true);
+}
+
 /// The service's name for terminal `slot`; no chat of an agent has one of this shape (theirs are
 /// `<connection>/<session>`).
 fn chat_of(slot: u64) -> String {
@@ -272,6 +297,7 @@ pub fn stop(wb: &mut Workbench) {
         revoke(wb, s);
     }
     wb.toasts.dismiss_key(LOCKED_TOAST);
+    wb.toasts.dismiss_key(KEY_SENT_TOAST);
     stop_listener(wb);
 }
 
@@ -328,7 +354,7 @@ fn request(wb: &mut Workbench, r: Request) {
     let (epoch, id, rpc) = (t.epoch, r.id, json!(t.next_rpc));
     let head_only = r.method == Method::Head;
     let refuse = |code: &str, sentence: &str| translate::of_rpc(&vhub::tool_error(&rpc, code, sentence), head_only);
-    let Some(folder) = t.slots.get(&r.slot.0).map(|o| o.folder.clone()) else {
+    let Some(folder) = t.slots.get(&r.slot.0).filter(|o| !o.over).map(|o| o.folder.clone()) else {
         return answer(wb, epoch, id, not_found());
     };
     let tool = match translate::to_call_flagged(r.method, r.name.as_deref(), r.rest.as_deref(), r.raw_query.as_deref(), &r.headers, r.body, r.key_in_header) {
@@ -343,12 +369,18 @@ fn request(wb: &mut Workbench, r: Request) {
     }
     // (a terminal has no turn; the number is the request's)
     let turn = ui(wb).terminals.next_rpc;
-    let call = HubCall { chat: chat_of(r.slot.0), who: WHO.into(), turn, folder: Some(folder), window: HubWindow::Terminal, mode: ChatMode::Asking, tool };
+    let slot = r.slot.0;
+    let call = HubCall { chat: chat_of(slot), who: WHO.into(), turn, folder: Some(folder), window: HubWindow::Terminal, mode: ChatMode::Asking, tool };
     let sent = super::send(wb, Command::HubCall(Box::new(call)), move |wb, _, res| {
-        let locked = matches!(&res, Ok(Outcome::Hub(HubReply::Error { code, .. })) if code == "vault_locked");
+        let is = |c: &str| matches!(&res, Ok(Outcome::Hub(HubReply::Error { code, .. })) if code == c);
+        let (locked, key) = (is("vault_locked"), is("secret_in_request"));
         answer(wb, epoch, id, translate::of_rpc(&rpc_of(&rpc, res), head_only));
         if locked {
             tell_locked(wb);
+        }
+        // (after the answer: it is the last one this terminal's address gives)
+        if key {
+            key_sent(wb, slot);
         }
     });
     if sent == 0 {
@@ -624,7 +656,7 @@ pub fn dump(wb: &Workbench) -> Value {
     let t = &ui(wb).terminals;
     let s = t.ep.as_ref().map(Endpoint::stats).unwrap_or_default();
     json!({
-        "open": t.slots.len(),
+        "open": t.slots.values().filter(|o| !o.over).count(),
         "listening": t.ep.is_some(),
         "requests": t.requests,
         "accepts": s.accept_returns,

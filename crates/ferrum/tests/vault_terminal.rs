@@ -203,8 +203,98 @@ fn a_program_in_a_vault_terminal_reads_and_never_holds_the_key() {
     assert!(!s.to_string().contains(token) && !out.contains(token), "the token is in the state or the output");
     assert_eq!(tabs(&s)[0]["vault"], "Vault: ");
     assert_eq!((t(&s, "open"), t(&s, "strangers"), t(&s, "unknown")), (&json!(1), &json!(0), &json!(0)));
-    let log = std::fs::read_dir(vault_dir(&e)).unwrap().filter_map(|f| std::fs::read_to_string(f.ok()?.path()).ok()).collect::<String>();
-    assert!(!log.contains(KEY) && !log.contains(token), "nothing on disk holds the key or the token");
+    let files = files_under(&e.cfg);
+    assert!(files.iter().any(|(p, b)| p.ends_with("log/staging-api.jsonl") && !b.is_empty()), "the call log was looked at");
+    for (p, bytes) in files {
+        let holds = |s: &str| bytes.windows(s.len()).any(|w| w == s.as_bytes());
+        assert!(!holds(KEY) && !holds(token), "{} holds the key or the token", p.display());
+    }
+}
+
+/// Every file under `dir`, in every folder of it.
+fn files_under(dir: &std::path::Path) -> Vec<(std::path::PathBuf, Vec<u8>)> {
+    let mut out = Vec::new();
+    for f in std::fs::read_dir(dir).unwrap().flatten() {
+        match f.file_type().unwrap() {
+            t if t.is_dir() => out.extend(files_under(&f.path())),
+            t if t.is_file() => out.push((f.path(), std::fs::read(f.path()).unwrap())),
+            _ => {}
+        }
+    }
+    out
+}
+
+// ------------------------------------------------------------------ a stored key in a request
+
+fn notices(s: &Value, words: &str) -> usize {
+    s["notifications"].as_array().unwrap().iter().filter(|n| n.as_str().is_some_and(|n| n.contains(words))).count()
+}
+
+/// The lines of the terminals' own log.
+fn own_log(e: &Env) -> Vec<String> {
+    std::fs::read_to_string(vault_dir(e).join("log/vault_terminals.jsonl")).unwrap_or_default().lines().map(str::to_string).collect()
+}
+
+/// An app that still has the real key in its settings: its first request ends the address of that
+/// terminal, for the request already under way too, and says what to do. Another terminal and a
+/// new one work.
+#[test]
+fn a_program_that_sends_the_real_key_ends_its_terminal_s_address() {
+    let srv = server();
+    let e = setup(&[key_at(&srv.origin(), NAME, true)], &[on(NAME)]);
+    let url = "$FERRUM_VAULT_URL/staging-api/echo";
+    let slow = line(&format!("bash {0}/ask.sh {0}/slow.txt GET \"$FERRUM_VAULT_URL/staging-api/slow?ms=8000\" &", e.root.display()));
+    let s = format!(
+        "{}{slow}wait-for 10000 /vault/terminals/requests == 1\n{}{}{}{}{NEW}{READY}{}{}",
+        opened(),
+        ask(&e, "key.txt", "GET", url, &format!("\"Authorization: Bearer {KEY}\"")),
+        ask(&e, "after.txt", "GET", url, ""),
+        wait_file(&e, "slow.txt"),
+        dump(&e, "ended.json"),
+        ask(&e, "new.txt", "GET", url, ""),
+        // what the notice's button does
+        format!("cmd vault.showLog {{\"key\": \"t:vault_terminals\"}}\nwait-for 10000 /vault/log/tabs/0 == \"Vault log: vault_terminals\"\n{}", dump(&e, "new.json")),
+    );
+    passes(run(&e, &s));
+    assert_eq!(refusal(&read(&e, "key.txt")), (403, "secret_in_request".into(), say::TERMINAL_KEY_SENT.into()));
+    assert!(!read(&e, "key.txt").contains(NAME) && !read(&e, "key.txt").contains(KEY), "it says no key");
+    assert_eq!(refusal(&read(&e, "after.txt")).0, 404);
+    assert!(!read(&e, "slow.txt").contains(" 200 "), "{}", read(&e, "slow.txt"));
+    let s = state(&e, "ended.json");
+    assert_eq!((t(&s, "open"), &tabs(&s)[0]["vault"]), (&json!(0), &json!("Vault (ended): ")));
+    assert_eq!(notices(&s, "sent a stored key itself"), 1, "{}", s["notifications"]);
+    assert_eq!(notices(&s, NAME) + notices(&s, KEY), 0);
+    assert_eq!((&s["modal"], own_log(&e).len()), (&Value::Null, 1));
+    assert!(read(&e, "new.txt").contains(" 200 "), "a new Vault terminal works");
+    assert_eq!(t(&state(&e, "new.json"), "open"), 1);
+    assert_eq!(srv.requests().iter().filter(|r| r.target.contains("echo")).count(), 1, "only the new terminal's read was sent");
+}
+
+/// `guess.sh`: 60 requests at once, some with the stored key among their headers.
+const GUESS: &str = r#"for i in $(seq 60); do
+  g="guess-$i-$i-$i"; [ $((i % 3)) = 0 ] && g=$KEY
+  bash "$1/ask.sh" "$1/g$i.txt" GET "$FERRUM_VAULT_URL" "X-Guess: $g" >/dev/null 2>&1 &
+done
+wait
+"#;
+
+/// Guesses sent at once, with no key on for the terminal: one hit is learned, never two.
+#[test]
+fn many_guesses_at_once_teach_a_program_one_hit() {
+    let srv = server();
+    let e = setup(&[key_at(&srv.origin(), NAME, true)], &[]);
+    std::fs::write(e.root.join("guess.sh"), GUESS).unwrap();
+    let s = format!("{}{}{}{}", opened(), line(&format!("KEY={KEY} bash {0}/guess.sh {0}; echo >{0}/done.txt", e.root.display())), wait_file(&e, "done.txt"), dump(&e, "s.json"));
+    passes(run(&e, &s));
+    let answers: Vec<String> = (1..=60).map(|i| read(&e, &format!("g{i}.txt"))).collect();
+    let hits = answers.iter().filter(|a| a.contains("secret_in_request")).count();
+    assert_eq!(hits, 1);
+    for (i, a) in answers.iter().enumerate().filter(|(i, a)| (i + 1) % 3 == 0 && !a.contains("secret_in_request")) {
+        assert!([404, 503, 0].contains(&refusal(a).0), "{i}: {a}");
+        assert!(!a.contains(say::TERMINAL_KEY_SENT));
+    }
+    let s = state(&e, "s.json");
+    assert_eq!((t(&s, "open"), notices(&s, "sent a stored key itself"), own_log(&e).len()), (&json!(0), 1, 1));
 }
 
 #[test]
@@ -261,6 +351,33 @@ fn one_terminal_s_address_is_not_another_s() {
     assert_eq!(refusal(&read(&e, "a.txt")).0, 404);
     assert!(srv.requests().is_empty());
     assert_eq!(t(&state(&e, "s.json"), "strangers"), 1);
+}
+
+/// What ends the address ends a request under way: its answer never reaches the program.
+#[test]
+fn a_request_under_way_ends_with_the_address() {
+    let srv = server();
+    for what in ["trust", "feature"] {
+        let e = setup(&[key_at(&srv.origin(), NAME, true)], &[on(NAME)]);
+        let mut v = shell_settings();
+        v["ferrum.features.vault"] = json!(false);
+        let end = match what {
+            "trust" => "cmd workbench.trust.set {\"trusted\": false}\n".to_string(),
+            _ => format!("write-file {} {}\n", e.cfg.join("settings.json").display(), v),
+        };
+        // (the program outlives its shell: ending trust may close the terminal)
+        let slow = line(&format!("(trap '' HUP; exec bash {0}/ask.sh {0}/slow.txt GET \"$FERRUM_VAULT_URL/staging-api/slow?ms=60000\") >/dev/null 2>&1 &", e.root.display()));
+        let s = format!("{}{slow}wait-for 10000 /vault/terminals/requests == 1\n{end}wait-for 15000 /vault/terminals/open == 0\n", opened());
+        let (_, answer) = run_beside(&e, &s, || {
+            let deadline = Instant::now() + Duration::from_secs(40);
+            while !e.root.join("slow.txt").exists() {
+                assert!(Instant::now() < deadline, "{what}: the request went on");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            read(&e, "slow.txt")
+        });
+        assert!(!answer.contains(" 200 "), "{what}: {answer}");
+    }
 }
 
 // ------------------------------------------------------------------ what is refused
