@@ -24,6 +24,7 @@ pub const OWN_CRATES: &[&str] = &[
     "syntax",
     "term",
     "text",
+    "unpack",
     "vault",
     "workspace",
 ];
