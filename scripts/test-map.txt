@@ -230,6 +230,9 @@ scripts/check-feature-builds.sh         -> none
 scripts/build-*.sh                      -> none
 scripts/screenshots.sh                  -> none
 scripts/check-built-manifest.sh         -> none
+# builds the release program: run it by hand (CI runs it too)
+scripts/size-limits.*                   -> none
+.github/workflows/size-limits.yml       -> none
 scripts/sync-to-windows.sh              -> none
 scripts/export-public.sh                -> none
 .github/workflows/release.yml           -> none

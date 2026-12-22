@@ -18,7 +18,11 @@ request**; each asks a few short questions.
 3. Run the tests that cover what you touched: `scripts/test-changed.sh`. Running every test takes hours; the
    script picks the ones that matter for your change.
 4. Run `cargo clippy` on the crates you changed and fix what it reports.
-5. Open a pull request that says what changed and why. Small pull requests are reviewed sooner.
+5. If you added a dependency or changed what happens at start-up or on screen, run
+   `python3 -I scripts/size-limits.py` (Linux). It fails when the release program, its idle memory, its start-up
+   time or a full redraw has grown past the limits in `scripts/size-limits.txt`; raise a limit there only on
+   purpose, in the same change. CI runs it too, without enforcing the times.
+6. Open a pull request that says what changed and why. Small pull requests are reviewed sooner.
 
 For a larger change, open an issue first so we can agree on the approach before you spend time on it.
 
