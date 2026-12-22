@@ -30,7 +30,7 @@ Website: https://ferrum.brainrack.dev/
   Collaboration, Vault, Remote development or Language servers (Extensions → Built-in). A switched-off
   feature has no commands, threads or network use, so Ferrum does less work and stays lighter. Optional
   parts (more syntax grammars, the symbols font, the remote server) are downloaded only when you ask.
-- **Native and small.** One program: no Node, no browser engine. The Linux release binary is 39.3 MB without
+- **Native and small.** One program: no Node, no browser engine. The Linux release binary is about 45 MB without
   its optional components.
 - **If you use VS Code, you already know Ferrum.** Ferrum rebuilds the VS Code experience natively, in Rust:
   the same layout (activity bar, side bar, editor groups, panel, status bar), the same default keybindings,
