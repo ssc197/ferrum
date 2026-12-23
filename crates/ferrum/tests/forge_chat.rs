@@ -170,9 +170,8 @@ fn a_queued_messages_remove_is_pressed_only_where_it_is_in_the_conversation() {
     files(&e);
     ok(&e, &steps(&e, &format!("click {x} {y}\nsettle\n{}", dump(&e, "after.json"))), &[&p(&e.ws)]);
     let after = state(&e, "after.json");
-    let q = &after["chat"]["queued"];
-    assert_eq!(q[0]["text"], "Also update the docs comment", "a click below the conversation, under the cut button, did not remove the message: {q}");
-    assert_eq!(after["agent"]["send"]["queued"].as_array().map(Vec::len), Some(1), "{}", after["agent"]["send"]);
+    // (the click opens the Activity section that lies there, so the row may scroll out)
+    assert_eq!(after["agent"]["send"]["queued"].as_array().map(Vec::len), Some(1), "a click below the conversation, under the cut button, did not remove the message: {}", after["agent"]["send"]);
 }
 
 #[test]

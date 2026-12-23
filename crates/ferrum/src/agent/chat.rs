@@ -36,6 +36,7 @@ mod centre;
 mod links;
 mod select;
 mod subagent;
+mod turn_card;
 
 use super::{CardId, Extra, VIEW_ID};
 use select::{RowKey, SelLine, SelPress, SelRow, Sel, Span, Src};
@@ -143,7 +144,7 @@ enum Act {
     TitleRename,
     ProjectChip,
     Changes,
-    /// The change card: a file row (the side pane on that file), Keep all, Review, Undo.
+    /// The change card: a file row (the review on that file), Review, Keep, Undo.
     ChangeFile(TurnId, PathBuf),
     KeepAll(TurnId),
     ReviewTurn(TurnId),
@@ -447,7 +448,11 @@ pub struct ChatView {
     empty_choice_h: f32,
     /// Agent Mode: the change card's files per (conn, turn), with the documents' versions
     /// they were computed from.
-    change_cache: HashMap<(String, u64), (u64, centre::Rows)>,
+    change_cache: HashMap<(String, u64), (u64, turn_card::Card)>,
+    /// Whether a finished turn ran any check (`turn_card`), looked for once.
+    turn_checked: HashMap<ferrum_text::oplog::GroupId, bool>,
+    /// The lines of the turns' results that say more on hover, as last painted.
+    result_tips: Vec<(Rect, String)>,
 }
 
 /// The Forge chat's painted parts (dump-state `/chat`).
@@ -493,6 +498,8 @@ struct Painted {
     sel_text: String,
     /// The Activity rows as painted: text, label, column mark.
     activity: Vec<Value>,
+    /// The Activity section's header line.
+    activity_header: Option<Value>,
     /// The catch-up banner and its open list's lines as painted.
     catchup_banner: Option<Rect>,
     catchup: Vec<Value>,
@@ -505,6 +512,8 @@ struct Painted {
     chip: Rect,
     empty: Option<Value>,
     changes: Vec<Value>,
+    /// The warnings of the finished turns that have no card, as painted.
+    warnings: Vec<Value>,
 }
 
 impl ChatView {
@@ -556,7 +565,7 @@ impl ChatView {
             reveal: None,
             counting_seen: Vec::new(),
             expanded_thoughts: HashSet::new(),
-            activity_open: true,
+            activity_open: false,
             activity_scroll: 0.0,
             cache: HashMap::new(),
             sel: None,
@@ -609,6 +618,8 @@ impl ChatView {
             painted: Painted::default(),
             empty_choice_h: 0.0,
             change_cache: HashMap::new(),
+            turn_checked: HashMap::new(),
+            result_tips: Vec::new(),
         }
     }
 }
@@ -1089,7 +1100,7 @@ impl ChatView {
             Act::Send => "Send (Enter)".to_string(),
             Act::Stop => "Stop".to_string(),
             Act::Attach => "Attach File".to_string(),
-            Act::Undo(_) => crate::agent_mode::pane::UNDO_TOOLTIP.to_string(),
+            Act::Undo(_) => turn_card::undo_tooltip(wb).to_string(),
             Act::Changes => wb.tip_with_key("Show or Hide Changes", crate::agent_mode::pane::TOGGLE_CHANGES),
             Act::ProjectChip => "Project".to_string(),
             Act::TitleRename => "Rename (F2)".to_string(),
@@ -1299,6 +1310,7 @@ impl SidebarView for ChatView {
         self.painted = Painted { header, ..Default::default() };
         self.counting_seen.clear();
         self.queued_tips.clear();
+        self.result_tips.clear();
         let agent_mode = centre::is_agent(wb);
         if agent_mode {
             // the Agent header replaces the tabs (History is the nav, Review the pane)
@@ -2494,6 +2506,12 @@ impl SidebarView for ChatView {
         {
             return Some(t);
         }
+        if self.transcript_rect.contains(pos)
+            && !self.under_popup(pos)
+            && let Some((r, t)) = self.result_tips.iter().find(|(r, _)| r.contains(pos))
+        {
+            return Some(crate::tooltip::Target::new(*r, t.clone(), crate::tooltip::Place::Above));
+        }
         if let Some((r, t)) = self.queued_tips.iter().find(|(r, _)| r.contains(pos)) {
             return Some(crate::tooltip::Target::new(*r, t.clone(), crate::tooltip::Place::Above));
         }
@@ -2917,8 +2935,8 @@ impl ChatView {
             Act::ProjectChip => centre::chip_clicked(wb, self.painted.chip),
             Act::Changes => crate::agent_mode::pane::toggle_changes(wb, cx),
             // a click opens the pane without moving the keyboard; Enter gives it the pane
-            Act::ChangeFile(t, p) => crate::agent_mode::pane::open_review(wb, cx, Some(t), Some(p), !clicked),
-            Act::ReviewTurn(t) => crate::agent_mode::pane::open_review(wb, cx, Some(t), None, !clicked),
+            Act::ChangeFile(t, p) => self.open_turn_review(wb, cx, t, Some(p), !clicked),
+            Act::ReviewTurn(t) => self.open_turn_review(wb, cx, t, None, !clicked),
             Act::KeepAll(t) => super::review::keep_turn_cmd(wb, cx, &json!({"turn": t.0})),
             Act::Undo(t) => super::review::revert_turn_cmd(wb, cx, &json!({"turn": t.0})),
             Act::More => {
@@ -3198,6 +3216,8 @@ impl ChatView {
             "agentHeader": p.agent_header,
             "empty": p.empty,
             "changes": p.changes,
+            "warnings": p.warnings,
+            "activityHeader": p.activity_header,
         })
     }
 
@@ -3665,6 +3685,7 @@ impl ChatView {
         let label = format!("Activity  {} steps \u{00b7} {observed} observed{}", entries_n, if flags > 0 { format!(" \u{00b7} {flags} flag{}", if flags == 1 { "" } else { "s" }) } else { String::new() });
         let l = fit(cx, &label, m.ui_small, th.sidebar_title_fg, head.w - m.px(30.0));
         scene.draw_text_line(&l, Point::new(head.x + m.px(22.0), head.y), head.h);
+        self.painted.activity_header = Some(json!({"text": label, "rect": [head.x, head.y, head.w, head.h]}));
         if !self.activity_open {
             return top - m.px(2.0);
         }
@@ -3932,8 +3953,6 @@ impl ChatView {
             Pending,
             /// A queued message (by key).
             Queued(u64),
-            /// Agent Mode: the file-change card of a turn that edited files.
-            Changes(TurnId),
         }
         // Input wins: a frame that carries a key (the editor's or the chat input's) shows the
         // chat's last layout; streamed text is laid out in the chat's own frames (throttled,
@@ -3993,21 +4012,6 @@ impl ChatView {
         // extras after items not shown yet (cards, stop rows, notices): shown at once
         for e in &extras[ei..] {
             rows.push(Row::Extra(e.1.clone()));
-        }
-        // Agent Mode: each turn that changed files ends with its change card
-        if agent_mode && let Some(rt) = rto {
-            let mut with_cards = Vec::with_capacity(rows.len() + 2);
-            for r in rows {
-                let card = match &r {
-                    Row::Extra(Extra::Stop { turn, .. }) => rt.turn(*turn).filter(|t| !t.files.is_empty()).map(|t| t.id),
-                    _ => None,
-                };
-                with_cards.push(r);
-                if let Some(t) = card {
-                    with_cards.push(Row::Changes(t));
-                }
-            }
-            rows = with_cards;
         }
         if !sess.plan.is_empty() {
             rows.push(Row::Plan);
@@ -4113,9 +4117,14 @@ impl ChatView {
                     }
                     None => 0.0,
                 },
-                Row::Extra(Extra::Stop { turn, .. }) => {
-                    let flags = wb.agent.audits.get(&(sel.clone(), *turn)).map(|a| a.flags.len() + a.notes.len()).unwrap_or(0);
-                    m.px(26.0) + flags.min(6) as f32 * m.px(19.0)
+                Row::Extra(Extra::Stop { turn, ok, .. }) => {
+                    let warnings = self.turn_warnings(wb, rto.is_some(), &sel, *turn).len();
+                    let card = rto.map(|_| self.turn_card(wb, &sel, *turn)).unwrap_or_default();
+                    if card.rows.is_empty() {
+                        m.px(26.0) + warnings as f32 * m.px(19.0)
+                    } else {
+                        Self::turn_card_height(wb, &card, *ok, warnings) + item_gap - m.px(8.0)
+                    }
                 }
                 Row::Extra(Extra::Command(c)) => command_card_height(wb, c),
                 Row::Extra(Extra::Error(t)) | Row::Extra(Extra::Notice(t)) => {
@@ -4132,10 +4141,6 @@ impl ChatView {
                 }
                 Row::Plan => m.px(26.0) + sess.plan.len() as f32 * m.px(20.0) + m.px(6.0),
                 Row::Working => m.px(26.0),
-                Row::Changes(t) => {
-                    let n = self.change_rows(wb, &sel, *t).len();
-                    if n == 0 { 0.0 } else { Self::change_card_height(wb, n) + item_gap }
-                }
             };
             heights.push(h);
             let key = match r {
@@ -4378,32 +4383,22 @@ impl ChatView {
                         }
                     }
                     Row::Extra(Extra::Stop { turn, reason, ok }) => {
-                        let col = if *ok { th.desc_fg } else { th.warning_icon };
-                        let files = rto.and_then(|rt| rt.turn(*turn)).map(|t| t.files.len()).unwrap_or(0);
-                        let extra = if files > 0 { format!(" \u{00b7} {files} file{} changed", if files == 1 { "" } else { "s" }) } else { String::new() };
-                        let l = fit(cx, &format!("{reason}{extra}"), m.ui_small + 1.0, col, cw);
-                        scene.draw_text_line(&l, Point::new(x, y + m.px(2.0)), m.px(22.0));
-                        let mut yy = y + m.px(24.0);
-                        if let Some(a) = wb.agent.audits.get(&(sel.clone(), *turn)).cloned() {
-                            for f in a.flags.iter().take(6) {
-                                let t = format!("\u{2691} {}{}", flag_text(wb, &f.flag), if f.claimed { " (from the agent's reports)" } else { "" });
-                                let l = fit(cx, &t, m.ui_small, th.warning_icon, cw - m.px(8.0));
-                                let loc = f.evidence.first().and_then(|e| rto.and_then(|rt| rt.activity().get(*e))).and_then(|e| e.location.clone());
-                                let rr = Rect::new(x + m.px(4.0), yy, cw - m.px(4.0), m.px(19.0));
-                                if let Some(lc) = loc.filter(|l| self.link_allowed(wb, &l.path)) {
-                                    let k = self.push(rr, Act::Open(lc.path.clone(), lc.lines.map_or(1, |r| r.start + 1)));
-                                    if self.is_hot(k) || self.is_focus(k) {
-                                        scene.fill_rect(rr, th.list_hover_bg);
-                                    }
-                                }
-                                scene.draw_text_line(&l, Point::new(rr.x, rr.y), rr.h);
+                        let warnings = self.turn_warnings(wb, rto.is_some(), &sel, *turn);
+                        let card = rto.map(|_| self.turn_card(wb, &sel, *turn)).unwrap_or_default();
+                        if card.rows.is_empty() {
+                            let col = if *ok { th.desc_fg } else { th.warning_icon };
+                            let files = rto.and_then(|rt| rt.turn(*turn)).map(|t| t.files.len()).unwrap_or(0);
+                            let extra = if files > 0 { format!(" \u{00b7} {files} file{} changed", if files == 1 { "" } else { "s" }) } else { String::new() };
+                            let l = fit(cx, &format!("{reason}{extra}"), m.ui_small + 1.0, col, cw);
+                            scene.draw_text_line(&l, Point::new(x, y + m.px(2.0)), m.px(22.0));
+                            let mut yy = y + m.px(24.0);
+                            for w in &warnings {
+                                let painted = self.paint_warning(wb, scene, cx, Rect::new(x + m.px(4.0), yy, cw - m.px(4.0), m.px(19.0)), w);
+                                self.painted.warnings.push(painted);
                                 yy += m.px(19.0);
                             }
-                            for n in a.notes.iter().take(6usize.saturating_sub(a.flags.len())) {
-                                let l = fit(cx, &format!("\u{2691} {n}"), m.ui_small, th.warning_icon, cw - m.px(8.0));
-                                scene.draw_text_line(&l, Point::new(x + m.px(4.0), yy), m.px(19.0));
-                                yy += m.px(19.0);
-                            }
+                        } else {
+                            self.paint_turn_card(wb, scene, cx, Rect::new(x, y, cw, h), *turn, &card, reason, *ok, &warnings);
                         }
                     }
                     Row::Extra(Extra::Command(c)) => paint_command_card(wb, scene, cx, Rect::new(x, y, cw, h), c),
@@ -4458,12 +4453,6 @@ impl ChatView {
                             let l = fit(cx, &ferrum_agent::policy::reveal(&p.content), m.ui_small + 1.0, if s == Status::Done { th.desc_fg } else { th.fg }, cw - m.px(24.0));
                             scene.draw_text_line(&l, Point::new(x + m.px(22.0), yy), m.px(20.0));
                             yy += m.px(20.0);
-                        }
-                    }
-                    Row::Changes(t) => {
-                        let files = self.change_rows(wb, &sel, *t);
-                        if !files.is_empty() {
-                            self.paint_change_card(wb, scene, cx, Rect::new(x, y, cw, h - item_gap), *t, &files);
                         }
                     }
                     Row::Working => {
@@ -4886,26 +4875,27 @@ impl ChatView {
         let m = wb.m;
         let card = Rect::new(r.x, r.y + m.px(4.0), r.w, r.h - m.px(8.0));
         let rad = m.px(12.0);
-        let waiting = c.answer.is_none();
+        // answered: the box is gone, one line says what became of the request
+        if let Some(a) = &c.answer {
+            let line = c.said.as_deref().unwrap_or(a);
+            let l = fit(cx, line, m.px(12.0), th.desc_fg, r.w);
+            scene.draw_text_line(&l, Point::new(r.x, r.y + m.px(2.0)), m.px(22.0));
+            self.result_tips.push((Rect::new(r.x, r.y, r.w, r.h), line.to_string()));
+            self.shown_cards.push(json!({"id": c.prompt.id.0, "answer": a, "line": line, "rect": [r.x, r.y, r.w, r.h]}));
+            return;
+        }
         scene.fill_rounded(card, rad, th.surface_card);
-        scene.border(card, 1.0, rad, if !waiting { th.panel_outline } else if c.prompt.dangerous { th.state_danger.fade(0.7) } else { th.attention_border });
+        scene.border(card, 1.0, rad, if c.prompt.dangerous { th.state_danger.fade(0.7) } else { th.attention_border });
         let p = m.px(14.0);
         let inner = card.w - p * 2.0;
         let x = card.x + p;
         let mut y = card.y + p;
         let dot = m.px(8.0);
-        let dot_c = if !waiting { th.icon_subtle } else if c.prompt.dangerous { th.state_danger } else { th.state_warning };
+        let dot_c = if c.prompt.dangerous { th.state_danger } else { th.state_warning };
         scene.fill_rounded(Rect::new(x, y + m.px(6.0), dot, dot), dot * 0.5, dot_c);
         let t = view_kit::ellipsize(cx, &ferrum_agent::policy::reveal(&c.prompt.title), crate::workbench::UI_SEMIBOLD, m.ui, inner - dot - m.px(8.0), th.text_strong);
         scene.draw_text_line(&t, Point::new(x + dot + m.px(8.0), y), m.px(20.0));
         y += m.px(20.0);
-        if let Some(a) = &c.answer {
-            y += m.px(8.0);
-            let l = fit(cx, &format!("Answered: {a}"), m.px(12.0), th.desc_fg, inner);
-            scene.draw_text_line(&l, Point::new(x, y), m.px(20.0));
-            self.shown_cards.push(json!({"id": c.prompt.id.0, "answer": a}));
-            return;
-        }
         y += m.px(12.0);
         let name = wb.agent.display_name(&c.conn);
         let items = card_items(wb, c, &name);
@@ -5577,11 +5567,11 @@ fn card_height(cx: &mut Cx, wb: &Workbench, c: &super::Card, cw: f32) -> f32 {
     }
     let m = wb.m;
     let th = &wb.theme;
+    if c.answer.is_some() {
+        return m.px(26.0);
+    }
     // outer 4 + padding 14 + the question row 20
     let top = m.px(4.0) + m.px(14.0) + m.px(20.0);
-    if c.answer.is_some() {
-        return top + m.px(8.0) + m.px(20.0) + m.px(14.0) + m.px(4.0);
-    }
     let inner = cw - m.px(28.0);
     let mut h = top + m.px(12.0);
     let name = wb.agent.display_name(&c.conn);

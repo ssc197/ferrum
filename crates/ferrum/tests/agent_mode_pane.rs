@@ -126,7 +126,7 @@ fn the_card_lists_the_files_and_a_row_opens_the_pane_never_a_tab() {
     assert_eq!(rows.len(), 3, "{card}");
     assert!(rows.iter().all(|r| r["added"].as_u64().unwrap() >= 1 && r["rect"].is_array()), "{card}");
     assert_eq!(card["title"], "3 files changed", "{card}");
-    for b in ["keepAll", "review", "undo"] {
+    for b in ["keep", "review", "undo"] {
         assert!(card["buttons"][b].is_array(), "{b}: {card}");
     }
     assert_eq!(c["agentMode"]["pane"], Value::Null);

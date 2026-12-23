@@ -32,7 +32,7 @@
 @vault = ferrum-vault:* ferrum:vault_ui ferrum:vault_card ferrum:vault_canary ferrum:vault_scale ferrum:agent_vault* ferrum:vault_terminal ferrum:vault_terminal_remote ferrum:vault_terminal_windows ferrum:features ferrum:lib:vault ferrum-agent:vault_runtime ferrum-agent:claude_bridge
 
 # The chat panel and the conversation in it (IDE chat and the pieces Agent Mode shares).
-@chat = ferrum:chat_select ferrum:chat_links ferrum:chat_popups ferrum:chat_pickers ferrum:agent_ux ferrum:agent_energy ferrum:agent_vault_cards ferrum:agent_follow ferrum:agent_review ferrum:agent_history ferrum:agent_slash ferrum:agent_queue ferrum:agent_attach ferrum:agent_ask ferrum:agent_inline ferrum:agent_handoff ferrum:agent_auto_mode ferrum:forge_chat ferrum:agent_cards_extreme ferrum:agent_typing
+@chat = ferrum:chat_select ferrum:chat_links ferrum:chat_popups ferrum:chat_pickers ferrum:agent_ux ferrum:agent_energy ferrum:agent_vault_cards ferrum:agent_follow ferrum:agent_review ferrum:agent_history ferrum:agent_slash ferrum:agent_queue ferrum:agent_attach ferrum:agent_ask ferrum:agent_inline ferrum:agent_handoff ferrum:agent_auto_mode ferrum:forge_chat ferrum:agent_cards_extreme ferrum:agent_typing ferrum:agent_result_card
 
 # Agent Mode (the chat-only window) and its launchers.
 @agentmode = ferrum:agent_mode* ferrum:forge_agent_mode

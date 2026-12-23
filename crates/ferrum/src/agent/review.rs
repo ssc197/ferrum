@@ -136,6 +136,8 @@ pub struct ReviewState {
     /// The user's review decisions in this window: (path, "kept (marked reviewed)" /
     /// "reverted" / "one hunk reverted"); the handoff's Facts list them.
     pub decisions: Vec<(String, String)>,
+    /// The same by (the turn's edit group, path): a turn's card in the chat says its own.
+    by_turn: BTreeMap<(GroupId, PathBuf), String>,
     /// Changes from elsewhere under review (a routine's run, a Codex Cloud task):
     /// `crate::routines::review_ext`.
     pub external: Option<crate::routines::review_ext::External>,
@@ -145,6 +147,13 @@ pub struct ReviewState {
 }
 
 impl ReviewState {
+    fn decided_of(&mut self, c: &Computed, path: &Path, what: &str) {
+        self.by_turn.insert((c.group, path.to_path_buf()), what.to_string());
+        self.decided(path, what);
+    }
+    pub fn decided_in_turn(&self, group: GroupId, path: &Path) -> Option<&str> {
+        self.by_turn.get(&(group, path.to_path_buf())).map(String::as_str)
+    }
     pub fn decided(&mut self, path: &Path, what: &str) {
         let p = path.to_string_lossy().into_owned();
         self.decisions.retain(|(x, _)| *x != p);
@@ -335,7 +344,7 @@ pub fn keep_turn_cmd(wb: &mut Workbench, _cx: &mut Cx, a: &Value) {
         for h in &f.hunks {
             wb.agent.review.state.mark_reviewed(h.key);
         }
-        wb.agent.review.decided(&f.path, "kept");
+        wb.agent.review.decided_of(&c, &f.path, "kept");
     }
     wb.agent.review.last_action = Some(format!("Kept the changes of turn {} ({} files).", c.turn.0, c.review.files.len()));
     wb.agent.review.invalidate();
@@ -378,7 +387,7 @@ pub fn revert_turn_cmd(wb: &mut Workbench, cx: &mut Cx, a: &Value) {
             // at once
             save_reverted(wb, cx, &docs);
             for f in &c.review.files {
-                wb.agent.review.decided(&f.path, "reverted (whole turn)");
+                wb.agent.review.decided_of(&c, &f.path, "reverted (whole turn)");
             }
             let created = created_files(wb, &c.conn, c.turn);
             let msg = format!(
@@ -404,7 +413,7 @@ pub fn revert_turn_cmd(wb: &mut Workbench, cx: &mut Cx, a: &Value) {
                 }
             }
             for f in &c.review.files {
-                wb.agent.review.decided(&f.path, "reverted (whole turn)");
+                wb.agent.review.decided_of(&c, &f.path, "reverted (whole turn)");
             }
             let created = created_files(wb, &c.conn, c.turn);
             let msg = format!(
@@ -522,7 +531,7 @@ pub fn revert_file(wb: &mut Workbench, cx: &mut Cx, path: &Path) {
     match r {
         Ok(edits) => {
             wb.notify_edit(id, None, &edits, EditOrigin::Command);
-            wb.agent.review.decided(path, "reverted");
+            wb.agent.review.decided_of(&c, path, "reverted");
             if crate::agent_mode::is_agent(wb) {
                 save_reverted(wb, cx, &[id]);
                 wb.agent.review.last_action = Some(format!("Restored {name} on disk to what it was before this turn."));
@@ -550,7 +559,7 @@ pub fn revert_hunk(wb: &mut Workbench, cx: &mut Cx, path: &Path, key: HunkKey) {
     let version = b.version();
     let r = wb.apply_edits(id, &[(start..end, h.old_text.clone())], EditOrigin::Command, Some(version), UndoGroup::Separate);
     if r.is_ok() {
-        wb.agent.review.decided(path, "one hunk reverted");
+        wb.agent.review.decided_of(&c, path, "one hunk reverted");
     }
     let agent_mode = crate::agent_mode::is_agent(wb);
     if r.is_ok() && agent_mode {
@@ -1041,6 +1050,11 @@ impl SidebarView for ReviewView {
         let incomplete = approx || unannounced.as_ref().is_some_and(|(_, truncated)| *truncated) || !c.missing.is_empty();
         let (line, warn) = summary(&c, unannounced.as_ref().map(|(l, _)| l.len()), incomplete);
         para(cx, scene, &mut y, &line, if warn { th.warning_icon } else { th.fg }, true);
+        // the whole sentence behind "Not tested"
+        if let Some(f) = wb.agent.audits.get(&(c.conn.clone(), c.turn)).and_then(|a| a.flags.iter().find(|f| matches!(f.flag, ferrum_agent::audit::Flag::NoVerification { .. }))) {
+            let claimed = if f.claimed { " (from the agent's reports)" } else { "" };
+            para(cx, scene, &mut y, &format!("This turn {}{claimed}.", super::chat::flag_text(wb, &f.flag)), th.desc_fg, false);
+        }
         if let Some((lines, _)) = &unannounced {
             for (l, _) in lines.iter().filter(|(_, danger)| *danger).take(40) {
                 para(cx, scene, &mut y, &format!("\u{2022} {l}"), th.error_fg, false);

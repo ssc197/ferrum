@@ -480,6 +480,7 @@ pub fn answer_with_mode(wb: &mut Workbench, cx: &mut Cx, id: CardId, cm: CardMod
             && c.answer.is_some()
         {
             c.answer = Some(format!("Allowed once; this chat switches to {name}"));
+            c.said = Some(format!("You allowed it once and switched this chat to {name}"));
         }
         wb.agent.chat_dirty = true;
     };
