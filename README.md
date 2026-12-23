@@ -127,6 +127,8 @@ Every line describes code that is in the tree today.
   in the user setting `ferrum.agent.customAgents`: an `id`, a `name` and the `command` that starts it.
 - Permission cards for what the agent asks to do. Pickers for the agent's own mode, model and effort.
 - Review: the files a turn changed, with a diff per hunk. Revert a hunk, a file or the whole turn.
+- A turn that changed files ends with one card: the files, how much changed, whether it was tested, what
+  Undo cannot undo, and Review, Keep and Undo. The Activity list is closed until you open it.
 - Follow-up messages: a message sent while the agent works is queued and sent when the turn ends. Send Now
   puts it into the running turn (Claude Code and Codex).
 - Follow the agent: an editor group at the side, or a peek in the chat, shows the file the agent is reading

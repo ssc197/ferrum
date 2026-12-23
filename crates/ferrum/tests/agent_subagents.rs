@@ -234,7 +234,7 @@ fn a_vault_step_of_a_subagent_is_shown_by_its_account() {
 #[test]
 fn the_activity_lists_a_launch_as_a_subagent() {
     let e = env_claude(json!({"turns": [running_turn("look")]}));
-    let s = format!("{OPEN_CLAUDE}{SUBMIT}wait-for 20000 {ROW}/state == \"running\"\nsettle\n{}", dump(&e, "a.json"));
+    let s = format!("{OPEN_CLAUDE}{SUBMIT}wait-for 20000 {ROW}/state == \"running\"\nsettle\nclick-at /chat/activityHeader/rect\nsettle\n{}", dump(&e, "a.json"));
     run_script(&e, &s);
     let a = state(&e, "a.json");
     let act = view(&a)["activity"].to_string();

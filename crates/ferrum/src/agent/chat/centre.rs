@@ -1,16 +1,11 @@
 //! The chat in Agent Mode's centre: the Agent header (the chat's
-//! title, the project chip, Changes, `···`) instead of the IDE chat panel's tabs, the empty state, and the
-//! file-change card whose file rows open the side pane. The IDE paints none of this
-//! (its chat keeps its own layout).
+//! title, the project chip, Changes, `···`) instead of the IDE chat panel's tabs, and the empty state. The
+//! IDE paints none of this (its chat keeps its own layout).
 
-use std::path::{Path, PathBuf};
-use std::rc::Rc;
-
-use ferrum_agent::activity::TurnId;
 use ferrum_gfx::{Cx, FontId, Point, Rect, Scene};
 use serde_json::{Value, json};
 
-use super::{Act, Btn, ChatView, fit, shape};
+use super::{Act, ChatView, shape};
 use crate::icons::{self, Icon};
 use crate::menu::MenuEntry;
 use crate::view_kit;
@@ -20,18 +15,6 @@ use crate::workbench::Workbench;
 pub const HEADING: &str = "What are we working on?";
 /// The composer's placeholder in Agent Mode.
 pub const PLACEHOLDER: &str = "Ask anything \u{b7} @ files \u{b7} / commands \u{b7} paste images";
-
-/// The change card's files of one turn.
-pub type Rows = Rc<Vec<ChangeRow>>;
-
-/// One file of the change card.
-#[derive(Clone, Debug)]
-pub struct ChangeRow {
-    pub path: PathBuf,
-    pub rel: String,
-    pub added: usize,
-    pub removed: usize,
-}
 
 pub fn is_agent(wb: &Workbench) -> bool {
     crate::agent_mode::is_agent(wb)
@@ -288,137 +271,6 @@ impl ChatView {
             "mark": rj(mr),
             "intro": lines,
             "choiceH": self.empty_choice_h,
-        }));
-    }
-
-    /// The change card's files of `turn` (from the documents' op logs: the text before the
-    /// turn and now), cached until a document of the turn changes.
-    pub(super) fn change_rows(&mut self, wb: &Workbench, conn: &str, turn: TurnId) -> Rows {
-        let Some(rt) = wb.agent.rt(conn) else { return Rc::default() };
-        let Some(t) = rt.turn(turn) else { return Rc::default() };
-        let mut sig: u64 = turn.0;
-        for p in t.files.keys() {
-            let v = crate::agent::hostfs::doc_of(wb, p).and_then(|i| wb.docs.get(i)).map_or(0, |d| d.buffer.version());
-            sig = sig.wrapping_mul(31).wrapping_add(v + 1);
-        }
-        let key = (conn.to_string(), turn.0);
-        if let Some((s, rows)) = self.change_cache.get(&key)
-            && *s == sig
-        {
-            return rows.clone();
-        }
-        let root = crate::agent::hostfs::root_display(wb);
-        let mut rows = Vec::new();
-        for (p, tf) in &t.files {
-            let rel = match root.as_deref().and_then(|r| p.strip_prefix(r).ok()) {
-                Some(r) => r.to_string_lossy().replace('\\', "/"),
-                None => p.display().to_string(),
-            };
-            let (mut added, mut removed) = (0, 0);
-            if let Some(d) = crate::agent::hostfs::doc_of(wb, p).and_then(|i| wb.docs.get(i))
-                && let Some(fc) = ferrum_agent::review::FileChange::from_buffer(p.clone(), rel.clone(), &d.buffer, tf, t.group)
-            {
-                let before = fc.before.unwrap_or_default();
-                let after = fc.after.unwrap_or_default();
-                for h in ferrum_agent::diff::line_hunks(&before, &after) {
-                    added += h.new.len();
-                    removed += h.old.len();
-                }
-            }
-            rows.push(ChangeRow { path: p.clone(), rel, added, removed });
-        }
-        rows.sort_by(|a, b| a.rel.cmp(&b.rel));
-        let rows = Rc::new(rows);
-        if self.change_cache.len() > 64 {
-            self.change_cache.clear();
-        }
-        self.change_cache.insert(key, (sig, rows.clone()));
-        rows
-    }
-
-    /// The card's height for `n` files: header 30, rows 26, padding 6, then 8 and the
-    /// buttons (30), 4 below.
-    pub(super) fn change_card_height(wb: &Workbench, n: usize) -> f32 {
-        let m = wb.m;
-        m.px(6.0) + m.px(30.0) + n as f32 * m.px(26.0) + m.px(6.0) + m.px(8.0) + m.px(30.0) + m.px(4.0)
-    }
-
-    /// The file-change card (radius 10, `textCodeBlock.background`, 1 px divider):
-    /// "N files changed" and the totals, one row per file (a click target that opens the
-    /// side pane on it), then Keep all (primary), Review (secondary), Undo (ghost).
-    pub(super) fn paint_change_card(&mut self, wb: &Workbench, scene: &mut Scene, cx: &mut Cx, r: Rect, turn: TurnId, rows: &[ChangeRow]) {
-        let th = wb.theme.clone();
-        let m = wb.m;
-        let card_h = m.px(6.0) + m.px(30.0) + rows.len() as f32 * m.px(26.0) + m.px(6.0);
-        let card = Rect::new(r.x, r.y, r.w, card_h);
-        scene.fill_rounded(card, m.px(10.0), th.get("textCodeBlock.background", th.editor_bg.lerp(th.fg, 0.04)));
-        scene.border(card, 1.0, m.px(10.0), th.panel_divider);
-        let n = rows.len();
-        let (ta, td): (usize, usize) = (rows.iter().map(|x| x.added).sum(), rows.iter().map(|x| x.removed).sum());
-        let title = format!("{n} file{} changed", if n == 1 { "" } else { "s" });
-        let hy = card.y + m.px(6.0);
-        let hl = shape(cx, &title, m.ui, th.text_strong);
-        scene.draw_text_line(&hl, Point::new(card.x + m.px(12.0), hy), m.px(30.0));
-        let mut x = card.x + m.px(12.0) + hl.width() + m.px(10.0);
-        for (t, c) in [(format!("+{ta}"), th.state_success), (format!(" \u{2212}{td}"), th.state_danger)] {
-            let l = shape(cx, &t, m.px(12.0), c);
-            scene.draw_text_line(&l, Point::new(x, hy), m.px(30.0));
-            x += l.width();
-        }
-        let mut row_v = Vec::new();
-        let mut y = hy + m.px(30.0);
-        let decided = &wb.agent.review.decisions;
-        for row in rows {
-            let rr = Rect::new(card.x + m.px(6.0), y, card.w - m.px(12.0), m.px(26.0));
-            let i = self.push(rr, Act::ChangeFile(turn, row.path.clone()));
-            if self.is_hot(i) {
-                scene.fill_rounded(rr, m.px(6.0), th.list_hover_bg);
-            }
-            if self.is_focus(i) {
-                scene.border(rr, 1.0, m.px(6.0), th.get("list.focusOutline", th.focus_border));
-            }
-            icons::draw(scene, Icon::File, Rect::new(rr.x + m.px(6.0), rr.y + (rr.h - m.px(14.0)) * 0.5, m.px(14.0), m.px(14.0)), th.icon_subtle);
-            // the counts at the right; what the user decided about the file before them
-            let counts = [(format!("+{}", row.added), th.state_success), (format!(" \u{2212}{}", row.removed), th.state_danger)];
-            let shaped: Vec<_> = counts.iter().map(|(t, c)| shape(cx, t, m.px(12.0), *c)).collect();
-            let cw: f32 = shaped.iter().map(|l| l.width()).sum();
-            let status = decided.iter().find(|(p, _)| Path::new(p) == row.path).map(|(_, w)| w.split(' ').next().unwrap_or("").to_string());
-            let sl = status.as_deref().map(|s| shape(cx, s, m.px(12.0), th.desc_fg));
-            let sw = sl.as_ref().map_or(0.0, |l| l.width() + m.px(10.0));
-            let mut cx0 = rr.right() - m.px(8.0) - cw;
-            let name_w = (cx0 - sw - (rr.x + m.px(26.0)) - m.px(8.0)).max(m.px(20.0));
-            let nl = fit(cx, &row.rel, m.px(12.0), th.sidebar_fg, name_w);
-            scene.draw_text_line(&nl, Point::new(rr.x + m.px(26.0), rr.y), rr.h);
-            if let Some(l) = sl {
-                scene.draw_text_line(&l, Point::new(cx0 - sw, rr.y), rr.h);
-            }
-            for l in shaped {
-                scene.draw_text_line(&l, Point::new(cx0, rr.y), rr.h);
-                cx0 += l.width();
-            }
-            row_v.push(json!({"path": row.path.display().to_string(), "rel": row.rel, "added": row.added, "removed": row.removed, "status": status, "rect": rj(rr)}));
-            y += m.px(26.0);
-        }
-        // the buttons under the card
-        let by = card.bottom() + m.px(8.0);
-        let bh = m.px(30.0);
-        let bw = |cx: &mut Cx, t: &str| (shape(cx, t, m.ui, th.fg).width() + m.px(28.0)).ceil();
-        let mut bx = card.x;
-        let mut buttons = serde_json::Map::new();
-        for (label, act, kind, key) in [("Keep all", Act::KeepAll(turn), Btn::Primary, "keepAll"), ("Review", Act::ReviewTurn(turn), Btn::Secondary, "review"), ("Undo", Act::Undo(turn), Btn::Ghost, "undo")] {
-            let w = bw(cx, label);
-            let br = Rect::new(bx, by, w, bh);
-            self.button(scene, cx, wb, br, label, act, kind, true);
-            buttons.insert(key.into(), rj(br));
-            bx += w + m.px(8.0);
-        }
-        self.painted.changes.push(json!({
-            "turn": turn.0,
-            "title": title,
-            "rect": rj(card),
-            "rows": row_v,
-            "buttons": buttons,
-            "undoTooltip": crate::agent_mode::pane::UNDO_TOOLTIP,
         }));
     }
 }

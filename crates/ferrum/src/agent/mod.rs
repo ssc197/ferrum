@@ -156,6 +156,9 @@ pub struct Card {
     /// When the card first became visible (the input guard starts then).
     pub shown_at: Option<Duration>,
     pub answer: Option<String>,
+    /// An answer the user gave, as the card's one line says it ("You allowed it"); None:
+    /// the card says `answer` (an ending no one chose).
+    pub said: Option<String>,
     /// A request card's ending mark, from the outcome (never from the label's words): the check,
     /// the warning of a write that may have been applied, or (None) the cross of one not sent
     /// (B).
@@ -1739,6 +1742,7 @@ fn answer_shown(wb: &mut Workbench, id: CardId, choice: &Choice, shown: Option<u
     }
     let name = wb.agent.display_name(&card.conn);
     let Some(mut label) = chat::card_options(&card.prompt, &name).into_iter().find(|o| o.1 == *choice).map(|o| o.0) else { return };
+    let said = card.prompt.questions.is_empty().then(|| said(choice, &label, &name));
     if !card.prompt.questions.is_empty() {
         // a question card's Deny is Skip: the agent is told the user declined to answer
         label = "Skipped (you declined to answer)".into();
@@ -1769,6 +1773,7 @@ fn answer_shown(wb: &mut Workbench, id: CardId, choice: &Choice, shown: Option<u
     }
     if let Some(c) = wb.agent.cards.get_mut(&id) {
         c.answer = Some(label);
+        c.said = said;
         c.answer_end = end;
     }
     wb.toasts.dismiss_key(&id.toast_key());
@@ -1777,6 +1782,21 @@ fn answer_shown(wb: &mut Workbench, id: CardId, choice: &Choice, shown: Option<u
     // decision goes to the service from here (the agent waits for it in silence: no output of
     // its own would wake the window)
     flush_events(wb, &card.conn);
+}
+
+/// An answered permission card's line: what the user did, and how far it reaches when
+/// that is further than this once.
+fn said(choice: &Choice, label: &str, agent: &str) -> String {
+    use ferrum_agent::protocol::PermissionKind;
+    match choice {
+        Choice::Deny | Choice::Agent { kind: PermissionKind::RejectOnce, .. } => "You denied it".into(),
+        Choice::AllowOnce | Choice::Agent { kind: PermissionKind::AllowOnce, .. } => "You allowed it".into(),
+        Choice::AllowSession => "You allowed it for this chat (this exact target)".into(),
+        Choice::Agent { kind: PermissionKind::AllowAlways, .. } => format!("You allowed it always (kept by {agent})"),
+        Choice::Agent { kind: PermissionKind::RejectAlways, .. } => format!("You denied it always (kept by {agent})"),
+        // a Vault request card's own choices, and a kind Ferrum does not know: its words
+        _ => format!("You chose \u{201c}{label}\u{201d}"),
+    }
 }
 
 /// The card of connection `conn`'s prompt `p`.
@@ -2627,7 +2647,7 @@ fn handle_events(wb: &mut Workbench, id: &str, events: Vec<RuntimeEvent>) {
                 let elsewhere = p.connection.is_some() && wb.agent.selected != id;
                 // a limit card's Deny stops the whole chat: its toast says so
                 let deny = if p.connection.as_ref().is_some_and(|c| c.limit) { "Stop" } else { "Deny" };
-                wb.agent.cards.insert(pid, Card { conn: id.to_string(), prompt: p, shown_at: None, answer: None, answer_end: None, typed: String::new(), at_item: at, session: sid.clone(), expanded: false, q });
+                wb.agent.cards.insert(pid, Card { conn: id.to_string(), prompt: p, shown_at: None, answer: None, said: None, answer_end: None, typed: String::new(), at_item: at, session: sid.clone(), expanded: false, q });
                 wb.agent.extras.entry(extras_key(id, &sid)).or_default().push((at, Extra::Card(pid)));
                 note_attention(wb, &pid.toast_key(), Some(pid));
                 if asking && (!chat_visible(wb) || !wb.window_focused) {

@@ -104,6 +104,9 @@ fn go(e: &agent_env::Env, s: &str) -> String {
     out
 }
 
+/// Opens the Activity section (closed until asked for).
+const OPEN_ACTIVITY: &str = "settle\nclick-at /chat/activityHeader/rect\nsettle\n";
+
 // ------------------------------------------------------------------ what the card shows
 
 #[test]
@@ -1282,7 +1285,8 @@ fn allows_are_disabled_while_the_cards_header_is_out_of_view() {
     let b = body_of_lines(100);
     let e = claude_and_vault(json!({"turns": [[fetch("tst", "POST", "/prompts", Some(b), 41)]]}), &srv.origin());
     let s = format!(
-        "{}{}settle\n{}{}settle\nscroll 1000 300 20000\nsettle\n{}settle\n{}{}scroll 1000 300 -20000\nsettle\n{}{}{}",
+        // (a low window, so the card is taller than the conversation from the start)
+        "resize 1280 600\n{}{}settle\n{}{}settle\nscroll 1000 300 20000\nsettle\n{}settle\n{}{}scroll 1000 300 -20000\nsettle\n{}{}{}",
         until_cards(1),
         cmd("agent.showPermission", json!({"id": 1})),
         PAST_GUARD,
@@ -1537,7 +1541,7 @@ fn column_marks(items: &[Value], t: &Value) -> (usize, usize, usize) {
 /// it, its own `tool_result` after): (painted at the end, state at the end).
 fn a_reported_call(steps: Value, origin: &str, extra: &str) -> (agent_env::Env, Vec<Value>, Value) {
     let e = claude_and_vault(json!({"turns": [steps]}), origin);
-    go(&e, &format!("{}{OPEN_CLAUDE}{SUBMIT}{}{extra}{}{}", unlock_lines(), turn_done(0), paint_dump(&e, "p.json"), dump(&e, "a.json")));
+    go(&e, &format!("{}{OPEN_CLAUDE}{SUBMIT}{}{OPEN_ACTIVITY}{extra}{}{}", unlock_lines(), turn_done(0), paint_dump(&e, "p.json"), dump(&e, "a.json")));
     let (items, a) = (painted_items(&e, "p.json"), state(&e, "a.json"));
     (e, items, a)
 }
@@ -1581,7 +1585,7 @@ fn a_record_row_shows_nothing_of_the_agents_unlabelled() {
     let e = claude_and_vault(json!({"turns": [steps]}), &srv.origin());
     // collapsed, then expanded by a click on the row (the only tool row)
     let expand = "settle\nwait-for 10000 /agent/view/forge/tools/0/row != null\nclick-at /agent/view/forge/tools/0/row\nsettle\n"; // (the row is painted before it is clicked)
-    go(&e, &format!("{}{OPEN_CLAUDE}{SUBMIT}{}{}{}{expand}{}{}", unlock_lines(), turn_done(0), paint_dump(&e, "p.json"), dump(&e, "a.json"), paint_dump(&e, "q.json"), dump(&e, "b.json")));
+    go(&e, &format!("{}{OPEN_CLAUDE}{SUBMIT}{}{}{}{expand}{}{}", unlock_lines(), turn_done(0) + OPEN_ACTIVITY, paint_dump(&e, "p.json"), dump(&e, "a.json"), paint_dump(&e, "q.json"), dump(&e, "b.json")));
     let a = state(&e, "a.json");
     let t = tool_row(&a, "tu42");
     assert_eq!((t["source"].clone(), t["mark"].clone()), (json!("ferrum"), json!("vault")), "{t}");
@@ -1743,7 +1747,7 @@ fn the_activity_line_is_the_records() {
     let f = fetch("tst", "POST", "/prompts", Some(body()), 82);
     let steps = json!([cli_tool_use("tu82", "mcp__ferrum__fetch", f["mcp_call"]["arguments"].clone()), f, cli_tool_result("tu82", "{\"status\":500,\"elapsed_ms\":987654}", true), {"text": "after"}]);
     let e = claude_and_vault(json!({"turns": [steps]}), &srv.origin());
-    go(&e, &format!("{}{}{}{}{}", until_cards(1), cmd("agent.test.answer", json!({"id": 1, "option": 1})), turn_done(0), paint_dump(&e, "p.json"), dump(&e, "a.json")));
+    go(&e, &format!("{}{}{}{}{}", until_cards(1), cmd("agent.test.answer", json!({"id": 1, "option": 1})), turn_done(0) + OPEN_ACTIVITY, paint_dump(&e, "p.json"), dump(&e, "a.json")));
     let a = state(&e, "a.json");
     let rows = vault_activity(&a);
     assert_eq!(rows.len(), 1, "{:?}", activity_rows(&a));
@@ -1761,7 +1765,7 @@ fn a_maybe_sent_write(tu: &str, id: u64) -> (agent_env::Env, Vec<Value>, Value) 
         srv.origin()
     };
     let e = claude_and_vault(json!({"turns": [[fetch_row("tst", "POST", "/prompts", Some(body()), id, tu), {"text": "after"}]]}), &origin);
-    go(&e, &format!("{}{}{}{}{}", until_cards(1), cmd("agent.test.answer", json!({"id": 1, "option": 1})), turn_done(0), paint_dump(&e, "p.json"), dump(&e, "a.json")));
+    go(&e, &format!("{}{}{}{}{}", until_cards(1), cmd("agent.test.answer", json!({"id": 1, "option": 1})), turn_done(0) + OPEN_ACTIVITY, paint_dump(&e, "p.json"), dump(&e, "a.json")));
     let (items, a) = (painted_items(&e, "p.json"), state(&e, "a.json"));
     (e, items, a)
 }
