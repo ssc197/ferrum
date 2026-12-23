@@ -1012,6 +1012,9 @@ pub struct ConfigOption {
     pub current: Option<String>,
     /// (value, display name).
     pub values: Vec<(String, String)>,
+    /// The version of the program that listed the values (`_meta.ferrum.programVersion`, from
+    /// Ferrum's own bridges).
+    pub program_version: Option<String>,
 }
 
 /// Parse a `configOptions` array leniently (select options only; grouped option lists
@@ -1041,6 +1044,7 @@ pub fn parse_config_options(v: &Value) -> Vec<ConfigOption> {
             category: short(o.get("category")),
             current: o.get("currentValue").and_then(|c| c.as_str().map(str::to_string).or_else(|| c.as_bool().map(|b| b.to_string()))),
             values,
+            program_version: short(o.pointer("/_meta/ferrum/programVersion")),
         });
     }
     out

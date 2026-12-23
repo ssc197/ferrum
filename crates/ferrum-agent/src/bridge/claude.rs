@@ -409,6 +409,8 @@ struct Sess {
     /// The session's subagents.
     subs: subagents::Subs,
     models: Vec<(String, String)>,
+    /// The version of the `claude` this session runs, as far as it is known.
+    program_version: Option<String>,
     /// Per model value: the effort levels it lists (`supportedEffortLevels` of `initialize`,
     /// only where `supportsEffort` is not false). A model not here offers no effort option.
     effort_levels: Vec<(String, Vec<String>)>,
@@ -772,6 +774,9 @@ impl ClaudeBridge {
             "currentValue": s.model.clone().unwrap_or_else(|| "default".into()),
             "options": opts,
         })];
+        if let Some(v) = &s.program_version {
+            all[0]["_meta"] = json!({ "ferrum": { "programVersion": v } });
+        }
         // the effort levels of the CURRENT model; none listed: no option at all
         let levels = effort_levels_of(s);
         if !levels.is_empty() {
@@ -1055,6 +1060,7 @@ impl ClaudeBridge {
                 stream_msg: HashMap::new(),
                 subs: subagents::Subs::default(),
                 models: Vec::new(),
+                program_version: self.cfg.features.version.clone(),
                 effort_levels: Vec::new(),
                 effort: None,
                 commands: Vec::new(),
@@ -1684,6 +1690,30 @@ impl ClaudeBridge {
         }
     }
 
+    /// The `claude` that session `sid` runs is version `v`: the model option says so when that is
+    /// news.
+    fn note_program_version(&mut self, sid: &str, v: String, out: &mut Vec<ClaudeOut>) {
+        let Some(s) = self.sessions.get_mut(sid) else { return };
+        if s.program_version.as_ref() == Some(&v) {
+            return;
+        }
+        s.program_version = Some(v);
+        // a session still starting carries it in its first options
+        if s.pending_new.is_none() && s.proc == Proc::Ready && !s.models.is_empty() {
+            out.push(update(sid, json!({ "sessionUpdate": "config_option_update", "configOptions": Self::config_options(s) })));
+        }
+    }
+
+    /// The program that was just started as `child` is version `v` (it can have been updated
+    /// since the connection began).
+    pub fn on_child_version(&mut self, child: ChildId, v: String) -> Vec<ClaudeOut> {
+        let mut out = Vec::new();
+        if let Some(sid) = self.sessions.iter().find(|(_, s)| s.child == Some(child)).map(|(k, _)| k.clone()) {
+            self.note_program_version(&sid, v, &mut out);
+        }
+        out
+    }
+
     fn became_ready(&mut self, sid: &str, out: &mut Vec<ClaudeOut>) {
         let modes = {
             let Some(s) = self.sessions.get(sid) else { return };
@@ -2093,6 +2123,9 @@ impl ClaudeBridge {
                 {
                     self.version_noted = true;
                     out.push(notice(sid, &untested_note(&v)));
+                }
+                if let Some(cv) = str_of(v, "claude_code_version").filter(|x| crate::bridge::codex::parse_version(x).is_some()) {
+                    self.note_program_version(sid, one_line(cv, 40), out);
                 }
                 if let Some(pm) = str_of(v, "permissionMode") {
                     self.cli_reports_mode(sid, pm, out);

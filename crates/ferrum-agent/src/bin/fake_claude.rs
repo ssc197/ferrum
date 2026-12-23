@@ -777,7 +777,7 @@ impl Fake {
                     let mut servers = self.mcp_servers.clone();
                     servers.extend(self.sdk_servers.iter().map(|n| json!({"name": n, "status": if self.sdk_failed.contains(n) { "failed" } else { "connected" }, "source": "sdk"})));
                     self.emit(json!({"type":"system","subtype":"init","session_id":"$SID","cwd":"$CWD","model":"fake-model","permissionMode":self.mode.clone(),
-                        "claude_code_version":"0.0.0-fake","tools":["Read","Edit","Bash"],"mcp_servers":servers,
+                        "claude_code_version": self.script.get("version").and_then(Value::as_str).unwrap_or("0.0.0-fake"),"tools":["Read","Edit","Bash"],"mcp_servers":servers,
                         "slash_commands":["compact","review","pdf"],"skills":["pdf"],"uuid":"u"}));
                 }
                 self.steps(steps);
@@ -833,6 +833,31 @@ pub fn main() {
         }
         ["--version"] => {
             println!("{} (Claude Code)", script.get("version").and_then(Value::as_str).unwrap_or("2.1.329"));
+            return;
+        }
+        // the agent's own update, run in a terminal: `"update": "2.1.999"` is the version it
+        // installs (the script's `version` from then on), `"fail"` exits 1; each run is appended
+        // to `<argv0>.update.log` with its working directory. The program file counts as changed
+        // when it is a copy (never through a link: that is the built program itself).
+        ["update"] => {
+            let cwd = std::env::current_dir().map(|d| d.to_string_lossy().into_owned()).unwrap_or_default();
+            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(format!("{argv0}.update.log")) {
+                let _ = writeln!(f, "update cwd={cwd}");
+            }
+            let to = script.get("update").and_then(Value::as_str).unwrap_or("fail").to_string();
+            if to == "fail" {
+                eprintln!("Update failed.");
+                std::process::exit(1);
+            }
+            let mut s = script.clone();
+            s["version"] = json!(to);
+            let _ = std::fs::write(&script_path, s.to_string());
+            if std::fs::symlink_metadata(&argv0).is_ok_and(|m| m.is_file())
+                && let Ok(f) = std::fs::File::open(&argv0)
+            {
+                let _ = f.set_modified(std::time::SystemTime::now());
+            }
+            println!("Updated to {to}.");
             return;
         }
         ["auth", "--help"] => {

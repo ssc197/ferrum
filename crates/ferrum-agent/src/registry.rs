@@ -505,6 +505,8 @@ pub struct Setup {
     pub sign_in_args: &'static [&'static str],
     /// The same as text, for display and copying.
     pub sign_in_command: &'static str,
+    /// Arguments of the agent's own update command: `claude update`, `codex update`.
+    pub update_args: &'static [&'static str],
     pub install_command: &'static str,
     pub install_url: &'static str,
 }
@@ -522,10 +524,11 @@ pub fn setup_for(id: &str, windows: bool) -> Option<Setup> {
         "claude-code" => Some(Setup {
             sign_in_args: &["auth", "login"],
             sign_in_command: "claude auth login",
+            update_args: &["update"],
             install_command: if windows { "irm https://claude.ai/install.ps1 | iex" } else { "curl -fsSL https://claude.ai/install.sh | bash" },
             install_url: "https://code.claude.com/docs/en/setup",
         }),
-        "codex" => Some(Setup { sign_in_args: &["login"], sign_in_command: "codex login", install_command: "npm install -g @openai/codex", install_url: "https://github.com/openai/codex" }),
+        "codex" => Some(Setup { sign_in_args: &["login"], sign_in_command: "codex login", update_args: &["update"], install_command: "npm install -g @openai/codex", install_url: "https://github.com/openai/codex" }),
         _ => None,
     }
 }

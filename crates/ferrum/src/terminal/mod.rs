@@ -206,7 +206,7 @@ pub fn run_task(wb: &mut Workbench, cx: &mut Cx, task: Task) -> bool {
     // Agent Mode: the task sheet shows this one command; no shell is ever started there
     let agent_mode = crate::agent_mode::is_agent(wb);
     if agent_mode {
-        crate::agent_mode::pane::sheet_started(wb, task.tag.strip_prefix("agent.signin.").unwrap_or(&task.tag), &task.tag);
+        crate::agent_mode::pane::sheet_started(wb, task.tag.strip_prefix("agent.signin.").or_else(|| task.tag.strip_prefix(crate::agent::update::TAG)).unwrap_or(&task.tag), &task.tag);
     }
     wb.focus_panel(cx);
     cmds::with_view(wb, |v, _| {

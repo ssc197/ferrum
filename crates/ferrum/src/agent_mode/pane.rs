@@ -492,7 +492,12 @@ fn paint_doc(wb: &mut Workbench, scene: &mut Scene, cx: &mut Cx, content: Rect, 
     markdown::paint(scene, laid, Point::new(content.x + pad, content.y + pad - wb.am.pane.doc_scroll), 0.0, content);
 }
 
-/// The task sheet: a 32 px header "Sign in to <agent>" with a close cross over the
+fn sheet_title(wb: &Workbench, sheet: &Sheet) -> String {
+    let name = wb.agent.display_name(&sheet.agent);
+    if sheet.tag.starts_with(crate::agent::update::TAG) { format!("Update {name}") } else { format!("Sign in to {name}") }
+}
+
+/// The task sheet: a 32 px header ("Sign in to <agent>", "Update <agent>") with a close cross over the
 /// terminal of the sign-in command, at the bottom of the centre panel.
 pub fn paint_sheet(wb: &mut Workbench, scene: &mut Scene, cx: &mut Cx, th: &UiTheme) {
     let r = wb.layout.panel;
@@ -506,8 +511,7 @@ pub fn paint_sheet(wb: &mut Workbench, scene: &mut Scene, cx: &mut Cx, th: &UiTh
     scene.fill_rect(r, th.sidebar_bg);
     scene.fill_rect(Rect::new(r.x, r.y, r.w, 1.0), th.panel_divider);
     let hh = m.px(SHEET_HEADER);
-    let name = wb.agent.display_name(&sheet.agent);
-    let l = cx.text().shape(&format!("Sign in to {name}"), crate::workbench::UI_SEMIBOLD, m.ui, th.text_strong);
+    let l = cx.text().shape(&sheet_title(wb, &sheet), crate::workbench::UI_SEMIBOLD, m.ui, th.text_strong);
     scene.draw_text_line(&l, Point::new(r.x + m.px(16.0), r.y), hh);
     let b = m.px(22.0);
     let close = Rect::new(r.right() - m.px(12.0) - b, r.y + ((hh - b) * 0.5).round(), b, b);
@@ -691,7 +695,7 @@ pub fn dump_sheet(wb: &mut Workbench) -> Value {
     let Some(s) = wb.am.pane.sheet.clone() else { return Value::Null };
     let shells = crate::terminal::shell_count(wb);
     json!({
-        "title": format!("Sign in to {}", wb.agent.display_name(&s.agent)),
+        "title": sheet_title(wb, &s),
         "tag": s.tag,
         "rect": rect_json(wb.am.pane.sheet_rect),
         "close": rect_json(wb.am.pane.sheet_close),

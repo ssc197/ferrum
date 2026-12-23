@@ -289,6 +289,12 @@ pub fn sign_in_place(remote: bool, home: Option<ferrum_remote::RemotePath>, labe
 /// policy (outside the folder; an `env` script through its resolved interpreter), exactly
 /// as the detection probe is.
 pub fn sign_in_command(wb: &Workbench, id: &str) -> Result<(std::path::PathBuf, Vec<String>), String> {
+    own_command(wb, id, |s| s.sign_in_args)
+}
+
+/// One of the agent's own commands (`args_of` its setup facts), resolved as [`sign_in_command`]
+/// says.
+pub fn own_command(wb: &Workbench, id: &str, args_of: fn(&registry::Setup) -> &'static [&'static str]) -> Result<(std::path::PathBuf, Vec<String>), String> {
     let setup = agent_setup(wb, id).ok_or("this agent has no sign-in command Ferrum knows; use the agent's own instructions")?;
     let entry = wb.agent.entry(id).ok_or("unknown agent")?;
     let program = match (&entry.sign_in, &entry.kind) {
@@ -296,7 +302,7 @@ pub fn sign_in_command(wb: &Workbench, id: &str) -> Result<(std::path::PathBuf, 
         (None, registry::AgentKind::Native { program, .. }) => program.clone(),
         _ => return Err("this agent has no sign-in command".into()),
     };
-    let args: Vec<String> = setup.sign_in_args.iter().map(|s| s.to_string()).collect();
+    let args: Vec<String> = args_of(&setup).iter().map(|s| s.to_string()).collect();
     if super::hostfs::folder_is_remote(wb) {
         // A WSL window: the program as the SERVER resolved it at detection (its own
         // program policy, the distribution's login PATH), with the interpreter it named.

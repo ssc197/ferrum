@@ -224,6 +224,8 @@ struct Turn {
 
 #[derive(Debug)]
 struct Session {
+    /// The version of the Codex that serves it.
+    program_version: Option<String>,
     cwd: PathBuf,
     mode: Mode,
     /// A mode chosen during a running turn: it applies from the next turn (`mode` stays the
@@ -897,7 +899,7 @@ impl CodexBridge {
                         let thread_model = r.get("model").and_then(Value::as_str).filter(|m| !m.is_empty() && m.len() <= 200).map(str::to_string);
                         self.sessions.insert(
                             tid.clone(),
-                            Session { cwd, mode: Mode::Ask, next_mode: None, turn: None, noted: HashSet::new(), applied: Mode::Ask, project_skills, skills: Vec::new(), skills_known: false, held: None, models: Vec::new(), model: thread_model, model_chosen: false, efforts: Vec::new(), effort: None, effort_sent: None },
+                            Session { program_version: self.version.clone(), cwd, mode: Mode::Ask, next_mode: None, turn: None, noted: HashSet::new(), applied: Mode::Ask, project_skills, skills: Vec::new(), skills_known: false, held: None, models: Vec::new(), model: thread_model, model_chosen: false, efforts: Vec::new(), effort: None, effort_sent: None },
                         );
                         let modes: Vec<Value> = MODES.iter().map(|m| json!({ "id": m.id(), "name": m.name(), "description": m.description() })).collect();
                         out.push(BridgeOut::ToClient(response(
@@ -2195,6 +2197,9 @@ fn model_options(s: &Session) -> Value {
     }
     let opts: Vec<Value> = s.models.iter().map(|(v, n)| json!({ "value": v, "name": n })).collect();
     let mut all = vec![json!({ "id": "model", "name": "Model", "category": "model", "type": "select", "currentValue": s.model.clone().unwrap_or_default(), "options": opts })];
+    if let Some(v) = &s.program_version {
+        all[0]["_meta"] = json!({ "ferrum": { "programVersion": v } });
+    }
     // the efforts of the CURRENT model; none listed: no option at all
     let levels = effort_levels_of(s);
     if !levels.is_empty() {

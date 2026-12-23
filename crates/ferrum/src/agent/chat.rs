@@ -5928,14 +5928,18 @@ pub fn pick_model(wb: &mut Workbench, _cx: &mut Cx) {
 fn model_choice(wb: &Workbench) -> Option<Choice3> {
     let (_, rt, sid) = wb.agent.current()?;
     let o = rt.session(sid).and_then(|s| s.config_options.iter().find(|o| o.id == "model" || o.category.as_deref() == Some("model")).cloned())?;
-    let items: Vec<QuickItem> = o.values.iter().map(|(v, n)| QuickItem { label: ferrum_agent::policy::reveal(n), description: ferrum_agent::policy::reveal(v), id: v.clone(), detail: if o.current.as_ref() == Some(v) { "current".into() } else { String::new() }, ..Default::default() }).collect();
+    let mut items: Vec<QuickItem> = o.values.iter().map(|(v, n)| QuickItem { label: ferrum_agent::policy::reveal(n), description: ferrum_agent::policy::reveal(v), id: v.clone(), detail: if o.current.as_ref() == Some(v) { "current".into() } else { String::new() }, ..Default::default() }).collect();
     let sid = sid.to_string();
     let oid = o.id.clone();
     let agent = wb.agent.selected.clone();
+    items.extend(super::update::row(wb, &agent, o.program_version.as_deref()));
     Some((
         "Select a model".to_string(),
         items,
-        Box::new(move |wb, _cx, it| {
+        Box::new(move |wb, cx, it| {
+            if super::update::is_row(&it.id) {
+                return super::update::run(wb, cx, &agent);
+            }
             let v = it.id.clone();
             set_option_of(wb, &agent, &sid, &oid, &v);
         }),
