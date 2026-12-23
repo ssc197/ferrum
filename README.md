@@ -152,7 +152,7 @@ Every line describes code that is in the tree today.
   worktrees of Claude Code and Codex pass 5 GB (a setting), the status bar and one notification say so. The
   chat's "···" menu opens the list too.
 
-<p align="center"><img src="assets/screenshots/chat-review.png" width="100%" alt="Review beside the editor: the file an agent's turn changed, what Ferrum computed about the turn, and the added lines as a diff with Keep, Revert This Turn, Revert File, Mark Reviewed and Revert buttons; the editor shows the same lines marked"></p>
+<p align="center"><img src="assets/screenshots/chat-review.png" width="100%" alt="Review beside the editor: the file an agent's turn changed, the summary line &quot;Not tested · 1 warning&quot;, and the added lines as a diff with Keep, Revert This Turn, Revert File, Mark Reviewed and Revert buttons; the editor shows the same lines marked"></p>
 
 **Agent Mode**
 - The same window as a chat list, the chat, and file changes as cards with a diff. No editor is on screen
@@ -168,7 +168,7 @@ Every line describes code that is in the tree today.
 
 | The editor, with the chat beside it | Agent Mode, the same chat |
 |---|---|
-| <img src="assets/screenshots/chat.png" alt="The editor with the agent chat at the right: the question, the agent's answer, its Read and Edit tool rows, an answered permission card and the Activity list; the editor shows the lines the agent added to src/table.rs"> | <img src="assets/screenshots/agent-mode.png" alt="Agent Mode with the same chat: a chat list with three chats at the left, the conversation with a file-change card in the middle, and the Changes pane with the diff of src/table.rs at the right"> |
+| <img src="assets/screenshots/chat.png" alt="The editor with the agent chat at the right: the question, the agent's answer, its Read and Edit tool rows, the line &quot;You allowed it&quot;, and one card for the turn with the changed file, &quot;Not tested&quot; and the buttons Review, Keep and Undo; the editor shows the lines the agent added to src/table.rs"> | <img src="assets/screenshots/agent-mode.png" alt="Agent Mode with the same chat: a chat list with three chats at the left, the conversation with a file-change card in the middle, and the Changes pane with the diff of src/table.rs at the right"> |
 
 **Vault**
 - API keys are kept in one encrypted file. An agent names a key; Ferrum makes the HTTP request, adds the key,
@@ -268,7 +268,7 @@ Every line describes code that is in the tree today.
   Ferrum adds the key to the request. On by default; turn it off with "Agents may propose keys"
   (`ferrum.vault.agentsProposeKeys`). A turn shows at most 3 proposals.
 
-<p align="center"><img src="assets/screenshots/vault.png" width="100%" alt="The Vault view protected by Windows Hello: the Protection row reads &quot;Protection: Windows Hello (TPM).&quot; with Lock and Change... under it, then four keys named staging-api, payments-test, maps and search-index; the first is expanded and shows its address, how the key is sent, the allowed methods and the switch for agents in this folder. No key value is shown anywhere"></p>
+<p align="center"><img src="assets/screenshots/vault.png" width="100%" alt="The Vault view protected by Windows Hello: the Protection row reads &quot;Protection: Windows Hello (TPM).&quot; with Lock and Change... under it, then four keys named staging-api, payments-test, maps and search-index; the first is selected and shows the card &quot;Who may use this key in this folder?&quot; with switches for Agents, Vault terminals and Reads without asking, then its address, how the key is sent and the allowed methods. No key value is shown anywhere"></p>
 
 <p align="center"><img src="assets/screenshots/vault-locked.png" width="100%" alt="The same vault locked: a lock icon with &quot;Locked. Unlocks with Windows Hello.&quot;, the links Unlock with Windows Hello and Unlock with Recovery Key..., and the key switches dimmed"></p>
 
