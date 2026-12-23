@@ -25,7 +25,15 @@ fn click(template: &str, choice: &str) -> String {
 
 /// The view shown, the vault open, `key` selected.
 fn opened(key: &str) -> String {
-    format!("{SHOWN}{}{}settle\nwait 200\n", unlock(), cmd("vault.test.select", json!({ "key": key })))
+    let select = cmd("vault.test.select", json!({ "key": key }));
+    if !cfg!(windows) {
+        return format!("{SHOWN}{}{select}settle\nwait 200\n", unlock());
+    }
+    // Windows: the vault's key is in the test key store; a click on a switch of the locked
+    // card only opens it, and asks nothing
+    let template = key.trim_start_matches("t:");
+    let unlock = click(template, "reads");
+    format!("{SHOWN}{select}settle\nwait 200\n{unlock}wait-for 15000 /vault/file/state == \"open\"\nsettle\nwait 200\n")
 }
 
 /// A key with one environment, not on for the folder, reads ask.
@@ -231,6 +239,44 @@ fn a_locked_vault_says_so_and_a_click_on_reads_only_unlocks() {
     assert_eq!(switches(&e, "1.json"), [json!(false), json!(false), json!(false)]);
     assert_eq!(state(&e, "1.json")["modal"], Value::Null);
     assert_eq!(reads_of(&e), "ask");
+}
+
+/// A vault whose key is in the key store is locked until something uses it, and `vault.unlock`
+/// asks nothing there. A click on any switch of its card opens it and does nothing else, also
+/// after Lock; selecting the key does not open it.
+#[test]
+fn a_click_on_the_card_of_a_key_store_vault_only_opens_it() {
+    use ferrum::vault::card::CLICK_TO_UNLOCK;
+    const LOCKED: &str = "settle\nwait-for 15000 /vault/file/state == \"locked\"\nsettle\nwait 200\n";
+    const OPEN: &str = "wait-for 15000 /vault/file/state == \"open\"\nsettle\nwait 200\n";
+    let e = env();
+    let t = quick_template("staging-api", &format!("{ORIGIN}/v1"), Auth::Bearer { token: "token".into() }, true).unwrap();
+    seed_key_store(&e, &test_keystore_dir(&e), &[t], &[("staging-api/default", &[("token", "made-up-000000000000")])]);
+    let select = cmd("vault.test.select", json!({ "key": KEY }));
+    let mut s = vec![SHOWN.to_string(), select, "settle\nwait 500\n".into(), dump(&e, "selected.json")];
+    // every switch, from locked: it only opens
+    for choice in ["agents", "terminals", "reads"] {
+        s.extend([click("staging-api", choice), OPEN.into(), dump(&e, &format!("{choice}.json")), "cmd vault.lock\n".into(), LOCKED.into()]);
+    }
+    // a switch that is on is not turned off by the click that opens
+    s.extend([click("staging-api", "reads"), OPEN.into(), click("staging-api", "agents"), YES.into(), SAVED.into(), "cmd vault.lock\n".into(), LOCKED.into(), dump(&e, "locked-on.json"), click("staging-api", "agents"), OPEN.into(), dump(&e, "open-on.json")]);
+    let (code, out) = run_with_store(&e, &s.concat());
+    assert_eq!(code, 0, "{out}");
+
+    let first = state(&e, "selected.json");
+    assert_eq!(first["vault"]["file"]["state"], "locked", "selecting a key opens nothing");
+    assert_eq!(switches(&e, "selected.json")[1..], [json!("locked"), json!("locked")]);
+    assert_eq!(card_text(&e, "selected.json").matches(CLICK_TO_UNLOCK).count(), 3, "{}", card_text(&e, "selected.json"));
+    for n in ["agents.json", "terminals.json", "reads.json"] {
+        assert_eq!(switches(&e, n), [json!(false), json!(false), json!(true)], "{n}");
+        let st = state(&e, n);
+        assert_eq!(st["modal"], Value::Null, "{n}");
+        assert_eq!(st["quickInput"], Value::Null, "{n}");
+    }
+    assert_eq!(switches(&e, "locked-on.json")[0], json!(true));
+    assert_eq!(switches(&e, "open-on.json"), [json!(true), json!(false), json!(true)]);
+    assert_eq!(state(&e, "open-on.json")["modal"], Value::Null);
+    assert_eq!(reads_of(&e), "allow");
 }
 
 /// The row's own lines are not repeated under the card, and no card without a selected key.

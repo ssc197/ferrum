@@ -315,19 +315,7 @@ fn need(wb: &mut Workbench, cx: &mut Cx, job: Option<Job>) {
         }
         // a key-store vault replaced in another window: opened explicitly (the service takes
         // the new vault's key from the keyring; the passphrase is not read)
-        VaultState::Locked if st(wb).elsewhere => {
-            send(wb, Command::Unlock { passphrase: SecretValue::from_str_copy("") }, move |wb, cx, r| match r {
-                Ok(_) => {
-                    if let Some(job) = job {
-                        job.run(wb, cx);
-                    }
-                }
-                Err(f) => {
-                    fail(wb, &f);
-                    abort(&job, wb);
-                }
-            });
-        }
+        VaultState::Locked if st(wb).elsewhere => open_key_store(wb, job),
         VaultState::None { setup: Setup::Passphrase { why } } => ask_set(wb, &why, job),
         // (the replaced vault and an unfinished change say their own sentence: nothing opens
         // them on the way to an action)
@@ -343,6 +331,26 @@ fn need(wb: &mut Workbench, cx: &mut Cx, job: Option<Job>) {
             }
         }
     }
+}
+
+/// A key-store vault that is not open: the service opens it without a question.
+pub(super) fn closed_key_store(wb: &Workbench) -> bool {
+    matches!(vault(wb), Some((VaultState::Locked, Some(KeyKind::KeyStore))))
+}
+
+/// Open a key-store vault now (the passphrase is not read), then run `job`.
+pub(super) fn open_key_store(wb: &mut Workbench, job: Option<Job>) {
+    send(wb, Command::Unlock { passphrase: SecretValue::from_str_copy("") }, move |wb, cx, r| match r {
+        Ok(_) => {
+            if let Some(job) = job {
+                job.run(wb, cx);
+            }
+        }
+        Err(f) => {
+            fail(wb, &f);
+            abort(&job, wb);
+        }
+    });
 }
 
 /// A secret step: `asking` is set while it is open; Escape (or another quick input in its
