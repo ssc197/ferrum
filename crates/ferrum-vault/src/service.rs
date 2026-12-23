@@ -868,6 +868,8 @@ pub struct CardFacts {
     /// A read that asks only because this instance was added after the folder's reads grant
     /// was given (a grant covers the instances it was given for).
     pub added_after_grant: bool,
+    /// The key has one environment and no projects: the key alone names what is called.
+    pub single_environment: bool,
     /// "Always Allow Reads" is offered: a read in an environment that is not protected, and
     /// not one the key's path rules make ask (the grant would not lift that).
     pub offer_reads_grant: bool,
@@ -1357,6 +1359,7 @@ fn card_facts(call: u64, p: &Prepared, r: &Reference, t: &Template, a: &FetchArg
         proposed: t.proposed.clone(),
         reason: a.reason.as_deref().map(mask),
         added_after_grant: added_after_grant && read && !p.protected,
+        single_environment: model::is_single(t),
         offer_reads_grant: read && !p.protected,
         path_rule: None,
         allow_path: None,

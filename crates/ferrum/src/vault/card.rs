@@ -22,7 +22,7 @@ pub const AGENTS: &str = "Agents";
 pub const TERMINALS: &str = "Vault terminals";
 pub const READS: &str = "Reads without asking";
 
-pub const AGENTS_ON: &str = "Chats can use it, never see it.";
+pub const AGENTS_ON: &str = "On for agent chats here.";
 pub const AGENTS_OFF: &str = "Agent chats here cannot use it.";
 pub const UNLOCK_TO_USE: &str = "Unlock the vault to use it.";
 /// The folder cannot use keys for now (the reason is under the question).
@@ -38,10 +38,14 @@ pub const READS_SOME: &str = "Some reads run without asking.";
 pub const READS_PROTECTED: &str = "Protected: reads always ask.";
 pub const READS_CHANGED_OUTSIDE: &str = "Changed outside Ferrum. Review it first.";
 pub const READS_PER_ENVIRONMENT: &str = "Set for each environment. Click to edit.";
+/// Said beside reads that are allowed, of a key that counts some POST paths as reads.
+pub const READS_POSTS_TOO: &str = "So do the POST paths it counts as reads.";
 pub const PATH_RULES_TOO: &str = "Path rules can still ask or block.";
 
 /// The question before reads are allowed.
 pub const ALLOW_DETAIL: &str = "Agents that may use this key can then read from the service without asking you, and what they read goes to the model. This counts in every folder. Changes still ask.";
+/// Added to the question of a key with `read_posts`.
+pub const ALLOW_POSTS_TOO: &str = "The POST paths this key counts as reads will also run without asking.";
 
 /// One of the card's three switches.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -191,6 +195,9 @@ fn lines(wb: &Workbench, snap: &Snapshot, folder: &str, t: &Template) -> Vec<Lin
         if !single {
             reads.text = format!("{} {READS_PER_ENVIRONMENT}", reads.text);
         }
+        if reads.shown != Shown::Off && !t.read_posts.is_empty() {
+            reads.text = format!("{} {READS_POSTS_TOO}", reads.text);
+        }
         if !t.path_rules.is_empty() {
             reads.text = format!("{} {PATH_RULES_TOO}", reads.text);
         }
@@ -287,7 +294,8 @@ fn reads_clicked(wb: &mut Workbench, cx: &mut Cx, name: String) {
             ReadsState::Setting => save_reads(wb, cx, t, Reads::Ask),
             ReadsState::Off | ReadsState::Some => {
                 let message = format!("Let agents read with {name} without asking?");
-                let m = crate::modal::Modal::new(&message, ALLOW_DETAIL, &["Allow", "Cancel"], 1, move |wb, cx, c| {
+                let detail = if t.read_posts.is_empty() { ALLOW_DETAIL.to_string() } else { format!("{ALLOW_DETAIL} {ALLOW_POSTS_TOO}") };
+                let m = crate::modal::Modal::new(&message, &detail, &["Allow", "Cancel"], 1, move |wb, cx, c| {
                     if c == 0 {
                         save_reads(wb, cx, t, Reads::Allow);
                     }

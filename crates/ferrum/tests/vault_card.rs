@@ -138,6 +138,23 @@ fn the_reads_question_names_what_it_allows_and_leaves_the_rest() {
     assert_eq!(switches(&e, "a.json"), [json!(false), json!(false), json!(false)]);
 }
 
+/// A key with `read_posts`: the question and the line name the POST paths too.
+#[test]
+fn reads_of_a_key_with_read_posts_name_the_post_paths() {
+    use ferrum::vault::card::{ALLOW_DETAIL, ALLOW_POSTS_TOO, READS_POSTS_TOO};
+    let e = env();
+    let mut t = quick_template("staging-api", &format!("{ORIGIN}/v1"), Auth::Bearer { token: "token".into() }, false).unwrap();
+    t.read_posts = vec!["/search".into()];
+    seed(&e, &[t], &[("staging-api/default", &[("token", "made-up-000000000000")])]);
+    let s = [opened(KEY), dump(&e, "0.json"), click("staging-api", "reads"), "wait-for 10000 /modal != null\n".into(), dump(&e, "q.json"), "advance 500\nkey tab\nkey enter\n".into(), SAVED.into(), dump(&e, "1.json")].concat();
+    go(&e, &s);
+    assert!(!card_text(&e, "0.json").contains(READS_POSTS_TOO), "{}", card_text(&e, "0.json"));
+    assert_eq!(state(&e, "q.json")["modal"]["detail"], format!("{ALLOW_DETAIL} {ALLOW_POSTS_TOO}"));
+    assert_eq!(switches(&e, "1.json")[2], json!(true));
+    // (the dump's first row of a wrapped sentence holds all of it)
+    assert!(card_text(&e, "1.json").contains(READS_POSTS_TOO), "{}", card_text(&e, "1.json"));
+}
+
 #[test]
 fn an_untrusted_folder_changes_nothing() {
     let e = env_untrusted();

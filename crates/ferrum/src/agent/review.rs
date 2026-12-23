@@ -46,13 +46,17 @@ const OUTSIDE_TEXT: &str = "Changes outside this folder are not shown. Revert do
 fn summary(c: &Computed, others: Option<usize>, incomplete: bool) -> (String, bool) {
     let warnings: std::collections::BTreeSet<&str> = c.review.files.iter().flat_map(|f| &f.facts).filter(|x| x.weight > 0 && !matches!(x.risk, rv::Risk::NoneDetected { .. }) && !x.reason.contains("no test, build or type check")).map(|x| x.reason.as_str()).collect();
     let results: Vec<(Option<bool>, bool)> = c.evidence.iter().map(|e| (e.passed, e.claimed)).collect();
-    summary_line(&results, warnings.len(), others, c.side_effects.len(), incomplete)
+    summary_line(&results, c.unverified, warnings.len(), others, c.side_effects.len(), incomplete)
 }
 
-/// [`summary`] of its counts; `results`: each check's (passed, only the agent's word).
-fn summary_line(results: &[(Option<bool>, bool)], warnings: usize, others: Option<usize>, not_undone: usize, incomplete: bool) -> (String, bool) {
+/// [`summary`] of its counts; `results`: each check's (passed, only the agent's word);
+/// `unverified`: files changed after the last check, or with none.
+fn summary_line(results: &[(Option<bool>, bool)], unverified: bool, warnings: usize, others: Option<usize>, not_undone: usize, incomplete: bool) -> (String, bool) {
     let tests = if results.is_empty() {
         "Not tested"
+    } else if unverified {
+        // whatever the checks said, it was of other text
+        "Not tested since the last change"
     } else if results.iter().any(|r| r.0 == Some(false)) {
         "A check failed"
     } else if results.iter().any(|r| r.0.is_none()) {
@@ -88,13 +92,17 @@ mod summary_tests {
 
     #[test]
     fn the_summary_says_what_was_checked_and_what_needs_a_look() {
-        assert_eq!(summary_line(&[], 0, Some(0), 0, false), ("Not tested".to_string(), true));
-        assert_eq!(summary_line(&[(Some(true), false)], 0, Some(0), 0, false), ("Checks passed".to_string(), false));
-        assert_eq!(summary_line(&[(Some(true), true)], 0, Some(0), 0, false).0, "Checks passed (agent's word)");
-        assert_eq!(summary_line(&[(Some(true), false), (None, false)], 0, Some(0), 0, false).0, "Check result unknown");
-        assert_eq!(summary_line(&[(Some(false), false), (None, false)], 0, Some(0), 0, false).0, "A check failed");
-        assert_eq!(summary_line(&[], 1, None, 0, false).0, "Not tested \u{b7} 1 warning \u{b7} still looking for other changes");
-        assert_eq!(summary_line(&[(Some(true), false)], 2, Some(1), 2, true), ("Checks passed \u{b7} 2 warnings \u{b7} 1 other change \u{b7} Revert cannot undo 2 things \u{b7} list may be incomplete".to_string(), true));
+        assert_eq!(summary_line(&[], false, 0, Some(0), 0, false), ("Not tested".to_string(), true));
+        // tests passed, then the agent edited again: not "passed", and it warns
+        assert_eq!(summary_line(&[(Some(true), false)], true, 0, Some(0), 0, false), ("Not tested since the last change".to_string(), true));
+        assert_eq!(summary_line(&[(Some(false), false)], true, 0, Some(0), 0, false).0, "Not tested since the last change");
+        assert_eq!(summary_line(&[], true, 0, Some(0), 0, false).0, "Not tested");
+        assert_eq!(summary_line(&[(Some(true), false)], false, 0, Some(0), 0, false), ("Checks passed".to_string(), false));
+        assert_eq!(summary_line(&[(Some(true), true)], false, 0, Some(0), 0, false).0, "Checks passed (agent's word)");
+        assert_eq!(summary_line(&[(Some(true), false), (None, false)], false, 0, Some(0), 0, false).0, "Check result unknown");
+        assert_eq!(summary_line(&[(Some(false), false), (None, false)], false, 0, Some(0), 0, false).0, "A check failed");
+        assert_eq!(summary_line(&[], false, 1, None, 0, false).0, "Not tested \u{b7} 1 warning \u{b7} still looking for other changes");
+        assert_eq!(summary_line(&[(Some(true), false)], false, 2, Some(1), 2, true), ("Checks passed \u{b7} 2 warnings \u{b7} 1 other change \u{b7} Revert cannot undo 2 things \u{b7} list may be incomplete".to_string(), true));
     }
 }
 
@@ -107,6 +115,8 @@ pub struct Computed {
     pub review: Arc<TurnReview>,
     pub evidence: Vec<rv::Evidence>,
     pub side_effects: Vec<String>,
+    /// The turn's audit says nothing checked the last change.
+    pub unverified: bool,
     pub revert: Vec<(PathBuf, Revertable)>,
     pub missing: Vec<(PathBuf, String)>,
     pub claim: Option<String>,
@@ -244,6 +254,7 @@ pub fn compute(wb: &mut Workbench) -> Option<Computed> {
         });
         (audit, se, ev, claim)
     };
+    let unverified = audit.iter().any(|f| matches!(f.flag, ferrum_agent::audit::Flag::NoVerification { .. }));
     let input = rv::ReviewInput { files: changes, sensitive: wb.agent.settings.sensitive(), audit, side_effects: side_effects.clone() };
     let review = rv::review(&input);
     let mut revert = Vec::new();
@@ -254,7 +265,7 @@ pub fn compute(wb: &mut Workbench) -> Option<Computed> {
             revert.push((p.clone(), rv::can_revert(&mut d.buffer, group)));
         }
     }
-    let c = Computed { conn, turn, group, review: Arc::new(review), evidence, side_effects, revert, missing, claim, sig };
+    let c = Computed { conn, turn, group, review: Arc::new(review), evidence, side_effects, unverified, revert, missing, claim, sig };
     wb.agent.review.cache = Some(c.clone());
     // unread markers for the editor gutter
     {
@@ -1035,6 +1046,12 @@ impl SidebarView for ReviewView {
                 para(cx, scene, &mut y, &format!("\u{2022} {l}"), th.error_fg, false);
             }
         }
+        if !c.side_effects.is_empty() {
+            para(cx, scene, &mut y, "Revert will not undo:", th.fg, true);
+            for s in &c.side_effects {
+                para(cx, scene, &mut y, &format!("\u{2022} {s}"), th.desc_fg, false);
+            }
+        }
         para(cx, scene, &mut y, OUTSIDE_TEXT, th.desc_fg, false);
         {
             let row = Rect::new(x - m.px(4.0), y, w + m.px(8.0), m.px(22.0));
@@ -1097,12 +1114,6 @@ impl SidebarView for ReviewView {
                     if matches!(fact.risk, rv::Risk::NoneDetected { .. } | rv::Risk::TestsChanged | rv::Risk::NewDependency { .. } | rv::Risk::CallSite { .. }) && seen.insert(fact.reason.clone()) {
                         para(cx, scene, &mut y, &format!("\u{2022} {}", fact.reason), th.fg, false);
                     }
-                }
-            }
-            if !c.side_effects.is_empty() {
-                para(cx, scene, &mut y, "Revert will not undo:", th.fg, true);
-                for s in &c.side_effects {
-                    para(cx, scene, &mut y, &format!("\u{2022} {s}"), th.desc_fg, false);
                 }
             }
             for (p, why) in &c.missing {

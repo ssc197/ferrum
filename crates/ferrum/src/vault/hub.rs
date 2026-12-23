@@ -2401,6 +2401,7 @@ mod tests {
             reason: Some("zz-card-reason".into()),
             added_after_grant: false, // (the new CardFacts member added_after_grant, before offer_reads_grant)
             budget: None,
+            single_environment: false,
             offer_reads_grant: false,
             path_rule: None,
             allow_path: None,

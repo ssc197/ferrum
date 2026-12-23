@@ -238,6 +238,7 @@ fn tool_message(rpc: Value) -> Value {
 fn card(rpc_id: &str) -> ConnectionCard {
     ConnectionCard {
         reference: "loremapi/catalog/stage".into(),
+        name: "loremapi/catalog/stage".into(),
         method: "GET".into(),
         url: "https://loremapi.example/api/public/prompts?page=1".into(),
         headers: vec![("accept".into(), "application/json".into())],
@@ -261,6 +262,7 @@ fn card(rpc_id: &str) -> ConnectionCard {
 fn prod_write(rpc_id: &str) -> ConnectionCard {
     ConnectionCard {
         reference: "loremapi/catalog/prod".into(),
+        name: "loremapi/catalog/prod".into(),
         method: "POST".into(),
         body: vec!["{\"name\": \"x\"}".into()],
         body_bytes: 13,
