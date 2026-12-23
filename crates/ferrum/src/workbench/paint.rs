@@ -811,7 +811,7 @@ impl Workbench {
     /// The activity bar: a column on the frame with rounded buttons.
     fn paint_activity_bar(&mut self, scene: &mut Scene, th: &crate::theme::UiTheme) {
         let m = self.m;
-        let icon_s = m.px(18.0);
+        let icon_s = m.px(icons::side_bar::SIZE);
         let hover_fill = th.list_hover_bg;
         let active_fill = th.get("activityBar.activeBackground", th.surface_active);
         let radius = m.px(10.0);
@@ -839,7 +839,7 @@ impl Workbench {
                 scene.fill_rounded(r, radius, hover_fill);
             }
             let c = fg.unwrap_or(if active || hov { th.activity_fg } else { th.activity_inactive_fg });
-            icons::draw(scene, icon, Rect::new(r.x + (r.w - icon_s) * 0.5, r.y + (r.h - icon_s) * 0.5, icon_s, icon_s), c);
+            icons::side_bar::draw(scene, icon, Rect::new(r.x + (r.w - icon_s) * 0.5, r.y + (r.h - icon_s) * 0.5, icon_s, icon_s), c);
         };
         for (i, (icon, active, badge, fg)) in buttons.into_iter().enumerate() {
             let r = self.activity_button(i);

@@ -132,11 +132,11 @@ pub fn paint_badge(scene: &mut Scene, cx: &mut Cx, th: &UiTheme, m: &Metrics, ri
 }
 
 /// Activity-bar badge: a 7 px dot in `activityBarBadge.background`
-/// at the button's top right, 6 px in from the top and right. No number: the count is in
+/// at the button's top right, 2 px in from the top and right, clear of the icon. No number: the count is in
 /// the tooltip and in the view.
 pub fn paint_activity_badge(scene: &mut Scene, th: &UiTheme, m: &Metrics, button: Rect) {
     let d = m.px(7.0);
-    let r = Rect::new(button.right() - m.px(6.0) - d, button.y + m.px(6.0), d, d);
+    let r = Rect::new(button.right() - m.px(2.0) - d, button.y + m.px(2.0), d, d);
     scene.fill_rounded(r, d * 0.5, th.get("activityBarBadge.background", th.accent_mark));
 }
 

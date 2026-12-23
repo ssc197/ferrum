@@ -17,18 +17,32 @@ pub struct Ink<'a> {
     w: f32,
     ox: f32,
     oy: f32,
-    /// A cell in logical px (`box / 16`).
+    /// A cell in logical px (the box over its cells, 16 unless `with_grid` says otherwise).
     u: f32,
 }
 
 impl<'a> Ink<'a> {
     /// The square box of side `min(r.w, r.h)` centred in `r`.
     pub fn new(scene: &'a mut Scene, r: Rect, c: Color) -> Self {
+        Self::with_grid(scene, r, c, 16.0, 1.0)
+    }
+
+    /// The same box divided into `cells` a side, with a stroke of about `stroke` logical px
+    /// (rounded to whole device pixels).
+    pub fn with_grid(scene: &'a mut Scene, r: Rect, c: Color, cells: f32, stroke: f32) -> Self {
         let s = r.w.min(r.h);
         let k = scene.scale_factor().max(0.5);
         let snap = |v: f32| (v * k).round() / k;
-        let wdev = k.round().max(1.0);
-        Ink { c, k, w: wdev / k, ox: snap(r.x + (r.w - s) * 0.5), oy: snap(r.y + (r.h - s) * 0.5), u: s / 16.0, scene }
+        let wdev = (k * stroke).round().max(1.0);
+        Ink { c, k, w: wdev / k, ox: snap(r.x + (r.w - s) * 0.5), oy: snap(r.y + (r.h - s) * 0.5), u: s / cells, scene }
+    }
+
+    /// Paint `f` with everything outside the cells `x0..x1` by `y0..y1` cut off.
+    pub fn clipped(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, f: impl FnOnce(&mut Self)) {
+        let r = Rect::new(self.ex(x0), self.ey(y0), self.ex(x1) - self.ex(x0), self.ey(y1) - self.ey(y0));
+        self.scene.push_clip(r);
+        f(self);
+        self.scene.pop_clip();
     }
 
     /// A box edge at grid `g`, on a device pixel boundary.
@@ -226,7 +240,11 @@ pub fn remote(scene: &mut Scene, r: Rect, c: Color) {
 
 /// A person (head, shoulders) with a plus: Live Share.
 pub fn live_share(scene: &mut Scene, r: Rect, c: Color) {
-    let mut k = Ink::new(scene, r, c);
+    live_share_with(Ink::new(scene, r, c));
+}
+
+/// `live_share` on a prepared 16-cell grid.
+pub fn live_share_with(mut k: Ink) {
     k.rect(3.0, 1.0, 9.0, 7.0, 3.0);
     // the shoulders: a rounded body cut off by the box
     k.scene.push_clip(Rect::new(k.ox, k.oy, 16.0 * k.u, 16.0 * k.u));

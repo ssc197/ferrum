@@ -226,6 +226,28 @@ pub fn main() {
     let script_path = std::env::var("FAKE_CODEX_SCRIPT").unwrap_or_else(|_| format!("{argv0}.json"));
     let script: Value = std::fs::read_to_string(&script_path).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or(json!({}));
     let arg1 = std::env::args().nth(1);
+    if arg1.as_deref() == Some("update") {
+        // `codex update`: as the fake Claude Code's `update`.
+        let cwd = std::env::current_dir().map(|d| d.to_string_lossy().into_owned()).unwrap_or_default();
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(format!("{argv0}.update.log")) {
+            let _ = writeln!(f, "update cwd={cwd}");
+        }
+        let to = script.get("update").and_then(Value::as_str).unwrap_or("fail").to_string();
+        if to == "fail" {
+            eprintln!("Update failed.");
+            std::process::exit(1);
+        }
+        let mut s = script.clone();
+        s["version"] = json!(to);
+        let _ = std::fs::write(&script_path, s.to_string());
+        if std::fs::symlink_metadata(&argv0).is_ok_and(|m| m.is_file())
+            && let Ok(f) = std::fs::File::open(&argv0)
+        {
+            let _ = f.set_modified(std::time::SystemTime::now());
+        }
+        println!("Updated to {to}.");
+        return;
+    }
     if arg1.as_deref() == Some("login") && std::env::args().nth(2).is_none() {
         // `codex login`: the user's own sign-in, run in a terminal (Ferrum's welcome).
         // `"login": "fail"` exits 1; otherwise the script then reports signed in.

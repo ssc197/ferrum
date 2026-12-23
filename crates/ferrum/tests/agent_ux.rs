@@ -952,3 +952,56 @@ fn c_stop_closes_the_dialog_and_an_unremembered_decision_covers_only_its_message
     assert_eq!(d["agent"]["send"]["phase"], "idle");
     assert_eq!(d["agent"]["send"]["lost"], 0);
 }
+
+const PICK_MODEL: &str = "cmd workbench.action.chat.selectModel\nwait-for 5000 /quickInput != null\nsettle\n";
+
+/// The last row of the model menu: (label, description).
+fn last_row(st: &Value) -> (String, String) {
+    let last = |k: &str| st["quickInput"][k].as_array().and_then(|a| a.last()).and_then(Value::as_str).unwrap_or_else(|| panic!("no {k}: {}", st["quickInput"])).to_string();
+    (last("items"), last("descriptions"))
+}
+
+/// The model menu names the version of Claude Code the chat runs. Its last row runs Claude Code's
+/// own update in a terminal, in the user's home, and only when it is picked; a new chat then runs
+/// the new version and says so, before any message.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_model_menu_shows_the_agents_version_and_runs_its_update() {
+    let e = env_with(true, "generic", json!([]), json!({"ferrum.agent.defaultAgent": "claude-code"}));
+    on_path(&e, "claude", json!({"version": "2.1.352", "update": "2.1.399", "turns": [[{"text": "One"}], [{"text": "Two"}]]}));
+    // a copy, not a link: the update changes the program file
+    let bin = e.root.join("bin/claude");
+    std::fs::remove_file(&bin).unwrap();
+    std::fs::copy(FAKE_CLAUDE, &bin).unwrap();
+    let s = format!(
+        "{OPEN_CHAT}{DETECTED}{}{}{PICK_MODEL}{}type Update\nsettle\nkey enter\nwait-for 20000 /notifications/0 != null\nsettle\n{}\
+         cmd workbench.action.chat.newChat {{\"agent\": \"claude-code\"}}\nsettle\n{}wait-for 20000 /agent/conns/0/turns/1/running == false\nsettle\n{PICK_MODEL}{}key escape\n",
+        submit("hi"),
+        turn_done(0),
+        dump(&e, "before.json"),
+        dump(&e, "ended.json"),
+        submit("again"),
+        dump(&e, "after.json"),
+    );
+    let (code, out) = run_home(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(last_row(&state(&e, "before.json")), ("Update Claude Code\u{2026}".into(), "Version 2.1.352 on Linux".into()));
+    let log = std::fs::read_to_string(e.root.join("bin/claude.update.log")).unwrap_or_default();
+    assert_eq!(log.trim(), format!("update cwd={}", e.root.join("home").display()), "once, in the user's home");
+    let ended = state(&e, "ended.json").to_string();
+    assert!(ended.contains("Start a new chat to use the installed version"), "{ended}");
+    assert_eq!(last_row(&state(&e, "after.json")).1, "Version 2.1.399 on Linux");
+}
+
+/// Codex: the same row, with the version of the Codex that serves the chat.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_model_menu_shows_the_version_of_codex() {
+    let e = env_with(true, "generic", json!([]), json!({"ferrum.agent.defaultAgent": "codex"}));
+    let models = json!([{"id": "gpt-a", "model": "gpt-a", "displayName": "GPT A", "hidden": false, "isDefault": true}]);
+    on_path(&e, "codex", json!({"version": "0.145.0", "models": models, "turns": [[{"text": "One"}]]}));
+    let s = format!("{OPEN_CHAT}{DETECTED}{}{}{PICK_MODEL}{}key escape\n", submit("hi"), turn_done(0), dump(&e, "codex.json"));
+    let (code, out) = run_home(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(last_row(&state(&e, "codex.json")), ("Update Codex\u{2026}".into(), "Version 0.145.0 on Linux".into()));
+}

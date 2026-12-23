@@ -3,6 +3,7 @@
 use ferrum_gfx::{Color, Point, Rect, Scene};
 
 pub mod ink;
+pub mod side_bar;
 
 /// Icons the workbench can draw. `Char` falls back to a Unicode symbol rendered with the
 /// UI font (only use symbols verified to exist in the installed fonts).

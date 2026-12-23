@@ -136,6 +136,9 @@ struct Inner {
     /// Conformance checks only: every native line in both directions (can contain
     /// account details: written with account fields removed; never enabled by the app).
     capture: Option<Mutex<std::fs::File>>,
+    /// The program and its leading arguments, to read its version at each start (`None`: the
+    /// features were given, nothing is probed).
+    program: Option<(PathBuf, Vec<String>)>,
     /// The feature probe still to run (program, its leading args).
     probe: Mutex<Option<(PathBuf, Vec<String>)>>,
     /// The project-configuration gate checked right before every spawn.
@@ -255,7 +258,13 @@ impl Inner {
             // closed / killed during the gate's scan: not started
             let gone = || lock(&self.kids).get(&child).is_none_or(|k| k.cancelled) || lock(&self.life).closed;
             match self.start_child(child, l, &gone) {
-                Ok(()) => Ok(()),
+                Ok(()) => {
+                    // a file check only, unless the program was updated since it was last read
+                    if let Some(v) = self.program.as_ref().and_then(|(p, pre)| probe_cached(p, pre, &*self.runner)).and_then(|f| f.version) {
+                        self.drive(|b| b.on_child_version(child, v));
+                    }
+                    Ok(())
+                }
                 Err(SpawnError::Gate(e)) => {
                     self.stats.gate_refused.fetch_add(1, Ordering::Relaxed);
                     log::warn!("claude bridge: not starting claude: {e}");
@@ -777,6 +786,7 @@ pub fn transport_with_capture(
         life_cv: Condvar::new(),
         stats: stats.clone(),
         capture: capture.map(Mutex::new),
+        program: probe.then(|| (program.clone(), pre.clone())),
         probe: Mutex::new(probe.then_some((program, pre))),
         gate,
         spawner,

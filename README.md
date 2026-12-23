@@ -125,7 +125,7 @@ Every line describes code that is in the tree today.
 **AI agents** (more in "Built-in AI agents")
 - Claude Code and Codex in a chat. Any other agent that speaks the Agent Client Protocol (ACP) can be added
   in the user setting `ferrum.agent.customAgents`: an `id`, a `name` and the `command` that starts it.
-- Permission cards for what the agent asks to do. Pickers for the agent's own mode, model and effort.
+- Permission cards for what the agent asks to do. Pickers for the agent's own mode, model and effort. The model menu shows the agent's version and can run its update.
 - Review: the files a turn changed, with a diff per hunk. Revert a hunk, a file or the whole turn.
 - A turn that changed files ends with one card: the files, how much changed, whether it was tested, what
   Undo cannot undo, and Review, Keep and Undo. The Activity list is closed until you open it.
