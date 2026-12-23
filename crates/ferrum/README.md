@@ -943,7 +943,10 @@ commands take a path argument. Every action re-classifies the row on the worker 
 row that changed since the user saw it. The section paints with the usual primitives (no GPU,
 no Ember / Rust fill in the side bar; `the_section_paints_rows_and_marks` checks the dump-painted fills).
 Status bar: `scm.worktrees.reminder` (`Agent worktrees 34 GB`) when the agent worktrees pass
-`git.agentWorktrees.sizeReminder` (GB, default 15, 0 = off; passing it also sends one notification per crossing with a Review worktrees button); click runs `git.worktrees.show`.
+`git.agentWorktrees.sizeReminder` (GB, default 5, 0 = off; passing it also sends one notification per crossing with a Free Up Space button that runs `git.worktrees.show`); click runs `git.worktrees.show`.
+While a row is safe to delete, the expanded section has a button under its header (`Free up 4.2 GB`,
+the amount of the `git.worktrees.cleanSafe` confirmation it opens). The chat's `···` menu has
+"Free Up Space from Agent Copies..." (`git.worktrees.show`) while a repository is open.
 Tests: `tests/scm_worktrees.rs`; the ignored `measure_twenty_worktrees` and
 `worktrees_screenshots` are run by hand.
 `dump-state` `/scm/worktrees`: `rows` (path, badge, creator, sizes, caches, note), `busy`,

@@ -360,6 +360,13 @@ fn row_names_win_at_every_side_bar_width() {
             checked += 1;
         }
         assert!(checked >= 3, "rows checked at {want}: {checked}");
+        // The clean-up button and its label stay inside the side bar, above the first row.
+        let b: Vec<f64> = st.pointer(&format!("{}/wtHits/freeUp", scm_ptr(&st))).unwrap().as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect();
+        assert!(b[0] >= side2[0] && b[0] + b[2] <= side2[0] + side2[2], "{b:?} at {want}");
+        let l = items.iter().find(|t| t["kind"] == "text" && t["text"].as_str().is_some_and(|t| t.starts_with("Free up"))).unwrap_or_else(|| panic!("no label at {want}"));
+        assert!(l["x"].as_f64().unwrap() >= b[0] && l["x"].as_f64().unwrap() + l["width"].as_f64().unwrap() <= b[0] + b[2], "{l} at {want}");
+        let first = list_rows(&st).into_iter().find(|(k, _)| k.starts_with("Wt(")).unwrap().1;
+        assert!(b[1] + b[3] <= first[1], "{b:?} covers the first row {first:?}");
     }
 }
 
@@ -642,11 +649,11 @@ fn rows_offer_their_actions_inline_and_in_the_context_menu() {
     let hover = |l: usize| format!("{SHOW}move-to {v}/listRows/{l}/rect\nsettle\n");
     // Hover: the merged row offers Delete Build Cache, the unmerged one Delete…, main nothing.
     let (_, _, st) = painted(&e, &e.fx.main, &hover(lm));
-    assert_eq!(wt_hits(&st), vec![format!("deleteCache:{}", wi(lm))], "{}", st.pointer(&v).unwrap());
+    assert_eq!(wt_hits(&st), vec![format!("deleteCache:{}", wi(lm)), "freeUp".into()], "{}", st.pointer(&v).unwrap());
     let (_, _, st) = painted(&e, &e.fx.main, &hover(lu));
-    assert_eq!(wt_hits(&st), vec![format!("delete:{}", wi(lu))]);
+    assert_eq!(wt_hits(&st), vec![format!("delete:{}", wi(lu)), "freeUp".into()]);
     let (_, _, st) = painted(&e, &e.fx.main, &hover(l0));
-    assert!(wt_hits(&st).is_empty(), "{:?}", wt_hits(&st));
+    assert_eq!(wt_hits(&st), vec!["freeUp"], "only the section's own button");
     // A click on Delete… asks.
     let script = format!("{}click-at {v}/wtHits/delete:{}\n", hover(lu), wi(lu));
     let (code, err, st) = run(&e, &e.fx.main, &script);
@@ -672,23 +679,114 @@ fn the_header_offers_clean_up_and_prune() {
     let h = list_rows(&st).iter().position(|(k, _)| k == "WtHeader").unwrap();
     let hover = format!("{SHOW}move-to {v}/listRows/{h}/rect\nsettle\n");
     let (_, _, st) = painted(&e, &e.fx.main, &hover);
+    assert_eq!(wt_hits(&st), vec!["freeUp", "more", "refresh"], "the button is there: no second one in the header");
+    // Collapsed: the button is gone, and the header offers the clean-up instead.
+    let collapsed = format!("{hover}click-at {v}/listRows/{h}/rect\nsettle\n");
+    let (items, _, st) = painted(&e, &e.fx.main, &collapsed);
     assert_eq!(wt_hits(&st), vec!["cleanUp", "more", "refresh"]);
-    let (code, err, st) = run(&e, &e.fx.main, &format!("{hover}click-at {v}/wtHits/cleanUp\n"));
+    assert!(button_text(&items).is_none(), "{:?}", button_text(&items));
+    let (code, err, st) = run(&e, &e.fx.main, &format!("{collapsed}click-at {v}/wtHits/cleanUp\n"));
     assert_eq!(code, 0, "{err}");
     assert_eq!(st["modal"]["message"], "Clean up 1 worktree?");
     assert_eq!(st["modal"]["default"], "Cancel");
     let (code, err, st) = run(&e, &e.fx.main, &format!("{hover}click-at {v}/wtHits/more\n"));
     assert_eq!(code, 0, "{err}");
     assert_eq!(st["contextMenu"], serde_json::json!(["Prune Stale Entries"]));
-    // Nothing safe: Clean Up is shown disabled (no button to click).
+    // Nothing safe: no Clean Up, expanded or collapsed.
     let fx = worktrees_fixture::repo();
     fx.unmerged("u");
     let e = env(fx);
     record_trust(&e.cfg, &e.fx.main, false);
     let (_, _, st) = painted(&e, &e.fx.main, SHOW);
     let h = list_rows(&st).iter().position(|(k, _)| k == "WtHeader").unwrap();
-    let (_, _, st) = painted(&e, &e.fx.main, &format!("{SHOW}move-to {v}/listRows/{h}/rect\nsettle\n"));
+    let hover = format!("{SHOW}move-to {v}/listRows/{h}/rect\nsettle\n");
+    let (items, _, st) = painted(&e, &e.fx.main, &hover);
     assert_eq!(wt_hits(&st), vec!["more", "refresh"]);
+    assert!(!list_rows(&st).iter().any(|(k, _)| k == "WtFree"), "{:?}", list_rows(&st));
+    assert!(button_text(&items).is_none(), "{:?}", button_text(&items));
+    let (_, _, st) = painted(&e, &e.fx.main, &format!("{hover}click-at {v}/listRows/{h}/rect\nsettle\n"));
+    assert_eq!(wt_hits(&st), vec!["more", "refresh"]);
+}
+
+/// The painted text of the clean-up button.
+fn button_text(items: &[Value]) -> Option<String> {
+    items.iter().filter(|i| i["kind"] == "text").filter_map(|i| i["text"].as_str()).find(|t| t.starts_with("Free up") || t.starts_with("Clean up")).map(str::to_string)
+}
+
+/// The button is there without hovering, gives the amount of the confirmation it opens, and
+/// Cancel deletes nothing. The same with the keyboard: Down from the header, Enter.
+#[test]
+fn the_clean_up_button_only_opens_the_confirmation() {
+    let e = shown();
+    let merged = e.fx.main.join(".claude/worktrees/m");
+    let (items, side, st) = painted(&e, &e.fx.main, SHOW);
+    let v = scm_ptr(&st);
+    assert_eq!(wt_hits(&st), vec!["freeUp"], "nothing is hovered");
+    let r = row(&st, &merged);
+    let bytes = r["code"].as_u64().unwrap() + r["caches"].as_object().unwrap().values().map(|b| b.as_u64().unwrap()).sum::<u64>();
+    let amount = ferrum_workspace::disk_usage::human_bytes(bytes);
+    assert_eq!(button_text(&items).as_deref(), Some(format!("Free up {amount}").as_str()), "the safe row only");
+    assert_no_ember(&items, side, header_y(&items));
+    let rows = list_rows(&st);
+    let h = rows.iter().position(|(k, _)| k == "WtHeader").unwrap();
+    assert_eq!(rows[h + 1].0, "WtFree", "{rows:?}");
+    let click = format!("click-at {v}/wtHits/freeUp\n");
+    // Collapse and expand with the header, then Down to the button.
+    let keys = format!("click-at {v}/listRows/{h}/rect\nclick-at {v}/listRows/{h}/rect\n{WAIT_DONE}key Down\nassert-state {v}/selected {}\nkey Enter\n", h + 1);
+    for open in [click, keys] {
+        let (code, err, st) = run(&e, &e.fx.main, &format!("{SHOW}{open}"));
+        assert_eq!(code, 0, "{err}");
+        assert_eq!(st["modal"]["message"], "Clean up 1 worktree?", "{open}");
+        assert!(st["modal"]["summary"]["footer"].as_str().unwrap().starts_with(&format!("Frees about {amount}.")), "{}", st["modal"]);
+        let scans = wt(&st)["scans"].clone();
+        let script = format!("{SHOW}{open}assert-state /modal/selected \"Cancel\"\nkey Enter\nassert-state /modal null\nwait 500\nsettle\n");
+        let (code, err, st) = run(&e, &e.fx.main, &script);
+        assert_eq!(code, 0, "{err}");
+        assert!(merged.join("target").exists() && branch_exists(&e, "claude/m"));
+        assert_eq!(wt(&st)["scans"], scans, "no scan either");
+        assert!(wt(&st)["lastRequest"].as_str().unwrap().contains("\"op\":\"scan\""), "{}", wt(&st)["lastRequest"]);
+    }
+    // Its tooltip says what it does.
+    let (code, err, st) = run(&e, &e.fx.main, &format!("{SHOW}move-to {v}/wtHits/freeUp\nwait 900\n"));
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(st["tooltip"]["shown"], "Delete the worktrees that are safe to delete (asks first)", "{}", st["tooltip"]);
+}
+
+/// The chat's "···" menu leads to the list while a repository is open, and not elsewhere.
+#[test]
+fn the_chat_menu_opens_the_worktrees() {
+    const ENTRY: &str = "Free Up Space from Agent Copies...";
+    let fx = worktrees_fixture::repo();
+    let merged = fx.merged("m");
+    let e = env(fx);
+    record_trust(&e.cfg, &e.fx.main, true);
+    agent_settings(&e, json!([]), 0.0);
+    let menu = format!("{}settle\nclick-at /chat/header/more\nsettle\n", agent_env::OPEN);
+    let (code, err, st) = run(&e, &e.fx.main, &menu);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(st["contextMenu"], json!(["Follow Agent", "Review Changes", ENTRY, "Hide Chat"]));
+    let pick = format!("{menu}key Down\nkey Down\nkey Down\nkey Enter\nwait-state 30000 /scm/worktrees/scans 1\n{WAIT_DONE}settle\n");
+    let (code, err, st) = run(&e, &e.fx.main, &pick);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(wt(&st)["expanded"], true, "{}", wt(&st));
+    assert!(st["layout"]["sidebar"].is_array(), "the side bar shows: {}", st["layout"]);
+    assert_eq!(st["modal"], Value::Null);
+    assert!(wt(&st)["lastRequest"].as_str().unwrap().contains("\"op\":\"scan\""), "{}", wt(&st)["lastRequest"]);
+    assert!(merged.exists());
+    // A folder that is no repository.
+    let plain = e.root.join("plain");
+    std::fs::create_dir_all(&plain).unwrap();
+    record_trust(&e.cfg, &plain, true);
+    let (code, err, st) = run(&e, &plain, &menu);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(st["contextMenu"], json!(["Follow Agent", "Review Changes", "Hide Chat"]));
+    // Agent Mode, on the repository: its header menu has no such entry.
+    record_trust(&e.cfg, &e.fx.main, true);
+    let script = "cmd ferrum.mode.agent\nsettle\nclick-at /chat/agentHeader/more\nsettle\n";
+    let (code, err, st) = run(&e, &e.fx.main, script);
+    assert_eq!(code, 0, "{err}");
+    let menu = st["contextMenu"].to_string();
+    assert!(menu.contains("Show All Chats of This Project...") && !menu.contains(ENTRY), "{menu}");
 }
 
 #[cfg(unix)]
@@ -740,7 +838,7 @@ fn the_reminder_appears_over_the_setting() {
     assert_eq!(st["statusById"][REMINDER], want.as_str(), "{}", st["statusById"]);
     assert_eq!(wt(&st)["reminder"]["total"], total);
     let tip = st["statusTooltips"][REMINDER].as_str().unwrap();
-    assert_eq!(tip, format!("Agent worktrees use {}, more than 0.001 GB. Click to review them.", ferrum_workspace::disk_usage::human_bytes(total)));
+    assert_eq!(tip, format!("Agent copies of this project (worktrees) use {}, more than 0.001 GB. Click to free up space.", ferrum_workspace::disk_usage::human_bytes(total)));
 }
 
 #[test]
@@ -788,7 +886,7 @@ fn notices(st: &Value) -> u64 {
 }
 
 fn limit_toasts(st: &Value) -> Vec<&Value> {
-    st["toasts"].as_array().unwrap().iter().filter(|t| t["message"].as_str().is_some_and(|m| m.starts_with("Agent worktrees use "))).collect()
+    st["toasts"].as_array().unwrap().iter().filter(|t| t["message"].as_str().is_some_and(|m| m.starts_with("Agent copies of this project (worktrees) use "))).collect()
 }
 
 /// One window on a fixture whose limit sits 400 kB above the worktrees' size at the start. The
@@ -845,10 +943,10 @@ fn it_notifies_once_when_the_folder_opens_over_the_limit() {
     let t = limit_toasts(&first);
     assert_eq!(t.len(), 1, "{}", first["toasts"]);
     let total = wt(&first)["agentTotal"].as_u64().unwrap();
-    let want = format!("Agent worktrees use {}, more than the 0.001 GB limit.", ferrum_workspace::disk_usage::human_bytes(total));
+    let want = format!("Agent copies of this project (worktrees) use {}. Free up space?", ferrum_workspace::disk_usage::human_bytes(total));
     assert_eq!(t[0]["message"], want.as_str());
     assert_eq!(t[0]["level"], "Warning");
-    assert_eq!(t[0]["buttons"], json!(["Review worktrees"]));
+    assert_eq!(t[0]["buttons"], json!(["Free Up Space"]));
     // A second scan that still finds it over does not notify again.
     assert_eq!(wt(&st)["scans"], 2);
     assert_eq!(notices(&st), 1, "{}", wt(&st)["reminder"]);
@@ -857,11 +955,15 @@ fn it_notifies_once_when_the_folder_opens_over_the_limit() {
 
 #[test]
 fn the_notification_button_shows_the_worktrees() {
-    let (e, _) = reminder_env(0.001);
-    let script = format!("wait-state 30000 /scm/worktrees/scans 1\n{WAIT_DONE}click-toast Review worktrees\n{WAIT_DONE}");
+    let (e, merged) = reminder_env(0.001);
+    let script = format!("wait-state 30000 /scm/worktrees/scans 1\n{WAIT_DONE}click-toast Free Up Space\n{WAIT_DONE}");
     let (code, err, st) = run(&e, &e.fx.main, &script);
     assert_eq!(code, 0, "{err}");
     assert_eq!(wt(&st)["expanded"], true, "{}", wt(&st));
+    // It opens the list and deletes nothing, not even after a question.
+    assert_eq!(st["modal"], Value::Null);
+    assert!(wt(&st)["lastRequest"].as_str().unwrap().contains("\"op\":\"scan\""), "{}", wt(&st)["lastRequest"]);
+    assert!(merged.exists());
 }
 
 #[test]

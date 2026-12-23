@@ -2948,6 +2948,9 @@ impl ChatView {
                 if wb.agent.current().is_some() {
                     entries.push(MenuEntry::with_args("Start Fresh with Handoff", "workbench.action.chat.handoff", json!({})));
                 }
+                if crate::scm::worktrees::can_show(wb) {
+                    entries.push(MenuEntry::item("Free Up Space from Agent Copies...", "git.worktrees.show"));
+                }
                 entries.push(MenuEntry::item("Hide Chat", "workbench.action.chat.close"));
                 let r = self.painted.more;
                 wb.open_context_menu(Point::new(r.x, r.bottom() + wb.m.px(4.0)), entries);
