@@ -28,6 +28,8 @@ pub const UNLOCK_TO_USE: &str = "Unlock the vault to use it.";
 /// The folder cannot use keys for now (the reason is under the question).
 pub const NOT_NOW: &str = "Not used here for now.";
 pub const UNLOCK_TO_SEE: &str = "Unlock the vault to see.";
+/// Said instead of the two above where a click opens the vault (its key is in the key store).
+pub const CLICK_TO_UNLOCK: &str = "Click to unlock the vault. Nothing else changes.";
 pub const TERMINALS_ON: &str = "Programs there, agents too, read without asking. No changes.";
 pub const TERMINALS_OFF: &str = "Programs there cannot use it.";
 pub const ONE_ENVIRONMENT_ONLY: &str = "Only for a key with one environment.";
@@ -160,11 +162,14 @@ fn lines(wb: &Workbench, snap: &Snapshot, folder: &str, t: &Template) -> Vec<Lin
     let folder_on = snap.folders.is_on(folder, &t.name);
     let folder_ok = actions::switch_state(wb) == SwitchState::Enabled;
     let locked = super::view::vault_locked(wb);
+    let by_click = super::unlock::closed_key_store(wb);
+    let to_use = if by_click { CLICK_TO_UNLOCK } else { UNLOCK_TO_USE };
+    let to_see = if by_click { CLICK_TO_UNLOCK } else { UNLOCK_TO_SEE };
     let agents = Line {
         choice: Choice::Agents,
         shown: Shown::of(folder_on),
         enabled: folder_ok,
-        text: if !folder_ok { NOT_NOW } else if locked { UNLOCK_TO_USE } else if folder_on { AGENTS_ON } else { AGENTS_OFF }.to_string(),
+        text: if !folder_ok { NOT_NOW } else if locked { to_use } else if folder_on { AGENTS_ON } else { AGENTS_OFF }.to_string(),
     };
 
     let refused = terminals::why_not(wb);
@@ -172,7 +177,7 @@ fn lines(wb: &Workbench, snap: &Snapshot, folder: &str, t: &Template) -> Vec<Lin
     let terminals = match (single, refused, terminals::is_on(wb, &t.name)) {
         (false, ..) => Line { choice: Choice::Terminals, shown: Shown::Off, enabled: false, text: ONE_ENVIRONMENT_ONLY.into() },
         (true, Some(why), _) => Line { choice: Choice::Terminals, shown: Shown::Off, enabled: false, text: if folder_ok { why } else { NOT_NOW }.into() },
-        (true, None, None) => Line { choice: Choice::Terminals, shown: Shown::Unknown, enabled: true, text: UNLOCK_TO_SEE.into() },
+        (true, None, None) => Line { choice: Choice::Terminals, shown: Shown::Unknown, enabled: true, text: to_see.into() },
         (true, None, Some(on)) => Line { choice: Choice::Terminals, shown: Shown::of(on), enabled: true, text: if on { TERMINALS_ON } else { TERMINALS_OFF }.into() },
     };
 
@@ -180,7 +185,7 @@ fn lines(wb: &Workbench, snap: &Snapshot, folder: &str, t: &Template) -> Vec<Lin
     let mut reads = if single && t.environments[0].protected {
         line(Shown::Off, false, READS_PROTECTED)
     } else if reads_unknown(snap) {
-        line(Shown::Unknown, folder_ok, UNLOCK_TO_SEE)
+        line(Shown::Unknown, folder_ok, to_see)
     } else if drifted(snap, &t.name) {
         line(Shown::Unknown, false, READS_CHANGED_OUTSIDE)
     } else {
@@ -248,11 +253,15 @@ pub fn rows(wb: &Workbench, key: &str, chars: usize) -> Vec<CRow> {
     out
 }
 
-/// A click on one of the card's switches. Turning something on goes the way the menu entry
-/// goes (and asks what it asks); a switch that shows no plain on or off never changes
-/// anything by itself.
+/// A click on one of the card's switches. On a key-store vault that is not open it only opens
+/// it. Else turning something on goes the way the menu entry goes (and asks what it asks); a
+/// switch that shows no plain on or off never changes anything by itself.
 pub fn click(wb: &mut Workbench, cx: &mut Cx, name: &str, choice: Choice) {
     let key = format!("t:{name}");
+    // what the card shows is not yet what is set: the next click acts on what is then on screen
+    if super::unlock::closed_key_store(wb) && !super::unlock::guest(wb) {
+        return super::unlock::open_key_store(wb, None);
+    }
     let state = actions::switch_state(wb);
     match choice {
         // the menu entry's own way: turning on always asks

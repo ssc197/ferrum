@@ -1,6 +1,7 @@
 //! What the chat shows once something was decided: the one line of an answered permission
 //! request, the card of a finished turn (the files, "Not tested", what Undo cannot undo,
 //! Review / Keep / Undo) and the Activity section, closed until asked for.
+#![cfg(unix)]
 
 #[path = "agent_env/mod.rs"]
 mod agent_env;
