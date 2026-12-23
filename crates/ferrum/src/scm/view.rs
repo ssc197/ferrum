@@ -82,6 +82,8 @@ enum RowKind {
     File(Section, usize),
     /// The Worktrees section's header (collapsed by default).
     WtHeader,
+    /// The clean-up button under the header (only while a row is safe to delete).
+    WtFree,
     /// A worktree row: an index into `WtState.rows`, which can be stale after the rows
     /// change; every use goes through `get`.
     Wt(usize),
@@ -164,7 +166,7 @@ fn wt_menu(path: &str, acts: &[WtAct]) -> Vec<crate::menu::MenuEntry> {
 
 /// A hit inside the list: counts only where the list is.
 fn in_list(h: &Hit) -> bool {
-    matches!(h, Hit::Row(_) | Hit::RowAction(..) | Hit::WtRefresh | Hit::WtClean | Hit::WtMore | Hit::WtRowAction(..))
+    matches!(h, Hit::Row(_) | Hit::RowAction(..) | Hit::WtRefresh | Hit::WtClean | Hit::WtFree | Hit::WtMore | Hit::WtRowAction(..))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -174,8 +176,11 @@ enum Hit {
     More,
     /// The Worktrees header's Refresh button.
     WtRefresh,
-    /// The Worktrees header's Clean Up Safe Worktrees button (only while a row is Safe).
+    /// The collapsed Worktrees header's Clean Up Safe Worktrees icon (only while a row is Safe;
+    /// the expanded section has [`Hit::WtFree`]).
     WtClean,
+    /// The clean-up button under the Worktrees header.
+    WtFree,
     /// The Worktrees header's "···" button (Prune Stale Entries).
     WtMore,
     /// A worktree row's inline action (the list row's index).
@@ -192,14 +197,15 @@ enum Hit {
 }
 
 impl Hit {
-    /// The tooltip of an icon-only button (`None`: the hit has its own text, or is a row or
-    /// a field). Exhaustive: a new hit must say whether it is an icon button.
+    /// The tooltip of an icon-only button, or of a button that says more in it (`None`: the hit
+    /// has its own text, or is a row or a field). Exhaustive: a new hit must say whether it is an icon button.
     fn tip_text(self) -> Option<String> {
         Some(match self {
             Hit::Refresh => "Refresh".to_string(),
             Hit::More | Hit::WtMore => "More Actions...".to_string(),
             Hit::WtRefresh => "Refresh Worktrees".to_string(),
             Hit::WtClean => "Clean Up Safe Worktrees".to_string(),
+            Hit::WtFree => "Delete the worktrees that are safe to delete (asks first)".to_string(),
             Hit::WtRowAction(_, a) => a.title().to_string(),
             Hit::RowAction(_, a) => a.title().to_string(),
             Hit::Action | Hit::Input | Hit::Commit | Hit::Init | Hit::Row(_) | Hit::Notice(_) => return None,
@@ -211,7 +217,7 @@ impl Hit {
         match self {
             Hit::Refresh => Some("git.refresh"),
             Hit::WtRefresh => Some("git.worktrees.refresh"),
-            Hit::WtClean => Some("git.worktrees.cleanSafe"),
+            Hit::WtClean | Hit::WtFree => Some("git.worktrees.cleanSafe"),
             Hit::WtRowAction(_, a) => Some(a.command()),
             _ => None,
         }
@@ -474,6 +480,9 @@ impl ScmView {
                         self.rows.push(RowKind::WtNote);
                     }
                 } else {
+                    if sh.wt.rows.iter().any(worktrees_view::is_clean_candidate) {
+                        self.rows.push(RowKind::WtFree);
+                    }
                     self.rows.extend((0..sh.wt.rows.len()).map(RowKind::Wt));
                 }
             }
@@ -495,6 +504,8 @@ impl ScmView {
     fn height_of(&self, k: RowKind) -> f32 {
         match k {
             RowKind::Wt(_) => self.row_h * 2.0,
+            // The button is as high as a row, with a little air above and below.
+            RowKind::WtFree => (self.row_h * 1.3).round(),
             _ => self.row_h,
         }
     }
@@ -590,6 +601,9 @@ impl ScmView {
             Some(RowKind::WtHeader) => {
                 let on = !self.s.borrow().wt.expanded;
                 self.set_wt_expanded(wb, on);
+            }
+            Some(RowKind::WtFree) => {
+                wb.run_command(cx, "git.worktrees.cleanSafe", &Value::Null);
             }
             // The worktree actions come with their commands.
             Some(RowKind::Wt(_) | RowKind::WtNote) | None => {}
@@ -876,11 +890,12 @@ impl SidebarView for ScmView {
             })
             .collect();
         // The Worktrees section's buttons as last painted ("cleanUp", "more", "refresh",
-        // "delete:<row>" … with the index into `/scm/worktrees/rows`).
+        // "freeUp", "delete:<row>" … with the index into `/scm/worktrees/rows`).
         let mut wt_hits = serde_json::Map::new();
         for (r, h) in &self.hits {
             let key = match *h {
                 Hit::WtClean => "cleanUp".to_string(),
+                Hit::WtFree => "freeUp".to_string(),
                 Hit::WtMore => "more".to_string(),
                 Hit::WtRefresh => "refresh".to_string(),
                 Hit::WtRowAction(vi, a) => match self.rows.get(vi) {
@@ -1085,6 +1100,15 @@ impl SidebarView for ScmView {
             let hl = Rect::new(body.x + m.px(8.0), y, (body.w - m.px(16.0)).max(0.0), this_h);
             let hovered = matches!(self.hover, Some(Hit::Row(i)) | Some(Hit::RowAction(i, _)) | Some(Hit::WtRowAction(i, _)) if i == vi);
             let selected = self.selected == Some(vi);
+            if self.rows[vi] == RowKind::WtFree {
+                // A button, not a row: no row highlight, and only the button takes clicks.
+                let Some(label) = worktrees::clean_label(&self.s.borrow().wt) else { continue };
+                let b = Rect::new(hl.x, y + ((this_h - row_h) * 0.5).floor(), hl.w, row_h);
+                let key_focus = selected && focused && !self.msg.is_focused();
+                worktrees_view::paint_clean_button(scene, cx, &th, &m, b, &label, self.hover == Some(Hit::WtFree), key_focus);
+                self.hits.push((b, Hit::WtFree));
+                continue;
+            }
             if selected {
                 scene.fill_rounded(hl, m.px(6.0), sel_bg);
                 if focused && !self.msg.is_focused() {
@@ -1111,8 +1135,9 @@ impl SidebarView for ScmView {
                     worktrees_view::paint_header_text(scene, cx, &th, &m, &text, Point::new(rr.x + m.px(20.0), y), row_h);
                     let key_focus = selected && focused && !self.msg.is_focused();
                     if hovered || key_focus || matches!(self.hover, Some(Hit::WtRefresh | Hit::WtMore | Hit::WtClean)) {
-                        // Right to left: Refresh, "···" (Prune Stale Entries), Clean Up Safe
-                        // Worktrees (faded and inert while no row is Safe).
+                        // Right to left: Refresh, "···" (Prune Stale Entries) and, while the
+                        // section is collapsed and a row is Safe, Clean Up Safe Worktrees (the
+                        // expanded section has its button under the header).
                         let mut x = rr.right() - m.px(8.0) - btn;
                         let b = Rect::new(x, by, btn, btn);
                         let hv = self.hover == Some(Hit::WtRefresh);
@@ -1123,18 +1148,16 @@ impl SidebarView for ScmView {
                         let hv = self.hover == Some(Hit::WtMore);
                         view_kit::icon_button(scene, &th, b, hv, |sc, r, _| icons::draw(sc, Icon::Ellipsis, r, th.icon_subtle));
                         self.hits.push((b, Hit::WtMore));
-                        x -= btn + m.px(2.0);
-                        let b = Rect::new(x, by, btn, btn);
-                        let can_clean = self.s.borrow().wt.rows.iter().any(worktrees_view::is_clean_candidate);
-                        if can_clean {
+                        if !expanded && self.s.borrow().wt.rows.iter().any(worktrees_view::is_clean_candidate) {
+                            x -= btn + m.px(2.0);
+                            let b = Rect::new(x, by, btn, btn);
                             let hv = self.hover == Some(Hit::WtClean);
                             view_kit::icon_button(scene, &th, b, hv, |sc, r, _| view_kit::draw_glyph(sc, Glyph::ClearAll, r, th.icon_subtle));
                             self.hits.push((b, Hit::WtClean));
-                        } else {
-                            view_kit::icon_button(scene, &th, b, false, |sc, r, _| view_kit::draw_glyph(sc, Glyph::ClearAll, r, th.icon_subtle.fade(0.4)));
                         }
                     }
                 }
+                RowKind::WtFree => {} // painted above
                 RowKind::WtNote => {
                     let text = worktrees::note_text(&self.s.borrow().wt).unwrap_or_default();
                     let l = cx.text().shape(&text, FontId::UI, m.ui_small, th.desc_fg);
@@ -1393,7 +1416,7 @@ impl SidebarView for ScmView {
                         }
                     }
                     Some(Hit::WtRefresh) => worktrees::scan_now(wb, &self.s),
-                    Some(Hit::WtClean) => {
+                    Some(Hit::WtClean | Hit::WtFree) => {
                         wb.run_command(cx, "git.worktrees.cleanSafe", &Value::Null);
                     }
                     Some(Hit::WtMore) => {
@@ -1458,7 +1481,7 @@ impl SidebarView for ScmView {
                                 let on = !self.s.borrow().wt.expanded;
                                 self.set_wt_expanded(wb, on);
                             }
-                            Some(RowKind::Wt(_) | RowKind::WtNote) | None => {}
+                            Some(RowKind::Wt(_) | RowKind::WtNote | RowKind::WtFree) | None => {}
                         }
                     }
                     None => {

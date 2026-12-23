@@ -295,6 +295,17 @@ pub fn clean_dialog(rows: &[&Row], freed: u64, at_least: bool) -> Modal {
     Modal::new(&title, &detail, &["Clean Up", "Cancel"], 1, |_, _, _| {}).with_summary(Summary::new(Vec::new(), &body, details))
 }
 
+/// The label of the section's clean-up button: what [`clean_dialog`] would say it frees, or the
+/// number of worktrees when no size is known.
+pub fn clean_button_text(rows: usize, freed: u64, at_least: bool) -> String {
+    if freed > 0 {
+        let lead = if at_least { "at least " } else { "" };
+        format!("Free up {lead}{}", human_bytes(freed))
+    } else {
+        format!("Clean up {}", plural(rows, "worktree", "worktrees"))
+    }
+}
+
 /// Delete…: a wide warning dialog listing exactly what is lost: the commits that are not in
 /// the upstream or main, the uncommitted changes, the ignored files and the branch. The
 /// delete button is irreversible; Cancel is the default and has the focus.
@@ -469,6 +480,20 @@ pub fn paint_row(
     }
     if let Some(l) = fit(cx, &line2, FontId::UI, m.ui_small, th.text_subtle, (avail - reserve).max(0.0)) {
         scene.draw_text_line(&l, Point::new(text_x, rr.y + lh), lh);
+    }
+}
+
+/// The clean-up button in `r`: a secondary button (no accent fill in the side bar) whose label
+/// is cut with "…" in a narrow side bar; `key_focus` draws the list's focus outline.
+#[allow(clippy::too_many_arguments)]
+pub fn paint_clean_button(scene: &mut Scene, cx: &mut Cx, th: &UiTheme, m: &Metrics, r: Rect, label: &str, hover: bool, key_focus: bool) {
+    let radius = m.px(8.0);
+    scene.fill_rounded(r, radius, if hover { th.button_secondary_hover_bg } else { th.button_secondary_bg });
+    if key_focus {
+        scene.border(r, 1.0, radius, th.list_focus_outline);
+    }
+    if let Some(l) = fit(cx, label, FontId::UI, m.ui_small, th.button_secondary_fg, (r.w - m.px(16.0)).max(0.0)) {
+        scene.draw_text_line(&l, Point::new(r.x + (r.w - l.width()) * 0.5, r.y), r.h);
     }
 }
 

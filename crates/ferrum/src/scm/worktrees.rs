@@ -675,6 +675,32 @@ fn listed_row(wb: &mut Workbench, shared: &Shared, args: &Value) -> Option<(Row,
     found
 }
 
+/// What Clean Up Safe Worktrees would delete now: the confirmation and the section's button
+/// both say what is in it.
+struct CleanPlan<'a> {
+    rows: Vec<&'a Row>,
+    /// The sum of the measured sizes of `rows`.
+    freed: u64,
+    /// A size in `freed` is partial or missing.
+    at_least: bool,
+}
+
+/// `None` when no row is safe to delete.
+fn clean_plan(st: &WtState) -> Option<CleanPlan<'_>> {
+    let rows: Vec<&Row> = st.rows.iter().filter(|r| worktrees_view::is_clean_candidate(r)).collect();
+    if rows.is_empty() {
+        return None;
+    }
+    let freed = rows.iter().filter_map(|r| painted_size(st, r)).sum();
+    let at_least = rows.iter().any(|r| st.sizes.get(&r.path).is_none_or(|(_, s)| s.partial));
+    Some(CleanPlan { rows, freed, at_least })
+}
+
+/// The label of the section's clean-up button; `None` (no button) when no row is safe to delete.
+pub fn clean_label(st: &WtState) -> Option<String> {
+    clean_plan(st).map(|p| worktrees_view::clean_button_text(p.rows.len(), p.freed, p.at_least))
+}
+
 /// Clean Up Safe Worktrees: a confirmation listing the Safe rows as painted, then one request.
 fn clean_safe(wb: &mut Workbench, shared: &Shared) {
     if !action_ready(wb, shared) {
@@ -683,12 +709,9 @@ fn clean_safe(wb: &mut Workbench, shared: &Shared) {
     let found = {
         let sh = shared.borrow();
         let st = &sh.wt;
-        let rows: Vec<&Row> = st.rows.iter().filter(|r| worktrees_view::is_clean_candidate(r)).collect();
-        (!rows.is_empty()).then(|| {
-            let freed: u64 = rows.iter().filter_map(|r| painted_size(st, r)).sum();
-            let at_least = rows.iter().any(|r| st.sizes.get(&r.path).is_none_or(|(_, s)| s.partial));
-            let want: Vec<Expect> = rows.iter().map(|r| Expect::from_row(r, painted_size(st, r))).collect();
-            (worktrees_view::clean_dialog(&rows, freed, at_least), want)
+        clean_plan(st).map(|p| {
+            let want: Vec<Expect> = p.rows.iter().map(|r| Expect::from_row(r, painted_size(st, r))).collect();
+            (worktrees_view::clean_dialog(&p.rows, p.freed, p.at_least), want)
         })
     };
     let Some((m, want)) = found else {
@@ -798,6 +821,15 @@ pub fn note_text(st: &WtState) -> Option<String> {
     }
 }
 
+/// Show Worktrees has something to show now: a repository is open, and its host can list and
+/// clean worktrees (no in Agent Mode, offline and with an older remote server).
+pub fn can_show(wb: &mut Workbench) -> bool {
+    if !matches!(route(wb), Route::Local | Route::Remote) {
+        return false;
+    }
+    super::shared(wb).is_some_and(|s| s.borrow().is_repo == Some(true))
+}
+
 /// The window can ask for worktrees: a live git service on a folder that may be a repository
 /// (else a message, and nothing is sent).
 fn ready(wb: &mut Workbench, shared: &Shared) -> bool {
@@ -868,6 +900,13 @@ pub fn on_agent_turn_end(wb: &mut Workbench) {
     request(wb, &shared, req);
 }
 
+/// What the notification and the status bar tooltip say. The size covers every agent worktree
+/// of the repository, also those in use, so it does not call them old or safe to delete.
+fn usage_text(size: &str, limit_gb: Option<f64>) -> String {
+    let over = limit_gb.map(|gb| format!(", more than {gb} GB")).unwrap_or_default();
+    format!("Agent copies of this project (worktrees) use {size}{over}.")
+}
+
 /// Shows or removes the status bar reminder (after every scan answer).
 pub fn update_reminder(wb: &mut Workbench, shared: &Shared) {
     let gb = reminder_gb(wb);
@@ -883,8 +922,8 @@ pub fn update_reminder(wb: &mut Workbench, shared: &Shared) {
     if !was_over {
         // A crossing (not over before): one notification. Scans that still find it over say nothing.
         shared.borrow_mut().wt.reminder_notices += 1;
-        let review = crate::notify::ToastAction::new("Review worktrees", "git.worktrees.show", serde_json::Value::Null);
-        let message = format!("Agent worktrees use {size}, more than the {gb} GB limit.");
+        let review = crate::notify::ToastAction::new("Free Up Space", "git.worktrees.show", serde_json::Value::Null);
+        let message = format!("{} Free up space?", usage_text(&size, None));
         log::warn!("{message}");
         wb.toasts.push_keyed(REMINDER_ID, Level::Warning, &message, vec![review], false);
     }
@@ -892,7 +931,7 @@ pub fn update_reminder(wb: &mut Workbench, shared: &Shared) {
         .left(98)
         .dot(wb.theme.state_warning)
         .command("git.worktrees.show")
-        .tooltip(&format!("Agent worktrees use {size}, more than {gb} GB. Click to review them."));
+        .tooltip(&format!("{} Click to free up space.", usage_text(&size, Some(gb))));
     wb.status.set(item);
 }
 
@@ -1091,6 +1130,49 @@ mod tests {
             note: None,
             git_dir: None,
         }
+    }
+
+    /// The amount on the button is the one the confirmation gives, for the same rows.
+    #[test]
+    fn the_clean_button_says_what_the_dialog_says() {
+        let mut st = WtState::default();
+        assert_eq!(clean_label(&st), None);
+        let row = |p: &str, badge: worktrees::Badge| Row { badge, ..test_row(p) };
+        st.rows = vec![
+            Row { main: true, protected: true, ..test_row("/main") },
+            Row { protected: true, ..test_row("/window") },
+            Row { contains_worktree: true, ..test_row("/outer") },
+            row("/work", worktrees::Badge::HasWork),
+            row("/used", worktrees::Badge::InUse),
+            row("/unknown", worktrees::Badge::NotChecked),
+            row("/gone", worktrees::Badge::Missing),
+        ];
+        let size = |st: &mut WtState, p: &str, code: u64, partial: bool| {
+            st.sizes.insert(PathBuf::from(p), (None, Sizes { code, partial, ..Default::default() }));
+        };
+        for p in ["/main", "/window", "/outer", "/work", "/used", "/unknown", "/gone"] {
+            size(&mut st, p, 9_000_000_000, false);
+        }
+        assert_eq!(clean_label(&st), None, "nothing here is safe to delete");
+        st.rows.extend([row("/a", worktrees::Badge::Safe), row("/b", worktrees::Badge::Safe)]);
+        let footer = |st: &WtState| {
+            let p = clean_plan(st).unwrap();
+            assert_eq!(p.rows.len(), 2);
+            worktrees_view::clean_dialog(&p.rows, p.freed, p.at_least).summary.unwrap().footer
+        };
+        // Not measured: no amount in either.
+        assert_eq!(clean_label(&st).unwrap(), "Clean up 2 worktrees");
+        assert!(!footer(&st).contains("Frees"), "{}", footer(&st));
+        // One of the two measured, then both, then one only in part.
+        size(&mut st, "/a", 1_200_000_000, false);
+        assert_eq!(clean_label(&st).unwrap(), "Free up at least 1.2 GB");
+        assert!(footer(&st).starts_with("Frees at least 1.2 GB."), "{}", footer(&st));
+        size(&mut st, "/b", 3_000_000_000, false);
+        assert_eq!(clean_label(&st).unwrap(), "Free up 4.2 GB");
+        assert!(footer(&st).starts_with("Frees about 4.2 GB."), "{}", footer(&st));
+        size(&mut st, "/b", 3_000_000_000, true);
+        assert_eq!(clean_label(&st).unwrap(), "Free up at least 4.2 GB");
+        assert!(footer(&st).starts_with("Frees at least 4.2 GB."), "{}", footer(&st));
     }
 
     fn unlock() -> Request {

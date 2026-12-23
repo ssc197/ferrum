@@ -148,8 +148,9 @@ Every line describes code that is in the tree today.
 - Routines (prompts that run on a schedule), `@` files, dropped files, pasted images, the agent's `/`
   commands, and inline chat in the editor with Ctrl+I.
 - Worktree disk space: Source Control lists the repository's git worktrees with their size on disk and
-  whether each is safe to delete, and cleans them up. When the worktrees of Claude Code and Codex pass 15 GB
-  (a setting), the status bar and one notification say so.
+  whether each is safe to delete; a button frees the space of the safe ones, after a confirmation. When the
+  worktrees of Claude Code and Codex pass 5 GB (a setting), the status bar and one notification say so. The
+  chat's "···" menu opens the list too.
 
 <p align="center"><img src="assets/screenshots/chat-review.png" width="100%" alt="Review beside the editor: the file an agent's turn changed, what Ferrum computed about the turn, and the added lines as a diff with Keep, Revert This Turn, Revert File, Mark Reviewed and Revert buttons; the editor shows the same lines marked"></p>
 
