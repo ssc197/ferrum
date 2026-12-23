@@ -98,7 +98,9 @@ pub fn env_with(trusted: bool, profile: &str, turns: Value, extra_settings: Valu
         // the "distribution user's" home
         std::fs::create_dir_all(root.join("home")).unwrap();
     }
-    let script = json!({ "profile": profile, "turns": turns }).to_string().replace("$ROOT", &ws.to_string_lossy());
+    // (as it stands inside a JSON string: a Windows path has backslashes)
+    let in_json = Value::from(ws.to_string_lossy()).to_string();
+    let script = json!({ "profile": profile, "turns": turns }).to_string().replace("$ROOT", in_json.trim_matches('"'));
     let script_path = root.join("fake.json");
     std::fs::write(&script_path, script).unwrap();
     let mut settings = json!({

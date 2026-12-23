@@ -311,7 +311,7 @@ fn a_collapsed_section_builds_no_texts() {
     let texts: Vec<&str> = items.iter().filter(|i| i["kind"] == "text").filter_map(|i| i["text"].as_str()).collect();
     assert!(!texts.iter().any(|t| t.contains("Safe to delete")), "{texts:?}");
     // Never shown: no texts, and the header is there.
-    let (items, _, st) = painted(&e, &e.fx.main, "cmd workbench.view.scm\nwait 300\nsettle\n");
+    let (items, _, st) = painted(&e, &e.fx.main, "cmd workbench.view.scm\nwait-for 30000 /statusById/status.scm.branch != null\nsettle\n");
     assert_eq!(wt(&st)["textsBuilt"], 0, "{}", wt(&st));
     assert_eq!(wt(&st)["expanded"], false);
     header_y(&items);

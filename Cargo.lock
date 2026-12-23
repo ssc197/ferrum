@@ -942,7 +942,7 @@ dependencies = [
 
 [[package]]
 name = "ferrum"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "anyhow",
  "crossbeam-channel",
@@ -973,7 +973,7 @@ dependencies = [
 
 [[package]]
 name = "ferrum-agent"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "anyhow",
  "crossbeam-channel",
@@ -992,7 +992,7 @@ dependencies = [
 
 [[package]]
 name = "ferrum-collab"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "blake2",
  "crossbeam-channel",
@@ -1012,7 +1012,7 @@ dependencies = [
 
 [[package]]
 name = "ferrum-components"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "crossbeam-channel",
  "ferrum-platform",
@@ -1029,7 +1029,7 @@ dependencies = [
 
 [[package]]
 name = "ferrum-gfx"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "anyhow",
  "arboard",
@@ -1053,7 +1053,7 @@ dependencies = [
 
 [[package]]
 name = "ferrum-grammar-pack"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "ferrum-syntax",
  "libloading",
@@ -1077,7 +1077,7 @@ dependencies = [
 
 [[package]]
 name = "ferrum-lsp"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "anyhow",
  "crossbeam-channel",
@@ -1092,7 +1092,7 @@ dependencies = [
 
 [[package]]
 name = "ferrum-platform"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "dbus-secret-service",
  "libc",
@@ -1107,7 +1107,7 @@ dependencies = [
 
 [[package]]
 name = "ferrum-remote"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "anyhow",
  "crossbeam-channel",
@@ -1125,14 +1125,14 @@ dependencies = [
 
 [[package]]
 name = "ferrum-remote-proto"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "log",
 ]
 
 [[package]]
 name = "ferrum-server"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "anyhow",
  "crossbeam-channel",
@@ -1155,7 +1155,7 @@ dependencies = [
 
 [[package]]
 name = "ferrum-syntax"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "log",
  "serde_json",
@@ -1179,7 +1179,7 @@ dependencies = [
 
 [[package]]
 name = "ferrum-term"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "alacritty_terminal",
  "anyhow",
@@ -1192,7 +1192,7 @@ dependencies = [
 
 [[package]]
 name = "ferrum-text"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "anyhow",
  "ferrum-platform",
@@ -1204,7 +1204,7 @@ dependencies = [
 
 [[package]]
 name = "ferrum-unpack"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "ferrum-platform",
  "flate2",
@@ -1214,7 +1214,7 @@ dependencies = [
 
 [[package]]
 name = "ferrum-vault"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "aho-corasick",
  "argon2",
@@ -1239,7 +1239,7 @@ dependencies = [
 
 [[package]]
 name = "ferrum-workspace"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "anyhow",
  "crossbeam-channel",
