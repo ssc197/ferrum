@@ -220,7 +220,7 @@ pub fn card_of(facts: &CardFacts, agent_name: &str, rpc_id: &str) -> ConnectionC
         shown.push(NOT_TEXT.to_string());
     }
     if facts.treated_as_read {
-        shown.push("Treated as a read by this template's rule".to_string());
+        shown.push("This key's rules count this as a read".to_string());
     }
     shown.extend(cut);
     let reason = facts.reason.as_deref().map(|r| {
@@ -238,6 +238,9 @@ pub fn card_of(facts: &CardFacts, agent_name: &str, rpc_id: &str) -> ConnectionC
         if projects {
             // A grant covers the projects there are when it is given
             format!("Always Allow Reads of {template} {env} in This Folder (Every Project Now)")
+        } else if env == "default" {
+            // a key's one unnamed environment is the key itself
+            format!("Always Allow Reads of {template} in This Folder")
         } else {
             format!("Always Allow Reads of {template} {env} in This Folder")
         }
@@ -301,7 +304,7 @@ pub fn limit_card(made: u32, rpc_id: &str) -> ConnectionCard {
 /// The fact of a read card whose instance was added after the folder's reads grant was given
 /// (a grant covers the instances it was given for; "Always Allow Reads"
 /// gives it again for every instance there is then).
-pub const ADDED_AFTER_GRANT: &str = "This connection was added after reads were allowed for this folder.";
+pub const ADDED_AFTER_GRANT: &str = "This key was added after you allowed reads here.";
 
 /// What an answered limit card says: what the user chose, as a fact (never a button's words).
 pub const LIMIT_STOPPED: &str = "Stopped";
@@ -579,7 +582,7 @@ fn walk(cx: &mut Cx, m: &Metrics, r: Rect, c: &ConnectionCard, typed: &str, focu
         let tag = c.protected.then(|| cx.text().shape("protected", FontId::UI, m.ui_small, th.state_warning));
         let tag_w = tag.as_ref().map_or(0.0, |t| t.width() + m.px(12.0) + m.px(8.0));
         let tw = (inner - dot - m.px(8.0) - tag_w).max(m.px(20.0));
-        let t = crate::view_kit::ellipsize(cx, &format!("Send a request to {}?", c.reference), crate::workbench::UI_SEMIBOLD, m.ui, tw, th.text_strong);
+        let t = crate::view_kit::ellipsize(cx, &format!("Send a request to {}?", c.reference.strip_suffix("/default").filter(|n| !n.contains('/')).unwrap_or(&c.reference)), crate::workbench::UI_SEMIBOLD, m.ui, tw, th.text_strong);
         let tx = x + dot + m.px(8.0);
         scene.draw_text_line(&t, Point::new(tx, y), m.px(20.0));
         if let Some(tl) = tag {

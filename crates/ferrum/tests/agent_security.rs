@@ -552,7 +552,7 @@ fn a6_unannounced_changes_appear_in_review() {
     assert_eq!(first["dangerous"], true, "dangerous changes come first: {un:?}");
     assert!(first["path"].as_str().unwrap().contains(".git"), "{un:?}");
     let review = a["review"]["unannounced"].to_string();
-    assert!(review.contains("important.rs") && review.contains(".git/config") && review.contains("not attributed"), "Review lists them: {review}");
+    assert!(review.contains("important.rs") && review.contains(".git/config") && review.contains("not reported by the agent"), "Review lists them: {review}");
 }
 
 /// A full activity log never makes a later turn's announced, matching write external:

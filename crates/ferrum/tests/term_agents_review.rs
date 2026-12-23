@@ -1,6 +1,6 @@
 //! Terminal agents, Review by folder snapshot: the folder is snapshotted before the program starts and
 //! compared when it exits and when the user opens Review or presses Refresh (never on a timer);
-//! every difference is listed as "not attributed", control files first, with no Keep, Undo or
+//! every difference is listed as changed "by anyone", control files first, with no Keep, Undo or
 //! hunk action.
 #![cfg(unix)]
 
@@ -11,7 +11,7 @@ use std::path::Path;
 use term_env::*;
 
 const TITLE: &str = "Start Fake CLI (terminal agent) in this folder?";
-const HEADING: &str = "Changed since this terminal chat started \u{2014} not attributed";
+const HEADING: &str = "Changed since this terminal chat started, by anyone";
 const NOTE: &str = "Other chats, other programs and you may have made some of these.";
 const PARTIAL: &str = "This folder is too large to compare completely; some changes may be missing.";
 const REVIEW_ID: &str = "workbench.view.agentReview";

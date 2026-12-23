@@ -68,7 +68,7 @@ impl SwitchState {
             SwitchState::Enabled => "",
             SwitchState::Guest => "Agents run on the host.",
             SwitchState::AgentsOff => "Agents is turned off.",
-            SwitchState::NoFolder => "Open a folder to turn connections on for it.",
+            SwitchState::NoFolder => "Open a folder to use keys in it.",
             SwitchState::Scratch => super::view::IN_SCRATCH_DETAILS,
             SwitchState::Restricted => "This folder is in Restricted Mode.",
         }
@@ -424,10 +424,14 @@ fn turn_on(wb: &mut Workbench, folder: String, template: String, confirmed: bool
         send_it(wb, folder, template);
         return;
     }
-    let n = snap.connections.instances_of(&template).count();
+    let secret = if snap.connections.instances_of(&template).count() > 1 { "keys" } else { "key" };
+    let many = match snap.connections.instances_of(&template).count() {
+        0 | 1 => String::new(),
+        n => format!(" ({n} keys)"),
+    };
     let message = format!("Let agents in '{}' use {template}?", crate::agent_mode::nav::folder_name(&folder));
     let detail = format!(
-        "An agent you run in this folder can then read from this service ({n} instances) through Ferrum and ask you to approve changes. It never gets the keys. Turn this on only in folders you trust."
+        "Agents you run in this folder can then use this service{many} through Ferrum. Changes need your approval. They never get the {secret}. Turn this on only in folders you trust."
     );
     let m = Modal::new(&message, &detail, &["Turn On", "Cancel"], 1, move |wb, _cx, c| {
         if c == 0 {
@@ -1298,7 +1302,7 @@ fn turn_on_for_folder_as(wb: &mut Workbench, cx: &mut Cx, a: &Value, ask: bool) 
             ..QuickItem::default()
         })
         .collect();
-    super::pick(wb, "Turn on connections for this folder", items, move |wb, cx, item| set_folder(wb, cx, item.id.clone(), on, confirmed, ask));
+    super::pick(wb, "Turn on keys for this folder", items, move |wb, cx, item| set_folder(wb, cx, item.id.clone(), on, confirmed, ask));
 }
 
 // --- Vault in Agent Mode --------------------------------
@@ -1309,7 +1313,7 @@ pub const AGENT_MODE_QUESTION: &str = "Let Agent Mode chats use the Vault?";
 /// it, in the protected card's form ("Type <env> to allow").
 pub const AGENT_MODE_PHRASE: &str = "agent mode";
 pub const AGENT_MODE_PHRASE_LINE: &str = "Type agent mode to turn it on.";
-const AGENT_MODE_DETAIL: &str = "Agent Mode chats on a trusted project folder can then use the connections turned on for that folder, as in the editor: changes and protected reads still ask you on a card, and agents never get the keys. Chats without a project never use the Vault.";
+const AGENT_MODE_DETAIL: &str = "Agent Mode chats in a trusted project folder can then use the keys that are on for that folder, as in the editor. Changes and protected reads still ask you on a card. Agents never get the keys. Chats without a project never use the Vault.";
 /// Said when a turn-on was answered but the vault does not read it as on (an off it recorded
 /// earlier waits for the next vault write: the row shows what agents get).
 pub const AGENT_MODE_STILL_OFF: &str = "Vault in Agent Mode is still off.";
@@ -1432,7 +1436,7 @@ mod tests {
         assert_eq!(SwitchState::AgentsOff.reason(), "Agents is turned off.");
         assert_eq!(SwitchState::Enabled.reason(), "");
         assert_eq!(SwitchState::Guest.reason(), "Agents run on the host.");
-        assert_eq!(SwitchState::NoFolder.reason(), "Open a folder to turn connections on for it.");
+        assert_eq!(SwitchState::NoFolder.reason(), "Open a folder to use keys in it.");
         assert_eq!(SwitchState::Restricted.reason(), "This folder is in Restricted Mode.");
     }
 

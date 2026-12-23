@@ -260,7 +260,7 @@ fn every_action_has_a_label_and_a_22_px_target_in_compact_density() {
         }
     }
     let t = row(&e, "t.json", "t:catalogs");
-    assert_eq!(t["name"], "catalogs, Catalog services, 1 project, off for this folder");
+    assert_eq!(t["name"], "catalogs, off for this folder, Catalog services, 1 project");
     let labels: Vec<&str> = t["actions"].as_array().unwrap().iter().map(|a| a["label"].as_str().unwrap()).collect();
     assert_eq!(labels, ["Add Instance...", "Import Keys...", "Test All", "More Actions..."]);
     assert_eq!(t["switch"]["on"], false);

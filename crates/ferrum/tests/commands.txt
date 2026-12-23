@@ -474,6 +474,7 @@ vault.startOver vault
 vault.stopRequiringPassphrase vault
 vault.stopWindowsHello vault
 vault.test vault
+vault.test.card vault
 vault.test.confirmSettings vault
 vault.test.confirmed vault
 vault.test.dropService vault

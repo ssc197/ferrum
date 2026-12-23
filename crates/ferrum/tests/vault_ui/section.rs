@@ -95,7 +95,7 @@ fn the_section_lists_templates_projects_and_environments() {
     assert_eq!(
         got,
         vec![
-            row("Template", "catalogs", json!(null), "Catalog services · 1 project · off for this folder", "none"),
+            row("Template", "catalogs", json!(null), "off · Catalog services · 1 project", "none"),
             row("Project", "catalog", json!([2, 3]), "! 1 without keys", "none"),
             row("Environment", "stage", json!(null), "not tested", "none"),
             row("Environment", "tst", json!(null), "not tested", "none"),
@@ -274,7 +274,7 @@ fn a_long_description_is_cut_not_overlapping() {
         .filter(|x| *x > r[0] + r[2] * 0.5)
         .fold(f64::MAX, f64::min);
     assert!(badge < f64::MAX, "a badge was painted in the row");
-    let desc: Vec<&serde_json::Value> = painted.iter().filter(|p| p["kind"] == "text" && inside(p["y"].as_f64().unwrap()) && p["text"].as_str().unwrap().starts_with("a very long")).collect();
+    let desc: Vec<&serde_json::Value> = painted.iter().filter(|p| p["kind"] == "text" && inside(p["y"].as_f64().unwrap()) && p["text"].as_str().unwrap().contains("a very long")).collect();
     assert_eq!(desc.len(), 1, "{desc:?}");
     let d = desc[0];
     assert!(d["text"].as_str().unwrap().ends_with('\u{2026}'), "cut with an ellipsis: {d}");
@@ -368,7 +368,7 @@ wait 100
 
 /// The `list` rows of kind Detail (their texts) of the dump file `name`.
 fn details(e: &Env, name: &str) -> Vec<String> {
-    tree(e, name)["list"].as_array().unwrap().iter().filter(|r| r["kind"] == "Detail").map(|r| r["text"].as_str().unwrap().to_string()).collect()
+    tree(e, name)["list"].as_array().unwrap().iter().filter(|r| matches!(r["kind"].as_str(), Some("Detail" | "CardText"))).map(|r| r["text"].as_str().unwrap().to_string()).collect()
 }
 
 #[test]
@@ -399,7 +399,7 @@ fn the_selected_environment_shows_what_is_set_and_never_a_value() {
             "Auth: Basic (public_key, secret_key)".into(),
             format!("public_key: set \u{b7} 13 characters \u{b7} changed {today}"),
             format!("secret_key: set \u{b7} 20 characters \u{b7} changed {today}"),
-            "Reads: ask".into(),
+            "Reads: ask first".into(),
             "Methods: GET, HEAD, POST, PUT, PATCH".into(),
             "Not tested".into(),
         ]
@@ -647,9 +647,9 @@ fn the_first_turn_on_asks_with_the_folders_name_and_the_instance_count() {
     let m = &st["modal"];
     assert_eq!(m["message"], "Let agents in 'ws' use catalogs?");
     let d = m["detail"].as_str().unwrap();
-    assert!(d.contains("(3 instances)"), "{d}");
-    assert!(d.contains("It never gets the keys."), "{d}");
-    assert_eq!(d, "An agent you run in this folder can then read from this service (3 instances) through Ferrum and ask you to approve changes. It never gets the keys. Turn this on only in folders you trust.");
+    assert!(d.contains("(3 keys)"), "{d}");
+    assert!(d.contains("They never get the keys."), "{d}");
+    assert_eq!(d, "Agents you run in this folder can then use this service (3 keys) through Ferrum. Changes need your approval. They never get the keys. Turn this on only in folders you trust.");
     assert_eq!(m["buttons"], serde_json::json!(["Turn On", "Cancel"]));
     assert_eq!(m["default"], "Cancel");
     assert!(!std::fs::read_to_string(e.root.join("a.json")).unwrap().contains("zq7canary"));
@@ -688,7 +688,7 @@ fn turn_on_is_stored_per_folder_and_the_row_says_so() {
     assert_eq!(folder(&e, "a.json")["on"], serde_json::json!(["catalogs"]));
     let list = tree(&e, "a.json")["list"].clone();
     let row = list.as_array().unwrap().iter().find(|r| r["key"] == "t:catalogs").expect("the template row");
-    assert!(row["text"].as_str().unwrap().ends_with("on for this folder"), "{row}");
+    assert!(row["text"].as_str().unwrap().starts_with("on \u{b7} "), "{row}");
     assert_eq!(row["on"], true);
     let j = folders_json(&e).to_string();
     assert!(j.contains(e.ws.to_string_lossy().as_ref()) && j.contains("catalogs"), "{j}");
@@ -737,7 +737,7 @@ fn without_a_folder_the_switch_is_off_with_the_reason_and_the_rest_works() {
     assert_eq!(code, 0, "{out}");
     let st = state(&e, "a.json");
     assert_eq!(st["vault"]["folder"]["switch"], "noFolder");
-    assert!(st["notifications"].as_array().unwrap().iter().any(|n| n == "Open a folder to turn connections on for it."), "{}", st["notifications"]);
+    assert!(st["notifications"].as_array().unwrap().iter().any(|n| n == "Open a folder to use keys in it."), "{}", st["notifications"]);
     assert_eq!(st["modal"], serde_json::Value::Null);
     assert!(!vault_dir(&e).join("folders.json").exists());
 }
@@ -847,7 +847,8 @@ fn the_section_follows_forge() {
     settings(&e, json!({"workbench.colorTheme": "Ferrum Forge"}));
     let other = seed_states(&e, &keys, &server.origin());
     let stage = keys.iter().find(|k| k.project == "catalog" && k.env == "stage").unwrap().clone();
-    let (code, out) = run_isolated(&e, &format!("{}{}", show_states(&other), paint_line(&e, "tree.json")));
+    // tall enough for every row under the selected key's card
+    let (code, out) = run_isolated(&e, &format!("resize 1200 1000\n{}{}", show_states(&other), paint_line(&e, "tree.json")));
     assert_eq!(code, 0, "{out}");
     // the form, in a second run
     let e2 = env();
@@ -1051,15 +1052,15 @@ fn the_no_keyring_banner_wraps_instead_of_being_cut() {
 fn the_view_says_how_agents_reach_a_key() {
     use ferrum::vault::view::{BOTH_DOORS, CODEX_LOCAL, HUB_ONLY_OLD_SERVER, LOCAL_ONLY, NO_DOOR, agents_reach}; // (Codex's sentence)
     assert_eq!(agents_reach(true, true, false, true, false), vec![BOTH_DOORS]); // (one sentence per agent with the door; Claude Code alone here)
-    assert_eq!(BOTH_DOORS, "Claude Code uses this through Ferrum's tools. Its commands can use it through the local address (FERRUM_VAULT_URL) when the connection has one environment.");
+    assert_eq!(BOTH_DOORS, "Claude Code uses it through Ferrum. Its commands can use FERRUM_VAULT_URL (keys with one environment only).");
     assert_eq!(agents_reach(false, true, false, true, false), vec![LOCAL_ONLY]);
-    assert_eq!(LOCAL_ONLY, "Claude Code's commands use this through the local address (FERRUM_VAULT_URL) when the connection has one environment.");
+    assert_eq!(LOCAL_ONLY, "Claude Code's commands can use FERRUM_VAULT_URL (keys with one environment only).");
     assert_eq!(agents_reach(true, false, true, true, false), vec![HUB_ONLY_OLD_SERVER]); // (a remote window lacks the address only behind an older server) (the new arguments)
-    assert_eq!(HUB_ONLY_OLD_SERVER, "Claude Code uses this through Ferrum's tools. Agents' commands in this remote window cannot use the local address: reconnect to update the server."); // (the relay's sentence)
+    assert_eq!(HUB_ONLY_OLD_SERVER, "Claude Code uses it through Ferrum. Agents' commands here cannot use FERRUM_VAULT_URL: reconnect to update the server."); // (the relay's sentence)
     assert_eq!(agents_reach(false, false, false, true, true), vec![NO_DOOR]); // (the new arguments)
     assert_eq!(agents_reach(false, false, true, true, false), vec![ferrum::vault::view::OLD_SERVER]); // (REMOTE_NO_DOOR became the older server's sentence) (the new arguments)
     // Codex has its own sentence; both agents: one sentence each
-    assert_eq!(CODEX_LOCAL, "Codex's commands use this through the local address (FERRUM_VAULT_URL) when the connection has one environment.");
+    assert_eq!(CODEX_LOCAL, "Codex's commands can use FERRUM_VAULT_URL (keys with one environment only).");
     assert_eq!(agents_reach(false, true, false, false, true), vec![CODEX_LOCAL]);
     assert_eq!(agents_reach(true, true, false, true, true), vec![BOTH_DOORS, CODEX_LOCAL]);
     assert_eq!(agents_reach(false, true, false, true, true), vec![LOCAL_ONLY, CODEX_LOCAL]);

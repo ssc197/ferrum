@@ -25,7 +25,7 @@ use crate::agent::remote::{Snap, SnapResult};
 use crate::workbench::Workbench;
 
 /// The list's heading.
-pub const HEADING: &str = "Changed since this terminal chat started \u{2014} not attributed";
+pub const HEADING: &str = "Changed since this terminal chat started, by anyone";
 /// Under the heading.
 pub const NOTE: &str = "Other chats, other programs and you may have made some of these.";
 /// The first row when a snapshot was partial.

@@ -905,7 +905,7 @@ impl Workbench {
                 if trusted {
                     "Folder trusted: language servers, workspace settings and Git hooks are enabled."
                 } else {
-                    "Restricted Mode: language servers, Git hooks and security-relevant workspace settings are disabled."
+                    "Restricted Mode: language servers and Git hooks are off. Risky folder settings are ignored."
                 },
             );
         }
@@ -951,7 +951,7 @@ impl Workbench {
                     let r2 = self.workspace.as_ref().map(|w| w.root.clone());
                     let m = Modal::new(
                         "This folder is trusted.",
-                        "Language servers, Git hooks and all workspace settings are enabled. Stop trusting it to return to Restricted Mode.",
+                        "Language servers, Git hooks and all folder settings are on. Stop trusting to go back to Restricted Mode.",
                         &["Stop Trusting", "Cancel"],
                         1,
                         move |wb, cx, c| {
@@ -976,7 +976,7 @@ impl Workbench {
             self.show_modal(
                 Modal::new(
                     "This folder is trusted.",
-                    "Language servers, Git hooks and all workspace settings are enabled. Stop trusting it to return to Restricted Mode.",
+                    "Language servers, Git hooks and all folder settings are on. Stop trusting to go back to Restricted Mode.",
                     &["Stop Trusting", "Cancel"],
                     1,
                     move |wb, cx, c| {
@@ -1204,19 +1204,20 @@ fn trust_modal(root: &Path) -> Modal {
 /// The trust dialog's body; `who` is the quoted folder name.
 fn trust_sentence(who: &str) -> String {
     format!(
-        "Trusting {who} lets Ferrum run its language servers, Git hooks, workspace settings and agent configuration; \
-         in Restricted Mode none of these run."
+        "If you trust {who}, Ferrum runs its language servers, Git hooks, workspace settings and agent configuration. \
+         In Restricted Mode none of these run."
     )
 }
 
 /// The full explanation behind the trust dialog's "Learn more" (unchanged text).
 fn trust_explanation(who: &str) -> String {
     format!(
-        "{who} may contain code or settings that run programs. In Restricted Mode no language server is started, \
-         Git hooks are disabled, and workspace settings for terminals, language servers, formatting on save and \
-         file deletion are ignored (your user settings apply). Trusting applies to this folder only: a parent \
-         folder you trusted does not trust it, and folders opened below it ask on their own. Trust only folders \
-         from a source you know. Coding agents started here may also follow the folder's own agent configuration (CLAUDE.md, .claude/, .mcp.json, AGENTS.md, .codex/), which can pre-approve actions, run hooks and start tools; Ferrum shows what it found before each start of an agent."
+        "{who} may hold code or settings that run programs. In Restricted Mode no language server starts and \
+         Git hooks are off. Folder settings for terminals, language servers, format on save and file deletion are \
+         ignored (yours apply). Trust covers this folder only: a parent folder you trusted does not trust it, and \
+         folders opened below it ask on their own. Only trust folders from a source you know. Coding agents started \
+         here may also follow the folder's own agent files (CLAUDE.md, .claude/, .mcp.json, AGENTS.md, .codex/). \
+         Those can pre-approve actions, run hooks and start tools. Ferrum shows what it found before each agent starts."
     )
 }
 
@@ -1272,7 +1273,7 @@ pub fn decorate_status(wb: &mut Workbench) {
     it.tooltip = if scratch {
         "Workspace features are off in a scratch folder".into()
     } else {
-        "Restricted Mode: language servers and Git hooks are disabled and security-relevant workspace settings are ignored. Click to manage workspace trust.".into()
+        "Restricted Mode: language servers and Git hooks are off. Risky folder settings are ignored. Click to manage trust.".into()
     };
     it.background = Some(wb.theme.status_warning_bg);
     it.color = Some(wb.theme.status_warning_fg);
@@ -1551,10 +1552,10 @@ mod tests {
         let m = trust_modal(&root);
         assert_eq!(
             m.detail,
-            "Trusting 'proj' lets Ferrum run its language servers, Git hooks, workspace settings and agent configuration; in Restricted Mode none of these run."
+            "If you trust 'proj', Ferrum runs its language servers, Git hooks, workspace settings and agent configuration. In Restricted Mode none of these run."
         );
         let more = m.learn_more.as_deref().unwrap();
-        assert!(more.starts_with("'proj' may contain code or settings that run programs."), "{more}");
+        assert!(more.starts_with("'proj' may hold code or settings that run programs."), "{more}");
         assert!(more.contains("a parent folder you trusted does not trust it"));
         let expected: Vec<String> = broad_folder_note(&root).into_iter().chain(weak_identity_note(&root).map(str::to_string)).collect();
         assert_eq!(m.notes, expected);

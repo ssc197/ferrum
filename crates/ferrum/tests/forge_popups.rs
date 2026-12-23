@@ -385,7 +385,7 @@ fn toast_pictures_when_asked() {
 #[test]
 fn trust_dialog_is_one_sentence_with_learn_more() {
     let e = env(false);
-    let sentence = "Trusting 'proj' lets Ferrum run its language servers, Git hooks, workspace settings and agent configuration; in Restricted Mode none of these run.";
+    let sentence = "If you trust 'proj', Ferrum runs its language servers, Git hooks, workspace settings and agent configuration. In Restricted Mode none of these run.";
     let st = run(&e, "settle");
     let m = &st["modal"];
     assert_eq!(m["message"], "Do you trust the authors of the files in this folder?");

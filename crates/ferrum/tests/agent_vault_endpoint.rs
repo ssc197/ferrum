@@ -1059,9 +1059,9 @@ fn an_older_server_gives_no_variable_and_the_reason() {
     let d = details(&a);
     // the hub's tools still reach the key there (an older server relays the hub's calls): the
     // sentence says both; with neither door, the one sentence alone
-    assert!(d.iter().any(|x| x == ferrum::vault::view::HUB_ONLY_OLD_SERVER), "{d:?}");
+    assert!(d.iter().any(|x| *x == one(ferrum::vault::view::HUB_ONLY_OLD_SERVER)), "{d:?}");
     assert_eq!(ferrum::vault::view::agents_reach(false, false, true, true, false), vec!["Agents in this remote window cannot use keys: reconnect to update the server."]); // (one sentence per agent with the door)
-    assert!(!d.iter().any(|x| x.contains("FERRUM_VAULT_URL")), "{d:?}");
+    assert!(!d.iter().any(|x| x.contains("can use FERRUM_VAULT_URL")), "{d:?}");
     assert_eq!(endpoint_of(&a)["relay"]["listening"], false, "{}", endpoint_of(&a));
     assert_eq!(endpoint_of(&a)["relay"]["asked"], 0, "{}", endpoint_of(&a));
 }
@@ -1133,7 +1133,7 @@ fn the_view_s_sentence_in_a_remote_window_names_the_address() {
     let (code, out) = run_remote_window(&e, &s, &[]);
     assert_eq!(code, 0, "{out}");
     let d = details(&state(&e, "a.json"));
-    assert!(d.iter().any(|x| x == ferrum::vault::view::BOTH_DOORS), "{d:?}");
+    assert!(d.iter().any(|x| *x == one(ferrum::vault::view::BOTH_DOORS)), "{d:?}");
     assert!(!d.iter().any(|x| x == ferrum::vault::view::CODEX_LOCAL), "Codex has no address in a remote window: {d:?}");
 }
 
@@ -1242,7 +1242,7 @@ fn a_folder_that_loads_the_project_s_settings_gets_no_address() {
     let a = state(&e, "a.json");
     let d = details_of(&a);
     assert!(d.iter().any(|l| l == ferrum::vault::view::PROJECT_SETTINGS_DETAILS), "the view says why: {d:?}");
-    assert_eq!(ferrum::vault::view::PROJECT_SETTINGS_DETAILS, "Off while this folder loads the project's Claude settings: a project file could let commands run without asking.");
+    assert_eq!(ferrum::vault::view::PROJECT_SETTINGS_DETAILS, "Off while this folder loads the project's Claude settings. A project file could let commands run without asking.");
     assert!(d.iter().any(|l| l == ferrum::vault::view::HUB_ONLY), "only the tools reach it: {d:?}");
     assert_eq!(endpoint_of(&a)["listening"], false, "{}", endpoint_of(&a));
     nothing_leaked(&e, &out);
@@ -1855,6 +1855,11 @@ fn the_201st_call_waits_on_the_limit_card() {
     assert_eq!((hub_of(&a)["limitCards"].clone(), hub_of(&a)["moreAllowed"].clone()), (json!(1), json!(1)), "{}", hub_of(&a));
 }
 
+/// A sentence of the details as a key with one environment has it.
+fn one(sentence: &str) -> String {
+    sentence.replace(ferrum::vault::view::ONE_ENVIRONMENT_KEYS, "")
+}
+
 /// A read of an environment set to ask: its card offers the folder's grant; taking it sends the
 /// read, and the next read runs without a card.
 #[test]
@@ -1865,7 +1870,7 @@ fn a_read_set_to_ask_gets_its_card_and_the_always_allow_choice() {
     let (code, out) = run(&e, &s);
     assert_eq!(code, 0, "{out}");
     let k = card(&state(&e, "c.json"), 0).clone();
-    assert_eq!(k["options"], json!(["Deny", "Allow Once", "Always Allow Reads of staging-api default in This Folder"]), "{k}");
+    assert_eq!(k["options"], json!(["Deny", "Allow Once", "Always Allow Reads of staging-api in This Folder"]), "{k}");
     assert_eq!(k["connection"]["write"], false);
     let r = answers(&e);
     assert_eq!(r.len(), 2, "{r:?}");
@@ -2745,13 +2750,13 @@ fn the_view_names_codex_only_with_a_codex_connection() {
     let (code, out) = run_codex(&e, &s, &[]);
     assert_eq!(code, 0, "{out}");
     let d = details_of(&state(&e, "a.json"));
-    assert!(d.iter().any(|l| l == CODEX_LOCAL), "a Codex connection: {d:?}");
+    assert!(d.iter().any(|l| *l == one(CODEX_LOCAL)), "a Codex connection: {d:?}");
     let e = setup(json!([[{"text": "hi"}]]), &srv.origin(), true, None);
     let s = format!("{}{OPEN_CLAUDE}{SUBMIT}{}{SELECT_ROW}{}", unlock_lines(), turn_done(0), dump(&e, "a.json"));
     let (code, out) = run(&e, &s);
     assert_eq!(code, 0, "{out}");
     let d = details_of(&state(&e, "a.json"));
-    assert!(d.iter().any(|l| l == ferrum::vault::view::BOTH_DOORS || l == ferrum::vault::view::LOCAL_ONLY), "{d:?}");
+    assert!(d.iter().any(|l| *l == one(ferrum::vault::view::BOTH_DOORS) || *l == one(ferrum::vault::view::LOCAL_ONLY)), "{d:?}");
     assert!(!d.iter().any(|l| l == CODEX_LOCAL), "no Codex connection in this window: {d:?}");
 }
 
@@ -2789,7 +2794,7 @@ fn a_codex_connection_in_a_folder_with_its_own_codex_configuration_gets_no_addre
     let d = details_of(&a);
     assert!(d.iter().any(|l| l == CODEX_CONFIG_DETAILS), "the view says why: {d:?}");
     assert!(!d.iter().any(|l| l == CODEX_LOCAL), "{d:?}");
-    assert_eq!(CODEX_CONFIG_DETAILS, "Off while this folder has its own Codex configuration: it could start programs that inherit the address.");
+    assert_eq!(CODEX_CONFIG_DETAILS, "Off while this folder has its own Codex setup. It could start programs that get the address.");
     assert!(srv.requests().is_empty());
     assert!(ferrum_vault::hub::DOOR_SENTENCES.contains(&ferrum_vault::hub::CODEX_CONFIG), "the translator passes it as it is");
     nothing_leaked(&e, &out);

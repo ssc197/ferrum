@@ -233,7 +233,7 @@ pub fn dump(wb: &Workbench) -> Value {
 }
 
 fn row(label: String, text: &str, command: Option<(&'static str, Value)>) -> CRow {
-    CRow { kind: CKind::Progress, key: "progress".into(), indent: 0, label, text: text.into(), state: CState::None, count: None, expanded: None, on: None, command }
+    CRow { kind: CKind::Progress, key: "progress".into(), indent: 0, label, text: text.into(), state: CState::None, count: None, expanded: None, on: None, command, part: None }
 }
 
 /// The first row of the section: the run in progress ("Testing 37 of 156", Cancel), else

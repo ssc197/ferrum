@@ -33,6 +33,8 @@ pub enum CHit {
     AgentModeSwitch,
     Act(String, CAct),
     Switch(String),
+    /// A switch of the selected key's card: the key's name and which one.
+    Choice(String, super::card::Choice),
     Link(&'static str, Value),
 }
 
@@ -110,7 +112,9 @@ pub fn prepare(wb: &mut Workbench, selected: Option<&str>, room: f32) -> usize {
     }
     super::st(wb).tree.painted.clear();
     let Some(snap) = super::st(wb).snap.clone() else { return 0 };
-    let extra = Extra { banner: super::unlock::banner(wb, room), progress: super::testing::progress_row(wb), details: key.as_deref().map(|k| details(wb, k)).unwrap_or_default() };
+    let chars = super::unlock::banner_chars(room);
+    let card = key.as_deref().map(|k| super::card::rows(wb, k, chars)).unwrap_or_default();
+    let extra = Extra { banner: super::unlock::banner(wb, room), progress: super::testing::progress_row(wb), details: key.as_deref().map(|k| details(wb, k)).unwrap_or_default(), card, chars };
     let filter = Filter::parse(&wb.agent.custom.vault.filter);
     let folder = super::folder_key(wb);
     let now_secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
@@ -125,31 +129,33 @@ pub fn take_select_request(wb: &mut Workbench) -> Option<String> {
 
 /// A template's details while Claude Code's attachment is off in the whole run: only a scripted
 /// run of a release build, because the attachment is verified.
-pub const NOT_ATTACHED_IN_RUN: &str = "Agents cannot use connections in a scripted run of a release build.";
+pub const NOT_ATTACHED_IN_RUN: &str = "Agents cannot use keys in this test run.";
 /// A template's details while Claude Code's safe launch is off.
-pub const NEEDS_SAFE_LAUNCH: &str = "Agents can use connections only with Claude Code's safe launch (Settings: Claude Code project settings off).";
+pub const NEEDS_SAFE_LAUNCH: &str = "Agents can use keys only with Claude Code's safe launch (setting: Claude Code project settings off).";
 
 /// A template's details while the folder loads the project's Claude settings ("Load this
 /// project's skills"): the local address is closed there.
-pub const PROJECT_SETTINGS_DETAILS: &str = "Off while this folder loads the project's Claude settings: a project file could let commands run without asking.";
+pub const PROJECT_SETTINGS_DETAILS: &str = "Off while this folder loads the project's Claude settings. A project file could let commands run without asking.";
 /// Codex's details while the folder has its own Codex configuration: Codex's local address is
 /// closed there.
-pub const CODEX_CONFIG_DETAILS: &str = "Off while this folder has its own Codex configuration: it could start programs that inherit the address.";
+pub const CODEX_CONFIG_DETAILS: &str = "Off while this folder has its own Codex setup. It could start programs that get the address.";
 
 /// A template's details in an Agent Mode window while Vault in Agent Mode is off: its switch is not for agents there until the user allows it.
-pub const IN_AGENT_MODE: &str = "Agents in Agent Mode cannot use connections. Turn on Vault in Agent Mode at the top of this view to allow it.";
+pub const IN_AGENT_MODE: &str = "Agent Mode chats cannot use keys. To allow it, turn on Vault in Agent Mode above.";
+/// What the sentences about the local address say of the keys it reaches.
+pub const ONE_ENVIRONMENT_KEYS: &str = " (keys with one environment only)";
 /// How agents reach a connection in this window: both doors.
-pub const BOTH_DOORS: &str = "Claude Code uses this through Ferrum's tools. Its commands can use it through the local address (FERRUM_VAULT_URL) when the connection has one environment.";
+pub const BOTH_DOORS: &str = "Claude Code uses it through Ferrum. Its commands can use FERRUM_VAULT_URL (keys with one environment only).";
 /// Only the local address.
-pub const LOCAL_ONLY: &str = "Claude Code's commands use this through the local address (FERRUM_VAULT_URL) when the connection has one environment.";
+pub const LOCAL_ONLY: &str = "Claude Code's commands can use FERRUM_VAULT_URL (keys with one environment only).";
 /// Codex's commands through the local address: its own sentence,
 /// beside Claude Code's, in a local window where Codex goes through Ferrum's bridge.
-pub const CODEX_LOCAL: &str = "Codex's commands use this through the local address (FERRUM_VAULT_URL) when the connection has one environment.";
+pub const CODEX_LOCAL: &str = "Codex's commands can use FERRUM_VAULT_URL (keys with one environment only).";
 /// Only Claude Code's tools, in a remote window whose server is older than the relay (it replaced `HUB_ONLY_REMOTE`, "... cannot use the local address yet.").
-pub const HUB_ONLY_OLD_SERVER: &str = "Claude Code uses this through Ferrum's tools. Agents' commands in this remote window cannot use the local address: reconnect to update the server.";
+pub const HUB_ONLY_OLD_SERVER: &str = "Claude Code uses it through Ferrum. Agents' commands here cannot use FERRUM_VAULT_URL: reconnect to update the server.";
 /// Only Claude Code's tools in a local window (not a state this build reaches: the local door's
 /// conditions are the hub's without its attachment rule).
-pub const HUB_ONLY: &str = "Claude Code uses this through Ferrum's tools.";
+pub const HUB_ONLY: &str = "Claude Code uses it through Ferrum.";
 /// Neither door, in a local window: the lines below say why.
 pub const NO_DOOR: &str = "Agents cannot use this in this window.";
 /// Neither door, in a remote window whose server is older than the relay (it
@@ -188,9 +194,9 @@ pub fn agents_reach(hub: bool, local: bool, old_server: bool, claude: bool, code
 
 /// A template's details while it has no instance: where the key goes (form fix: after the
 /// first Save nothing said so).
-pub const NO_INSTANCE_YET: &str = "No connection yet. Add one, with its key, with + on this row (Add Instance...).";
+pub const NO_INSTANCE_YET: &str = "No key yet. Press + on this row to add one.";
 /// A template's details in a scratch folder (a chat without a project), and its switch's reason.
-pub const IN_SCRATCH_DETAILS: &str = "Chats without a project cannot use connections.";
+pub const IN_SCRATCH_DETAILS: &str = "Chats without a project cannot use keys.";
 
 /// The lines under the selected row: names, lengths, dates and rules; never a value (nor
 /// anything of `Instance.extra`, which is not the model's to show).
@@ -202,9 +208,13 @@ pub fn details(wb: &Workbench, key: &str) -> Vec<String> {
         // this window are here
         let single = snap.connections.template(name).is_some_and(ferrum_vault::model::is_single);
         let mut d = if single { Vec::new() } else { template_details(snap, name) };
-        d.extend(reads_lines(snap, super::folder_key(wb).as_deref(), name));
+        // a key with one environment: its card says it
+        if !single {
+            d.extend(reads_lines(snap, super::folder_key(wb).as_deref(), name));
+        }
         let state = super::actions::switch_state(wb);
-        if state != super::actions::SwitchState::Enabled {
+        // with a folder open the card gives the reason
+        if state != super::actions::SwitchState::Enabled && super::folder_key(wb).is_none() {
             d.push(state.reason().to_string());
         }
         if super::actions::off_until_close(wb, name) {
@@ -223,6 +233,10 @@ pub fn details(wb: &Workbench, key: &str) -> Vec<String> {
         }
         if codex_config {
             d.push(CODEX_CONFIG_DETAILS.to_string());
+        }
+        // a key with one environment needs no word about that
+        if single {
+            d.iter_mut().for_each(|l| *l = l.replace(ONE_ENVIRONMENT_KEYS, ""));
         }
         // what the local address's listener could not serve (counts only)
         d.extend(super::endpoint::view_lines(wb));
@@ -326,7 +340,7 @@ fn reads_lines(snap: &Snapshot, folder: Option<&str>, name: &str) -> Vec<String>
         .environments
         .iter()
         .filter(|e| e.reads == Reads::Allow && !e.protected)
-        .map(|e| format!("Reads of {} allowed without asking by the environment's own rule: every instance, added later too", e.name))
+        .map(|e| format!("Agents can read {} without asking, {} added later too.", e.name, if t.has_projects { "projects" } else { "keys" }))
         .collect();
     let plural = |n: usize, one: &str, many: &str| if n == 1 { one.to_string() } else { many.to_string() };
     for (pattern, refs) in snap.covered.get(folder).into_iter().flatten() {
@@ -340,9 +354,9 @@ fn reads_lines(snap: &Snapshot, folder: Option<&str>, name: &str) -> Vec<String>
         let covered = matching.iter().filter(|r| refs.contains(*r)).count();
         let later = matching.len() - covered;
         let env = pattern.rsplit('/').next().unwrap_or_default();
-        let mut line = format!("Reads of {env} allowed without asking: {covered} of {} {}", matching.len(), plural(matching.len(), "instance", "instances"));
+        let mut line = format!("Agents can read {env} without asking: {covered} of {} {}.", matching.len(), plural(matching.len(), "key", "keys"));
         if later > 0 {
-            line.push_str(&format!(" ({later} added later {})", plural(later, "asks first", "ask first")));
+            line.push_str(&format!(" {later} added later {}.", plural(later, "asks first", "ask first")));
         }
         out.push(line);
     }
@@ -403,7 +417,7 @@ fn environment_details(snap: &Snapshot, r: &Reference, now: u64) -> Vec<String> 
             None => format!("{v}: not set"),
         });
     }
-    out.push(format!("Reads: {}", if env.reads == Reads::Allow { "allow" } else { "ask" }));
+    out.push(format!("Reads: {}", if env.reads == Reads::Allow { "without asking" } else { "ask first" }));
     if env.protected {
         out.push("Protected environment".into());
     }
@@ -499,7 +513,7 @@ pub fn tooltip(wb: &Workbench, h: &CHit) -> Option<String> {
             Some(if on { "On for this folder" } else { "Off for this folder" }.into())
         }
         CHit::HeaderAct(_) => tooltip_of(None, h).map(str::to_string),
-        CHit::NewTerminal => Some("New Terminal with Vault: programs in it can read with the keys you allow, and never see them".into()),
+        CHit::NewTerminal => Some("New Terminal with Vault: programs in it can read with the keys you allow. They never see them".into()),
         CHit::AgentModeSwitch => Some(if super::hub::agent_mode_allowed(wb) { "On for Agent Mode chats" } else { "Off for Agent Mode chats" }.into()),
         _ => None,
     }
@@ -638,7 +652,11 @@ pub fn accessible_name(r: &CRow, filtered: bool) -> String {
             _ => format!("{n} of {of} shown"),
         });
     }
-    parts.extend(r.text.split(" \u{b7} ").map(|p| p.trim_start_matches("! ").to_string()).filter(|p| !p.is_empty()));
+    parts.extend(r.text.split(" \u{b7} ").map(|p| p.trim_start_matches("! ")).filter(|p| !p.is_empty()).map(|p| match p {
+        // the folder switch, in words that stand alone
+        "on" | "off" => format!("{p} for this folder"),
+        _ => p.to_string(),
+    }));
     parts.join(", ")
 }
 
@@ -804,6 +822,7 @@ pub fn paint_row(wb: &Workbench, scene: &mut Scene, cx: &mut Cx, i: usize, rr: R
     // the label column: after the twistie and the state mark
     let lx = x0 + isz * 2.0 + m.px(4.0);
     match r.kind {
+        CKind::CardTitle | CKind::CardText | CKind::Choice => paint_card_row(wb, scene, cx, r, rr, hover, &mut hits),
         CKind::Empty => {
             fit(scene, cx, &r.label, FontId::UI, m.ui_small, th.desc_fg, Point::new(rr.x + m.px(28.0), yy), rr.right() - rr.x - m.px(32.0), row_h);
         }
@@ -815,8 +834,14 @@ pub fn paint_row(wb: &Workbench, scene: &mut Scene, cx: &mut Cx, i: usize, rr: R
                 CKind::Status => th.sidebar_fg,
                 _ => th.desc_fg,
             };
-            let text = if r.label.is_empty() { r.text.clone() } else if r.text.is_empty() { r.label.clone() } else { format!("{} \u{00b7} {}", r.label, r.text) };
-            let x = if r.kind == CKind::Detail { lx } else { rr.x + m.px(28.0) };
+            let text = match &r.part {
+                Some(p) => p.clone(),
+                None if r.label.is_empty() => r.text.clone(),
+                None if r.text.is_empty() => r.label.clone(),
+                None => format!("{} \u{00b7} {}", r.label, r.text),
+            };
+            // (a detail under an environment keeps its indent; a key's own starts with the banners)
+            let x = rr.x + m.px(28.0) + if r.kind == CKind::Detail { r.indent.saturating_sub(1) as f32 * m.px(16.0) } else { 0.0 };
             // the locked Protection row: the lock glyph in the gutter before its text
             if r.state == CState::Locked {
                 mark(scene, cx, wb, Rect::new(x - isz - m.px(4.0), yy + (row_h - isz) * 0.5, isz, isz), r.state);
@@ -895,6 +920,44 @@ pub fn paint_row(wb: &Workbench, scene: &mut Scene, cx: &mut Cx, i: usize, rr: R
     hits
 }
 
+/// A row of the selected key's card: a line down its left, then the question, a sentence, or a
+/// switch with its name (a word in the switch's place where it is neither on nor off).
+fn paint_card_row(wb: &Workbench, scene: &mut Scene, cx: &mut Cx, r: &CRow, rr: Rect, hover: Option<&CHit>, hits: &mut Vec<(Rect, CHit)>) {
+    let (m, th) = (wb.m, &wb.theme);
+    scene.fill_rect(Rect::new(rr.x + m.px(18.0), rr.y, m.px(2.0), rr.h), th.input_border);
+    let x = rr.x + m.px(28.0);
+    let right = rr.right() - m.px(8.0);
+    if r.kind != CKind::Choice {
+        let (font, size, col) = if r.kind == CKind::CardTitle { (crate::workbench::UI_SEMIBOLD, m.ui_small, th.sidebar_fg) } else { (FontId::UI, m.ui_small, th.desc_fg) };
+        fit(scene, cx, r.part.as_deref().unwrap_or(&r.text), font, size, col, Point::new(x, rr.y), rr.right() - x - m.px(4.0), rr.h);
+        return;
+    }
+    let choice = r.command.as_ref().and_then(|(_, a)| super::card::Choice::of(a.get("choice")?.as_str()?));
+    let name = r.command.as_ref().and_then(|(_, a)| a.get("template")?.as_str());
+    let (Some(choice), Some(name)) = (choice, name) else { return };
+    let enabled = r.state != CState::Locked;
+    let target = match r.on {
+        Some(on) => {
+            let sw = Rect::new(right - m.px(32.0), rr.y + (rr.h - m.px(18.0)) * 0.5, m.px(32.0), m.px(18.0));
+            view_kit::paint_switch_enabled(scene, th, &m, sw, on, enabled && !vault_locked(wb));
+            sw.inset(-m.px(2.0))
+        }
+        None => {
+            let l = cx.text().shape(&r.text, FontId::UI, m.ui_small, th.desc_fg);
+            let at = Rect::new(right - l.width(), rr.y, l.width(), rr.h);
+            scene.draw_text_line(&l, Point::new(at.x, rr.y), rr.h);
+            at
+        }
+    };
+    let hit = CHit::Choice(name.to_string(), choice);
+    if hover == Some(&hit) && enabled {
+        scene.stroke_rect(target, m.px(1.0).max(1.0), th.input_border);
+    }
+    fit(scene, cx, &r.label, FontId::UI, m.ui, th.sidebar_fg, Point::new(x, rr.y), target.x - x - m.px(8.0), rr.h);
+    // (a dimmed one answers too: with the reason)
+    hits.push((target, hit));
+}
+
 /// A left click on a hit of the section (`clicks`: 2 = double click).
 pub fn click(wb: &mut Workbench, cx: &mut Cx, h: &CHit, pos: Point, clicks: u32, selected: &mut Option<String>) {
     match h {
@@ -928,6 +991,7 @@ pub fn click(wb: &mut Workbench, cx: &mut Cx, h: &CHit, pos: Point, clicks: u32,
             super::actions::switch_clicked(wb, cx, &json!({"key": k}));
         }
         CHit::Switch(k) => *selected = Some(k.clone()),
+        CHit::Choice(name, choice) => super::card::click(wb, cx, name, *choice),
         CHit::AgentModeRow => *selected = Some(AGENT_MODE_KEY.into()),
         // the one gesture that may turn Vault in Agent Mode on
         CHit::AgentModeSwitch => {
@@ -944,7 +1008,7 @@ pub fn click(wb: &mut Workbench, cx: &mut Cx, h: &CHit, pos: Point, clicks: u32,
 pub const AGENT_MODE_KEY: &str = "agentMode";
 /// The row's name and its line.
 pub const AGENT_MODE_LABEL: &str = "Vault in Agent Mode";
-pub const AGENT_MODE_LINE: &str = "Let Agent Mode chats on a trusted project folder use the connections turned on for that folder.";
+pub const AGENT_MODE_LINE: &str = "Agent Mode chats can use the keys that are on for their folder. Trusted project folders only.";
 
 /// Paint the Vault in Agent Mode row at the top of the view in `area` (its width; from its top):
 /// the name, the ON / OFF switch at the right (what agents get as this window judges it) and the
@@ -1013,7 +1077,7 @@ pub fn key(wb: &mut Workbench, cx: &mut Cx, key: Key, mods: Modifiers, selected:
                 super::st(wb).tree.toggle(&k);
             } else if open {
                 // the first child (the rows below it, past its detail lines)
-                let child = rows[i + 1..].iter().find(|r| r.kind != CKind::Detail).filter(|r| r.indent > indent && key_kind(r.kind)).map(|r| r.key.clone());
+                let child = rows[i + 1..].iter().find(|r| !matches!(r.kind, CKind::Detail | CKind::CardTitle | CKind::CardText | CKind::Choice)).filter(|r| r.indent > indent && key_kind(r.kind)).map(|r| r.key.clone());
                 if let Some(c) = child {
                     *selected = Some(c);
                 }
@@ -1079,7 +1143,7 @@ pub fn right_click(wb: &mut Workbench, h: &CHit, pos: Point, selected: &mut Opti
             open_menu(wb, pos, k);
         }
         CHit::AgentModeRow | CHit::AgentModeSwitch => *selected = Some(AGENT_MODE_KEY.into()),
-        CHit::Link(..) | CHit::NewTerminal => {}
+        CHit::Link(..) | CHit::NewTerminal | CHit::Choice(..) => {}
     }
 }
 
@@ -1155,7 +1219,7 @@ mod tests {
 
     #[test]
     fn the_accessible_name_reads_the_row() {
-        let row = |kind, label: &str, text: &str, count| CRow { kind, key: String::new(), indent: 0, label: label.into(), text: text.into(), state: CState::None, count, expanded: None, on: None, command: None };
+        let row = |kind, label: &str, text: &str, count| CRow { kind, key: String::new(), indent: 0, label: label.into(), text: text.into(), state: CState::None, count, expanded: None, on: None, command: None, part: None };
         assert_eq!(accessible_name(&row(CKind::Template, "catalogs", "Catalog services \u{b7} 50 projects \u{b7} off for this folder", None), false), "catalogs, Catalog services, 50 projects, off for this folder");
         assert_eq!(accessible_name(&row(CKind::Project, "catalog", "! 1 without keys", Some((2, 3))), false), "catalog, 2 of 3 environments with keys, 1 without keys");
         assert_eq!(accessible_name(&row(CKind::Project, "catalog", "", Some((3, 3))), true), "catalog, 3 of 3 shown");
@@ -1180,14 +1244,14 @@ mod tests {
         folders.set_read_grant("/w", "catalogs/*/tst").unwrap();
         let covered = [("/w".to_string(), [("catalogs/*/tst".to_string(), ["catalogs/a/tst", "catalogs/b/tst"].iter().map(|s| s.to_string()).collect())].into())].into();
         let snap = Snapshot { rev: 1, connections: c, folders, covered, terminals: Default::default(), vault: ferrum_vault::service::VaultState::Open, kind: None, elsewhere: false, form_changed: false, key_leftover: None, recoverable: false, idle_lock_at: None, auto_lock: None, user_key_offered: false, user_key_hardware: None, budget_used: Default::default(), only_counted: false, previous: Default::default(), drift: Vec::new(), agent_mode: None, log_error: None, dir: None, notices: Vec::new() }; // (the new Snapshot members form_changed and key_leftover) (recoverable) (idle_lock_at and auto_lock)
-        assert_eq!(reads_lines(&snap, Some("/w"), "catalogs"), ["Reads of stage allowed without asking by the environment's own rule: every instance, added later too", "Reads of tst allowed without asking: 2 of 4 instances (2 added later ask first)"]);
+        assert_eq!(reads_lines(&snap, Some("/w"), "catalogs"), ["Agents can read stage without asking, projects added later too.", "Agents can read tst without asking: 2 of 4 keys. 2 added later ask first."]);
         // all covered: no "added later"; another folder, or none: nothing
         let mut all = snap.clone();
         all.covered.get_mut("/w").unwrap().get_mut("catalogs/*/tst").unwrap().extend(["catalogs/c/tst".to_string(), "catalogs/d/tst".to_string()]);
-        assert_eq!(reads_lines(&all, Some("/w"), "catalogs")[1], "Reads of tst allowed without asking: 4 of 4 instances");
+        assert_eq!(reads_lines(&all, Some("/w"), "catalogs")[1], "Agents can read tst without asking: 4 of 4 keys.");
         let mut one = snap.clone();
         one.covered.get_mut("/w").unwrap().get_mut("catalogs/*/tst").unwrap().insert("catalogs/c/tst".to_string());
-        assert_eq!(reads_lines(&one, Some("/w"), "catalogs")[1], "Reads of tst allowed without asking: 3 of 4 instances (1 added later asks first)");
+        assert_eq!(reads_lines(&one, Some("/w"), "catalogs")[1], "Agents can read tst without asking: 3 of 4 keys. 1 added later asks first.");
         assert!(reads_lines(&snap, Some("/v"), "catalogs").is_empty());
         assert!(reads_lines(&snap, None, "catalogs").is_empty());
     }

@@ -133,8 +133,8 @@ fn off_for_the_folder_shows_the_notice_once() {
     assert_eq!(link_rows(&b).len(), 1, "{:?}", link_rows(&b));
     let rows = painted_notices(&b);
     assert_eq!(rows.len(), 1, "{rows:?}");
-    assert_eq!(rows[0]["text"], "Claude Code asked for your connections. None is turned on for this folder.");
-    assert_eq!(rows[0]["label"], "Choose connections...");
+    assert_eq!(rows[0]["text"], "Claude Code asked for your keys. None is on for this folder.");
+    assert_eq!(rows[0]["label"], "Choose keys...");
     assert_eq!(rows[0]["command"], "vault.open");
     assert_ne!(b["sidebarActive"], "workbench.view.vault", "nothing opened before the click");
     let a = state(&e, "a.json");
@@ -167,7 +167,7 @@ fn a_locked_vault_answers_vault_locked_and_shows_unlock() {
     assert_eq!(hub_of(&b)["notices"], 1, "{}", hub_of(&b));
     let rows = painted_notices(&b);
     assert_eq!(rows.len(), 1, "{rows:?}");
-    assert_eq!(rows[0]["text"], "Claude Code asked for your connections. The vault is locked.");
+    assert_eq!(rows[0]["text"], "Claude Code asked for your keys. The vault is locked.");
     assert_eq!(rows[0]["label"], "Unlock...");
     assert_eq!(rows[0]["command"], "vault.unlock");
     assert_eq!(state(&e, "a.json")["quickInput"]["mode"], "secret", "the user's click asks for the passphrase");
@@ -501,7 +501,7 @@ fn notice_rows_are_true_and_their_commands_are_ferrums() {
     use ferrum::vault::hub::NoticeKind::*;
     for k in [NothingOn, Locked, NotOpen, NoVault, Failed] {
         let (text, label, command) = k.row();
-        assert!(text.starts_with("Claude Code asked for your connections. "), "{k:?}");
+        assert!(text.starts_with("Claude Code asked for your keys. "), "{k:?}");
         assert!(label.ends_with("...") && label.chars().next().is_some_and(char::is_uppercase), "{k:?}");
         assert!(label.chars().skip(1).all(|c| !c.is_uppercase()), "sentence case: {label}");
         assert!([ferrum::vault::hub::OPEN_VAULT, ferrum::vault::hub::UNLOCK_VAULT].contains(&command), "{k:?}");
@@ -713,7 +713,7 @@ const TURN_ON_QUESTION: &str = "Let Agent Mode chats use the Vault?";
 /// Why a scratch chat has no hub (`vault::hub::IN_SCRATCH`).
 const IN_SCRATCH: &str = "chats without a project cannot use Ferrum's tools";
 /// The scratch folder's switch reason and details line.
-const SCRATCH_SENTENCE: &str = "Chats without a project cannot use connections.";
+const SCRATCH_SENTENCE: &str = "Chats without a project cannot use keys.";
 /// A write that was being sent when its call ended in Ferrum (`vault::hub::MAY_HAVE_BEEN_SENT`).
 const MAY_HAVE_BEEN_SENT: &str = "the call ended in Ferrum while its request was being sent; it may have been applied, so check before sending it again";
 /// Shows the Vault view (Agent Mode: its page) and waits for the row's switch.
@@ -921,7 +921,8 @@ fn a_scratch_chat_never_gets_the_hub() {
     let rows = a["vault"]["tree"]["list"].as_array().cloned().unwrap_or_default();
     let t = rows.iter().find(|r| r["key"] == "t:catalogs").expect("the template row");
     assert_eq!((t["switch"]["enabled"].clone(), t["switch"]["reason"].clone()), (json!(false), json!(SCRATCH_SENTENCE)), "{t}");
-    assert!(rows.iter().any(|r| r["kind"] == "Detail" && r["text"] == SCRATCH_SENTENCE), "the details say it: {rows:?}");
+    // under the key's card, or as a detail line where there is no card
+    assert!(rows.iter().any(|r| matches!(r["kind"].as_str(), Some("Detail" | "CardText")) && r["text"] == SCRATCH_SENTENCE), "the view says it: {rows:?}");
     assert_eq!(told(&e), vec![json!(["ferrum_editor"])], "the process is told no Vault server (the editor tools' server is its own)");
     assert!(srv.requests().is_empty());
 }

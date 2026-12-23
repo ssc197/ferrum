@@ -24,6 +24,10 @@ pub enum CKind {
     Environment,
     Detail,
     Empty,
+    /// The card of the selected key (`vault/card.rs`): its question, a sentence, a switch.
+    CardTitle,
+    CardText,
+    Choice,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -52,10 +56,12 @@ pub struct CRow {
     pub expanded: Option<bool>,
     pub on: Option<bool>,
     pub command: Option<(&'static str, Value)>,
+    /// What a sentence wider than one row paints in this one (see [`wrapped`]).
+    pub part: Option<String>,
 }
 
 impl CRow {
-    fn new(kind: CKind, key: String, indent: u8, label: String) -> CRow {
+    pub(super) fn new(kind: CKind, key: String, indent: u8, label: String) -> CRow {
         CRow {
             kind,
             key,
@@ -67,8 +73,28 @@ impl CRow {
             expanded: None,
             on: None,
             command: None,
+            part: None,
         }
     }
+
+    /// A later row of a wrapped sentence: its words are the first row's.
+    pub fn continuation(&self) -> bool {
+        self.part.is_some() && self.text.is_empty()
+    }
+}
+
+/// `row`'s sentence over as many rows as it takes at `chars` characters: a row is one line.
+/// The first keeps the whole sentence as its `text` and paints its first piece; the others
+/// only paint theirs.
+pub(super) fn wrapped(row: CRow, chars: usize) -> Vec<CRow> {
+    let mut pieces = super::form_view::wrap(&row.text, chars.max(8)).into_iter();
+    if pieces.len() <= 1 {
+        return vec![row];
+    }
+    let mut first = row.clone();
+    first.part = pieces.next();
+    let rest: Vec<CRow> = pieces.enumerate().map(|(n, p)| CRow { key: format!("{}+{n}", row.key), text: String::new(), part: Some(p), ..row.clone() }).collect();
+    std::iter::once(first).chain(rest).collect()
 }
 
 /// What other files add around the tree: the vault banner rows, the progress row, the lines
@@ -78,6 +104,10 @@ pub struct Extra {
     pub banner: Vec<CRow>,
     pub progress: Option<CRow>,
     pub details: Vec<String>,
+    /// The selected key's card, above its details.
+    pub card: Vec<CRow>,
+    /// Characters of a sentence's row at the view's width.
+    pub chars: usize,
 }
 
 pub struct TreeInput<'a> {
@@ -288,16 +318,19 @@ impl Tree {
                 let mut row = CRow::new(CKind::Key, tkey.clone(), 0, t.name.clone());
                 env_state(&mut row, env.protected, inst, inst.is_some_and(&lacks), now);
                 if input.folder.is_some() {
-                    row.text = format!("{} \u{b7} {} for this folder", row.text, if on_for { "on" } else { "off" });
+                    row.text = format!("{} \u{b7} {}", row.text, if on_for { "on" } else { "off" });
                 }
                 row.on = Some(on_for);
                 row.expanded = Some(kexp);
                 out.push(row);
                 if kexp {
-                    for (k, l) in key_lines(t, inst, input.folder.is_some(), on_for, inst.is_some_and(|i| input.snap.previous.contains(&i.reference().to_string())), mark_confirmed(input.snap, &t.name)).into_iter().enumerate() {
+                    // the card says who may use it: not said twice
+                    let carded = self.selected.as_deref() == Some(tkey.as_str()) && !input.extra.card.is_empty();
+                    let lines = key_lines(t, inst, input.folder.is_some(), on_for, inst.is_some_and(|i| input.snap.previous.contains(&i.reference().to_string())), mark_confirmed(input.snap, &t.name));
+                    for (k, l) in lines.into_iter().filter(|l| !carded || !(l.starts_with(READS_LINE) || l.starts_with(AGENTS_HERE))).enumerate() {
                         let mut d = CRow::new(CKind::Detail, format!("{tkey}#k{k}"), 1, String::new());
                         d.text = l;
-                        out.push(d);
+                        out.extend(wrapped(d, input.extra.chars));
                     }
                 }
                 continue;
@@ -305,13 +338,14 @@ impl Tree {
 
             let mut row = CRow::new(CKind::Template, tkey.clone(), 0, t.name.clone());
             let mut parts: Vec<String> = Vec::new();
+            // first, so a long description never pushes it out of sight
+            if input.folder.is_some() {
+                parts.push(if on_for { "on" } else { "off" }.into());
+            }
             if !t.description.is_empty() {
                 parts.push(t.description.clone());
             }
             parts.push(if t.has_projects { plural(all_p, "project") } else { plural(t.environments.len(), "environment") });
-            if input.folder.is_some() {
-                parts.push(format!("{} for this folder", if on_for { "on" } else { "off" }));
-            }
             row.text = parts.join(" · ");
             row.on = Some(on_for);
             row.expanded = Some(expanded);
@@ -371,17 +405,18 @@ impl Tree {
             }
         }
 
-        if !input.extra.details.is_empty()
+        if !(input.extra.details.is_empty() && input.extra.card.is_empty())
             && let Some(at) = out.iter().position(|r| Some(&r.key) == self.selected.as_ref())
         {
             let indent = out[at].indent + 1;
             let key = out[at].key.clone();
-            let details = input.extra.details.iter().enumerate().map(|(n, d)| {
+            let details = input.extra.details.iter().enumerate().flat_map(|(n, d)| {
                 let mut r = CRow::new(CKind::Detail, format!("{key}#{n}"), indent, String::new());
                 r.text = d.clone();
-                r
+                wrapped(r, input.extra.chars)
             });
             let tail: Vec<CRow> = out.split_off(at + 1);
+            out.extend(input.extra.card.iter().cloned());
             out.extend(details);
             out.extend(tail);
         }
@@ -395,6 +430,10 @@ fn mark_confirmed(snap: &Snapshot, name: &str) -> bool {
     let row = format!("{name}: proposal mark");
     matches!(snap.vault, ferrum_vault::service::VaultState::Open) && !snap.drift.iter().any(|d| d.what.starts_with(&row) || d.what.ends_with(" more differences not shown"))
 }
+
+/// How [`key_lines`]' two lines about who may use the key begin (the card says it instead).
+const READS_LINE: &str = "Reads:";
+const AGENTS_HERE: &str = "Agents here:";
 
 /// The details of an expanded single connection: where requests go, how the key is sent, whether
 /// agents read without asking, whether agents in this folder may use it. Never a key; the Basic
@@ -422,12 +461,12 @@ pub fn key_lines(t: &ferrum_vault::model::Template, inst: Option<&Instance>, fol
     };
     let mut out = vec![format!("Address: {address}"), format!("Key sent as: {sent}")];
     out.push(match env.map(|e| e.reads) {
-        Some(Reads::Allow) => "Reads: agents read without asking, changes always ask".to_string(),
-        _ => "Reads: agents ask before reading, changes always ask".to_string(),
+        Some(Reads::Allow) => format!("{READS_LINE} without asking. Changes ask."),
+        _ => format!("{READS_LINE} ask first. Changes ask."),
     });
     out.push(format!("Methods: {}", t.methods.join(", ")));
     if folder {
-        out.push(format!("Agents in this folder: {}", if on { "on" } else { "off" }));
+        out.push(format!("{AGENTS_HERE} {}", if on { "on" } else { "off" }));
     }
     if previous {
         out.push("Previous keys are kept".to_string());
@@ -571,7 +610,8 @@ pub fn dump(wb: &Workbench) -> Value {
     let rows = t.cached();
     let rj = |r: Rect| json!([r.x, r.y, r.w, r.h]);
     let painted: BTreeMap<usize, &PaintedRow> = t.painted.iter().map(|p| (p.i, p)).collect();
-    let listed: BTreeSet<usize> = (0..rows.len().min(LISTED)).chain(painted.keys().copied().filter(|i| *i < rows.len())).collect();
+    // a wrapped sentence is listed once, whole
+    let listed: BTreeSet<usize> = (0..rows.len().min(LISTED)).chain(painted.keys().copied().filter(|i| *i < rows.len())).filter(|i| !rows[*i].continuation()).collect();
     let filtered = !wb.agent.custom.vault.filter.trim().is_empty();
     let switch = super::actions::switch_state(wb);
     let list: Vec<Value> = listed
@@ -674,14 +714,14 @@ mod tests {
         assert_eq!(
             got,
             [
-                (CKind::Template, 0, "loremapi", "Prompt management · 3 projects · on for this folder", CState::None),
+                (CKind::Template, 0, "loremapi", "on · Prompt management · 3 projects", CState::None),
                 (CKind::Project, 1, "Billing", "", CState::None),
                 (CKind::Project, 1, "Catalog", "", CState::None),
                 (CKind::Environment, 2, "stage", "tested 2 min ago · 200", CState::Ok),
                 (CKind::Environment, 2, "tst", "tested 2 min ago · 200", CState::Ok),
                 (CKind::Environment, 2, "prod", "protected · not tested", CState::Protected),
                 (CKind::Project, 1, "Onboarding", "! 1 without keys", CState::None),
-                (CKind::Template, 0, "stripe", "Payments · 2 environments · off for this folder", CState::None),
+                (CKind::Template, 0, "stripe", "off · Payments · 2 environments", CState::None),
                 (CKind::Environment, 1, "live", "no keys", CState::NoKeys),
                 (CKind::Environment, 1, "test", "no keys", CState::NoKeys),
             ]

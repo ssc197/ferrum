@@ -206,6 +206,10 @@ Every line describes code that is in the tree today.
       path for everything: rules cannot tell its operations apart. Leave such a key on "ask".
     - An older Ferrum does not know the rules and does not apply them.
     - The rules are settings of the key, not secrets: an agent can find out which paths ask or are blocked.
+- **Who may use a key.** Select a key in the Vault view. The card under it asks "Who may use this key in
+  this folder?" and has three switches: **Agents**, **Vault terminals** and **Reads without asking** (a
+  setting of the key itself, so it counts in every folder). Each changes only its own setting, and turning
+  one on asks first where the menu would.
 - **Vault terminals: your own programs can read through a key.** Run **New Terminal with Vault** and start
   your dev server in it. It is behind the arrow beside **+** in the terminal panel, the **New Vault Terminal**
   button of the Vault view, the Terminal menu, the terminal's right-click menu and the command palette. The terminal gets `FERRUM_VAULT_URL`, an address on the
@@ -214,8 +218,8 @@ Every line describes code that is in the tree today.
   your program and its `.env` file never hold it.
     1. In the key's menu choose **Allow in Vault Terminals...** This is a switch per key and folder, off by
        default and separate from the agents' switch. No settings file and no file of a repository can turn
-       it on. It goes off when the key's address changes. The key's details in the Vault view say whether it
-       is on.
+       it on. It goes off when the key's address changes. The card under the selected key shows whether it is
+       on.
     2. Choose **Use in Dev Server...** and name the variable your app reads the service's address from, for
        example `STRIPE_BASE_URL`, and, if the app insists on a key, one for a fake key, for example
        `STRIPE_API_KEY`. Terminals already open keep their old variables.

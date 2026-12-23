@@ -26,6 +26,7 @@
 //!   row; dump `/vault/protect`).
 
 pub mod actions;
+pub mod card;
 pub mod cards;
 pub mod endpoint;
 pub mod form_view;
@@ -626,6 +627,7 @@ pub fn install(wb: &mut Workbench) {
     );
     tree::register(wb);
     view::register(wb);
+    card::register(wb);
     sidebar::register(wb);
     actions::register(wb);
     unlock::register(wb);

@@ -239,7 +239,7 @@ fn the_tests_are_in_the_log_as_test() {
     let st = state(&e, "a.json");
     let list = st["vault"]["tree"]["list"].as_array().unwrap();
     let at = list.iter().position(|r| r["key"] == KEY).expect("the tested row");
-    let details: Vec<&Value> = list[at + 1..].iter().take_while(|r| r["kind"] == "Detail").collect();
+    let details: Vec<&Value> = list[at + 1..].iter().skip_while(|r| matches!(r["kind"].as_str(), Some("CardTitle" | "CardText" | "Choice"))).take_while(|r| r["kind"] == "Detail").collect();
     let last = details.last().expect("detail rows");
     assert!(last["label"].as_str().unwrap_or("").contains("/echo") || last["text"].as_str().unwrap_or("").contains("/echo"), "{details:?}");
     for (name, hay) in [("log", log.clone()), ("dump", st.to_string()), ("output", out), ("connections.json", connections_json(&e).to_string())] {

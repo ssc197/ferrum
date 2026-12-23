@@ -398,7 +398,7 @@ impl Unavailable {
             ),
             Unavailable::Restricted => (
                 "Agents need a trusted folder",
-                "Agents need a trusted folder, and this one is in Restricted Mode. An agent reads, changes and runs code in the folder it works in: trust the folder first if you trust its authors.",
+                "Agents need a trusted folder. This one is in Restricted Mode. An agent reads, changes and runs code in its folder, so trust it only if you trust its authors.",
             ),
             Unavailable::NoScratch => ("No scratch folder", "No scratch folder is configured for this run. Open a folder to work with an agent."),
         }
