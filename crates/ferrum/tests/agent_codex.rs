@@ -3,6 +3,7 @@
 //! app-server`, and its reply reaches the chat; with the hidden fallback setting the Node
 //! adapter entry is used instead.
 
+mod fake_program;
 #[path = "agent_env/mod.rs"]
 mod agent_env;
 
@@ -14,7 +15,7 @@ const FAKE_CODEX: &str = env!("CARGO_BIN_EXE_ferrum-fake-codex");
 fn codex_on_path(e: &Env, script: serde_json::Value) {
     let bin = e.root.join("bin");
     std::fs::create_dir_all(&bin).unwrap();
-    std::os::unix::fs::symlink(FAKE_CODEX, bin.join("codex")).unwrap();
+    fake_program::install(FAKE_CODEX, bin.join("codex")).unwrap();
     std::fs::write(bin.join("codex.json"), script.to_string()).unwrap();
 }
 

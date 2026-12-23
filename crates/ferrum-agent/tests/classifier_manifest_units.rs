@@ -72,8 +72,8 @@ fn manifest_sees_same_size_mtime_restored_rewrite_and_mode_changes() {
     }
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(root.join("b.sh"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        #[cfg(unix)]
+        std::fs::set_permissions(root.join("b.sh"), std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
     }
     std::fs::create_dir_all(root.join("newdir")).unwrap();
     let after = manifest::snapshot(root, manifest::MAX_ENTRIES);
@@ -139,6 +139,7 @@ fn manifest_truncation_is_reported() {
 }
 
 /// Snapshot cost on a large tree (100k files in 1000 dirs): time on this machine.
+#[cfg(unix)]
 #[test]
 #[ignore]
 fn manifest_cost_on_100k_files() {

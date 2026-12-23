@@ -5,6 +5,7 @@
 //! machine's load); the assertions are load-independent: zero wakes while idle, every
 //! delta arrives, and the flood's UI wakes stay coalesced (far fewer than messages).
 
+mod fake_program;
 #[path = "agent_env/mod.rs"]
 mod agent_env;
 
@@ -17,7 +18,7 @@ const FAKE_CLAUDE: &str = env!("CARGO_BIN_EXE_ferrum-fake-claude");
 fn on_path(e: &Env, fake: &str, name: &str, script: Value) {
     let bin = e.root.join("bin");
     std::fs::create_dir_all(&bin).unwrap();
-    std::os::unix::fs::symlink(fake, bin.join(name)).unwrap();
+    fake_program::install(fake, bin.join(name)).unwrap();
     std::fs::write(bin.join(format!("{name}.json")), script.to_string()).unwrap();
 }
 

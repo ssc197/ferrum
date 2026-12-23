@@ -143,8 +143,8 @@ pub fn grammars_env(root: &Path) -> Vec<(String, String)> {
         let dir = root.join("install").join("components").join(id);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join(&file), &bytes).unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(dir.join(&file), std::fs::Permissions::from_mode(0o644)).unwrap();
+        #[cfg(unix)]
+        std::fs::set_permissions(dir.join(&file), std::os::unix::fs::PermissionsExt::from_mode(0o644)).unwrap();
         let mut h = ferrum_components::hash::Sha256::new();
         h.update(&bytes);
         tsv.push_str(&format!("{id}\t{file}\t{}\t{}\n", bytes.len(), ferrum_components::hash::to_hex(&h.finish())));
@@ -154,6 +154,21 @@ pub fn grammars_env(root: &Path) -> Vec<(String, String)> {
         ("FERRUM_INSTALL_DIR".into(), root.join("install").to_string_lossy().into_owned()),
         ("FERRUM_TEST_COMPONENTS_MANIFEST".into(), root.join("components.tsv").to_string_lossy().into_owned()),
     ]
+}
+
+/// The `PATH` a test editor gets: the test's own programs, then the system's. On Windows the
+/// system folder and git's only, so that an agent installed on this machine is never found.
+fn test_path(bin: &Path) -> String {
+    let mut dirs = vec![bin.to_path_buf()];
+    if cfg!(windows) {
+        let root = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
+        dirs.push(Path::new(&root).join("System32"));
+        let own = std::env::var_os("PATH").unwrap_or_default();
+        dirs.extend(std::env::split_paths(&own).find(|d| d.join("git.exe").is_file()));
+    } else {
+        dirs.extend(["/usr/bin", "/bin"].map(std::path::PathBuf::from));
+    }
+    std::env::join_paths(dirs).unwrap().to_string_lossy().into_owned()
 }
 
 /// [`run`] with the folder on this machine, whatever binary the suite runs in.
@@ -174,7 +189,7 @@ pub fn run_local_env(e: &Env, script: &str, args: &[&str], env: &[(&str, &str)])
         .env("FERRUM_STATE_DIR", e.root.join("state"))
         .env("FERRUM_LOG", "warn")
         // No real adapters: detection of the built-ins finds nothing (fast, deterministic).
-        .env("PATH", std::env::var("FERRUM_TEST_PATH").unwrap_or_else(|_| format!("{}:/usr/bin:/bin", e.root.join("bin").display())));
+        .env("PATH", std::env::var("FERRUM_TEST_PATH").unwrap_or_else(|_| test_path(&e.root.join("bin"))));
     for (k, v) in env {
         cmd.env(k, v);
     }
@@ -210,13 +225,13 @@ pub fn run_remote(e: &Env, script: &str, args: &[&str], env: &[(&str, &str)]) ->
         .env("HOME", e.root.join("home"))
         .env("SHELL", "/bin/sh")
         .env("XDG_DATA_HOME", e.root.join("xdg"))
-        .env("PATH", std::env::var("FERRUM_TEST_PATH").unwrap_or_else(|_| format!("{}:/usr/bin:/bin", e.root.join("bin").display())));
+        .env("PATH", std::env::var("FERRUM_TEST_PATH").unwrap_or_else(|_| test_path(&e.root.join("bin"))));
     if launcher().is_some() {
         // ssh / docker are found on the client's PATH; they run the server as the "remote
         // user" (home `home`), which the bootstrap installs there first.
         let fakes = remote_fakes::install(&e.root.join("fakebin"));
-        let path = std::env::var("FERRUM_TEST_PATH").unwrap_or_else(|_| format!("{}:/usr/bin:/bin", e.root.join("bin").display()));
-        cmd.env("PATH", format!("{}:{path}", fakes.display()))
+        let path = std::env::var("FERRUM_TEST_PATH").unwrap_or_else(|_| test_path(&e.root.join("bin")));
+        cmd.env("PATH", std::env::join_paths(std::iter::once(fakes.to_path_buf()).chain(std::env::split_paths(&path))).unwrap())
             .env("FAKE_REMOTE_HOME", e.root.join("home"))
             .env("FAKE_REMOTE_LOG", e.root.join("remote.log"))
             .env("FERRUM_SERVER_BIN", server_bin())

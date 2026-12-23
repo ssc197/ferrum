@@ -10,7 +10,7 @@ Installing, upgrading and uninstalling never touch your settings. They live in a
 
 ## Windows
 
-Files: `Ferrum-<version>-x64.msi` (installer) and `Ferrum-<version>-x64.zip` (portable).
+Files: `ferrum-<version>-windows-x86_64.msi` (installer) and `ferrum-<version>-windows-x86_64.zip` (portable).
 
 ### MSI
 
@@ -26,7 +26,7 @@ Double-click the `.msi`. It installs for your user only, with no administrator r
 The MSI has no option dialog. Options are properties on the command line:
 
 ```powershell
-msiexec /i Ferrum-<version>-x64.msi DESKTOPSHORTCUT=1 CONTEXTMENU=0 ADDTOPATH=0
+msiexec /i ferrum-<version>-windows-x86_64.msi DESKTOPSHORTCUT=1 CONTEXTMENU=0 ADDTOPATH=0
 ```
 
 `DESKTOPSHORTCUT=1` adds the two desktop shortcuts, `CONTEXTMENU=0` leaves out "Open with Ferrum",
@@ -36,7 +36,7 @@ The feature properties (`COLLABORATION=1`, `AGENTS=0`, `TERMINALAGENTS=0`, `VAUL
 
 Update: run the newer MSI; it replaces the old version in place. Installing an older version over
 a newer one is refused.
-Uninstall: Settings > Apps, or `msiexec /x Ferrum-<version>-x64.msi`. This removes the install
+Uninstall: Settings > Apps, or `msiexec /x ferrum-<version>-windows-x86_64.msi`. This removes the install
 folder, the shortcuts, the PATH entry and the context menu entry. Your settings stay.
 
 ### Portable zip
@@ -56,7 +56,7 @@ It means Windows has no publisher identity for the file, not that the file is ba
 where you got it:
 
 1. Unblock the file before running it: right-click the `.msi` or `.zip` > Properties > tick
-   **Unblock** > OK, or `Unblock-File .\Ferrum-<version>-x64.msi` in PowerShell. Unblock a zip
+   **Unblock** > OK, or `Unblock-File .\ferrum-<version>-windows-x86_64.msi` in PowerShell. Unblock a zip
    before unzipping it, so the files inside are unblocked too.
 2. Or, when the blue window appears, click **More info**, then **Run anyway**.
 
@@ -136,7 +136,7 @@ background threads or network use.
 - Because the defaults are written at the first start, a very first start of `ferrum --join <link>`
   is refused with exit code 2 ("Collaboration is turned off. Turn it on in the Extensions view,
   Built-in section."). Start Ferrum, turn Collaboration on, then use the link.
-- Scripted MSI install: `msiexec /i Ferrum-<version>-x64.msi COLLABORATION=1 AGENTS=0` turns
+- Scripted MSI install: `msiexec /i ferrum-<version>-windows-x86_64.msi COLLABORATION=1 AGENTS=0` turns
   Collaboration on from the start and leaves Agents off. Pass the properties again on an update.
 - Portable zip or tar.gz: before the first start, delete a marker file in the `features` folder to
   start with that feature off, or add an empty file `features/collaboration` to start with it on.

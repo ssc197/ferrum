@@ -7,6 +7,7 @@
 //! (`--remote test+direct:Ubuntu`: the server is started directly as a child process), so the
 //! scan, the CLI commands and the MCP test run in `ferrum-server` (`AgentCustomize`).
 
+mod fake_program;
 #[path = "agent_env/mod.rs"]
 mod agent_env;
 
@@ -56,7 +57,7 @@ fn setup(trusted: bool, remote: bool) -> Env {
     w(&home.join(".codex/config.toml"), "[mcp_servers.search]\ncommand = \"search-mcp\"\n");
     let bin = e.root.join("bin");
     std::fs::create_dir_all(&bin).unwrap();
-    std::os::unix::fs::symlink(FAKE_CLAUDE, bin.join("claude")).unwrap();
+    fake_program::install(FAKE_CLAUDE, bin.join("claude")).unwrap();
     std::fs::write(bin.join("claude.json"), json!({"turns": [[{"text": "OK"}], [{"text": "OK"}], [{"text": "OK"}]]}).to_string()).unwrap();
     e
 }

@@ -610,6 +610,7 @@ fn too_big_bash_command_is_denied_by_the_bridge() {
 
 /// A `claude` that stops reading its stdin while flooding control requests: the
 /// session fails visibly and the child is killed; dropping the connection leaves nothing.
+#[cfg(unix)]
 #[test]
 fn claude_seam_kill_works_when_the_cli_stops_reading() {
     let dir = tempfile::tempdir().unwrap();
@@ -643,6 +644,7 @@ while :; do i=$((i+1)); printf '{"type":"control_request","request_id":"x%d","re
 
 /// A stopped (SIGSTOP) `claude` plus a prompt larger than the pipe buffer: Stop still
 /// kills it within the bound.
+#[cfg(unix)]
 #[test]
 fn claude_seam_stopped_child_and_a_big_prompt_stop_in_time() {
     let mut h = fake_claude_with(json!({}));
@@ -666,6 +668,7 @@ fn claude_seam_stopped_child_and_a_big_prompt_stop_in_time() {
 
 /// Three sessions on one connection, one child stalled (SIGSTOP + a big prompt): the
 /// other two keep working and Stop completes within the bound.
+#[cfg(unix)]
 #[test]
 fn claude_seam_one_stalled_child_does_not_block_the_others() {
     let mut h = fake_claude_with(json!({}));
@@ -697,6 +700,7 @@ fn claude_seam_one_stalled_child_does_not_block_the_others() {
 }
 
 /// Control for the Codex seam: the same stall; kill does not need the stdin lock there.
+#[cfg(unix)]
 #[test]
 fn codex_seam_kill_works_when_the_cli_stops_reading() {
     let dir = tempfile::tempdir().unwrap();

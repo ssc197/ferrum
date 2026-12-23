@@ -8,6 +8,7 @@
 //! gate. With the fake `claude`, the fake `codex` and the fake ACP agent; also through
 //! `ferrum-server` (`agent_remote::queue_suite`).
 
+mod fake_program;
 #[path = "agent_env/mod.rs"]
 mod agent_env;
 
@@ -34,7 +35,7 @@ fn claude_env(script: Value) -> Env {
     let e = env_with(true, "generic", json!([]), json!({"ferrum.agent.defaultAgent": "claude-code"}));
     let bin = e.root.join("bin");
     std::fs::create_dir_all(&bin).unwrap();
-    std::os::unix::fs::symlink(FAKE_CLAUDE, bin.join("claude")).unwrap();
+    fake_program::install(FAKE_CLAUDE, bin.join("claude")).unwrap();
     std::fs::write(bin.join("claude.json"), script.to_string().replace("$ROOT", &e.ws.to_string_lossy())).unwrap();
     std::fs::write(e.ws.join("a.txt"), "a").unwrap();
     e
@@ -183,7 +184,7 @@ fn send_now_steers_into_the_running_codex_turn() {
     let e = env_with(true, "generic", json!([]), json!({"ferrum.agent.defaultAgent": "codex"}));
     let bin = e.root.join("bin");
     std::fs::create_dir_all(&bin).unwrap();
-    std::os::unix::fs::symlink(FAKE_CODEX, bin.join("codex")).unwrap();
+    fake_program::install(FAKE_CODEX, bin.join("codex")).unwrap();
     std::fs::write(bin.join("codex.json"), json!({"log": true, "turns": [[{"text": "working"}, {"wait_steer": true}, {"text": "done"}]]}).to_string()).unwrap();
     let s = format!(
         "{OPEN_CODEX}{}wait-for 15000 /agent/conns/0/transcript contains \"working\"\n{}{}cmd agent.test.queueAction {{\"index\": 0, \"action\": \"now\"}}\n{}{}",

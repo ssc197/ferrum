@@ -10,6 +10,7 @@
 //! agent's flood, the native Codex bridge's flood, the native Claude bridge's flood; chat
 //! visible and hidden.
 
+mod fake_program;
 #[path = "agent_env/mod.rs"]
 mod agent_env;
 
@@ -52,7 +53,7 @@ fn run_rendered(e: &Env, script: &str, args: &[&str]) -> (i32, String) {
 fn on_path(e: &Env, fake: &str, name: &str, script: Value) {
     let bin = e.root.join("bin");
     std::fs::create_dir_all(&bin).unwrap();
-    std::os::unix::fs::symlink(fake, bin.join(name)).unwrap();
+    fake_program::install(fake, bin.join(name)).unwrap();
     std::fs::write(bin.join(format!("{name}.json")), script.to_string()).unwrap();
 }
 

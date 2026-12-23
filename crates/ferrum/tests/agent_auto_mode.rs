@@ -6,6 +6,7 @@
 //! the status item's warning colour, the inline session staying restrictive. With the
 //! fake `claude` / fake `codex`; also run against the remote harness (`agent_remote`).
 
+mod fake_program;
 #[path = "agent_env/mod.rs"]
 mod agent_env;
 
@@ -29,7 +30,7 @@ fn claude_env(script: Value, settings: Value) -> Env {
     let e = env_with(true, "generic", json!([]), s);
     let bin = e.root.join("bin");
     std::fs::create_dir_all(&bin).unwrap();
-    std::os::unix::fs::symlink(FAKE_CLAUDE, bin.join("claude")).unwrap();
+    fake_program::install(FAKE_CLAUDE, bin.join("claude")).unwrap();
     std::fs::write(bin.join("claude.json"), script.to_string().replace("$ROOT", &e.ws.to_string_lossy())).unwrap();
     e
 }
@@ -264,7 +265,7 @@ fn codex_picker_and_the_policy_of_each_turn() {
     let e = env_with(true, "generic", json!([]), json!({"ferrum.agent.defaultAgent": "codex"}));
     let bin = e.root.join("bin");
     std::fs::create_dir_all(&bin).unwrap();
-    std::os::unix::fs::symlink(FAKE_CODEX, bin.join("codex")).unwrap();
+    fake_program::install(FAKE_CODEX, bin.join("codex")).unwrap();
     std::fs::write(bin.join("codex.json"), json!({"log": true, "turns": [[{"text": "one"}], [{"text": "two"}]]}).to_string()).unwrap();
     let s = format!(
         "{OPEN_CODEX}{}{}cmd workbench.action.chat.selectMode\nwait-for 5000 /quickInput != null\n{}key escape\ncmd agent.test.chooseMode {{\"mode\": \"auto-sandboxed\"}}\nwait-for 15000 /agent/conns/0/mode == \"auto-sandboxed\"\n{}{}{}",
@@ -296,7 +297,7 @@ fn codex_default_mode_setting() {
     let e = env_with(true, "generic", json!([]), json!({"ferrum.agent.defaultAgent": "codex", "ferrum.agent.codex.defaultMode": "auto-sandboxed"}));
     let bin = e.root.join("bin");
     std::fs::create_dir_all(&bin).unwrap();
-    std::os::unix::fs::symlink(FAKE_CODEX, bin.join("codex")).unwrap();
+    fake_program::install(FAKE_CODEX, bin.join("codex")).unwrap();
     std::fs::write(bin.join("codex.json"), json!({"log": true, "turns": [[{"text": "one"}]]}).to_string()).unwrap();
     ok(&e, &format!("{OPEN_CODEX}{}{}{}", submit("one"), turn_done(0), dump(&e, "a.json")), &[]);
     assert_eq!(state(&e, "a.json")["agent"]["conns"][0]["mode"], "auto-sandboxed");

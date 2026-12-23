@@ -180,6 +180,7 @@ fn a_non_utf8_path_is_refused_not_converted() {
     assert!(Request::from_json(&j).is_err());
 }
 
+#[cfg(unix)]
 #[test]
 fn prune_and_unlock_messages() {
     let fx = repo();

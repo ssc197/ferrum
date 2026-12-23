@@ -1,6 +1,7 @@
 //! Safeguards of the chat around a project's own files: file names in `@` references, the
 //! project-skills confirmation, private per-folder modes, the warning about control files.
 
+mod fake_program;
 #[path = "agent_env/mod.rs"]
 mod agent_env;
 
@@ -19,7 +20,7 @@ fn claude_env() -> Env {
     let e = env_with(true, "generic", json!([]), json!({"ferrum.agent.defaultAgent": "claude-code"}));
     let bin = e.root.join("bin");
     std::fs::create_dir_all(&bin).unwrap();
-    std::os::unix::fs::symlink(FAKE_CLAUDE, bin.join("claude")).unwrap();
+    fake_program::install(FAKE_CLAUDE, bin.join("claude")).unwrap();
     std::fs::write(bin.join("claude.json"), "{}").unwrap();
     std::fs::write(e.ws.join("a.txt"), "one\ntwo\n").unwrap();
     e
@@ -118,6 +119,7 @@ fn project_skills_confirmation_and_gate_state_every_setting() {
 
 /// The per-folder start mode is private (0600) and bound to the folder's identity: a
 /// different folder later at the same path does not inherit it.
+#[cfg(unix)]
 #[test]
 fn folder_default_modes_are_private_and_bound_to_the_folder() {
     use std::os::unix::fs::PermissionsExt;

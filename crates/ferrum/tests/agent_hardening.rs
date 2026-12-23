@@ -2,6 +2,7 @@
 //! case that is easy to get wrong and asserts the correct behaviour. The fake ACP agent and, where it matters, a tiny
 //! hostile Python ACP agent written into the temp folder.
 
+mod fake_program;
 #[path = "agent_env/mod.rs"]
 mod agent_env;
 
@@ -18,8 +19,8 @@ fn transcript(st: &Value) -> String {
 
 fn exec_file(f: &Path, body: &str) {
     std::fs::write(f, body).unwrap();
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(f, std::fs::Permissions::from_mode(0o755)).unwrap();
+    #[cfg(unix)]
+    std::fs::set_permissions(f, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
 }
 
 fn run_log(e: &Env, script: &str, log: &Path) -> (i32, String) {
@@ -452,7 +453,7 @@ fn codex_mode_pick_is_applied_per_turn() {
     let e = env_with(true, "generic", json!([]), json!({"ferrum.agent.defaultAgent": "codex"}));
     let bin = e.root.join("bin");
     std::fs::create_dir_all(&bin).unwrap();
-    std::os::unix::fs::symlink(sibling_bin("ferrum-fake-codex"), bin.join("codex")).unwrap();
+    fake_program::install(sibling_bin("ferrum-fake-codex"), bin.join("codex")).unwrap();
     std::fs::write(bin.join("codex.json"), json!({"turns": [[{"text": "one"}], [{"text": "two"}]]}).to_string()).unwrap();
     let log = e.root.join("codex.log");
     let s = format!(
@@ -484,7 +485,7 @@ fn claude_refused_mode_switch_changes_nothing() {
     let e = env_with(true, "generic", json!([]), json!({"ferrum.agent.defaultAgent": "claude-code"}));
     let bin = e.root.join("bin");
     std::fs::create_dir_all(&bin).unwrap();
-    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_ferrum-fake-claude"), bin.join("claude")).unwrap();
+    fake_program::install(env!("CARGO_BIN_EXE_ferrum-fake-claude"), bin.join("claude")).unwrap();
     let script = e.root.join("claude.json");
     std::fs::write(&script, json!({"set_mode": "error", "turns": [[{"text": "one"}], [{"text": "two"}]]}).to_string()).unwrap();
     let log = e.root.join("claude.log");
@@ -594,7 +595,7 @@ fn a_sensitive_file_is_not_read_into_a_card_by_the_claude_bridge() {
     let e = env_with(true, "generic", json!([]), json!({"ferrum.agent.defaultAgent": "claude-code"}));
     let bin = e.root.join("bin");
     std::fs::create_dir_all(&bin).unwrap();
-    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_ferrum-fake-claude"), bin.join("claude")).unwrap();
+    fake_program::install(env!("CARGO_BIN_EXE_ferrum-fake-claude"), bin.join("claude")).unwrap();
     let ask = json!({"subtype":"can_use_tool","tool_name":"Write","tool_use_id":"tw","input":{"file_path": e.ws.join(".env").to_string_lossy(),"content":"SECRET=changed\n"}});
     std::fs::write(bin.join("claude.json"), json!({"turns": [[{"ask": ask, "id": "r1", "allow": [{"text": "allowed"}], "deny": [{"text": "refused"}]}]]}).to_string()).unwrap();
     std::fs::write(e.ws.join(".env"), "SECRET=hunter2\n").unwrap();

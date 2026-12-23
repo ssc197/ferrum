@@ -6,6 +6,7 @@
 //! project skills stay behind the folder's switch. Also a module of the remote suites
 //! (`agent_remote*.rs`): the agent runs on the remote host there.
 
+mod fake_program;
 #[path = "agent_env/mod.rs"]
 mod agent_env;
 
@@ -20,7 +21,7 @@ const OPEN_CODEX: &str = "cmd workbench.action.chat.open\nwait-for 15000 /agent/
 fn on_path(e: &Env, name: &str, fake: &str, script: Value) {
     let bin = e.root.join("bin");
     std::fs::create_dir_all(&bin).unwrap();
-    std::os::unix::fs::symlink(fake, bin.join(name)).unwrap();
+    fake_program::install(fake, bin.join(name)).unwrap();
     std::fs::write(bin.join(format!("{name}.json")), script.to_string().replace("$ROOT", &e.ws.to_string_lossy())).unwrap();
 }
 

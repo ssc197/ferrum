@@ -221,6 +221,8 @@ fn cloud(argv0: &str, script: &Value) -> i32 {
 pub fn main() {
     // the script: `FAKE_CODEX_SCRIPT`, else `<argv0>.json` (a `codex` link in a test's PATH)
     let argv0 = std::env::args().next().unwrap_or_default();
+    // on Windows a copy stands in for the link: `claude.exe` reads `claude.json`
+    let argv0 = argv0.strip_suffix(".exe").map(str::to_owned).unwrap_or(argv0);
     let script_path = std::env::var("FAKE_CODEX_SCRIPT").unwrap_or_else(|_| format!("{argv0}.json"));
     let script: Value = std::fs::read_to_string(&script_path).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or(json!({}));
     let arg1 = std::env::args().nth(1);

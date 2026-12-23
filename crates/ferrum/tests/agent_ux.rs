@@ -17,6 +17,7 @@
 //! * **D, wording**: the two-line introduction, "Learn more" (the unshortened statement),
 //!   the notices.
 
+mod fake_program;
 #[path = "agent_env/mod.rs"]
 mod agent_env;
 
@@ -52,7 +53,7 @@ fn first_run(trusted: bool, custom: bool, turns: Value) -> Env {
 fn on_path(e: &Env, name: &str, script: Value) {
     let bin = e.root.join("bin");
     std::fs::create_dir_all(&bin).unwrap();
-    std::os::unix::fs::symlink(if name == "claude" { FAKE_CLAUDE } else { FAKE_CODEX }, bin.join(name)).unwrap();
+    fake_program::install(if name == "claude" { FAKE_CLAUDE } else { FAKE_CODEX }, bin.join(name)).unwrap();
     std::fs::write(bin.join(format!("{name}.json")), script.to_string().replace("$ROOT", &e.ws.to_string_lossy())).unwrap();
 }
 
@@ -94,8 +95,8 @@ fn welcome(act: &str, agent: &str) -> String {
 
 fn exec_file(f: &Path, body: &str) {
     std::fs::write(f, body).unwrap();
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(f, std::fs::Permissions::from_mode(0o755)).unwrap();
+    #[cfg(unix)]
+    std::fs::set_permissions(f, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
 }
 
 fn rows(st: &Value) -> Vec<(String, String)> {
@@ -564,6 +565,7 @@ fn b_details_by_mouse_rearm_the_guard() {
 /// the agent AND sends the message that waited (a stuck chat: the message was
 /// refused right after the start and a second dialog followed); the next message asks
 /// again, and Cancel there leaves a working chat.
+#[cfg(unix)]
 #[test]
 fn c_a_scan_that_fails_closed_asks_once_per_decision_and_never_sticks() {
     let e = env_claude(json!({"turns": [[{"text": "first answer"}], [{"text": "second answer"}]]}));
@@ -893,6 +895,7 @@ fn screenshots() {
 /// Start Agent / Stop / Cancel / the agent's exit, followed by a new message, asks again;
 /// Stop while the dialog is up closes the dialog (it has nothing left to authorise), so no
 /// Start Agent can be pressed for a message that was taken back.
+#[cfg(unix)]
 #[test]
 fn c_stop_closes_the_dialog_and_an_unremembered_decision_covers_only_its_message() {
     let e = env_claude(json!({"turns": [[{"text": "first answer"}], [{"text": "second answer"}, {"exit": 0}], [{"text": "third answer"}], [{"text": "fourth answer"}]]}));

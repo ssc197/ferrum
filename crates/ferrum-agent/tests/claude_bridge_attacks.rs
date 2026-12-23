@@ -311,6 +311,7 @@ fn no_set_mode_or_dirs_on_a_powershell_request() {
 }
 
 /// A directory is judged by its real path: a link to `/` is outside.
+#[cfg(unix)]
 #[test]
 fn add_directories_through_a_symlink_is_not_offered() {
     let td = tempfile::tempdir().unwrap();

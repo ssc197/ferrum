@@ -80,6 +80,7 @@ fn edits_are_minimal_attributed_one_group_per_turn_and_revertable() {
     assert!(t.contains("line 10\n") && t.contains("line FORTY\n"));
 }
 
+#[cfg(unix)]
 #[test]
 fn policy_denies_escapes_secrets_and_untrusted() {
     let mut h = Harness::start(

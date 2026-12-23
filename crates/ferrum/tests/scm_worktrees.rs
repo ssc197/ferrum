@@ -1026,6 +1026,7 @@ fn measure_twenty_worktrees() {
 /// Screenshots for the review (run by hand; inspect the PNGs):
 /// `FERRUM_SHOTS=/some/dir cargo test -p ferrum --test scm_worktrees worktrees_screenshots -- --ignored`.
 /// A software-rendered window on a fixture with an isolated configuration.
+#[cfg(unix)]
 #[test]
 #[ignore]
 fn worktrees_screenshots() {
