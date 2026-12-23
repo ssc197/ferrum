@@ -3,7 +3,7 @@
 #
 # Usage: scripts/draft-release.sh --components DIR --windows-components DIR --packages DIR...
 #                                 --out DIR [--repo OWNER/NAME] [--commit SHA] [--notes-dir DIR]
-#                                 [--dry-run]
+#                                 [--without-macos] [--dry-run]
 #   --components DIR    the complete output of scripts/release-components.sh (Linux): the servers,
 #                       the font, the grammar libraries, the notices, the offline zip and every
 #                       language server file
@@ -21,6 +21,8 @@
 #   --notes-dir DIR     where the release notes are kept (default <repo>/packaging/release-notes):
 #                       <version>.md, what is new in this version, and frame.md, the parts every
 #                       release has (scripts/release-notes.sh puts them together)
+#   --without-macos     the macOS package is built elsewhere and follows: the two macOS files are
+#                       not expected (and not taken), and the notes of a new draft say so
 #   --dry-run           do everything that only reads (the checks below, the two releases' state,
 #                       the lists) and print what would be uploaded; upload and create nothing.
 #
@@ -61,6 +63,7 @@ GH_REPO_NAME="${GITHUB_REPOSITORY:-}"
 COMMIT=""
 NOTES_DIR="$REPO/packaging/release-notes"
 DRY=0
+MACOS=1
 while [ $# -gt 0 ]; do
   case "$1" in
     --components) need_arg $# "$1"; COMPONENTS="$2"; shift 2;;
@@ -70,6 +73,7 @@ while [ $# -gt 0 ]; do
     --repo) need_arg $# "$1"; GH_REPO_NAME="$2"; shift 2;;
     --commit) need_arg $# "$1"; COMMIT="$2"; shift 2;;
     --notes-dir) need_arg $# "$1"; NOTES_DIR="$2"; shift 2;;
+    --without-macos) MACOS=0; shift;;
     --dry-run) DRY=1; shift;;
     -h|--help) sed -n '2,/^set -euo pipefail/{/^set -euo pipefail/!p;}' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0;;
     *) die "unknown argument: $1 (see --help)";;
@@ -104,6 +108,11 @@ trap 'rm -rf "$WORK"' EXIT
 # ---- the notes: first, so that a release without them stops before anything else -----------------------
 bash "$REPO/scripts/release-notes.sh" --version "$VERSION" --dir "$NOTES_DIR" --out "$WORK/notes.md" \
   || die "the release $TAG has no notes (see above). Nothing was read or uploaded."
+if [ "$MACOS" = 0 ]; then
+  # the table's two macOS lines become one that says where to look meanwhile
+  sed -i -e "/^| | \`ferrum-$VERSION-macos-arm64\.zip\`/d" \
+    -e "s#^| \*\*macOS\*\*.*#| **macOS** 11 or later (Apple silicon) | not here yet | The package of $VERSION follows. Until then: [the earlier releases](https://github.com/$GH_REPO_NAME/releases). |#" "$WORK/notes.md"
+fi
 
 # gh_api OUTFILE ARGS...: 0 = written, 4 = the thing does not exist (HTTP 404), 1 = any other failure.
 gh_api() {
@@ -232,11 +241,11 @@ EXPECTED=(
   "ferrum-$VERSION-x86_64.tar.gz" "ferrum_${VERSION}_amd64.deb" "ferrum-symbols-font_${VERSION}_all.deb"
   "ferrum-server_${VERSION}_amd64.deb" "ferrum-grammars_${VERSION}_amd64.deb"
   "ferrum-$VERSION-windows-x86_64.msi" "ferrum-$VERSION-windows-x86_64.zip"
-  "ferrum-$VERSION-macos-arm64.dmg" "ferrum-$VERSION-macos-arm64.zip"
   "ferrum-server-$VERSION-x86_64" "ferrum-server-$VERSION-aarch64" "SymbolsNerdFontMono-Regular.ttf"
   "ferrum-grammars-NOTICES.txt" "ferrum-language-servers-NOTICES.txt"
   "ferrum-components-$VERSION-linux-x86_64.zip" "ferrum-components-$VERSION-windows-x86_64.zip"
 )
+[ "$MACOS" = 0 ] || EXPECTED+=("ferrum-$VERSION-macos-arm64.dmg" "ferrum-$VERSION-macos-arm64.zip")
 for g in "${GROUPS_[@]}"; do
   EXPECTED+=("ferrum-grammars-$g-$VERSION-linux-x86_64.so" "ferrum-grammars-$g-$VERSION-windows-x86_64.dll")
 done

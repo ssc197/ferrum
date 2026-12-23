@@ -228,6 +228,18 @@ fresh_gh
 mv "$P/macos/ferrum-$V-macos-arm64.dmg" "$T/"
 expect_fail "Missing: ferrum-$V-macos-arm64.dmg" RUN
 mv "$T/ferrum-$V-macos-arm64.dmg" "$P/macos/"
+# --without-macos: the 22 other files, notes that say the macOS package follows, and a macOS file is a stray
+expect_fail "Not part of a release: ferrum-$V-macos-arm64.dmg" RUN --without-macos
+mv "$P/macos" "$T/macos-aside"; mkdir "$T/none"; NOTES_BEFORE="$NOTES"
+NOTES="$T/notes-macos"; mkdir "$NOTES"; cp "$NOTES_BEFORE/$V.md" "$NOTES/"
+printf '{{WHATS_NEW}}\n\n| **macOS** 11 | `ferrum-{{VERSION}}-macos-arm64.dmg` | Open. |\n| | `ferrum-{{VERSION}}-macos-arm64.zip` | Zipped. |\n| **Linux** | x | y |\n' > "$NOTES/frame.md"
+fresh_gh; O="$T/out-without-macos"
+bash "$REPO/scripts/draft-release.sh" --repo example/ferrum --commit "$COMMIT" --components "$C" --windows-components "$W" \
+  --packages "$P/linux" --packages "$P/windows" --out "$O" --notes-dir "$NOTES" --without-macos > "$T/run.out" 2>&1 || { cat "$T/run.out" >&2; fail "--without-macos"; }
+[ "$(wc -l < "$O/SHA256SUMS.txt")" = 22 ] || fail "--without-macos should collect 22 files"
+grep -q "The package of $V follows" "$FAKE_GH/notes" && ! grep -q 'macos-arm64' "$FAKE_GH/notes" && grep -q '^| \*\*Linux' "$FAKE_GH/notes" || { cat "$FAKE_GH/notes" >&2; fail "the notes do not say that the macOS package follows"; }
+mv "$T/macos-aside" "$P/macos"; NOTES="$NOTES_BEFORE"; fresh_gh
+pass "--without-macos: 22 files and notes that say the macOS package follows"
 printf 'x' > "$P/linux/notes.txt"
 expect_fail "Not part of a release: notes.txt" RUN
 rm "$P/linux/notes.txt"
