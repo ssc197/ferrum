@@ -372,11 +372,11 @@ fn a_single_connection_is_one_row_and_two_environments_are_a_template() {
     // expanded: its details, as lines, with no second row of its own
     let list = rows(&e, "expanded.json");
     let at = list.iter().position(|r| r["key"] == "t:staging-api").expect("the row");
-    let details: Vec<String> = list[at + 1..].iter().take_while(|r| r["kind"] == "Detail").map(|r| r["text"].as_str().unwrap_or_default().to_string()).collect();
+    let details: Vec<String> = list[at + 1..].iter().skip_while(|r| matches!(r["kind"].as_str(), Some("CardTitle" | "CardText" | "Choice"))).take_while(|r| r["kind"] == "Detail").map(|r| r["text"].as_str().unwrap_or_default().to_string()).collect();
     assert!(details.contains(&format!("Address: {ADDRESS}")), "{details:?}");
     assert!(details.contains(&"Key sent as: a bearer token".to_string()), "{details:?}");
-    assert!(details.iter().any(|d| d.starts_with("Reads: agents ask before reading")), "{details:?}");
-    assert!(details.contains(&"Agents in this folder: off".to_string()), "{details:?}");
+    assert!(details.iter().any(|d| d.starts_with("Reads: ask first")), "{details:?}");
+    assert!(details.contains(&"Agents here: off".to_string()), "{details:?}");
     assert_eq!(list.iter().filter(|r| r["label"] == "staging-api").count(), 1);
     no_canary(&e, &out);
 }
@@ -388,7 +388,7 @@ fn the_folder_box_is_disabled_with_the_reason_without_a_trusted_folder() {
     let (code, out) = run_no_folder(&e, &format!("{SHOWN}{OPEN}{}", dump(&e, "a.json")));
     assert_eq!(code, 0, "{out}");
     let f = quick(&e, "a.json")["folder"].clone();
-    assert_eq!((f["enabled"].as_bool(), f["checked"].as_bool(), f["reason"].as_str()), (Some(false), Some(false), Some("Open a folder to turn connections on for it.")), "{f}");
+    assert_eq!((f["enabled"].as_bool(), f["checked"].as_bool(), f["reason"].as_str()), (Some(false), Some(false), Some("Open a folder to use keys in it.")), "{f}");
     // a folder in Restricted Mode
     let e = env_untrusted();
     seed(&e, &[], &[]);
@@ -572,7 +572,7 @@ fn marked(name: &str, agent: &str, on: &str) -> Template {
 fn details_of(e: &Env, file: &str, name: &str) -> Vec<String> {
     let list = rows(e, file);
     let at = list.iter().position(|r| r["key"] == format!("t:{name}")).expect("the row");
-    list[at + 1..].iter().take_while(|r| r["kind"] == "Detail").map(|r| r["text"].as_str().unwrap_or_default().to_string()).collect()
+    list[at + 1..].iter().skip_while(|r| matches!(r["kind"].as_str(), Some("CardTitle" | "CardText" | "Choice"))).take_while(|r| r["kind"] == "Detail").map(|r| r["text"].as_str().unwrap_or_default().to_string()).collect()
 }
 
 #[test]
@@ -815,7 +815,7 @@ fn the_one_row_details_keep_methods_and_previous_keys() {
     assert_eq!(code, 0, "{out}");
     let list = rows(&e, "a.json");
     let at = list.iter().position(|r| r["key"] == "t:staging-api").expect("the row");
-    let details: Vec<String> = list[at + 1..].iter().take_while(|r| r["kind"] == "Detail").map(|r| r["text"].as_str().unwrap_or_default().to_string()).collect();
+    let details: Vec<String> = list[at + 1..].iter().skip_while(|r| matches!(r["kind"].as_str(), Some("CardTitle" | "CardText" | "Choice"))).take_while(|r| r["kind"] == "Detail").map(|r| r["text"].as_str().unwrap_or_default().to_string()).collect();
     assert!(details.contains(&"Methods: GET, HEAD, POST, PUT, PATCH".to_string()), "{details:?}");
     assert!(details.contains(&"Previous keys are kept".to_string()), "{details:?}");
     no_canary(&e, &out);
@@ -1728,7 +1728,7 @@ fn a_key_as_the_basic_user_name_is_typed_saved_shown_and_changed() {
     // one row, its details
     let list = rows(&e, "saved.json");
     let at = list.iter().position(|r| r["key"] == "t:stripe").expect("the row");
-    let details: Vec<String> = list[at + 1..].iter().take_while(|r| r["kind"] == "Detail").map(|r| r["text"].as_str().unwrap_or_default().to_string()).collect();
+    let details: Vec<String> = list[at + 1..].iter().skip_while(|r| matches!(r["kind"].as_str(), Some("CardTitle" | "CardText" | "Choice"))).take_while(|r| r["kind"] == "Detail").map(|r| r["text"].as_str().unwrap_or_default().to_string()).collect();
     assert!(details.contains(&"Key sent as: Basic, the key as the user name".to_string()), "{details:?}");
     // Advanced: the template, its password field name empty, never the key; it saves as it is
     let adv = state(&e, "advanced.json");

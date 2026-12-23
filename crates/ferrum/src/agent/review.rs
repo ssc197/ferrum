@@ -37,6 +37,75 @@ use crate::workbench::{UndoGroup, Workbench};
 
 pub const REVIEW_ID: &str = "workbench.view.agentReview";
 
+/// Under the summary line, never folded.
+const OUTSIDE_TEXT: &str = "Changes outside this folder are not shown. Revert does not undo what commands did.";
+
+/// The review's first line, and whether it warns: whether anything was tested, how many risks
+/// were found, how many changes are not the agent's edits (None: still looking), how much a
+/// revert cannot undo, and whether the list may be incomplete.
+fn summary(c: &Computed, others: Option<usize>, incomplete: bool) -> (String, bool) {
+    let warnings: std::collections::BTreeSet<&str> = c.review.files.iter().flat_map(|f| &f.facts).filter(|x| x.weight > 0 && !matches!(x.risk, rv::Risk::NoneDetected { .. }) && !x.reason.contains("no test, build or type check")).map(|x| x.reason.as_str()).collect();
+    let results: Vec<(Option<bool>, bool)> = c.evidence.iter().map(|e| (e.passed, e.claimed)).collect();
+    summary_line(&results, c.unverified, warnings.len(), others, c.side_effects.len(), incomplete)
+}
+
+/// [`summary`] of its counts; `results`: each check's (passed, only the agent's word);
+/// `unverified`: files changed after the last check, or with none.
+fn summary_line(results: &[(Option<bool>, bool)], unverified: bool, warnings: usize, others: Option<usize>, not_undone: usize, incomplete: bool) -> (String, bool) {
+    let tests = if results.is_empty() {
+        "Not tested"
+    } else if unverified {
+        // whatever the checks said, it was of other text
+        "Not tested since the last change"
+    } else if results.iter().any(|r| r.0 == Some(false)) {
+        "A check failed"
+    } else if results.iter().any(|r| r.0.is_none()) {
+        "Check result unknown"
+    } else if results.iter().any(|r| r.1) {
+        "Checks passed (agent's word)"
+    } else {
+        "Checks passed"
+    };
+    let count = |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
+    let mut parts = vec![tests.to_string()];
+    if warnings > 0 {
+        parts.push(count(warnings, "warning", "warnings"));
+    }
+    match others {
+        None => parts.push("still looking for other changes".into()),
+        Some(0) => {}
+        Some(n) => parts.push(count(n, "other change", "other changes")),
+    }
+    if not_undone > 0 {
+        parts.push(format!("Revert cannot undo {}", count(not_undone, "thing", "things")));
+    }
+    if incomplete {
+        parts.push("list may be incomplete".into());
+    }
+    let warn = tests != "Checks passed" || parts.len() > 1;
+    (parts.join(" \u{b7} "), warn)
+}
+
+#[cfg(test)]
+mod summary_tests {
+    use super::summary_line;
+
+    #[test]
+    fn the_summary_says_what_was_checked_and_what_needs_a_look() {
+        assert_eq!(summary_line(&[], false, 0, Some(0), 0, false), ("Not tested".to_string(), true));
+        // tests passed, then the agent edited again: not "passed", and it warns
+        assert_eq!(summary_line(&[(Some(true), false)], true, 0, Some(0), 0, false), ("Not tested since the last change".to_string(), true));
+        assert_eq!(summary_line(&[(Some(false), false)], true, 0, Some(0), 0, false).0, "Not tested since the last change");
+        assert_eq!(summary_line(&[], true, 0, Some(0), 0, false).0, "Not tested");
+        assert_eq!(summary_line(&[(Some(true), false)], false, 0, Some(0), 0, false), ("Checks passed".to_string(), false));
+        assert_eq!(summary_line(&[(Some(true), true)], false, 0, Some(0), 0, false).0, "Checks passed (agent's word)");
+        assert_eq!(summary_line(&[(Some(true), false), (None, false)], false, 0, Some(0), 0, false).0, "Check result unknown");
+        assert_eq!(summary_line(&[(Some(false), false), (None, false)], false, 0, Some(0), 0, false).0, "A check failed");
+        assert_eq!(summary_line(&[], false, 1, None, 0, false).0, "Not tested \u{b7} 1 warning \u{b7} still looking for other changes");
+        assert_eq!(summary_line(&[(Some(true), false)], false, 2, Some(1), 2, true), ("Checks passed \u{b7} 2 warnings \u{b7} 1 other change \u{b7} Revert cannot undo 2 things \u{b7} list may be incomplete".to_string(), true));
+    }
+}
+
 /// Review data of one turn, recomputed when a document of the turn changed.
 #[derive(Clone)]
 pub struct Computed {
@@ -46,6 +115,8 @@ pub struct Computed {
     pub review: Arc<TurnReview>,
     pub evidence: Vec<rv::Evidence>,
     pub side_effects: Vec<String>,
+    /// The turn's audit says nothing checked the last change.
+    pub unverified: bool,
     pub revert: Vec<(PathBuf, Revertable)>,
     pub missing: Vec<(PathBuf, String)>,
     pub claim: Option<String>,
@@ -100,7 +171,7 @@ impl ferrum_agent::replay::DocLookup for Lookup<'_> {
 
 /// A Review whose "before" snapshot is the folder's last complete one, not one taken for it (a
 /// folder whose file system does not report changes): a turn's, and a terminal chat's run's.
-pub(crate) const APPROX_TEXT: &str = "This folder's file system does not report changes (a WSL or network folder opened from Windows), so the message did not wait for a new snapshot: changes made between the turns may be listed too. Reopen the folder in WSL for exact, fast snapshots.";
+pub(crate) const APPROX_TEXT: &str = "This folder does not report file changes (a WSL or network folder opened from Windows), so Ferrum did not wait before your message. Changes made between turns may be listed too. Reopen the folder in WSL for exact, fast results.";
 
 /// The turn under review: (conn, turn).
 fn target(wb: &Workbench) -> Option<(String, TurnId)> {
@@ -183,6 +254,7 @@ pub fn compute(wb: &mut Workbench) -> Option<Computed> {
         });
         (audit, se, ev, claim)
     };
+    let unverified = audit.iter().any(|f| matches!(f.flag, ferrum_agent::audit::Flag::NoVerification { .. }));
     let input = rv::ReviewInput { files: changes, sensitive: wb.agent.settings.sensitive(), audit, side_effects: side_effects.clone() };
     let review = rv::review(&input);
     let mut revert = Vec::new();
@@ -193,7 +265,7 @@ pub fn compute(wb: &mut Workbench) -> Option<Computed> {
             revert.push((p.clone(), rv::can_revert(&mut d.buffer, group)));
         }
     }
-    let c = Computed { conn, turn, group, review: Arc::new(review), evidence, side_effects, revert, missing, claim, sig };
+    let c = Computed { conn, turn, group, review: Arc::new(review), evidence, side_effects, unverified, revert, missing, claim, sig };
     wb.agent.review.cache = Some(c.clone());
     // unread markers for the editor gutter
     {
@@ -600,7 +672,7 @@ pub fn unannounced_lines(wb: &Workbench) -> Option<(Vec<(String, bool)>, bool)> 
             let rel = crate::pathfmt::escape(&rel_of(root.as_deref(), &u.path));
             match u.dangerous {
                 Some(why) => (format!("\u{26a0} {rel} {} \u{2014} DANGEROUS: {why}", u.change), true),
-                None => (format!("{rel} {} \u{2014} unannounced during this turn \u{2014} not attributed", u.change), false),
+                None => (format!("{rel} {} \u{2014} not reported by the agent", u.change), false),
             }
         })
         .collect();
@@ -675,6 +747,8 @@ enum Act {
     Mark(HunkKey, bool),
     RevertHunk(PathBuf, HunkKey),
     ExpandCollapsed(PathBuf),
+    /// Show or hide the checks behind the summary line.
+    Details,
     /// Back from external changes to the chat's turns.
     ExtBack,
     ExtDiff(String),
@@ -698,6 +772,8 @@ pub struct ReviewView {
     /// What the last paint of a terminal chat's list drew (dump-state).
     term_dump: Option<Value>,
     show_collapsed: BTreeMap<PathBuf, bool>,
+    /// The checks behind the summary line are shown.
+    show_checks: bool,
     rect: Rect,
     /// Painted in Agent Mode's side pane: no header tabs, no
     /// Replay, the pane's hunk painter with syntax colours.
@@ -911,7 +987,7 @@ impl SidebarView for ReviewView {
             return;
         }
         let Some(c) = compute(wb) else {
-            let l = text(cx, "No agent turn to review yet. Changes an agent makes appear here after its turn.", th.desc_fg, m.ui);
+            let l = text(cx, "Nothing to review yet. An agent's changes show here after its turn.", th.desc_fg, m.ui);
             scene.draw_text_line(&l, Point::new(x, y), m.px(22.0));
             scene.pop_clip();
             return;
@@ -958,68 +1034,96 @@ impl SidebarView for ReviewView {
             crate::lsp::markdown::paint(scene, &l, Point::new(x, *y), 0.0, rect);
             *y += l.height + m.px(3.0);
         };
-        // Everything that changed in the folder during the turn without being attributed to
-        // the agent (also never-open files, deletes, .git): control files first.
-        match unannounced_lines(wb) {
-            None => para(cx, scene, &mut y, "Checking the folder for changes the agent did not announce\u{2026}", th.desc_fg, false),
-            Some((lines, truncated)) => {
-                if !lines.is_empty() {
-                    para(cx, scene, &mut y, &format!("Changed in this folder during the turn, not attributed to {name} ({})", lines.len()), th.fg, true);
-                    for (l, danger) in lines.iter().take(40) {
-                        para(cx, scene, &mut y, &format!("\u{2022} {l}"), if *danger { th.error_fg } else { th.warning_icon }, false);
-                    }
-                    if lines.len() > 40 {
-                        para(cx, scene, &mut y, &format!("\u{2026} and {} more", lines.len() - 40), th.desc_fg, false);
-                    }
-                }
-                if let Some(saved) = saved_lines(wb).filter(|s| !s.is_empty()) {
-                    // attributed with certainty: one collapsed line, never "unannounced"
-                    let names: Vec<String> = saved.iter().map(|l| l.split(" \u{2014} ").next().unwrap_or("").to_string()).collect();
-                    let shown = if names.len() > 6 { format!("{} and {} more", names[..6].join(", "), names.len() - 6) } else { names.join(", ") };
-                    para(cx, scene, &mut y, &format!("Saved in Ferrum during the turn ({}): {shown}", saved.len()), th.desc_fg, false);
-                }
-                if target(wb).is_some_and(|k| wb.agent.scans.approx.contains(&k)) {
-                    para(cx, scene, &mut y, APPROX_TEXT, th.warning_icon, false);
-                }
-                if truncated {
-                    para(cx, scene, &mut y, "This folder has more files than Ferrum compares per turn: changes beyond that bound (other than Git and agent control files) are not listed.", th.warning_icon, false);
-                }
-            }
-        }
-        para(cx, scene, &mut y, "Review cannot see changes outside this folder, and a revert does not undo what commands did.", th.desc_fg, false);
-        para(cx, scene, &mut y, "Evidence (computed by Ferrum)", th.fg, true);
-        if c.evidence.is_empty() {
-            para(cx, scene, &mut y, "\u{2022} No test, build or check command was run in this turn.", th.warning_icon, false);
-        }
-        for e in &c.evidence {
-            let res = match e.passed {
-                Some(true) => "passed",
-                Some(false) => "failed",
-                None => "result unknown",
-            };
-            para(cx, scene, &mut y, &format!("\u{2022} `{}` {res}{}", e.text, if e.claimed { " (as the agent reports it)" } else { "" }), th.fg, false);
-        }
-        let mut seen = std::collections::BTreeSet::new();
-        for f in &c.review.files {
-            for fact in &f.facts {
-                if matches!(fact.risk, rv::Risk::NoneDetected { .. } | rv::Risk::TestsChanged | rv::Risk::NewDependency { .. } | rv::Risk::CallSite { .. }) && seen.insert(fact.reason.clone()) {
-                    para(cx, scene, &mut y, &format!("\u{2022} {}", fact.reason), th.fg, false);
-                }
+        // One line first: what was checked and what needs a look. The checks behind it are a
+        // click away; a dangerous change and what a revert cannot do are never folded.
+        let unannounced = unannounced_lines(wb);
+        let approx = target(wb).is_some_and(|k| wb.agent.scans.approx.contains(&k));
+        let incomplete = approx || unannounced.as_ref().is_some_and(|(_, truncated)| *truncated) || !c.missing.is_empty();
+        let (line, warn) = summary(&c, unannounced.as_ref().map(|(l, _)| l.len()), incomplete);
+        para(cx, scene, &mut y, &line, if warn { th.warning_icon } else { th.fg }, true);
+        if let Some((lines, _)) = &unannounced {
+            for (l, _) in lines.iter().filter(|(_, danger)| *danger).take(40) {
+                para(cx, scene, &mut y, &format!("\u{2022} {l}"), th.error_fg, false);
             }
         }
         if !c.side_effects.is_empty() {
-            para(cx, scene, &mut y, "Not undone by a revert:", th.fg, true);
+            para(cx, scene, &mut y, "Revert will not undo:", th.fg, true);
             for s in &c.side_effects {
                 para(cx, scene, &mut y, &format!("\u{2022} {s}"), th.desc_fg, false);
             }
         }
-        for (p, why) in &c.missing {
-            para(cx, scene, &mut y, &format!("\u{2022} {}: {why}", p.display()), th.warning_icon, false);
+        para(cx, scene, &mut y, OUTSIDE_TEXT, th.desc_fg, false);
+        {
+            let row = Rect::new(x - m.px(4.0), y, w + m.px(8.0), m.px(22.0));
+            let k = self.push(row, Act::Details);
+            if self.hot(k) {
+                scene.fill_rect(row, th.list_hover_bg);
+            }
+            if self.focused && self.focus == Some(k) {
+                scene.border(row, 1.0, 0.0, th.focus_border);
+            }
+            icons::draw(scene, if self.show_checks { Icon::ChevronDown } else { Icon::ChevronRight }, Rect::new(row.x + m.px(2.0), row.y + m.px(3.0), m.px(16.0), m.px(16.0)), th.icon_fg);
+            let l = text(cx, "Details", th.fg, m.ui);
+            scene.draw_text_line(&l, Point::new(row.x + m.px(20.0), row.y), row.h);
+            y += m.px(24.0);
         }
-        if let Some(cl) = &c.claim {
-            para(cx, scene, &mut y, &format!("{name} says (a claim, not checked):"), th.desc_fg, true);
-            let short: String = ferrum_agent::policy::reveal_text(&cl.chars().take(600).collect::<String>());
-            para(cx, scene, &mut y, &format!("\u{201c}{}\u{201d}", short.trim()), th.desc_fg, false);
+        if self.show_checks {
+            // Everything that changed in the folder during the turn without being attributed to
+            // the agent (also never-open files, deletes, .git): control files first.
+            match unannounced {
+                None => para(cx, scene, &mut y, "Looking for changes the agent did not report\u{2026}", th.desc_fg, false),
+                Some((lines, truncated)) => {
+                    if !lines.is_empty() {
+                        para(cx, scene, &mut y, &format!("Changed during the turn, not matched to {name} ({})", lines.len()), th.fg, true);
+                        for (l, danger) in lines.iter().take(40) {
+                            para(cx, scene, &mut y, &format!("\u{2022} {l}"), if *danger { th.error_fg } else { th.warning_icon }, false);
+                        }
+                        if lines.len() > 40 {
+                            para(cx, scene, &mut y, &format!("\u{2026} and {} more", lines.len() - 40), th.desc_fg, false);
+                        }
+                    }
+                    if let Some(saved) = saved_lines(wb).filter(|s| !s.is_empty()) {
+                        // attributed with certainty: one collapsed line, never "unannounced"
+                        let names: Vec<String> = saved.iter().map(|l| l.split(" \u{2014} ").next().unwrap_or("").to_string()).collect();
+                        let shown = if names.len() > 6 { format!("{} and {} more", names[..6].join(", "), names.len() - 6) } else { names.join(", ") };
+                        para(cx, scene, &mut y, &format!("Saved in Ferrum during the turn ({}): {shown}", saved.len()), th.desc_fg, false);
+                    }
+                    if approx {
+                        para(cx, scene, &mut y, APPROX_TEXT, th.warning_icon, false);
+                    }
+                    if truncated {
+                        para(cx, scene, &mut y, "Too many files here to compare them all. Some changes are not listed (changes to Git and agent control files are).", th.warning_icon, false);
+                    }
+                }
+            }
+            para(cx, scene, &mut y, "What Ferrum checked", th.fg, true);
+            if c.evidence.is_empty() {
+                para(cx, scene, &mut y, "\u{2022} No test, build or check command ran in this turn.", th.warning_icon, false);
+            }
+            for e in &c.evidence {
+                let res = match e.passed {
+                    Some(true) => "passed",
+                    Some(false) => "failed",
+                    None => "result unknown",
+                };
+                para(cx, scene, &mut y, &format!("\u{2022} `{}` {res}{}", e.text, if e.claimed { " (the agent's word)" } else { "" }), th.fg, false);
+            }
+            let mut seen = std::collections::BTreeSet::new();
+            for f in &c.review.files {
+                for fact in &f.facts {
+                    if matches!(fact.risk, rv::Risk::NoneDetected { .. } | rv::Risk::TestsChanged | rv::Risk::NewDependency { .. } | rv::Risk::CallSite { .. }) && seen.insert(fact.reason.clone()) {
+                        para(cx, scene, &mut y, &format!("\u{2022} {}", fact.reason), th.fg, false);
+                    }
+                }
+            }
+            for (p, why) in &c.missing {
+                para(cx, scene, &mut y, &format!("\u{2022} {}: {why}", p.display()), th.warning_icon, false);
+            }
+            if let Some(cl) = &c.claim {
+                para(cx, scene, &mut y, &format!("{name} says (not checked):"), th.desc_fg, true);
+                let short: String = ferrum_agent::policy::reveal_text(&cl.chars().take(600).collect::<String>());
+                para(cx, scene, &mut y, &format!("\u{201c}{}\u{201d}", short.trim()), th.desc_fg, false);
+            }
         }
         y += m.px(6.0);
         // Files by risk
@@ -1059,7 +1163,7 @@ impl SidebarView for ReviewView {
                 y += m.px(18.0);
             }
             if f.file_class.collapsible() {
-                let l = text(cx, &format!("Provably {} \u{2014} collapsed", class_name(&f.file_class)), th.desc_fg, m.ui_small);
+                let l = text(cx, &format!("Proven {} only \u{2014} folded", class_name(&f.file_class).trim_end_matches(" only")), th.desc_fg, m.ui_small);
                 scene.draw_text_line(&l, Point::new(x + m.px(20.0), y), m.px(18.0));
                 y += m.px(18.0);
             }
@@ -1453,6 +1557,7 @@ impl ReviewView {
             Act::Revert => revert_turn_cmd(wb, cx, &Value::Null),
             Act::ReplayPrev => replay_cmd(wb, cx, &json!({"delta": -1})),
             Act::ReplayNext => replay_cmd(wb, cx, &json!({"delta": 1})),
+            Act::Details => self.show_checks = !self.show_checks,
             Act::ToggleFile(p) => {
                 let cur = self.expanded.get(&p).copied();
                 let first = wb.agent.review.cache.as_ref().and_then(|c| c.review.order.first().and_then(|&i| c.review.files.get(i)).map(|f| f.path == p)).unwrap_or(false);
@@ -1520,7 +1625,7 @@ impl ReviewView {
         if let Some(a) = wb.agent.review.last_action.clone() {
             para(cx, scene, &mut y, &a, th.fg);
         }
-        para(cx, scene, &mut y, "Ferrum kept the text of each file before and after; Revert File puts the text before back only while the file still has the text that was left.", th.desc_fg);
+        para(cx, scene, &mut y, "Revert File puts the earlier text back, only if the file has not changed since.", th.desc_fg);
         for (p, why) in &ext.omitted {
             para(cx, scene, &mut y, &format!("\u{2022} {p}: {why}"), th.warning_icon);
         }

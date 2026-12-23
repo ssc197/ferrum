@@ -638,7 +638,7 @@ fn ask_on(wb: &mut Workbench, folder: String, name: String, first: &str) {
 /// What turning the switch on means. Where a caller from outside the terminal is let in, it says so.
 fn question(first: &str, check: CallerCheck) -> String {
     let mut s = format!(
-        "{first}Any program you run in a terminal opened with New Terminal with Vault in this folder, an agent started there included, can then read from this service with your key, without asking you. It cannot change anything and never gets the key."
+        "{first}Any program in a Vault terminal of this folder, agents too, can then read from this service with your key without asking you. It cannot change anything and never gets the key."
     );
     if check != CallerCheck::Enforced {
         s.push_str("\n\n");
@@ -753,8 +753,8 @@ fn save_names(wb: &mut Workbench, folder: String, name: String, address: String,
 fn check_line(check: CallerCheck) -> &'static str {
     match check {
         CallerCheck::Enforced => "Vault terminals: only programs started in the terminal are let in",
-        CallerCheck::Observed => "Vault terminals: whether a caller belongs to the terminal is observed, not enforced yet",
-        CallerCheck::Missing => "Vault terminals: callers are not checked on this system; any program of yours that has the address can use it",
+        CallerCheck::Observed => "Vault terminals: callers from outside are noticed, not blocked yet",
+        CallerCheck::Missing => "Vault terminals: callers are not checked on this system. Any program of yours that has the address can use it",
     }
 }
 
@@ -765,18 +765,12 @@ pub fn view_lines(wb: &Workbench, template: &str) -> Vec<String> {
         return Vec::new();
     }
     let folder = super::folder_key(wb).unwrap_or_default();
-    let mut out = vec![
-        match is_on(wb, template) {
-            None => "Programs in Vault terminals may use it: unlock the vault to see",
-            Some(true) => "Programs in Vault terminals may use it: on for this folder (reads only)",
-            Some(false) => "Programs in Vault terminals may use it: off for this folder",
-        }
-        .to_string(),
-    ];
+    // (whether it is on is the card's switch)
+    let mut out = Vec::new();
     if let Some(u) = ui(wb).snap.as_deref().and_then(|s| used(s, &folder, template)) {
         if let Some(a) = &u.address {
             let fake = u.dummy.as_ref().map(|d| format!(", a fake key in {d}")).unwrap_or_default();
-            out.push(format!("Vault terminals: its address in {a}{fake}"));
+            out.push(format!("Vault terminals get its address in {a}{fake}."));
         }
         if u.on {
             out.push(check_line(callers(wb)).to_string());
@@ -841,7 +835,7 @@ mod tests {
 
     #[test]
     fn the_view_says_what_the_system_checks() {
-        assert!(check_line(CallerCheck::Observed).contains("observed, not enforced yet"));
+        assert!(check_line(CallerCheck::Observed).contains("noticed, not blocked yet"));
         assert!(check_line(CallerCheck::Missing).contains("not checked"));
         assert_eq!(check_line(CALLER_CHECK).contains("only programs started in the terminal"), cfg!(target_os = "linux"));
     }
@@ -850,8 +844,8 @@ mod tests {
     #[test]
     fn the_question_says_where_callers_are_not_checked() {
         assert!(question("Saved. ", CallerCheck::Observed).starts_with("Saved. Any program"));
-        assert!(question("", CallerCheck::Observed).ends_with("is observed, not enforced yet."));
-        assert!(question("", CallerCheck::Missing).ends_with("any program of yours that has the address can use it."));
+        assert!(question("", CallerCheck::Observed).ends_with("noticed, not blocked yet."));
+        assert!(question("", CallerCheck::Missing).ends_with("Any program of yours that has the address can use it."));
         assert!(question("", CallerCheck::Enforced).ends_with("never gets the key."));
     }
 

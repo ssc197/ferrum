@@ -1204,7 +1204,7 @@ fn a_key_in_any_name_box_is_cleared_and_a_mistyped_name_is_kept() {
 /// The form fix: after the first Save, the template's details say where the key goes.
 #[test]
 fn a_template_without_instances_says_how_to_add_one() {
-    const NEXT: &str = "No connection yet. Add one, with its key, with + on this row (Add Instance...).";
+    const NEXT: &str = "No key yet. Press + on this row to add one.";
     let details = |e: &Env, name: &str| -> Vec<String> {
         state(e, name)["vault"]["tree"]["list"].as_array().into_iter().flatten().filter(|r| r["kind"] == "Detail").map(|r| r["text"].as_str().unwrap_or_default().to_string()).collect()
     };

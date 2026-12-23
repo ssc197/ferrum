@@ -581,7 +581,7 @@ fn link(label: &str, command: &'static str) -> CRow {
 }
 
 fn row(kind: CKind, key: String, label: String, command: Option<(&'static str, Value)>) -> CRow {
-    CRow { kind, key, indent: 0, label, text: String::new(), state: CState::None, count: None, expanded: None, on: None, command }
+    CRow { kind, key, indent: 0, label, text: String::new(), state: CState::None, count: None, expanded: None, on: None, command, part: None }
 }
 
 /// The rows above the tree for the vault's state: no keyring and no vault, a locked
@@ -667,8 +667,8 @@ pub fn log_error_text(why: &str) -> String {
 /// The "changed outside Ferrum" row's sentence for a non-empty drift list: a vault of before
 /// the sealed copy existed is confirmed once; a changed row says agents keep the confirmed values; rows that are
 /// only unconfirmed get the milder sentence. It names no setting's value.
-pub const CHANGED_ROW: &str = "Some settings were changed outside Ferrum. Agents use the confirmed values until you review them.";
-pub const UNCONFIRMED_ROW: &str = "Some connections are not confirmed for agents yet.";
+pub const CHANGED_ROW: &str = "Settings were changed outside Ferrum. Agents use the confirmed ones until you review them.";
+pub const UNCONFIRMED_ROW: &str = "Some keys are not confirmed for agents yet.";
 pub const REVIEW_LINK: &str = "Review and confirm";
 /// The row's second link: the list with Restore · Cancel.
 pub const RESTORE_LINK: &str = "Restore Confirmed Settings...";

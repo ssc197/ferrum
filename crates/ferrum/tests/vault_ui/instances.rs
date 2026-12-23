@@ -66,7 +66,7 @@ fn details(e: &Env, name: &str, key: &str) -> Vec<String> {
     let st = state(e, name);
     let list = st["vault"]["tree"]["list"].as_array().cloned().unwrap_or_default();
     let Some(at) = list.iter().position(|r| r["key"] == key) else { return Vec::new() };
-    list[at + 1..].iter().take_while(|r| r["kind"] == "Detail").map(|r| r["text"].as_str().unwrap_or_default().to_string()).collect()
+    list[at + 1..].iter().skip_while(|r| matches!(r["kind"].as_str(), Some("CardTitle" | "CardText" | "Choice"))).take_while(|r| r["kind"] == "Detail").map(|r| r["text"].as_str().unwrap_or_default().to_string()).collect()
 }
 
 /// The instance `reference` in `connections.json`.

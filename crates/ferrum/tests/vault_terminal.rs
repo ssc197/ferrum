@@ -662,12 +662,16 @@ fn the_view_says_whether_terminals_may_use_the_key() {
     let select = |k: &str| cmd("vault.test.select", json!({"key": k})) + "settle\nwait 200\n";
     let s = format!("{SHOWN}{}{}{}{}{}", unlock(), select("t:staging-api"), dump(&e, "on.json"), select("t:off"), dump(&e, "off.json"));
     passes(run(&e, &s));
-    let details = |f: &str| state(&e, f)["vault"]["tree"]["list"].as_array().into_iter().flatten().filter(|r| r["kind"] == "Detail").filter_map(|r| r["text"].as_str().map(str::to_string)).collect::<Vec<_>>().join(" ");
+    let rows = |f: &str| state(&e, f)["vault"]["tree"]["list"].as_array().cloned().unwrap_or_default();
+    let details = |f: &str| rows(f).iter().filter(|r| r["kind"] == "Detail").filter_map(|r| r["text"].as_str().map(str::to_string)).collect::<Vec<_>>().join(" ");
+    // the key's card holds its switch
+    let switch = |f: &str| rows(f).iter().find(|r| r["kind"] == "Choice" && r["label"] == ferrum::vault::card::TERMINALS).map(|r| r["on"].clone());
     let on = details("on.json");
-    for w in ["Programs in Vault terminals may use it: on for this folder", "its address in STRIPE_BASE_URL", "only programs started in the terminal are let in"] {
+    for w in ["its address in STRIPE_BASE_URL", "only programs started in the terminal are let in"] {
         assert!(on.contains(w), "{w}: {on}");
     }
-    assert!(details("off.json").contains("Programs in Vault terminals may use it: off for this folder"), "{}", details("off.json"));
+    assert_eq!(switch("on.json"), Some(json!(true)));
+    assert_eq!(switch("off.json"), Some(json!(false)));
 }
 
 // ------------------------------------------------------------------ idle

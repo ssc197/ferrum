@@ -1525,11 +1525,11 @@ impl NoticeKind {
     /// agent's call).
     pub fn row(self) -> (&'static str, &'static str, &'static str) {
         match self {
-            NoticeKind::NothingOn => ("Claude Code asked for your connections. None is turned on for this folder.", "Choose connections...", OPEN_VAULT),
-            NoticeKind::Locked => ("Claude Code asked for your connections. The vault is locked.", "Unlock...", UNLOCK_VAULT),
-            NoticeKind::NotOpen => ("Claude Code asked for your connections. The vault is not open in this window.", "Open the vault...", UNLOCK_VAULT),
-            NoticeKind::NoVault => ("Claude Code asked for your connections. There is no vault yet.", "Set up the vault...", OPEN_VAULT),
-            NoticeKind::Failed => ("Claude Code asked for your connections. The vault could not be opened.", "Show the vault...", OPEN_VAULT),
+            NoticeKind::NothingOn => ("Claude Code asked for your keys. None is on for this folder.", "Choose keys...", OPEN_VAULT),
+            NoticeKind::Locked => ("Claude Code asked for your keys. The vault is locked.", "Unlock...", UNLOCK_VAULT),
+            NoticeKind::NotOpen => ("Claude Code asked for your keys. The vault is not open in this window.", "Open the vault...", UNLOCK_VAULT),
+            NoticeKind::NoVault => ("Claude Code asked for your keys. There is no vault yet.", "Set up the vault...", OPEN_VAULT),
+            NoticeKind::Failed => ("Claude Code asked for your keys. The vault could not be opened.", "Show the vault...", OPEN_VAULT),
         }
     }
 }
@@ -2401,6 +2401,7 @@ mod tests {
             reason: Some("zz-card-reason".into()),
             added_after_grant: false, // (the new CardFacts member added_after_grant, before offer_reads_grant)
             budget: None,
+            single_environment: false,
             offer_reads_grant: false,
             path_rule: None,
             allow_path: None,

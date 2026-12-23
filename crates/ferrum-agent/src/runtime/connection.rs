@@ -72,6 +72,8 @@ impl McpEnd {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct ConnectionCard {
     pub reference: String,
+    /// What the card's title calls it: the key alone where it has one environment.
+    pub name: String,
     pub method: String,
     pub url: String,
     pub headers: Vec<(String, String)>,

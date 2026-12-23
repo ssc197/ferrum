@@ -220,7 +220,7 @@ pub fn card_of(facts: &CardFacts, agent_name: &str, rpc_id: &str) -> ConnectionC
         shown.push(NOT_TEXT.to_string());
     }
     if facts.treated_as_read {
-        shown.push("Treated as a read by this template's rule".to_string());
+        shown.push("This key's rules count this as a read".to_string());
     }
     shown.extend(cut);
     let reason = facts.reason.as_deref().map(|r| {
@@ -238,6 +238,9 @@ pub fn card_of(facts: &CardFacts, agent_name: &str, rpc_id: &str) -> ConnectionC
         if projects {
             // A grant covers the projects there are when it is given
             format!("Always Allow Reads of {template} {env} in This Folder (Every Project Now)")
+        } else if env == "default" && facts.single_environment {
+            // a key's one unnamed environment is the key itself
+            format!("Always Allow Reads of {template} in This Folder")
         } else {
             format!("Always Allow Reads of {template} {env} in This Folder")
         }
@@ -245,6 +248,10 @@ pub fn card_of(facts: &CardFacts, agent_name: &str, rpc_id: &str) -> ConnectionC
     let write = facts.write || facts.deletes;
     ConnectionCard {
         reference: one_line(&facts.reference),
+        name: one_line(match facts.reference.split_once('/') {
+            Some((key, env)) if facts.single_environment && env == "default" => key,
+            _ => &facts.reference,
+        }),
         method: one_line(&facts.method),
         url: one_line(&facts.url),
         headers: facts.agent_headers.iter().map(|(k, v)| (one_line(k), one_line(v))).collect(),
@@ -278,6 +285,7 @@ pub fn budget_fact(template: &str, b: &ferrum_vault::service::Budget) -> String 
 pub fn limit_card(made: u32, rpc_id: &str) -> ConnectionCard {
     ConnectionCard {
         reference: String::new(),
+        name: String::new(),
         method: String::new(),
         url: String::new(),
         headers: Vec::new(),
@@ -301,7 +309,7 @@ pub fn limit_card(made: u32, rpc_id: &str) -> ConnectionCard {
 /// The fact of a read card whose instance was added after the folder's reads grant was given
 /// (a grant covers the instances it was given for; "Always Allow Reads"
 /// gives it again for every instance there is then).
-pub const ADDED_AFTER_GRANT: &str = "This connection was added after reads were allowed for this folder.";
+pub const ADDED_AFTER_GRANT: &str = "This key was added after you allowed reads here.";
 
 /// What an answered limit card says: what the user chose, as a fact (never a button's words).
 pub const LIMIT_STOPPED: &str = "Stopped";
@@ -579,7 +587,7 @@ fn walk(cx: &mut Cx, m: &Metrics, r: Rect, c: &ConnectionCard, typed: &str, focu
         let tag = c.protected.then(|| cx.text().shape("protected", FontId::UI, m.ui_small, th.state_warning));
         let tag_w = tag.as_ref().map_or(0.0, |t| t.width() + m.px(12.0) + m.px(8.0));
         let tw = (inner - dot - m.px(8.0) - tag_w).max(m.px(20.0));
-        let t = crate::view_kit::ellipsize(cx, &format!("Send a request to {}?", c.reference), crate::workbench::UI_SEMIBOLD, m.ui, tw, th.text_strong);
+        let t = crate::view_kit::ellipsize(cx, &format!("Send a request to {}?", c.name), crate::workbench::UI_SEMIBOLD, m.ui, tw, th.text_strong);
         let tx = x + dot + m.px(8.0);
         scene.draw_text_line(&t, Point::new(tx, y), m.px(20.0));
         if let Some(tl) = tag {
@@ -1147,6 +1155,7 @@ mod tests {
             proposed: None, // (the new CardFacts member proposed, before reason)
             reason: Some("make\u{202e} it".into()),
             added_after_grant: false, // (the new CardFacts member added_after_grant, before offer_reads_grant)
+            single_environment: false,
             offer_reads_grant: false,
             path_rule: None,
             allow_path: None,
@@ -1280,6 +1289,20 @@ mod tests {
         f.template = "plain".into();
         assert_eq!(card_of(&f, "Claude Code", "7").reads_grant_label.as_deref(), Some("Always Allow Reads of plain tst in This Folder"));
         assert!(!card_of(&f, "Claude Code", "7").facts.iter().any(|x| x.ends_with("bytes")), "no body, no size");
+    }
+
+    #[test]
+    fn default_is_left_out_of_the_name_only_for_a_key_with_one_environment() {
+        let mut f = facts();
+        (f.write, f.method, f.body, f.body_bytes, f.offer_reads_grant) = (false, "GET".into(), None, 0, true);
+        (f.reference, f.template, f.environment) = ("plain/default".into(), "plain".into(), "default".into());
+        // `default` beside `prod`: the environment has to stay in both
+        let c = card_of(&f, "Claude Code", "7");
+        assert_eq!((c.name.as_str(), c.reads_grant_label.as_deref()), ("plain/default", Some("Always Allow Reads of plain default in This Folder")));
+        f.single_environment = true;
+        let c = card_of(&f, "Claude Code", "7");
+        assert_eq!((c.name.as_str(), c.reads_grant_label.as_deref()), ("plain", Some("Always Allow Reads of plain in This Folder")));
+        assert_eq!(c.reference, "plain/default", "what is called is unchanged");
     }
 
     #[test]

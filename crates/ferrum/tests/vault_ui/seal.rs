@@ -17,8 +17,8 @@ const STAGE: &str = "catalogs/catalog/stage";
 const PAIR: [(&str, &str); 2] = [("public_key", "pk-zq7canary-1-0123456789"), ("secret_key", "sk-zq7canary-1-0123456789")];
 const MARK: &str = "zq7canary";
 const PAINTED: &str = "wait-for 15000 /vault/tree/painted > 0\n";
-const CHANGED_ROW: &str = "Some settings were changed outside Ferrum. Agents use the confirmed values until you review them.";
-const UNCONFIRMED_ROW: &str = "Some connections are not confirmed for agents yet.";
+const CHANGED_ROW: &str = "Settings were changed outside Ferrum. Agents use the confirmed ones until you review them.";
+const UNCONFIRMED_ROW: &str = "Some keys are not confirmed for agents yet.";
 const ONCE_ROW: &str = "Ferrum now protects these settings. Review and confirm them once.";
 /// Opens Review and confirm (what the row's link runs) and waits for its list.
 const REVIEW: &str = "cmd vault.confirmSettings {}\nwait-for 5000 /modal/message contains \"changed outside Ferrum:\"\nsettle\n"; // The message counts the rows
@@ -621,7 +621,7 @@ fn a_switch_turned_off_while_locked_says_so_until_the_vault_opens() {
     const SAID: &str = "Off until Ferrum closes. Unlock to make it permanent.";
     let a = state(&e, "a.json");
     assert!(a["notifications"].as_array().unwrap().iter().any(|n| n == SAID), "{}", a["notifications"]);
-    let lines = |name: &str| rows(&e, name).iter().filter(|r| r["kind"] == "Detail").map(|r| r["text"].as_str().unwrap_or_default().to_string()).collect::<Vec<_>>();
+    let lines = |name: &str| rows(&e, name).iter().filter(|r| matches!(r["kind"].as_str(), Some("Detail" | "CardText"))).map(|r| r["text"].as_str().unwrap_or_default().to_string()).collect::<Vec<_>>();
     assert!(lines("a.json").iter().any(|l| l == SAID), "{:?}", lines("a.json"));
     assert!(!lines("b.json").iter().any(|l| l == SAID), "the vault opened: it is permanent");
     assert!(copy_of(&e).unwrap().folders.get(&ws).is_none_or(|f| f.on.is_empty()), "the copy dropped it at the open");
@@ -797,11 +797,11 @@ fn bound_keys_never_answer_a_vault_question() {
 /// launch is off (`ferrum.agent.claude.projectSettings`) they still say that agents need it.
 #[test]
 fn the_template_details_say_why_agents_cannot_use_connections() {
-    const NOT_VERIFIED: &str = "Agents cannot use connections in this build yet: Claude Code's attachment is not verified.";
+    const NOT_VERIFIED: &str = "Agents cannot use keys in this test run.";
     const SCRIPTED_RELEASE: &str = "Agents cannot use connections in a scripted run of a release build.";
-    const SAFE_LAUNCH: &str = "Agents can use connections only with Claude Code's safe launch (Settings: Claude Code project settings off).";
+    const SAFE_LAUNCH: &str = "Agents can use keys only with Claude Code's safe launch (setting: Claude Code project settings off).";
     let template_details = |e: &Env, name: &str| -> Vec<String> {
-        rows(e, name).iter().filter(|r| r["kind"] == "Detail").map(|r| r["text"].as_str().unwrap_or_default().to_string()).collect()
+        rows(e, name).iter().filter(|r| matches!(r["kind"].as_str(), Some("Detail" | "CardText"))).map(|r| r["text"].as_str().unwrap_or_default().to_string()).collect()
     };
     let select = format!("{}wait-for 5000 /vault/tree/selected == \"t:catalogs\"\nsettle\n", cmd("vault.test.select", json!({"key": "t:catalogs"})));
     let e = env();
@@ -873,9 +873,9 @@ fn a_bound_turn_on_only_opens_the_guarded_question() {
 /// do not.
 #[test]
 fn the_template_details_say_agent_mode_cannot_use_connections() {
-    const IN_AGENT_MODE: &str = "Agents in Agent Mode cannot use connections. Turn on Vault in Agent Mode at the top of this view to allow it."; // (the sentence says how to allow it)
+    const IN_AGENT_MODE: &str = "Agent Mode chats cannot use keys. To allow it, turn on Vault in Agent Mode above."; // (the sentence says how to allow it)
     let template_details = |e: &Env, name: &str| -> Vec<String> {
-        rows(e, name).iter().filter(|r| r["kind"] == "Detail").map(|r| r["text"].as_str().unwrap_or_default().to_string()).collect()
+        rows(e, name).iter().filter(|r| matches!(r["kind"].as_str(), Some("Detail" | "CardText"))).map(|r| r["text"].as_str().unwrap_or_default().to_string()).collect()
     };
     let select = format!("{}wait-for 5000 /vault/tree/selected == \"t:catalogs\"\nsettle\n", cmd("vault.test.select", json!({"key": "t:catalogs"})));
     let e = env();
@@ -1624,10 +1624,10 @@ fn run_agent_mode_in(e: &Env, script: &str, folder: &std::path::Path, root: &std
 #[cfg(unix)]
 #[test]
 fn the_template_details_say_what_agent_mode_allows() {
-    const OFF: &str = "Agents in Agent Mode cannot use connections. Turn on Vault in Agent Mode at the top of this view to allow it.";
-    const SCRATCH: &str = "Chats without a project cannot use connections.";
+    const OFF: &str = "Agent Mode chats cannot use keys. To allow it, turn on Vault in Agent Mode above.";
+    const SCRATCH: &str = "Chats without a project cannot use keys.";
     let template_details = |e: &Env, name: &str| -> Vec<String> {
-        rows(e, name).iter().filter(|r| r["kind"] == "Detail").map(|r| r["text"].as_str().unwrap_or_default().to_string()).collect()
+        rows(e, name).iter().filter(|r| matches!(r["kind"].as_str(), Some("Detail" | "CardText"))).map(|r| r["text"].as_str().unwrap_or_default().to_string()).collect()
     };
     let select = format!("{}wait-for 5000 /vault/tree/selected == \"t:catalogs\"\nsettle\n", cmd("vault.test.select", json!({"key": "t:catalogs"})));
     let agent = "cmd ferrum.mode.agent\nwait-for 10000 /mode == \"agent\"\ncmd workbench.view.vault\nsettle\n";
