@@ -272,8 +272,8 @@ fn first_run_panel_explains_missing_and_signed_out_agents() {
     for (name, body) in [("claude-agent-acp", "exit 0"), ("claude", "echo '{\"loggedIn\": false}'")] {
         let f = bin.join(name);
         std::fs::write(&f, format!("#!/bin/sh\n{body}\n")).unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o755)).unwrap();
+        #[cfg(unix)]
+        std::fs::set_permissions(&f, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
     }
     let s = format!("key ctrl+alt+i\nwait-for 15000 /agent/availKind/codex != \"detecting\"\nwait 100\n{SUBMIT}wait 100\n{}", dump(&e, "a.json"));
     let (code, out) = run(&e, &s, &[&p(&e.ws)]);

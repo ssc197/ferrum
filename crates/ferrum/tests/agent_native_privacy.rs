@@ -5,6 +5,7 @@
 // Probes kept as written (style lints do not apply).
 #![allow(clippy::all)]
 
+mod fake_program;
 #[path = "agent_env/mod.rs"]
 mod agent_env;
 
@@ -20,7 +21,7 @@ fn env_claude(script: Value) -> Env {
     let e = env_with(true, "generic", json!([]), json!({"ferrum.agent.defaultAgent": "claude-code"}));
     let bin = e.root.join("bin");
     std::fs::create_dir_all(&bin).unwrap();
-    std::os::unix::fs::symlink(FAKE_CLAUDE, bin.join("claude")).unwrap();
+    fake_program::install(FAKE_CLAUDE, bin.join("claude")).unwrap();
     std::fs::write(bin.join("claude.json"), script.to_string().replace("$ROOT", &e.ws.to_string_lossy())).unwrap();
     e
 }

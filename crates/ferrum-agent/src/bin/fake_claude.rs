@@ -819,6 +819,8 @@ pub fn main() {
     let after = |flag: &str| args.iter().position(|a| a == flag).and_then(|i| args.get(i + 1)).cloned();
     let sid = after("--session-id").or_else(|| after("--resume")).unwrap_or_else(|| "no-session".into());
     let argv0 = std::env::args().next().unwrap_or_default();
+    // on Windows a copy stands in for the link: `claude.exe` reads `claude.json`
+    let argv0 = argv0.strip_suffix(".exe").map(str::to_owned).unwrap_or(argv0);
     let default_script = std::env::var_os("FAKE_CLAUDE_SCRIPT").is_none();
     let script_path = std::env::var("FAKE_CLAUDE_SCRIPT").unwrap_or_else(|_| format!("{argv0}.json"));
     let script = std::fs::read_to_string(&script_path).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or(json!({}));

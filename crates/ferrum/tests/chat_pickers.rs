@@ -4,6 +4,7 @@
 //! anchored to the control. The command palette routes still open the Quick Pick.
 //! Fixture index and session store under a temporary HOME; the fake agents only.
 
+mod fake_program;
 #[path = "agent_env/mod.rs"]
 mod agent_env;
 
@@ -64,7 +65,7 @@ fn env_claude() -> Env {
     let e = env_with(true, "generic", json!([]), json!({"ferrum.agent.defaultAgent": "claude-code"}));
     let bin = e.root.join("bin");
     std::fs::create_dir_all(&bin).unwrap();
-    let _ = std::os::unix::fs::symlink(FAKE_CLAUDE, bin.join("claude"));
+    let _ = fake_program::install(FAKE_CLAUDE, bin.join("claude"));
     std::fs::write(bin.join("claude.json"), json!({"turns": [[{"text": "Resumed reply"}]]}).to_string()).unwrap();
     let ws = p(&e.ws);
     let other = p(&e.root.join("other"));

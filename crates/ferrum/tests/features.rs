@@ -1026,7 +1026,6 @@ fn agents_off_refuses_every_starter_by_name() {
 #[cfg(target_os = "linux")]
 #[test]
 fn a_registered_routine_never_reaches_the_real_scheduler() {
-    use std::os::unix::fs::PermissionsExt;
     let (_d, ws, _a, _b) = two_files();
     let w = ws.to_str().unwrap();
     let scratch = tempfile::tempdir().unwrap();
@@ -1037,7 +1036,8 @@ fn a_registered_routine_never_reaches_the_real_scheduler() {
     for (name, code) in [("systemctl", 1), ("crontab", 0)] {
         let p = bin.join(name);
         std::fs::write(&p, format!("#!/bin/sh\necho \"{name} $*\" >> '{}'\ncat > /dev/null\nexit {code}\n", calls.display())).unwrap();
-        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        #[cfg(unix)]
+        std::fs::set_permissions(&p, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
     }
     let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
     let local_extra = format!(r#", "id": "r0000000000f3", "routine": {}"#, routine_json(None));
@@ -1055,7 +1055,6 @@ fn a_registered_routine_never_reaches_the_real_scheduler() {
 #[cfg(target_os = "linux")]
 #[test]
 fn a_start_with_agents_off_takes_the_routines_out_of_the_scheduler() {
-    use std::os::unix::fs::PermissionsExt;
     let (_d, ws, _a, _b) = two_files();
     let w = ws.to_str().unwrap();
     let scratch = tempfile::tempdir().unwrap();
@@ -1071,7 +1070,8 @@ fn a_start_with_agents_off_takes_the_routines_out_of_the_scheduler() {
     for name in ["systemctl", "crontab"] {
         let p = bin.join(name);
         std::fs::write(&p, format!("#!/bin/sh\necho \"{name} $*\" >> '{}'\nexit 1\n", calls.display())).unwrap();
-        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        #[cfg(unix)]
+        std::fs::set_permissions(&p, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
     }
     let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
     let envs = [("FERRUM_ROUTINES_OS_LOG", log.to_str().unwrap()), ("PATH", path.as_str())];

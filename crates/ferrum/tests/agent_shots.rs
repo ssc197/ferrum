@@ -1,6 +1,7 @@
 //! Screenshots of the agent UI (run manually; inspect the PNGs):
 //! `FERRUM_SHOTS=/some/dir cargo test -p ferrum --test agent_shots -- --ignored`.
 
+mod fake_program;
 #[path = "agent_env/mod.rs"]
 mod agent_env;
 
@@ -137,7 +138,7 @@ fn agent_screenshots() {
     let e = env_with(true, "generic", json!([]), json!({"ferrum.agent.defaultAgent": "claude-code", "workbench.colorTheme": "Default Dark Modern"}));
     let bin = e.root.join("bin");
     std::fs::create_dir_all(&bin).unwrap();
-    std::os::unix::fs::symlink(std::path::Path::new(env!("CARGO_BIN_EXE_ferrum")).with_file_name("fake_claude"), bin.join("claude")).unwrap();
+    fake_program::install(std::path::Path::new(env!("CARGO_BIN_EXE_ferrum")).with_file_name("fake_claude"), bin.join("claude")).unwrap();
     std::fs::create_dir_all(e.ws.join(".claude/hooks")).unwrap();
     std::fs::write(
         e.ws.join(".claude/settings.json"),
@@ -178,7 +179,7 @@ fn auto_mode_screenshots() {
     let e = env_with(true, "generic", json!([]), json!({"ferrum.agent.defaultAgent": "claude-code", "workbench.colorTheme": "Default Dark Modern"}));
     let bin = e.root.join("bin");
     std::fs::create_dir_all(&bin).unwrap();
-    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_ferrum-fake-claude"), bin.join("claude")).unwrap();
+    fake_program::install(env!("CARGO_BIN_EXE_ferrum-fake-claude"), bin.join("claude")).unwrap();
     std::fs::write(bin.join("claude.json"), json!({"turns": [[{"text": "Hello."}], [ask]]}).to_string().replace("$ROOT", &e.ws.to_string_lossy())).unwrap();
     std::fs::create_dir_all(e.ws.join("src")).unwrap();
     std::fs::write(e.ws.join("src/main.rs"), "fn main() {\n    println!(\"hello\");\n}\n").unwrap();

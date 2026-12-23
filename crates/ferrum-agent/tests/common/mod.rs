@@ -205,8 +205,11 @@ impl Host for MemHost {
         if term.exit.is_none()
             && let Ok(Some(s)) = term.child.try_wait()
         {
-            use std::os::unix::process::ExitStatusExt;
-            term.exit = Some(TermExit { code: s.code(), signal: s.signal() });
+            #[cfg(unix)]
+            let signal = std::os::unix::process::ExitStatusExt::signal(&s);
+            #[cfg(not(unix))]
+            let signal = None;
+            term.exit = Some(TermExit { code: s.code(), signal });
         }
         term.exit
     }

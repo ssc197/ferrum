@@ -130,12 +130,12 @@ pub fn hex(s: &str) -> String {
 
 /// Write the fakes into `dir` (created) and return it (to go first on `PATH`).
 pub fn install(dir: &Path) -> PathBuf {
-    use std::os::unix::fs::PermissionsExt;
     std::fs::create_dir_all(dir).unwrap();
     for (name, text) in [("ssh", FAKE_SSH), ("docker", FAKE_DOCKER)] {
         let p = dir.join(name);
         std::fs::write(&p, text).unwrap();
-        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        #[cfg(unix)]
+        std::fs::set_permissions(&p, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
     }
     dir.to_path_buf()
 }

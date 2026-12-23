@@ -409,7 +409,7 @@ pub fn detected(wb: &mut Workbench) {
             }
         }
         RowState::NotInstalled => {
-            wb.agent.welcome.note = Some(format!("{name} was still not found. If you just installed it, open a new window so Ferrum sees the updated PATH."));
+            wb.agent.welcome.note = Some(format!("{name} was still not found. If you just installed it, close every Ferrum window and start Ferrum again, so that it sees the updated PATH."));
             if wb.agent.welcome.forced || !wb.agent.settings.default_chosen {
                 wb.agent.welcome.step = Some(Screen::Install(id));
             }

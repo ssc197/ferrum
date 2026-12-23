@@ -4,6 +4,7 @@
 //! marked), the image size cap, the payload the fake `claude` / fake `codex` received, the
 //! WSL path translation (also through `ferrum-server` as `agent_remote::attach_suite`).
 
+mod fake_program;
 #[path = "agent_env/mod.rs"]
 mod agent_env;
 
@@ -19,7 +20,7 @@ fn claude_env() -> Env {
     let e = env_with(true, "generic", json!([]), json!({"ferrum.agent.defaultAgent": "claude-code"}));
     let bin = e.root.join("bin");
     std::fs::create_dir_all(&bin).unwrap();
-    std::os::unix::fs::symlink(FAKE_CLAUDE, bin.join("claude")).unwrap();
+    fake_program::install(FAKE_CLAUDE, bin.join("claude")).unwrap();
     std::fs::write(bin.join("claude.json"), "{}").unwrap();
     std::fs::write(e.ws.join("a.txt"), "alpha\n").unwrap();
     std::fs::write(e.ws.join("b.txt"), "beta\n").unwrap();
@@ -174,7 +175,7 @@ fn codex_gets_an_image_as_a_data_url() {
     let e = env_with(true, "generic", json!([]), json!({"ferrum.agent.defaultAgent": "codex"}));
     let bin = e.root.join("bin");
     std::fs::create_dir_all(&bin).unwrap();
-    std::os::unix::fs::symlink(FAKE_CODEX, bin.join("codex")).unwrap();
+    fake_program::install(FAKE_CODEX, bin.join("codex")).unwrap();
     std::fs::write(bin.join("codex.json"), json!({"log": true, "turns": [[{"text": "seen"}]]}).to_string()).unwrap();
     png(&e.root.join("clip.png"));
     let s = format!(
@@ -215,6 +216,7 @@ fn wsl_paths_dropped_on_the_chat() {
 
 /// A link in the folder to a secret is judged by what it points to, also in a WSL
 /// window (the server's facts of the path: its real location), never by its name alone.
+#[cfg(unix)]
 #[test]
 fn a_link_to_a_secret_is_not_attached_locally_or_on_the_remote_host() {
     let e = claude_env();
@@ -361,7 +363,7 @@ fn the_at_list_of_an_empty_folder_says_so() {
     let e = env_with(true, "generic", json!([]), json!({"ferrum.agent.defaultAgent": "claude-code"}));
     let bin = e.root.join("bin");
     std::fs::create_dir_all(&bin).unwrap();
-    std::os::unix::fs::symlink(FAKE_CLAUDE, bin.join("claude")).unwrap();
+    fake_program::install(FAKE_CLAUDE, bin.join("claude")).unwrap();
     std::fs::write(bin.join("claude.json"), "{}").unwrap();
     for d in std::fs::read_dir(&e.ws).unwrap().flatten() {
         let _ = std::fs::remove_file(d.path());

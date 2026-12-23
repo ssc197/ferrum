@@ -8,6 +8,7 @@
 //! host). A fixed clock (`FERRUM_ROUTINES_NOW`) and a fixed zone (`TZ`); no network, no
 //! model.
 
+mod fake_program;
 #[path = "agent_env/mod.rs"]
 mod agent_env;
 
@@ -33,7 +34,7 @@ fn setup(claude_turns: Value) -> Env {
     std::fs::write(e.ws.join("a.txt"), "hello world\n").unwrap();
     let bin = e.root.join("bin");
     std::fs::create_dir_all(&bin).unwrap();
-    std::os::unix::fs::symlink(FAKE_CLAUDE, bin.join("claude")).unwrap();
+    fake_program::install(FAKE_CLAUDE, bin.join("claude")).unwrap();
     std::fs::write(bin.join("claude.json"), json!({"turns": claude_turns}).to_string()).unwrap();
     std::fs::create_dir_all(e.root.join("home")).unwrap();
     e
@@ -357,7 +358,7 @@ fn run_now_from_the_window_and_the_run_lands_in_review() {
 fn codex_cloud_list_diff_and_apply_through_the_fake() {
     let e = setup(json!([]));
     let bin = e.root.join("bin");
-    std::os::unix::fs::symlink(FAKE_CODEX, bin.join("codex")).unwrap();
+    fake_program::install(FAKE_CODEX, bin.join("codex")).unwrap();
     let diff = "diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-hello world\n+hello cloud\n";
     std::fs::write(
         bin.join("codex.json"),
@@ -499,7 +500,7 @@ fn screenshots() {
     let _lock = st.lock_run(&g.id).unwrap().unwrap();
     // Codex Cloud tasks and Claude Code's own routines from the fakes
     let bin = e.root.join("bin");
-    std::os::unix::fs::symlink(FAKE_CODEX, bin.join("codex")).unwrap();
+    fake_program::install(FAKE_CODEX, bin.join("codex")).unwrap();
     std::fs::write(bin.join("codex.json"), json!({"cloud": {"list": {"tasks": [
         {"id": "task_e_6a1", "title": "Fix the flaky watcher test", "status": "ready", "environment_label": "ferrum", "summary": {"files_changed": 2, "lines_added": 14, "lines_removed": 3}},
         {"id": "task_e_6a2", "title": "Document the routines store", "status": "pending", "environment_label": "ferrum"}
@@ -541,7 +542,7 @@ fn sections(s: &Value) -> Vec<String> {
 fn with_cloud_fakes(e: &Env, tasks: Value, claude_print: &str) {
     let bin = e.root.join("bin");
     let _ = std::fs::remove_file(bin.join("codex"));
-    std::os::unix::fs::symlink(FAKE_CODEX, bin.join("codex")).unwrap();
+    fake_program::install(FAKE_CODEX, bin.join("codex")).unwrap();
     std::fs::write(bin.join("codex.json"), json!({"cloud": {"list": {"tasks": tasks, "cursor": null}}}).to_string()).unwrap();
     let mut sc: Value = serde_json::from_str(&std::fs::read_to_string(bin.join("claude.json")).unwrap()).unwrap();
     sc["print"] = json!(claude_print);

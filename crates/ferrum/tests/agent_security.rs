@@ -45,8 +45,8 @@ fn pid_after(text: &str, tag: &str) -> Option<u32> {
 
 fn exec_file(f: &Path, body: &str) {
     std::fs::write(f, body).unwrap();
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(f, std::fs::Permissions::from_mode(0o755)).unwrap();
+    #[cfg(unix)]
+    std::fs::set_permissions(f, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
 }
 
 /// Run the app with a custom PATH and working directory (detection tests).

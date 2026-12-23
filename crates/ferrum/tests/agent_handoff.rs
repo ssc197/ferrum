@@ -7,6 +7,7 @@
 //! `--append-system-prompt-file` and the gate asking again after it changed. With the fake
 //! `claude` and the fake `codex`; also through `ferrum-server` (`agent_remote::handoff_suite`).
 
+mod fake_program;
 #[path = "agent_env/mod.rs"]
 mod agent_env;
 
@@ -32,7 +33,7 @@ fn claude_env(script: Value, settings: Value) -> Env {
     let e = env_with(true, "generic", json!([]), s);
     let bin = e.root.join("bin");
     std::fs::create_dir_all(&bin).unwrap();
-    std::os::unix::fs::symlink(FAKE_CLAUDE, bin.join("claude")).unwrap();
+    fake_program::install(FAKE_CLAUDE, bin.join("claude")).unwrap();
     std::fs::write(bin.join("claude.json"), script.to_string().replace("$ROOT", &e.ws.to_string_lossy())).unwrap();
     std::fs::write(e.ws.join("a.txt"), "one\ntwo\n").unwrap();
     e
@@ -70,7 +71,7 @@ fn the_meter_shows_what_codex_reports() {
     let e = env_with(true, "generic", json!([]), json!({"ferrum.agent.defaultAgent": "codex"}));
     let bin = e.root.join("bin");
     std::fs::create_dir_all(&bin).unwrap();
-    std::os::unix::fs::symlink(FAKE_CODEX, bin.join("codex")).unwrap();
+    fake_program::install(FAKE_CODEX, bin.join("codex")).unwrap();
     std::fs::write(bin.join("codex.json"), json!({"log": true, "usage_model": {"base": 10000, "per_turn": 50000, "window": 250000}}).to_string()).unwrap();
     let s = format!("{OPEN_CODEX}{}{}settle\n{}", submit("one"), turn_done(0), dump(&e, "m.json"));
     ok(&e, &s);
@@ -146,6 +147,7 @@ fn the_gauge_opens_a_popover_and_only_its_button_hands_off() {
 
 const NOTES_400: &str = "w ";
 
+#[cfg(unix)]
 #[test]
 fn a_manual_handoff_end_to_end() {
     let long_notes: String = (0..400).map(|i| format!("note{i}{NOTES_400}")).collect();
@@ -215,7 +217,7 @@ type ADDED-BY-USER\ncmd workbench.action.chat.continueHandoff\nwait-for 5000 /ch
 fn a_handoff_continues_with_another_agent() {
     let e = claude_env(json!({"usage": {"base": 20000, "per_turn": 30000, "window": 200000}, "notes": "Goal: rename. Next: tests.", "turns": [[{"text": "renamed"}]]}), json!({"ferrum.agent.addedAgents": ["claude-code", "codex"]}));
     let bin = e.root.join("bin");
-    std::os::unix::fs::symlink(FAKE_CODEX, bin.join("codex")).unwrap();
+    fake_program::install(FAKE_CODEX, bin.join("codex")).unwrap();
     std::fs::write(bin.join("codex.json"), json!({"log": true, "turns": [[{"text": "Codex took over"}]]}).to_string()).unwrap();
     let s = format!(
         "{OPEN_CLAUDE}wait-for 60000 /agent/availKind/codex == \"ready\"\nwait-for 60000 /agent/availKind/fake == \"ready\"\n{}{}cmd workbench.action.chat.handoff\nwait-for 20000 /agent/handoff/stage == \"review\"\nsettle\n\
@@ -266,7 +268,7 @@ fn the_codex_notes_request_runs_read_only() {
     let e = env_with(true, "generic", json!([]), json!({"ferrum.agent.defaultAgent": "codex"}));
     let bin = e.root.join("bin");
     std::fs::create_dir_all(&bin).unwrap();
-    std::os::unix::fs::symlink(FAKE_CODEX, bin.join("codex")).unwrap();
+    fake_program::install(FAKE_CODEX, bin.join("codex")).unwrap();
     std::fs::write(bin.join("codex.json"), json!({"log": true, "notes": "Codex notes here.", "usage_model": {"base": 10000, "per_turn": 50000, "window": 250000}}).to_string()).unwrap();
     let s = format!("{OPEN_CODEX}{}{}cmd workbench.action.chat.handoff\nwait-for 20000 /agent/handoff/stage == \"review\"\n{}", submit("one"), turn_done(0), dump(&e, "r.json"));
     ok(&e, &s);
@@ -487,7 +489,7 @@ fn screenshots() {
 fn an_installed_agent_is_offered_only_once_it_is_added() {
     let e = claude_env(json!({"turns": [[{"text": "a"}]]}), json!({}));
     let bin = e.root.join("bin");
-    std::os::unix::fs::symlink(FAKE_CODEX, bin.join("codex")).unwrap();
+    fake_program::install(FAKE_CODEX, bin.join("codex")).unwrap();
     std::fs::write(bin.join("codex.json"), json!({"turns": [[{"text": "Codex here"}]]}).to_string()).unwrap();
     let s = format!(
         "{OPEN_CLAUDE}wait-for 15000 /agent/availKind/codex == \"ready\"\ncmd workbench.action.chat.newChat {{\"agent\": \"claude-code\"}}\nsettle\n{}cmd workbench.action.chat.selectAgent\nwait-for 5000 /dropdown != null\n{}key escape\n\
@@ -522,15 +524,15 @@ fn users_from_before_the_list_keep_the_agents_they_had_chats_with() {
     for (with_codex_chat, want) in [(true, json!(["claude-code", "codex"])), (false, json!(["claude-code"]))] {
         let e = claude_env(json!({"turns": []}), json!({}));
         let bin = e.root.join("bin");
-        std::os::unix::fs::symlink(FAKE_CODEX, bin.join("codex")).unwrap();
+        fake_program::install(FAKE_CODEX, bin.join("codex")).unwrap();
         let st = e.root.join("state");
         std::fs::create_dir_all(&st).unwrap();
         if with_codex_chat {
             let ix = json!({"version": 1, "entries": [{"folder": p(&e.ws), "agent": "codex", "id": "a321a156-8ba2-4bd5-8a04-8239d4361503", "title": "Hello", "created": 1, "updated": 2, "messages": 2}]});
             let f = st.join("chat-history.json");
             std::fs::write(&f, ix.to_string()).unwrap();
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o600)).unwrap();
+            #[cfg(unix)]
+            std::fs::set_permissions(&f, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
         }
         ok(&e, &format!("{OPEN_CLAUDE}wait-for 15000 /agent/availKind/codex == \"ready\"\nsettle\n{}", dump(&e, "m.json")));
         let user: Value = serde_json::from_str(&std::fs::read_to_string(e.cfg.join("settings.json")).unwrap()).unwrap();

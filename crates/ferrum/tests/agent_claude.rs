@@ -6,6 +6,7 @@
 //! stalled CLI and a detached grandchild included), Review lists an unannounced write, a
 //! write outside the folder through `..` is refused, the project gate with the limits on.
 
+mod fake_program;
 #[path = "agent_env/mod.rs"]
 mod agent_env;
 
@@ -21,7 +22,7 @@ const OPEN_CLAUDE: &str = "cmd workbench.action.chat.open\nwait-for 15000 /agent
 fn claude_on_path(e: &Env, script: Value) {
     let bin = e.root.join("bin");
     std::fs::create_dir_all(&bin).unwrap();
-    std::os::unix::fs::symlink(FAKE_CLAUDE, bin.join("claude")).unwrap();
+    fake_program::install(FAKE_CLAUDE, bin.join("claude")).unwrap();
     std::fs::write(bin.join("claude.json"), script.to_string().replace("$ROOT", &e.ws.to_string_lossy())).unwrap();
 }
 

@@ -368,7 +368,7 @@ fn feat_twice(fx: &Fixture, commits: usize) -> (PathBuf, PathBuf) {
 
 fn detached_in_listing(fx: &Fixture, w: &Path) -> bool {
     let out = fx.git(&fx.main, &["worktree", "list", "--porcelain"]);
-    out.split("\n\n").any(|rec| rec.starts_with(&format!("worktree {}\n", w.display())) && rec.contains("\ndetached"))
+    out.split("\n\n").any(|rec| rec.starts_with(&format!("worktree {}\n", w.display().to_string().replace('\\', "/"))) && rec.contains("\ndetached"))
 }
 
 #[cfg(unix)]

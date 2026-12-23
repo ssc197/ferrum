@@ -332,7 +332,7 @@ macOS.
 
 ## Install
 
-Download the installer for your system from the [latest release](https://github.com/ssc197/ferrum/releases/latest)
+Download the installer for your system from the [latest release](https://github.com/ssc197/ferrum/releases/latest):
 an MSI or a portable zip for Windows, a DMG or a zip for macOS (Apple silicon), a `.deb` or a
 `tar.gz` for Linux. Check a download against the release's `SHA256SUMS.txt`. The builds are not code-signed:
 Windows SmartScreen may warn (**More info → Run anyway**), and on macOS the first start needs right-click →

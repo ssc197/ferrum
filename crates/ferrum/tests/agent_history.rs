@@ -6,6 +6,7 @@
 //! again after a restart without starting anything; rename / delete / clear; a WSL window
 //! reads the distribution's store through the server; idle costs nothing.
 
+mod fake_program;
 #[path = "agent_env/mod.rs"]
 mod agent_env;
 
@@ -76,7 +77,7 @@ fn fixture(e: &Env, folder: &Path) {
 fn claude_on_path(e: &Env, script: Value) {
     let bin = e.root.join("bin");
     std::fs::create_dir_all(&bin).unwrap();
-    let _ = std::os::unix::fs::symlink(FAKE_CLAUDE, bin.join("claude"));
+    let _ = fake_program::install(FAKE_CLAUDE, bin.join("claude"));
     std::fs::write(bin.join("claude.json"), script.to_string()).unwrap();
 }
 
@@ -155,6 +156,7 @@ fn the_list_is_grouped_ordered_searchable_and_this_folders_only() {
     assert!(!spawn_log(&e, "claude.log").contains("stream-json"));
 }
 
+#[cfg(unix)]
 #[test]
 fn a_picked_chat_shows_its_transcript_and_resumes_with_the_limits() {
     let e = env_claude();
@@ -262,7 +264,7 @@ fn env_codex() -> Env {
     let e = env_with(true, "generic", json!([]), json!({"ferrum.agent.defaultAgent": "codex"}));
     let bin = e.root.join("bin");
     std::fs::create_dir_all(&bin).unwrap();
-    std::os::unix::fs::symlink(FAKE_CODEX, bin.join("codex")).unwrap();
+    fake_program::install(FAKE_CODEX, bin.join("codex")).unwrap();
     let ws = e.ws.to_string_lossy().into_owned();
     let script = json!({"log": true, "turns": [[{"text": "First"}], [{"text": "Continued in Codex"}]], "threads": [
         {"id": "019a0000-0000-7000-8000-0000000000aa", "cwd": ws, "name": "Codex old chat", "preview": "old question", "createdAt": 100, "updatedAt": 200, "ephemeral": false,
@@ -311,7 +313,7 @@ fn codex_threads_are_listed_read_and_resumed() {
 fn a_resumed_codex_chat_names_codex_everywhere() {
     let e = env_codex();
     let bin = e.root.join("bin");
-    std::os::unix::fs::symlink(FAKE_CLAUDE, bin.join("claude")).unwrap();
+    fake_program::install(FAKE_CLAUDE, bin.join("claude")).unwrap();
     std::fs::write(bin.join("claude.json"), json!({"turns": [[{"text": "claude here"}]]}).to_string()).unwrap();
     let mut settings: Value = serde_json::from_str(&std::fs::read_to_string(e.cfg.join("settings.json")).unwrap()).unwrap();
     settings["ferrum.agent.defaultAgent"] = json!("claude-code");

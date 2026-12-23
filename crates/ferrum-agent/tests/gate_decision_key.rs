@@ -33,9 +33,11 @@ fn base(root: &Path) {
     w(root, &format!("{deep}CLAUDE.md"), "deep\n");
     w(root, ".claude/hooks/run.sh", "#!/bin/sh\n");
     w(root, "docs/linked.md", "be nice\n");
+    #[cfg(unix)]
     std::os::unix::fs::symlink("docs/linked.md", root.join("AGENTS.md")).unwrap();
 }
 
+#[cfg(unix)]
 #[test]
 fn gate_key_coverage() {
     type Change = Box<dyn Fn(&Path)>;

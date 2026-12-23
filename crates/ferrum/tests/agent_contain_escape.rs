@@ -54,8 +54,8 @@ fn sampled_containment_escape() {
         let e = env(true, "claude", json!([[{"text": "x"}]]));
         let agent = e.root.join("agent.py");
         std::fs::write(&agent, AGENT).unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755)).unwrap();
+        #[cfg(unix)]
+        std::fs::set_permissions(&agent, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
         let pidf = e.root.join("escaped.pid");
         let settings = json!({
             "ferrum.agent.defaultAgent": "esc",
