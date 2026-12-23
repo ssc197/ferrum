@@ -804,6 +804,11 @@ fn missing(fs: &dyn Vfs, p: &Path) -> bool {
 /// Do two local paths name the same file now (a case-only rename on a case-insensitive
 /// file system)?
 fn same_file_on_disk(fs: &dyn Vfs, a: &Path, b: &Path) -> bool {
+    // Windows: a stat by path carries no file identity; it is read through a handle.
+    #[cfg(windows)]
+    if let (Ok(x), Ok(y)) = (ferrum_platform::fsid::path_id(a), ferrum_platform::fsid::path_id(b)) {
+        return x == y;
+    }
     matches!((fs.metadata(a).map(|m| m.id), fs.metadata(b).map(|m| m.id)), (Ok(Some(x)), Ok(Some(y))) if x == y)
 }
 

@@ -343,7 +343,7 @@ fn restricted_mode_has_no_item_and_makes_no_network_call() {
 fn autofetch_off_costs_no_wakes() {
     let e = env();
     let r = run(&e, &format!(
-        "blur\n{READY}wait-for 20000 {SYNC} != null\nsettle\ndump-state {}\nwait 3000\n",
+        "blur\n{READY}wait-for 20000 {SYNC} != null\nwait-for 20000 /scm/worktrees/busy == false\nsettle\ndump-state {}\nwait 3000\n",
         e.root.join("a.json").display()
     ));
     assert_eq!(r.code, 0, "{}", tail(&r.err));
