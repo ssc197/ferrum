@@ -158,7 +158,7 @@ pub fn grammars_env(root: &Path) -> Vec<(String, String)> {
 
 /// The `PATH` a test editor gets: the test's own programs, then the system's. On Windows the
 /// system folder and git's only, so that an agent installed on this machine is never found.
-fn test_path(bin: &Path) -> String {
+pub fn test_path(bin: &Path) -> String {
     let mut dirs = vec![bin.to_path_buf()];
     if cfg!(windows) {
         let root = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());

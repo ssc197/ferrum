@@ -72,7 +72,7 @@ fn run_home(e: &Env, script: &str) -> (i32, String) {
         .env("FERRUM_LOG", "warn")
         .env("HOME", e.root.join("home"))
         .env("SHELL", "/bin/sh")
-        .env("PATH", format!("{}:/usr/bin:/bin", e.root.join("bin").display()));
+        .env("PATH", agent_env::test_path(&e.root.join("bin")));
     let out = common::output(&mut cmd);
     (out.status.code().unwrap_or(-1), format!("{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)))
 }
@@ -871,7 +871,7 @@ fn screenshots() {
             .env("FERRUM_LOG", "warn")
             .env("HOME", e.root.join("home"))
             .env("SHELL", "/bin/sh")
-            .env("PATH", format!("{}:/usr/bin:/bin", e.root.join("bin").display()));
+            .env("PATH", agent_env::test_path(&e.root.join("bin")));
         let o = cmd.output().unwrap();
         assert!(o.status.success(), "{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
     };

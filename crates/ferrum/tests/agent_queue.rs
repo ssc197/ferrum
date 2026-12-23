@@ -348,7 +348,7 @@ fn screenshot_two_queued_messages() {
         .env("FERRUM_CONFIG_DIR", &e.cfg)
         .env("FERRUM_STATE_DIR", e.root.join("state"))
         .env("FERRUM_LOG", "warn")
-        .env("PATH", format!("{}:/usr/bin:/bin", e.root.join("bin").display()))
+        .env("PATH", agent_env::test_path(&e.root.join("bin")))
         .output()
         .unwrap();
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
