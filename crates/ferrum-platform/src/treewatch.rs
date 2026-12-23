@@ -409,6 +409,8 @@ mod imp {
         ev: HANDLE,
         ov: Box<OVERLAPPED>,
         buf: Vec<u32>,
+        /// A read was started and the system has not finished with `ov` and `buf`.
+        pending: bool,
     }
 
     // The handles are used by the watch thread only (after `Watch::new` hands them over).
@@ -421,7 +423,8 @@ mod imp {
             self.ov.hEvent = self.ev;
             unsafe { ResetEvent(self.ev) };
             let ok = unsafe { ReadDirectoryChangesW(self.dir, self.buf.as_mut_ptr().cast(), (self.buf.len() * 4) as u32, 1, FILTER, std::ptr::null_mut(), &mut *self.ov, None) };
-            ok != 0
+            self.pending = ok != 0;
+            self.pending
         }
 
         /// The read completed: collect what it reported and start the next one.
@@ -520,7 +523,7 @@ mod imp {
                 }
                 return None;
             }
-            let r = Reader { root: root.to_path_buf(), dir, ev, ov: Box::new(unsafe { std::mem::zeroed() }), buf: vec![0u32; BUF_BYTES / 4] };
+            let r = Reader { root: root.to_path_buf(), dir, ev, ov: Box::new(unsafe { std::mem::zeroed() }), buf: vec![0u32; BUF_BYTES / 4], pending: false };
             let sh = Arc::new(Shared { st: Mutex::new(State::default()), cv: Condvar::new(), wake: wake as usize });
             let sh2 = sh.clone();
             let (ready_tx, ready_rx) = std::sync::mpsc::channel();
@@ -628,9 +631,13 @@ mod imp {
             }
         }
         unsafe {
-            CancelIoEx(r.dir, &*r.ov);
-            let mut n = 0u32;
-            GetOverlappedResult(r.dir, &*r.ov, &mut n, 1);
+            // Only a read that was started is waited for: when starting one failed (the
+            // folder was deleted) nothing would ever finish it.
+            if r.pending {
+                CancelIoEx(r.dir, &*r.ov);
+                let mut n = 0u32;
+                GetOverlappedResult(r.dir, &*r.ov, &mut n, 1);
+            }
             CloseHandle(r.dir);
             CloseHandle(r.ev);
         }
@@ -721,6 +728,24 @@ mod tests {
             assert_eq!(c.get(&root.join(p)), Some(&true), "{p}: {c:?}");
         }
         assert_eq!(w.take().unwrap().len(), 0, "each change once");
+    }
+
+    #[test]
+    fn closing_the_watch_of_a_deleted_folder_returns() {
+        let td = tempfile::tempdir().unwrap();
+        let root = crate::paths::canonicalize(td.path()).unwrap().join("gone");
+        std::fs::create_dir_all(root.join("a")).unwrap();
+        let Some(w) = TreeWatch::new(&root) else { return };
+        watch_tree(&w, &root);
+        std::fs::remove_dir_all(&root).unwrap();
+        // let the reader see the folder go before it is told to stop
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            drop(w);
+            let _ = tx.send(());
+        });
+        assert!(rx.recv_timeout(std::time::Duration::from_secs(10)).is_ok(), "the watch did not close");
     }
 
     #[test]
