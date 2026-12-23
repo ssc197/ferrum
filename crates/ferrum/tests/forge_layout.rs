@@ -150,7 +150,7 @@ fn dragging_in_the_gap_resizes_the_side_bar() {
     let st = run(&e, "settle\ndrag 312 400 352 400\nsettle");
     assert_eq!(rect(&st["layout"]["sidebar"])[2], 288.0, "{}", st["layout"]);
     assert_eq!(rect(&st["layout"]["editor"])[0], 356.0, "{}", st["layout"]);
-    let st = run(&e, "settle\ncmd workbench.action.togglePanel\nsettle\ndump-state /dev/null");
+    let st = run(&e, "settle\ncmd workbench.action.togglePanel\nsettle");
     let p = rect(&st["layout"]["panel"]);
     let y = p[1] - 4.0;
     // (the panel stays shown: the layout is remembered for the folder)

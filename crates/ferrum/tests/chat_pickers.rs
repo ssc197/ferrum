@@ -91,10 +91,11 @@ fn run_ide(e: &Env, script: &str) -> (i32, String) {
         .env("FERRUM_TEST_NOW_MS", now_ms().to_string())
         .env("TZ", "UTC")
         .env("HOME", home(e))
+        .env("USERPROFILE", home(e)) // what Windows calls it
         .env_remove("CLAUDE_CONFIG_DIR")
         .env("CODEX_HOME", home(e).join(".codex"))
         .env("XDG_DATA_HOME", e.root.join("xdg"))
-        .env("PATH", format!("{}:/usr/bin:/bin", e.root.join("bin").display()));
+        .env("PATH", agent_env::test_path(&e.root.join("bin")));
     let out = agent_env::common::output(&mut cmd);
     (out.status.code().unwrap_or(-1), format!("{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)))
 }

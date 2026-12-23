@@ -71,6 +71,7 @@ fn run_home(e: &Env, script: &str) -> (i32, String) {
         .env("FERRUM_STATE_DIR", e.root.join("state"))
         .env("FERRUM_LOG", "warn")
         .env("HOME", e.root.join("home"))
+        .env("USERPROFILE", e.root.join("home")) // what Windows calls it
         .env("SHELL", "/bin/sh")
         .env("PATH", agent_env::test_path(&e.root.join("bin")));
     let out = common::output(&mut cmd);
