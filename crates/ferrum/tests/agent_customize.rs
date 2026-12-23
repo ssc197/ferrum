@@ -654,7 +654,8 @@ fn live_changes_reach_the_running_chat_and_mcp_edit_keeps_unknown_fields() {
     let set = controls_in(&e, "mcp_set_servers");
     assert!(!set.is_empty(), "mcp_set_servers was sent: {:?}", launches(&e));
     let names: Vec<String> = set[0]["request"]["servers"].as_object().unwrap().keys().cloned().collect();
-    assert_eq!(names, vec!["ferrum".to_string(), "memory".to_string()], "{set:?}");
+    assert_eq!(names, vec!["ferrum".to_string(), "ferrum_editor".to_string(), "memory".to_string()], "{set:?}");
+    assert_eq!(set[0]["request"]["servers"]["ferrum_editor"]["type"], "sdk", "Ferrum's own editor server: {set:?}");
     assert_eq!(set[0]["request"]["servers"]["ferrum"], json!({"type": "sdk", "name": "ferrum", "timeout": 1800000}), "only the hub's own sdk entry: {set:?}");
     let flags = controls_in(&e, "apply_flag_settings");
     assert_eq!(flags[0]["request"]["settings"]["skillOverrides"]["pdf"], "off", "{flags:?}");
