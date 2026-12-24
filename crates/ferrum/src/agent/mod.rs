@@ -261,6 +261,8 @@ pub struct AgentService {
     pub chat_layout_due: bool,
     /// When the last key was painted (ms): the chat's streaming layout waits for a pause.
     pub last_key_ms: u64,
+    /// The step of the dot before "Working…" ([`subagents::arm_pulse`]).
+    pub pulse: u8,
     /// Bytes of chat text not laid out yet (the visible session), and the catch-up time
     /// after the last turn ended (ms; measurements).
     pub chat_behind: usize,
@@ -455,6 +457,7 @@ impl Default for AgentService {
             repaint_armed: false,
             chat_layout_due: false,
             last_key_ms: 0,
+            pulse: 0,
             chat_behind: 0,
             turn_ended_ms: None,
             chat_catch_up_ms: None,
@@ -3336,6 +3339,7 @@ pub fn dump(wb: &Workbench) -> Value {
         "openFile": open_file::dump(wb),
         "chatFrames": a.chat_frames,
         "chatBehind": a.chat_behind,
+        "pulse": {"step": a.pulse, "armed": wb.timers.list.iter().any(|t| t.1 == subagents::TIMER_PULSE)},
         "chatCatchUpMs": a.chat_catch_up_ms,
         "rssKb": std::fs::read_to_string("/proc/self/status").ok().and_then(|s| s.lines().find(|l| l.starts_with("VmRSS:")).and_then(|l| l.split_whitespace().nth(1)?.parse::<u64>().ok())),
         "chatSkipped": a.chat_skipped,

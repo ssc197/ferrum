@@ -133,6 +133,23 @@ fn a_press_before_the_guard_does_nothing() {
     assert_eq!((ran(&e), tabs(&st)), (0, 0));
 }
 
+/// A press taken back by moving off the button does nothing, also not at the next Space or Enter;
+/// after a run the keyboard is not on the button either.
+#[test]
+fn a_press_taken_back_leaves_no_key_that_runs_it() {
+    let e = env_of(true, "```bash\nmkdir ran-it\n```");
+    let st = go(&e, &setup());
+    let r = &st["agent"]["view"]["acts"][runs(&st)[0]]["rect"];
+    let at = |i: usize| r[i].as_f64().unwrap_or_else(|| panic!("{r}"));
+    let (x, y) = (at(0) + at(2) / 2.0, at(1) + at(3) / 2.0);
+    let st = go(&e, &format!("{}advance 1000\nsettle\ndrag {x} {y} {} {}\nsettle\nadvance 1500\ntype a b\nkey space\nkey enter\nwait 1500\nsettle\n", setup(), x - 120.0, y + 60.0));
+    assert_eq!((ran(&e), tabs(&st)), (0, 0));
+    assert!(st["modal"].is_null(), "{}", st["modal"]);
+    let click = press(&e);
+    let st = go(&e, &format!("{click}wait 1500\ncmd workbench.action.chat.open\nsettle\nadvance 3000\nkey space\nwait 1500\nsettle\n"));
+    assert_eq!((ran(&e), tabs(&st)), (1, 1), "one run");
+}
+
 #[test]
 fn other_text_and_the_users_own_message_have_no_button() {
     let e = env_of(true, "```\nRSA  SHA256:abc\n```\n\n```rust\nfn a() {}\n```\n\n`ls`");

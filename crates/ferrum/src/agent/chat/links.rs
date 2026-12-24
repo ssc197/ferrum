@@ -106,12 +106,23 @@ impl Links {
         }))
     }
 
-    /// The hovered target underlined, in its own colour.
+    /// The web addresses and links of the row underlined; the hovered target's line is stronger.
     pub fn paint_hover(&self, scene: &mut Scene, wb: &Workbench, row: RowKey, clip: Rect) {
-        let Some(h) = self.hover.filter(|k| k.row == row).and_then(|k| self.hits.iter().find(|h| h.key == k)) else { return };
+        let thin = wb.m.px(1.0).max(1.0);
         scene.push_clip(clip);
-        for (r, ul) in &h.parts {
-            scene.fill_rect(Rect::new(r.x, *ul, r.w, wb.m.px(1.0).max(1.0)), h.color);
+        for h in self.hits.iter().filter(|h| h.key.row == row) {
+            let hovered = self.hover == Some(h.key);
+            // (a path in plain text or code has its line under the pointer only)
+            let link = h.kind == TargetKind::Url || h.color == wb.theme.link_fg;
+            let (t, color) = match (hovered, link) {
+                (true, true) => (thin * 2.0, wb.theme.get("textLink.activeForeground", wb.theme.link_fg)),
+                (true, false) => (thin, h.color),
+                (false, true) => (thin, h.color),
+                (false, false) => continue,
+            };
+            for (r, ul) in &h.parts {
+                scene.fill_rect(Rect::new(r.x, *ul, r.w, t), color);
+            }
         }
         scene.pop_clip();
     }
@@ -124,6 +135,7 @@ impl Links {
                 "text": h.text,
                 "dest": h.dest,
                 "line": h.line,
+                "color": h.color.to_hex(),
                 "rects": h.parts.iter().map(|(r, _)| json!([r.x, r.y, r.w, r.h])).collect::<Vec<_>>(),
             })
         };

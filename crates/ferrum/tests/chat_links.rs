@@ -96,8 +96,10 @@ fn hovering_a_target_shows_the_hand_an_underline_and_a_tooltip() {
     let st = go(&e, &format!("{}move-to /chat/transcript/links/1/rects/0\nwait 700\n", shown()));
     assert_eq!(st["chat"]["transcript"]["linkHover"]["text"], "https://example.com/docs");
     assert_eq!(st["tooltip"]["shown"], "Open in browser", "{}", st["tooltip"]);
-    // only the hovered target is underlined: the other one is not the hovered one
-    assert_eq!(st["chat"]["transcript"]["links"].as_array().unwrap().len(), 2);
+    // an address written as plain text has a link's colour, a path keeps its own
+    let links = st["chat"]["transcript"]["links"].as_array().unwrap();
+    assert_eq!(links.len(), 2);
+    assert_ne!(links[0]["color"], links[1]["color"], "{links:?}");
     // off the target: the arrow again, no tooltip
     let st = go(&e, &format!("{}move-to /chat/transcript/links/0/rects/0\nwait 700\nmove 5 5\nwait 50\n", shown()));
     assert_eq!(st["cursor"], "Default", "{}", st["cursor"]);

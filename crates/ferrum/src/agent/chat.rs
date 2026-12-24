@@ -364,6 +364,8 @@ pub struct ChatView {
     counting_seen: Vec<u64>,
     /// The same for the list above the message box, whose times are in minutes.
     counting_minutes: Vec<u64>,
+    /// The dot before "Working…" was painted in this frame.
+    working_seen: bool,
     /// The subagent whose stop button in that list was clicked once, and when (the window's
     /// clock): a second click stops it ([`subagent::stop_click`]).
     stop_asked: Option<(String, std::time::Duration)>,
@@ -585,6 +587,7 @@ impl ChatView {
             reveal: None,
             counting_seen: Vec::new(),
             counting_minutes: Vec::new(),
+            working_seen: false,
             stop_asked: None,
             expanded_thoughts: HashSet::new(),
             activity_open: false,
@@ -728,6 +731,11 @@ fn rel(wb: &Workbench, p: &std::path::Path) -> String {
     crate::pathfmt::escape(&s)
 }
 
+fn running_dot(scene: &mut Scene, r: Rect, color: Color) {
+    let d = (r.w.min(r.h) * 0.43).round().max(4.0);
+    scene.fill_rounded(Rect::new((r.x + (r.w - d) * 0.5).round(), (r.y + (r.h - d) * 0.5).round(), d, d), d * 0.5, color);
+}
+
 fn status_glyph(scene: &mut Scene, r: Rect, s: Status, th: &crate::theme::UiTheme) {
     let (cx, cy, z) = (r.x + r.w * 0.5, r.y + r.h * 0.5, r.w.min(r.h));
     let p = |x: f32, y: f32| Point::new(cx + x * z, cy + y * z);
@@ -749,8 +757,7 @@ fn status_glyph(scene: &mut Scene, r: Rect, s: Status, th: &crate::theme::UiThem
         }
         Status::Pending | Status::Running => {
             // A static 6 px Brass dot (no animation, no timer).
-            let d = (z * 0.43).round().max(4.0);
-            scene.fill_rounded(Rect::new((cx - d * 0.5).round(), (cy - d * 0.5).round(), d, d), d * 0.5, th.state_warning);
+            running_dot(scene, r, th.state_warning);
         }
     }
 }
@@ -1345,6 +1352,7 @@ impl SidebarView for ChatView {
         self.painted = Painted { header, ..Default::default() };
         self.counting_seen.clear();
         self.counting_minutes.clear();
+        self.working_seen = false;
         self.queued_tips.clear();
         self.result_tips.clear();
         let agent_mode = centre::is_agent(wb);
@@ -1875,6 +1883,7 @@ impl SidebarView for ChatView {
         // the one timer of the elapsed times on screen (none when no running row is shown)
         let asked = self.stop_asked.as_ref().and_then(|(_, at)| subagent::STOP_ASKED.checked_sub(wb.clock.now().saturating_sub(*at)));
         super::subagents::arm(wb, cx, &self.counting_seen, &self.counting_minutes, asked);
+        super::subagents::arm_pulse(wb, cx, self.working_seen);
         wb.agent.last_key_ms = wb.agent.last_key_ms.max(self.key_seen_ms);
         if self.skipped_for_key {
             // the key won this frame: the chat frame follows once typing pauses
@@ -2092,7 +2101,11 @@ impl SidebarView for ChatView {
                     Some(i) => {
                         self.pressed = Some((i, now));
                         self.run_press = Some(self.acts[i].1.clone()).filter(|a| matches!(a, Act::RunCode(_)) && self.run_ready(a, now));
-                        if !text_down {
+                        if !text_down && matches!(self.acts[i].1, Act::RunCode(_)) {
+                            // a press on Run never gives it the keyboard: a press taken back by
+                            // moving off would leave the next Space typed to run the command
+                            self.focus = None;
+                        } else if !text_down {
                             self.focus_at(Some(i));
                             self.mouse_focus = true;
                             self.input.set_focused(false);
@@ -3164,6 +3177,7 @@ impl ChatView {
                 let now = wb.clock.now();
                 if self.run_ready(&Act::RunCode(o.clone()), now) && self.ran_at.is_none_or(|t| now >= t + run_code::AGAIN) {
                     self.ran_at = Some(now);
+                    self.focus = None;
                     run_code::pressed(wb, cx, o);
                 }
             }
@@ -4533,7 +4547,14 @@ impl ChatView {
                     }
                     Row::Working => {
                         let paused = rto.is_some_and(|rt| rt.run_state() != ferrum_agent::runtime::RunState::Running);
-                        status_glyph(scene, Rect::new(x, y + m.px(5.0), m.px(14.0), m.px(14.0)), Status::Running, &th);
+                        let dot = Rect::new(x, y + m.px(5.0), m.px(14.0), m.px(14.0));
+                        let moves = !paused && !dot.intersect(&tr).is_empty();
+                        self.working_seen |= moves;
+                        if moves {
+                            running_dot(scene, dot, th.state_warning.fade(super::subagents::pulse_strength(wb, cx)));
+                        } else {
+                            status_glyph(scene, dot, Status::Running, &th);
+                        }
                         let l = shape(cx, if paused { "Paused before the next action" } else { "Working\u{2026}" }, m.ui_small + 1.0, th.desc_fg);
                         scene.draw_text_line(&l, Point::new(x + m.px(20.0), y + m.px(2.0)), m.px(22.0));
                     }
@@ -5877,7 +5898,12 @@ fn suggested_next(wb: &Workbench) -> Option<String> {
     if !wb.agent.settings.claude_prompt_suggestions {
         return None;
     }
-    let (_, rt, s) = wb.agent.current()?;
+    let (c, rt, s) = wb.agent.current()?;
+    // only the built-in Claude Code connection makes suggestions; no other agent can send one
+    use ferrum_agent::{bridge::BridgeKind, registry::AgentKind};
+    if !matches!(wb.agent.entry(&c.id).map(|e| &e.kind), Some(AgentKind::Native { bridge: BridgeKind::Claude, .. })) {
+        return None;
+    }
     rt.session(&s)?.suggestion.clone()
 }
 

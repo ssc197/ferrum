@@ -775,7 +775,7 @@ pub fn forget_to(store: &Path, path: &str) -> std::io::Result<()> {
 /// Settings read from the user layer only, in every folder, trusted or not:
 /// a workspace must not change who can reach the host or what is excluded.
 /// `crate::collab::setting` is how they are read.
-pub const USER_ONLY_KEYS: &[&str] = &["ferrum.collab.", "ferrum.startupMode", "ferrum.agentMode.", "ferrum.components.", "ferrum.features.", "ferrum.vault.", "ferrum.window.renderer"];
+pub const USER_ONLY_KEYS: &[&str] = &["ferrum.collab.", "ferrum.startupMode", "ferrum.agentMode.", "ferrum.components.", "ferrum.features.", "ferrum.vault.", "ferrum.window.renderer", "ferrum.terminal."];
 
 /// Settings whose workspace (`.vscode/settings.json`) value is ignored while the folder is
 /// untrusted: anything that selects a program, its arguments / environment, a resource
@@ -788,6 +788,8 @@ pub fn is_restricted_key(k: &str) -> bool {
         "ferrum.languageServer.",
         "terminal.integrated.",
         "terminal.external.",
+        // What Ctrl+C and Ctrl+V do in a terminal.
+        "ferrum.terminal.",
         "git.",
         "files.enableTrash",
         "explorer.confirmDelete",
@@ -878,6 +880,11 @@ impl Workbench {
             }
         };
         let was = self.trust.trusted;
+        if now && !was {
+            // newly trusted by the user, maybe another folder at a path accepted before: what
+            // was accepted there does not count for this one
+            crate::agent::guard::forget_accepted(self);
+        }
         self.trust = TrustState { root: Some(root), trusted: now, decided: self.trust.decided || persist, scratch: false };
         self.trust_changed(cx, was);
     }
@@ -1115,6 +1122,8 @@ impl Workbench {
                             wb.notify(Level::Error, &format!("Could not update the trust decisions: {e}"));
                             return;
                         }
+                        // (also for a folder that is not open)
+                        crate::agent::guard::forget_folder(&path);
                         wb.refresh_trust(cx);
                         wb.notify(Level::Info, &format!("Removed the trust decision for '{}'.", crate::pathfmt::path(Path::new(&path))));
                     },
@@ -1286,6 +1295,7 @@ mod tests {
     fn the_renderer_setting_is_user_only_and_restricted() {
         assert!(super::USER_ONLY_KEYS.iter().any(|p| "ferrum.window.renderer".starts_with(p)));
         assert!(super::is_restricted_key("ferrum.window.renderer"));
+        assert!(super::is_restricted_key("ferrum.terminal.ctrlCopyPaste"));
     }
 
     use super::*;

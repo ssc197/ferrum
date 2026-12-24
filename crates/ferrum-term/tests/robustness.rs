@@ -354,6 +354,24 @@ fn plain_link_info() {
 }
 
 #[test]
+fn an_address_over_several_rows_is_one_link() {
+    let _g = serial();
+    let long = format!("https://example.com/{}", "abcdefghi/".repeat(20));
+    let (t, buf, r) = link_term(&format!("printf 'see {long} END\\n'; sleep 30"));
+    assert!(long.len() > buf.cols, "it wraps");
+    let first = (0..buf.rows).find(|&r| buf.row_text(r).contains("example")).unwrap();
+    assert!(r > first);
+    for (row, col) in [(first, 10), (first + 1, 0), (first + 1, 5)] {
+        assert_eq!(t.link_info_at(row, col).unwrap().uri, long, "row {row}");
+    }
+    // a line that ends by itself does not run on into the next
+    let (t, buf, r) = link_term("printf 'https://example.com/x\\nmore END\\n'; sleep 30");
+    let c = buf.row_text(r - 1).find("example").unwrap();
+    assert_eq!(t.link_info_at(r - 1, c).unwrap().uri, "https://example.com/x");
+    assert_eq!(t.link_info_at(r, 1), None);
+}
+
+#[test]
 fn user_input_survives_reply_flood() {
     let _g = serial();
     let (waker, _) = counting_waker();

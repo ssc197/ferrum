@@ -770,15 +770,30 @@ impl Terminal {
                 .collect();
             return Some(LinkInfo { uri: h.uri().to_string(), is_osc8: true, visible_text });
         }
-        // Collect (col, char) skipping wide spacers, find whitespace-delimited token.
-        let mut chars: Vec<(usize, char)> = Vec::with_capacity(t.columns());
-        for c in 0..t.columns() {
-            let cell = &grow[Column(c)];
-            if cell.flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER) {
-                continue;
-            }
-            chars.push((c, cell.c));
+        // The rows of the soft-wrapped line around this one (an address can run over several).
+        const MAX_WRAPPED: i32 = 16;
+        let last = Column(t.columns() - 1);
+        let wraps = |l: Line| t.grid()[l][last].flags.contains(Flags::WRAPLINE);
+        let (mut top, mut bottom) = (line, line);
+        while top > t.topmost_line() && line.0 - top.0 < MAX_WRAPPED && wraps(top - 1) {
+            top -= 1;
         }
+        while bottom < t.bottommost_line() && bottom.0 - line.0 < MAX_WRAPPED && wraps(bottom) {
+            bottom += 1;
+        }
+        // Collect ((row, col), char) skipping wide spacers, find whitespace-delimited token.
+        let mut chars: Vec<((i32, usize), char)> = Vec::with_capacity(t.columns());
+        for l in top.0..=bottom.0 {
+            for c in 0..t.columns() {
+                let cell = &t.grid()[Line(l)][Column(c)];
+                if cell.flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER) {
+                    continue;
+                }
+                // (a program's own link beside the address is not part of it)
+                chars.push(((l, c), if cell.hyperlink().is_some() { ' ' } else { cell.c }));
+            }
+        }
+        let col = (line.0, col);
         let idx = chars.iter().position(|&(c, _)| c >= col)?;
         let ok = |ch: char| !ch.is_whitespace() && ch != '\0';
         let (idx, _) = if chars[idx].0 == col { (idx, ()) } else { (idx.checked_sub(1)?, ()) };

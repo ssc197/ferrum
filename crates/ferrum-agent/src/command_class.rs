@@ -338,7 +338,16 @@ fn word(b: &[char], mut i: usize) -> Result<(Word, usize), LexError> {
             }
             '$' if b.get(i + 1) == Some(&'\'') => {
                 // ANSI-C quoting: literal for classification purposes
-                let end = b[i + 2..].iter().position(|&x| x == '\'').ok_or_else(|| LexError("an unterminated $'…' quote".into()))?;
+                // (a backslash keeps the next character, a quote too)
+                let mut end = 0;
+                loop {
+                    match b.get(i + 2 + end) {
+                        Some('\'') => break,
+                        Some('\\') => end += 2,
+                        Some(_) => end += 1,
+                        None => return Err(LexError("an unterminated $'…' quote".into())),
+                    }
+                }
                 w.text.extend(&b[i + 2..i + 2 + end]);
                 w.quoted = true;
                 i += end + 3;

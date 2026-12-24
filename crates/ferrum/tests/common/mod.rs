@@ -53,6 +53,14 @@ pub fn output(cmd: &mut Command) -> Output {
 /// made it). With no `HOME` given they name a folder that does not exist, so a registration fails
 /// instead of reaching the scheduler.
 pub fn confine(cmd: &mut Command) {
+    if cfg!(windows) && !cmd.get_envs().any(|(n, _)| n == "USERPROFILE") {
+        // Windows finds the user's folder by this name: the test's `HOME`, else an empty folder,
+        // never the folder of whoever runs the tests (its agent settings, commands, skills)
+        let home = cmd.get_envs().find(|(n, _)| *n == "HOME").and_then(|(_, v)| v.map(std::path::PathBuf::from)).filter(|h| h.is_absolute());
+        let home = home.unwrap_or_else(|| std::env::temp_dir().join(format!("ferrum-test-home-{}", std::process::id())));
+        let _ = std::fs::create_dir_all(&home);
+        cmd.env("USERPROFILE", home);
+    }
     let named = |k: &str| cmd.get_envs().any(|(n, _)| n == k);
     let (log, xdg) = (named("FERRUM_ROUTINES_OS_LOG"), named("XDG_CONFIG_HOME"));
     if log && xdg {

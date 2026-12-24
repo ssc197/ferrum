@@ -395,6 +395,32 @@ fn gate_a_restart_after_an_exit_starts_claude_without_a_question_after_the_setti
     }
 }
 
+/// The folder's trust taken away and given again: the question comes back, also when a start had
+/// gone on with files that changed after the first answer.
+#[test]
+fn gate_trust_given_again_asks_again() {
+    let e = env_gated(json!({}));
+    let s = format!(
+        "{OPEN_CLAUDE}{}{ACCEPT}{}{}{}{}{}cmd workbench.trust.set {{\"trusted\": false}}\nwait 500\ncmd workbench.trust.set {{\"trusted\": true}}\nwait 500\n{OPEN_CLAUDE}{}wait-for 15000 /modal != null\n{}",
+        submit("one"),
+        turn_done(0),
+        hook_line(&e),
+        submit("two"),
+        turn_done(1),
+        dump(&e, "b.json"),
+        submit("three"),
+        dump(&e, "a.json")
+    );
+    let (code, out) = run(&e, &s, &[&p(&e.ws)]);
+    assert_eq!(code, 0, "{out}");
+    let (_, dialogs, modal, gate) = gate_outcome(&e, "b.json");
+    assert_eq!((dialogs, modal.is_null()), (1, true), "one question before: {gate}");
+    // (the counters start again with the trust)
+    let (_, dialogs, modal, gate) = gate_outcome(&e, "a.json");
+    assert_eq!((dialogs, modal.is_null()), (1, false), "asked again: {gate}");
+    assert!(!transcript(&state(&e, "a.json")).contains("three"), "the message waits for the answer");
+}
+
 /// The hidden Node-adapter fallback (`claude-agent-acp` starts one `claude` per session
 /// itself, out of Ferrum's sight): a second chat's `session/new` waits for a fresh check.
 /// The fake ACP agent plays the adapter under the built-in id.

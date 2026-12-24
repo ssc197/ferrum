@@ -78,6 +78,11 @@ pub struct ProjectGate {
     /// check refused although the dialog's scan matches the decision (never a silent
     /// "accepted -> refused -> accepted" loop).
     force_ask: bool,
+    /// The user asked to see the question again ([`review`]): the next decision is asked also in
+    /// a folder accepted for good, unless the files are the ones already reviewed.
+    review: bool,
+    /// The chat was told that Ferrum could not check everything in this accepted folder.
+    told_unchecked: bool,
     /// Refusal loops given up (tests, diagnostics).
     pub gave_up: u64,
 }
@@ -192,15 +197,30 @@ const COMPLETE: &str = "complete";
 
 /// The user accepted folder `name` for good (the dialog says so): later starts pass without a
 /// question, also when the files changed. `what` is what the acceptance is about
-/// ([`accepted_what`]); another value there does not count.
+/// ([`accepted_what`]); another value there does not count, but a wider acceptance covers the
+/// narrower one.
 fn accepted_for_good(file: &Path, name: &str, what: &str) -> bool {
-    read_decisions(file).get("always").and_then(|a| a.get(name)).and_then(|a| a.get("what")).and_then(Value::as_str) == Some(what)
+    let v = read_decisions(file);
+    let stored = v.get("always").and_then(|a| a.get(name)).and_then(|a| a.get("what")).and_then(Value::as_str);
+    stored == Some(what) || (what == FOLDER && stored == Some(FOLDER_LOADED))
 }
+
+/// The folder was accepted.
+const FOLDER: &str = "folder";
+/// The folder was accepted for a Claude Code that loads the project's own settings or skills:
+/// the user turned that on after a dialog that called them "Not loaded", so it is asked once.
+const FOLDER_LOADED: &str = "folder, with its project settings";
 
 /// What an acceptance for good is about: the folder; for a terminal agent the definition the
 /// user approved too (another definition is asked about again).
-fn accepted_what<'a>(id: &str, profile: &'a LaunchProfile) -> &'a str {
-    if super::termchat::is_terminal(id) { &profile.tag } else { "folder" }
+fn accepted_what<'a>(id: &str, family: Family, profile: &'a LaunchProfile) -> &'a str {
+    if super::termchat::is_terminal(id) {
+        return &profile.tag;
+    }
+    match family {
+        Family::ClaudeBridge { limits: false } | Family::ClaudeBridgeProject => FOLDER_LOADED,
+        _ => FOLDER,
+    }
 }
 
 fn read_decisions(file: &Path) -> Value {
@@ -229,63 +249,102 @@ fn accept_for_good(f: &Path, name: &str, what: &str) -> std::io::Result<()> {
 }
 
 /// The files of a folder accepted for good, as the launch `tag` sees them now (`key`, hex):
-/// remembered. True when they differ from what the same launch saw before.
-fn seen_changed(f: &Path, name: &str, tag: &str, key: &str) -> std::io::Result<bool> {
+/// remembered. How they compare with what the same launch saw before.
+fn seen(f: &Path, name: &str, tag: &str, key: &str) -> std::io::Result<Seen> {
     let mut v = read_decisions(f);
-    let Some(entry) = v.get_mut("always").and_then(|a| a.get_mut(name)).filter(|e| e.is_object()) else { return Ok(false) };
+    let Some(entry) = v.get_mut("always").and_then(|a| a.get_mut(name)).filter(|e| e.is_object()) else { return Ok(Seen::Same) };
     if !entry.get("seen").is_some_and(Value::is_object) {
         entry["seen"] = json!({});
     }
     let before = entry["seen"].get(tag).and_then(Value::as_str).map(str::to_string);
     if before.as_deref() == Some(key) {
-        return Ok(false);
+        return Ok(Seen::Same);
     }
     entry["seen"][tag] = json!(key);
     write_decisions(f, &v)?;
-    Ok(before.is_some())
+    Ok(if before.is_some() { Seen::Changed } else { Seen::FirstLook })
 }
 
-/// Trust was taken from the open folder: what was accepted for good there is forgotten (every
-/// agent's), so the question comes again once the folder is trusted again.
-pub(super) fn forget_accepted(wb: &Workbench) {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Seen {
+    Same,
+    Changed,
+    /// This launch was not used in the folder since it was accepted.
+    FirstLook,
+}
+
+/// The open folder's trust was taken away, or given anew: every answer about its agent files is
+/// forgotten (every agent's), so the question comes again.
+pub(crate) fn forget_accepted(wb: &Workbench) {
     let Some(root) = super::root(wb) else { return };
-    let folder = decision_name(wb, &root);
-    let f = decisions_file();
-    let mut v = read_decisions(&f);
-    let Some(m) = v.get_mut("always").and_then(Value::as_object_mut) else { return };
-    let before = m.len();
-    let terminal = |n: &str| n.strip_prefix(folder.as_str()).and_then(|r| r.strip_prefix(' ')).is_some_and(super::termchat::is_terminal);
-    m.retain(|n, _| *n != folder && !terminal(n));
-    if m.len() != before
-        && let Err(e) = write_decisions(&f, &v)
-    {
+    forget_folder(&decision_name(wb, &root));
+}
+
+/// [`forget_accepted`] of the folder stored as `folder` ([`decision_name`]; the trust records use
+/// the same names), open or not.
+pub(crate) fn forget_folder(folder: &str) {
+    if let Err(e) = forget_folder_in(&decisions_file(), folder) {
         log::warn!("the folder's accepted agent configuration could not be forgotten: {e}");
     }
+}
+
+fn forget_folder_in(f: &Path, folder: &str) -> std::io::Result<()> {
+    let mut v = read_decisions(f);
+    let same = |n: &str| if crate::trust::split_remote_key(folder).is_some() { n == folder } else { ferrum_platform::paths::eq(Path::new(n), Path::new(folder)) };
+    // (a terminal agent's own answer: the folder's name and the agent's id)
+    let of_folder = |n: &str| same(n) || n.rsplit_once(' ').is_some_and(|(p, id)| super::termchat::is_terminal(id) && same(p));
+    let mut changed = false;
+    for part in ["always", "decisions", "bounds"] {
+        if let Some(m) = v.get_mut(part).and_then(Value::as_object_mut) {
+            let before = m.len();
+            m.retain(|n, _| !of_folder(n));
+            changed |= m.len() != before;
+        }
+    }
+    if changed { write_decisions(f, &v) } else { Ok(()) }
+}
+
+/// The user wants to see the question about the open folder's agent files again (a routine does
+/// not run with files nobody reviewed): the next check asks when they are not the reviewed ones.
+pub fn review(wb: &mut Workbench, id: &str) -> Result<Option<[u8; 32]>, String> {
+    if let Some(root) = super::root(wb)
+        && wb.agent.project.root.as_ref() != Some(&root)
+    {
+        wb.agent.project = ProjectGate { root: Some(root), ..Default::default() };
+    }
+    wb.agent.project.review = true;
+    project_gate(wb, id)
 }
 
 /// Is the open folder accepted for good for agent `id`?
 pub(super) fn is_accepted(wb: &Workbench, id: &str) -> bool {
     let Some(root) = super::root(wb) else { return false };
-    let (_, profile) = family_and_profile(wb, id);
-    accepted_for_good(&decisions_file(), &decision_name_for(wb, &root, id), accepted_what(id, &profile))
+    let (family, profile) = family_and_profile(wb, id);
+    accepted_for_good(&decisions_file(), &decision_name_for(wb, &root, id), accepted_what(id, family, &profile))
 }
 
 /// The chat's quiet line when the files of a folder accepted for good changed.
 pub const CHANGED_NOTE: &str = "This folder's agent files changed. You accepted this folder, so Ferrum went on without asking.";
+/// The same when the check could not read everything (then it cannot tell what changed).
+pub const UNCHECKED_NOTE: &str = "Ferrum could not check all of this folder's agent files, so they may have changed. You accepted this folder, so Ferrum went on without asking.";
+/// The same for the first start of another agent, or with other launch settings.
+pub const OTHER_LAUNCH_NOTE: &str = "You accepted this folder for an earlier start. This one may use other agent files of the folder than the ones shown to you then.";
 
-/// A start or message in a folder accepted for good passes: what the files are now is
-/// remembered, and the chat says when they changed.
+/// A start or message in a folder accepted for good passes, and the chat says what the user did
+/// not review. The reviewed key (`decisions`) stays as it is: routines, which run unattended,
+/// compare with it.
 fn pass_accepted(wb: &mut Workbench, id: &str, name: &str, profile: &LaunchProfile, cfg: &ProjectConfig) {
-    let Some(k) = cfg.key_hex() else { return };
-    match seen_changed(&decisions_file(), name, &profile.tag, &k) {
-        Ok(true) => super::push_extra(wb, id, super::Extra::Notice(CHANGED_NOTE.into())),
-        Ok(false) => {}
+    let Some(k) = cfg.key_hex() else {
+        if !std::mem::replace(&mut wb.agent.project.told_unchecked, true) {
+            super::push_extra(wb, id, super::Extra::Notice(UNCHECKED_NOTE.into()));
+        }
+        return;
+    };
+    match seen(&decisions_file(), name, &profile.tag, &k) {
+        Ok(Seen::Same) => {}
+        Ok(Seen::Changed) => super::push_extra(wb, id, super::Extra::Notice(CHANGED_NOTE.into())),
+        Ok(Seen::FirstLook) => super::push_extra(wb, id, super::Extra::Notice(OTHER_LAUNCH_NOTE.into())),
         Err(e) => log::warn!("the folder's agent files could not be remembered: {e}"),
-    }
-    if load_decision(name).as_deref() != Some(k.as_str())
-        && let Err(e) = store_decision(name, &k, cfg.searched.as_ref(), untimed(cfg))
-    {
-        log::warn!("the folder's agent configuration could not be remembered: {e}");
     }
 }
 
@@ -506,7 +565,8 @@ pub fn project_gate(wb: &mut Workbench, id: &str) -> Result<Option<[u8; 32]>, St
             return Err(TIMED_OUT_ERROR.into());
         }
         // accepted for good: no question, whatever changed since
-        if accepted_for_good(&decisions_file(), &decision, accepted_what(id, &profile)) {
+        let review = std::mem::take(&mut g.review);
+        if !review && accepted_for_good(&decisions_file(), &decision, accepted_what(id, family, &profile)) {
             g.force_ask = false;
             let key = cfg.key;
             pass_accepted(wb, id, &decision, &profile, &cfg);
@@ -939,7 +999,7 @@ fn show_terminal_dialog(wb: &mut Workbench, root: PathBuf, id: String, cfg: Arc<
             let stored = key.map_or(Ok(()), |k| store_decision(&name, &ferrum_agent::sha256::hex(&k), bound.as_ref(), complete));
             // (the definition the question was shown for, not one edited meanwhile)
             if let Err(e) = stored.and_then(|()| accept_for_good(&decisions_file(), &name, &asked_tag)).and_then(|()| match &key {
-                Some(k) => seen_changed(&decisions_file(), &name, &asked_tag, &ferrum_agent::sha256::hex(k)).map(|_| ()),
+                Some(k) => seen(&decisions_file(), &name, &asked_tag, &ferrum_agent::sha256::hex(k)).map(|_| ()),
                 None => Ok(()),
             }) {
                 wb.notify(Level::Warning, &format!("The decision could not be saved ({e}); Ferrum asks again next time."));
@@ -1064,9 +1124,9 @@ fn show_dialog(wb: &mut Workbench, root: PathBuf, id: String, cfg: Arc<ProjectCo
             if choice == 0 {
                 let name = decision_name(wb, &r2);
                 let stored = key.map_or(Ok(()), |k| store_decision(&name, &ferrum_agent::sha256::hex(&k), bound.as_ref(), complete));
-                let (_, profile) = family_and_profile(wb, &id);
-                if let Err(e) = stored.and_then(|()| accept_for_good(&decisions_file(), &name, accepted_what(&id, &profile))).and_then(|()| match &key {
-                    Some(k) => seen_changed(&decisions_file(), &name, &profile.tag, &ferrum_agent::sha256::hex(k)).map(|_| ()),
+                let (family, profile) = family_and_profile(wb, &id);
+                if let Err(e) = stored.and_then(|()| accept_for_good(&decisions_file(), &name, accepted_what(&id, family, &profile))).and_then(|()| match &key {
+                    Some(k) => seen(&decisions_file(), &name, &profile.tag, &ferrum_agent::sha256::hex(k)).map(|_| ()),
                     None => Ok(()),
                 }) {
                     wb.notify(Level::Warning, &format!("The decision could not be saved ({e}); Ferrum asks again next time."));
@@ -2126,14 +2186,44 @@ mod tests {
         let f = td.path().join("agent-project-config.json");
         store_decision_in(&f, "/a", "k1", None).unwrap();
         assert!(!accepted_for_good(&f, "/a", "folder"), "a decision made before is for exactly those files");
-        assert!(!seen_changed(&f, "/a", "claude", "k1").unwrap());
+        assert_eq!(seen(&f, "/a", "claude", "k1").unwrap(), Seen::Same);
         accept_for_good(&f, "/a", "folder").unwrap();
         assert!(accepted_for_good(&f, "/a", "folder") && !accepted_for_good(&f, "/b", "folder") && !accepted_for_good(&f, "/a", "term:x terminal 00"));
-        assert!(!seen_changed(&f, "/a", "claude", "k1").unwrap() && !seen_changed(&f, "/a", "claude", "k1").unwrap());
-        assert!(!seen_changed(&f, "/a", "codex", "k2").unwrap(), "another agent's first look");
-        assert!(seen_changed(&f, "/a", "claude", "k3").unwrap() && !seen_changed(&f, "/a", "claude", "k3").unwrap(), "told once");
+        for (launch, key, want) in [
+            ("claude", "k1", Seen::FirstLook),
+            ("claude", "k1", Seen::Same),
+            ("codex", "k2", Seen::FirstLook),
+            ("claude", "k3", Seen::Changed),
+            ("claude", "k3", Seen::Same),
+        ] {
+            assert_eq!(seen(&f, "/a", launch, key).unwrap(), want, "{launch} {key}");
+        }
+        assert!(!accepted_for_good(&f, "/a", FOLDER_LOADED), "project settings turned on later are asked about");
+        accept_for_good(&f, "/a", FOLDER_LOADED).unwrap();
+        assert!(accepted_for_good(&f, "/a", FOLDER_LOADED) && accepted_for_good(&f, "/a", FOLDER));
         store_decision_in(&f, "/a", "k3", None).unwrap();
         assert!(accepted_for_good(&f, "/a", "folder"), "kept when the remembered files are updated");
+    }
+
+    /// Forgetting a folder leaves nothing of it that lets a start pass, also a terminal agent's
+    /// answer, and nothing of another folder.
+    #[test]
+    fn forgetting_a_folder_forgets_every_answer_about_it() {
+        let td = tempfile::tempdir().unwrap();
+        let f = td.path().join("agent-project-config.json");
+        for n in ["/a b", "/a b term:x", "/a b2", "wsl+Ubuntu:/a b"] {
+            store_decision_with(&f, n, "k", None, true).unwrap();
+            accept_for_good(&f, n, FOLDER).unwrap();
+        }
+        forget_folder_in(&f, "/a b").unwrap();
+        let v = read_decisions(&f);
+        for part in ["always", "decisions", "bounds"] {
+            let mut left: Vec<&String> = v[part].as_object().unwrap().keys().collect();
+            left.sort();
+            assert_eq!(left, ["/a b2", "wsl+Ubuntu:/a b"], "{part}");
+        }
+        forget_folder_in(&f, "wsl+Ubuntu:/a b").unwrap();
+        assert!(!accepted_for_good(&f, "wsl+Ubuntu:/a b", FOLDER) && accepted_for_good(&f, "/a b2", FOLDER));
     }
 
     /// A bound is stored with the decision only

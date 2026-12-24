@@ -415,7 +415,8 @@ pub static SCHEMA: &[SettingDef] = &[
         Terminal,
         "Ctrl+C copies when text is selected in the terminal, and Ctrl+V pastes text. Otherwise both keys go to the program.",
         Enum(&[("auto", "On in Windows, off elsewhere."), ("on", "On."), ("off", "Off: the program always gets both keys.")]),
-    ),
+    )
+    .user_only(),
     // ---- Source control
     d("git.confirmSync", SourceControl, "Ask before synchronising with the remote.", Bool),
     d("git.rebaseWhenSync", SourceControl, "Rebase instead of merging when synchronising.", Bool),

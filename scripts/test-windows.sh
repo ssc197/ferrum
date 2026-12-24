@@ -114,6 +114,7 @@ fi
 OUT_DIR="$MIRROR/target/test-windows"; OUT_WIN="$MIRROR_WIN\\target\\test-windows"
 rm -rf "$OUT_DIR"; mkdir -p "$OUT_DIR"
 # The PowerShell side. Statements end with `;` because it travels as one -Command argument.
+# The tests get an empty user folder (USERPROFILE), so none reads or changes the files of whoever runs them.
 # PATH for the child: every directory that holds a program named claude or codex, and ~\.local\bin, is removed.
 read -r -d '' PS_TEMPLATE <<'EOF' || true
 $ErrorActionPreference = 'Continue'; Set-Location -LiteralPath '@MIRROR@'; $env:CARGO_TERM_COLOR = 'never';
@@ -125,6 +126,10 @@ foreach ($d in ($env:Path -split ';')) { if (-not $d) { continue }; $bad = $fals
   if ($bad) { $drop += $d } else { $keep += $d } };
 $env:Path = $keep -join ';';
 if ((Get-Command claude -ErrorAction SilentlyContinue) -or (Get-Command codex -ErrorAction SilentlyContinue)) { 'REFUSED claude or codex still on PATH'; exit 9 };
+if (-not $env:CARGO_HOME) { $env:CARGO_HOME = $env:USERPROFILE + '\.cargo' };
+if (-not $env:RUSTUP_HOME) { $env:RUSTUP_HOME = $env:USERPROFILE + '\.rustup' };
+$null = New-Item -ItemType Directory -Force -Path '@HOME@';
+$env:USERPROFILE = '@HOME@'; Remove-Item Env:CLAUDE_CONFIG_DIR, Env:CODEX_HOME -ErrorAction SilentlyContinue;
 $p = Start-Process -FilePath cargo -ArgumentList '@ARGS@' -NoNewWindow -PassThru -RedirectStandardOutput '@OUT@.out' -RedirectStandardError '@OUT@.err';
 $null = $p.Handle;
 if (-not $p.WaitForExit(@MS@)) { taskkill /T /F /PID $p.Id | Out-Null; 'TIMEOUT' } else { 'EXIT ' + $p.ExitCode };
@@ -156,7 +161,7 @@ for u in "${UNITS[@]}"; do
     ROWS+=("$u|not built on Windows|-|-|-|-|$why"); continue
   fi
   args="$(win_args "$u")"
-  ps="${PS_TEMPLATE//@MIRROR@/$MIRROR_WIN}"; ps="${ps//@ARGS@/$args}"; ps="${ps//@OUT@/$OUT_WIN\\$i}"; ps="${ps//@MS@/$((TIMEOUT*1000))}"
+  ps="${PS_TEMPLATE//@MIRROR@/$MIRROR_WIN}"; ps="${ps//@ARGS@/$args}"; ps="${ps//@OUT@/$OUT_WIN\\$i}"; ps="${ps//@HOME@/$OUT_WIN\\home}"; ps="${ps//@MS@/$((TIMEOUT*1000))}"
   ps="$(printf '%s' "$ps" | tr '\n' ' ')"
   start=$(date +%s)
   ans="$(powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "$ps" 2>&1 | tr -d '\r' || true)"

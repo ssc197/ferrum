@@ -114,6 +114,45 @@ pub fn arm(wb: &mut Workbench, cx: &mut Cx, counting: &[u64], minutes: &[u64], a
     wb.timers.request(cx, after, TIMER_SUBAGENT);
 }
 
+/// The timer of the dot before "Working…".
+pub const TIMER_PULSE: u64 = TIMER_USER_BASE + 0xA6E3;
+/// One step of the dot: four a second, eight in a round.
+const PULSE_EVERY: Duration = Duration::from_millis(250);
+
+/// How strong the dot is drawn now: by its step while it may move, else full, so that the last
+/// frame before it stops never leaves it faint.
+pub fn pulse_strength(wb: &Workbench, cx: &Cx) -> f32 {
+    let step = if may_pulse(wb, cx) { wb.agent.pulse } else { 0 };
+    [1.0, 0.85, 0.65, 0.45, 0.3, 0.45, 0.65, 0.85][usize::from(step % 8)]
+}
+
+fn may_pulse(wb: &Workbench, cx: &Cx) -> bool {
+    // (still in a run without a window, so pictures are the same each time)
+    wb.window_focused && !cx.is_occluded() && (!wb.headless || wb.blink.headless_test)
+}
+
+/// Arm the next step of the dot. `shown`: it was painted on screen in this frame. No timer when
+/// it was not, the window is hidden or another window has the focus.
+pub fn arm_pulse(wb: &mut Workbench, cx: &mut Cx, shown: bool) {
+    let armed = wb.timers.list.iter().any(|t| t.1 == TIMER_PULSE);
+    if shown && may_pulse(wb, cx) {
+        if !armed {
+            wb.timers.request(cx, PULSE_EVERY, TIMER_PULSE);
+        }
+    } else {
+        if armed {
+            wb.timers.cancel(cx, TIMER_PULSE);
+        }
+        wb.agent.pulse = 0;
+    }
+}
+
+/// The dot's timer fired: its next step, or the still dot when it may not move now.
+pub fn pulse_fired(wb: &mut Workbench, cx: &mut Cx) {
+    wb.agent.pulse = if may_pulse(wb, cx) { (wb.agent.pulse + 1) % 8 } else { 0 };
+    cx.request_redraw();
+}
+
 /// The timer fired: one repaint (which arms the next, if a running row is still on screen).
 pub fn timer_fired(cx: &mut Cx) {
     cx.request_redraw();

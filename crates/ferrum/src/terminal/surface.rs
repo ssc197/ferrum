@@ -69,7 +69,9 @@ pub struct Surface {
     pub(crate) link_shown: bool,
     /// The web address under the pointer: (row, first and last column, its cells on screen, and
     /// whether the program reads the mouse, so opening needs Shift too).
-    link_hover: Option<(usize, usize, usize, Rect, bool)>,
+    link_hover: Option<(Vec<Part>, Rect, bool)>,
+    /// The links on the screen as of this generation of `buf`: web addresses, a program's own.
+    links: (u64, Vec<Vec<Part>>, Vec<Part>),
     /// The Ctrl+C held down copied: its repeats do not stop the program.
     copied_key: bool,
     pub(crate) scrollbar: Scrollbar,
@@ -278,35 +280,75 @@ fn term_button(b: MouseButton) -> Option<ferrum_term::MouseButton> {
     }
 }
 
-/// The first and last column of the web address at a cell of `buf`, by the rules a Ctrl+click
-/// finds one with (`Terminal::link_info_at`): only what that click would open.
-fn url_at(buf: &RenderBuf, row: usize, col: usize) -> Option<(usize, usize)> {
+/// One row's part of a link: the row, its first and last column.
+type Part = (usize, usize, usize);
+
+/// The web addresses on the screen, each with its part on every row it wraps over, by the rules a
+/// Ctrl+click finds one with (`Terminal::link_info_at`): only what that click would open.
+fn urls(buf: &RenderBuf) -> Vec<Vec<Part>> {
     use ferrum_term::CellFlags;
-    if row >= buf.rows || col >= buf.cols {
-        return None;
-    }
-    let ok = |c: usize| {
-        let cell = buf.cell(row, c);
-        !cell.flags.contains(CellFlags::WIDE_SPACER) && !cell.ch.is_whitespace() && cell.ch != '\0'
+    let mut out = Vec::new();
+    let mut word: Vec<(usize, usize, char)> = Vec::new();
+    let mut end = |word: &mut Vec<(usize, usize, char)>| {
+        let lead = word.iter().take_while(|w| "([<'\"".contains(w.2)).count();
+        let tail = word.iter().rev().take_while(|w| ".,;:!?)]}>'\"".contains(w.2)).count();
+        if lead + tail < word.len() {
+            let w = &word[lead..word.len() - tail];
+            // (most words are no address: look for its start before the text is built)
+            if matches!(w[0].2, 'h' | 'H') && w.iter().any(|c| c.2 == ':') && ferrum_platform::open::validate_url(&w.iter().map(|c| c.2).collect::<String>()).is_ok() {
+                let mut parts: Vec<Part> = Vec::new();
+                for &(r, c, _) in w {
+                    match parts.last_mut() {
+                        Some(p) if p.0 == r => p.2 = c,
+                        _ => parts.push((r, c, c)),
+                    }
+                }
+                out.push(parts);
+            }
+        }
+        word.clear();
     };
-    if !ok(col) {
-        return None;
+    for r in 0..buf.rows {
+        for (c, cell) in buf.row(r).iter().enumerate() {
+            if cell.flags.contains(CellFlags::WIDE_SPACER) {
+                continue;
+            }
+            // (a cell of a program's own link opens that link's address, not the text shown)
+            if cell.flags.contains(CellFlags::LINK) || cell.ch.is_whitespace() || cell.ch == '\0' {
+                end(&mut word);
+            } else {
+                word.push((r, c, cell.ch));
+            }
+        }
+        if !buf.row(r).last().is_some_and(|c| c.flags.contains(CellFlags::WRAPLINE)) {
+            end(&mut word);
+        }
     }
-    let (mut a, mut b) = (col, col);
-    while a > 0 && ok(a - 1) {
-        a -= 1;
+    end(&mut word);
+    out
+}
+
+/// The cells of the links a program made itself (their address is not on the screen).
+fn own_links(buf: &RenderBuf) -> Vec<Part> {
+    let mut out: Vec<Part> = Vec::new();
+    for r in 0..buf.rows {
+        for (c, cell) in buf.row(r).iter().enumerate().filter(|(_, c)| c.flags.contains(ferrum_term::CellFlags::LINK)) {
+            // (a program that underlines its link has its own line)
+            if cell.flags.intersects(ferrum_term::CellFlags::ANY_UNDERLINE) {
+                continue;
+            }
+            match out.last_mut() {
+                Some(p) if p.0 == r && p.2 + 1 == c => p.2 = c,
+                _ => out.push((r, c, c)),
+            }
+        }
     }
-    while b + 1 < buf.cols && ok(b + 1) {
-        b += 1;
-    }
-    while a < b && "([<'\"".contains(buf.cell(row, a).ch) {
-        a += 1;
-    }
-    while b > a && ".,;:!?)]}>'\"".contains(buf.cell(row, b).ch) {
-        b -= 1;
-    }
-    let url: String = (a..=b).map(|c| buf.cell(row, c).ch).collect();
-    ((a..=b).contains(&col) && ferrum_platform::open::validate_url(&url).is_ok()).then_some((a, b))
+    out
+}
+
+/// The web address at a cell of the screen.
+fn url_at(urls: &[Vec<Part>], row: usize, col: usize) -> Option<&Vec<Part>> {
+    urls.iter().find(|u| u.iter().any(|&(r, a, b)| r == row && (a..=b).contains(&col)))
 }
 
 fn tmods(m: Modifiers) -> TermMods {
@@ -335,6 +377,7 @@ impl Surface {
             strict_paste: false,
             link_shown: false,
             link_hover: None,
+            links: Default::default(),
             copied_key: false,
             scrollbar: Scrollbar::vertical(),
             seps: powerline::Cache::default(),
@@ -408,14 +451,30 @@ impl Surface {
             grid::paint_row(scene, rc, origin.x, y, style, sel, if find_open { fm } else { None }, &mut tab.seps);
         }
 
-        // The web address under the pointer, while it is still there.
-        if let Some((r, a, b, at, _)) = tab.link_hover {
-            if url_at(&tab.buf, r, a) == Some((a, b)) {
-                let t = m.px(1.0).max(1.0);
-                scene.fill_rect(Rect::new(at.x, at.bottom() - t, at.w, t), theme.link_fg);
-            } else {
-                tab.link_hover = None;
+        // Links: a thin line under each, a stronger one under the pointer's.
+        if tab.links.0 != tab.buf.generation {
+            tab.links = (tab.buf.generation, urls(&tab.buf), own_links(&tab.buf));
+        }
+        if tab.link_hover.as_ref().is_some_and(|(u, ..)| !tab.links.1.contains(u)) {
+            tab.link_hover = None;
+        }
+        let t = m.px(1.0).max(1.0);
+        let mut line = |&(r, a, b): &Part, t: f32, color: Color| {
+            let (x0, x1) = (edge(a, cw), edge(b + 1, cw));
+            scene.fill_rect(Rect::new(origin.x + x0, origin.y + (r + 1) as f32 * ch - t, x1 - x0, t), color);
+        };
+        for u in &tab.links.1 {
+            let hovered = tab.link_hover.as_ref().is_some_and(|(h, ..)| h == u);
+            for p in u {
+                if hovered {
+                    line(p, t * 2.0, theme.get("textLink.activeForeground", theme.link_fg));
+                } else if !tab.buf.cell(p.0, p.1).flags.intersects(ferrum_term::CellFlags::ANY_UNDERLINE) {
+                    line(p, t, theme.link_fg);
+                }
             }
+        }
+        for p in &tab.links.2 {
+            line(p, t, theme.link_fg);
         }
 
         // Cursor.
@@ -810,9 +869,10 @@ impl Surface {
     fn hover_link(&mut self, cx: &mut Cx, geo: &SurfaceGeo, pos: Point) {
         let on = geo.grid.contains(pos) && !self.selecting && !self.exited;
         let (row, col, _) = self.cell_at(geo, pos);
-        let to = on.then(|| url_at(&self.buf, row, col)).flatten().map(|(a, b)| {
+        let to = on.then(|| url_at(&self.links.1, row, col)).flatten().and_then(|u| {
+            let &(_, a, b) = u.iter().find(|p| p.0 == row)?;
             let (x0, x1) = (geo.grid.x + edge(a, geo.cw), geo.grid.x + edge(b + 1, geo.cw));
-            (row, a, b, Rect::new(x0, geo.grid.y + row as f32 * geo.ch, x1 - x0, geo.ch), self.buf.flags.mouse_mode)
+            Some((u.clone(), Rect::new(x0, geo.grid.y + row as f32 * geo.ch, x1 - x0, geo.ch), self.buf.flags.mouse_mode))
         });
         if to != self.link_hover {
             self.link_hover = to;
@@ -829,7 +889,7 @@ impl Surface {
 
     /// The tooltip of the web address at `pos`.
     pub(crate) fn link_tip(&self, pos: Point) -> Option<crate::tooltip::Target> {
-        let (.., at, reads_mouse) = self.link_hover?;
+        let &(_, at, reads_mouse) = self.link_hover.as_ref()?;
         let text = if reads_mouse { "Ctrl+Shift+click to open" } else { "Ctrl+click to open" };
         at.contains(pos).then(|| crate::tooltip::Target::new(at, text, crate::tooltip::Place::Below))
     }
@@ -1046,11 +1106,32 @@ mod link_tests {
         let mut buf = RenderBuf::new();
         resize(&mut buf, line);
         let end = line.find(").").unwrap() - 1;
-        assert_eq!(url_at(&buf, 0, 10), Some((4, end)));
+        assert_eq!(url_at(&urls(&buf), 0, 10), Some(&vec![(0, 4, end)]));
         for c in [0, 2, 3, end + 1, line.find("etc").unwrap(), line.len() - 1, line.len() + 5] {
-            assert_eq!(url_at(&buf, 0, c), None, "column {c}");
+            assert_eq!(url_at(&urls(&buf), 0, c), None, "column {c}");
         }
-        assert_eq!(url_at(&buf, 1, 0), None);
+        assert_eq!(url_at(&urls(&buf), 1, 0), None);
+        assert!(own_links(&buf).is_empty());
+        // a program's own link opens its address, not the one shown: no hint for the text
+        for c in buf.cells.iter_mut() {
+            c.flags |= ferrum_term::CellFlags::LINK;
+        }
+        assert_eq!(url_at(&urls(&buf), 0, 10), None);
+        assert_eq!(own_links(&buf), [(0, 0, buf.cols - 1)]);
+    }
+
+    #[test]
+    fn an_address_over_two_rows_is_one() {
+        let line = "at https://h.example/a-long/path, x";
+        let mut buf = RenderBuf::new();
+        resize(&mut buf, &format!("{line} "));
+        (buf.rows, buf.cols) = (2, 18);
+        assert_eq!(urls(&buf).len(), 1, "the row ends by itself: the address ends with it");
+        assert_eq!(urls(&buf)[0], [(0, 3, 17)]);
+        buf.cells[17].flags |= ferrum_term::CellFlags::WRAPLINE;
+        let u = urls(&buf);
+        assert_eq!(u, [vec![(0, 3, 17), (1, 0, 13)]]);
+        assert_eq!(url_at(&u, 1, 2), url_at(&u, 0, 5));
     }
 
     fn resize(buf: &mut RenderBuf, line: &str) {

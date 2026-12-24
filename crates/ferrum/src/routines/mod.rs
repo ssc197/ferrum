@@ -745,7 +745,7 @@ pub fn approve(wb: &mut Workbench, r: Routine) {
         return;
     }
     let agent = r.agent.id().to_string();
-    match crate::agent::guard::project_gate(wb, &agent) {
+    match crate::agent::guard::review(wb, &agent) {
         Ok(_) => wb.notify(Level::Info, "This folder's agent configuration is accepted: the routine runs at its next time (or Run Now)."),
         Err(_) => st(wb).gate_wanted = Some(agent),
     }

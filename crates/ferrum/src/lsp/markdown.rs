@@ -511,6 +511,29 @@ pub struct Style<'a> {
     pub default_lang: Option<&'static str>,
 }
 
+fn link_color(th: &UiTheme) -> Color {
+    th.get("textLink.foreground", if th.dark { Color::rgb(0x3794ff) } else { Color::rgb(0x006ab1) })
+}
+
+/// Web addresses written as plain text (or as code) get the colour of a link.
+fn color_addresses(runs: &mut Vec<(Range<usize>, TextStyle)>, found: &mut [Found4], color: Color) {
+    for f in found.iter_mut().filter(|f| f.kind == TargetKind::Url) {
+        f.color = color;
+        let mut out = Vec::with_capacity(runs.len() + 2);
+        for (r, s) in runs.drain(..) {
+            let (a, b) = (r.start.max(f.range.start), r.end.min(f.range.end));
+            if a >= b {
+                out.push((r, s));
+                continue;
+            }
+            let mut on = s;
+            on.color = color;
+            out.extend([(r.start..a, s), (a..b, on), (b..r.end, s)].into_iter().filter(|(r, _)| !r.is_empty()));
+        }
+        *runs = out;
+    }
+}
+
 fn text_style(s: &Span, st: &Style<'_>) -> TextStyle {
     let th = st.th;
     let mut t = TextStyle::color(st.fg);
@@ -518,7 +541,7 @@ fn text_style(s: &Span, st: &Style<'_>) -> TextStyle {
         t.color = th.get("textPreformat.foreground", if th.dark { Color::rgb(0xd7ba7d) } else { Color::rgb(0xa31515) });
     }
     if s.link {
-        t.color = th.get("textLink.foreground", if th.dark { Color::rgb(0x3794ff) } else { Color::rgb(0x006ab1) });
+        t.color = link_color(th);
     }
     if let Some(c) = s.color {
         t.color = c;
@@ -652,12 +675,13 @@ fn wrap_spans_min(
     y: &mut f32,
     out: &mut Laid,
 ) {
-    let (text, runs) = span_text(spans, st);
+    let (text, mut runs) = span_text(spans, st);
     if text.trim().is_empty() {
         return;
     }
+    let mut found = find_targets(spans, &runs, &text);
+    color_addresses(&mut runs, &mut found, link_color(st.th));
     let full = cx.text().shape_line(&text, font, size, &runs);
-    let found = find_targets(spans, &runs, &text);
     let first_target = out.targets.len();
     out.targets.extend(found.iter().map(|f| Target {
         kind: f.kind,

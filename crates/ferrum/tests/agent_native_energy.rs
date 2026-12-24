@@ -69,3 +69,50 @@ fn native_codex_flood_and_idle() {
 fn native_claude_flood_and_idle() {
     measure("claude-code", FAKE_CLAUDE, "claude", json!([{"flood": 200000}, {"text": "done"}]));
 }
+
+/// The dot before "Working…" moves while a turn runs and its chat is on screen in the window that
+/// has the focus, and stands still (no timer, no wake) otherwise. What it costs is printed.
+#[test]
+fn the_working_dot_moves_only_while_it_is_seen() {
+    let e = env_with(true, "generic", json!([]), json!({"ferrum.agent.defaultAgent": "claude-code"}));
+    on_path(&e, FAKE_CLAUDE, "claude", json!({"turns": [[{"text": "on it"}, {"sleep_ms": 16000}, {"text": "done"}]]}));
+    // (a script's `wait` runs timers and paints nothing: each step is painted by hand)
+    let frames = "wait 250\nsettle\n".repeat(16);
+    let s = format!(
+        "settle\ncmd workbench.action.chat.open\nwait-for 15000 /agent/availKind/claude-code == \"ready\"\ncmd workbench.action.chat.submit {{\"text\": \"hi\"}}\nwait-for 15000 /agent/conns/0/transcript contains \"on it\"\nsettle\nwait 700\n{}wait 4000\n{}cmd workbench.test.caretBlink\nfocus\nmove 5 5\nwait 300\n{}{frames}{}blur\nwait 400\n{}wait 1000\n{}focus\nmove 6 6\nwait 300\n{}{}wait 500\n{}",
+        dump(&e, "still0.json"),
+        dump(&e, "still1.json"),
+        dump(&e, "moves0.json"),
+        dump(&e, "moves1.json"),
+        dump(&e, "blur0.json"),
+        dump(&e, "blur1.json"),
+        dump(&e, "back.json"),
+        turn_done(0),
+        dump(&e, "end.json")
+    );
+    let (code, out) = run(&e, &s, &[&p(&e.ws)]);
+    assert_eq!(code, 0, "{out}");
+    let at = |n: &str| state(&e, n);
+    let num = |v: &Value, p: &str| v.pointer(p).and_then(Value::as_u64).unwrap_or(0);
+    let armed = |n: &str| at(n)["agent"]["pulse"]["armed"] == true;
+    let cpu = |a: &str, b: &str| {
+        let d = |p: &str| num(&at(b), p) - num(&at(a), p);
+        d("/process/cpuMs").saturating_sub(d("/process/harnessCpuMs"))
+    };
+    let paints = num(&at("moves1.json"), "/agent/chatPaints") - num(&at("moves0.json"), "/agent/chatPaints");
+    eprintln!(
+        "WORKING DOT: 4 s still {} ms CPU, 4 s moving {} ms CPU, {paints} chat paints; RSS still {} KB, moving {} KB",
+        cpu("still0.json", "still1.json"),
+        cpu("moves0.json", "moves1.json"),
+        num(&at("still1.json"), "/process/rssKb"),
+        num(&at("moves1.json"), "/process/rssKb")
+    );
+    assert!(armed("moves0.json") && armed("moves1.json") && armed("back.json"), "it moves while it is seen");
+    assert!((12..=70).contains(&paints), "it is painted while it moves: {paints} paints in 4 s");
+    assert!(!armed("blur0.json") && !armed("blur1.json"), "another window has the focus: it stands still");
+    assert_eq!(at("blur1.json")["agent"]["pulse"]["step"], 0, "and is drawn as a still dot");
+    // (a state dump paints once itself, so the frames asked for are compared, not the paints)
+    assert!(at("blur0.json")["redraws"].is_u64(), "the count is in the dump");
+    assert_eq!(at("blur0.json")["redraws"], at("blur1.json")["redraws"], "no frame is asked for it");
+    assert!(!armed("still1.json") && !armed("end.json"), "no timer when no turn runs");
+}
