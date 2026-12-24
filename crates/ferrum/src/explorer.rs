@@ -363,8 +363,14 @@ impl Explorer {
             MenuEntry::with_args("New File...", "explorer.newFile", a.clone()),
             MenuEntry::with_args("New Folder...", "explorer.newFolder", a.clone()),
         ];
-        // A remote file has no local file manager location (VS Code hides it too).
-        if !path.as_ref().is_some_and(HostPath::is_remote) && !wb.host.is_remote() {
+        // A file of an SSH host or a container has no place in this machine's file manager; a
+        // file of a WSL distribution has one on Windows.
+        let wsl = cfg!(windows) && wb.host.remote().is_some_and(|r| matches!(r.authority, crate::host::Authority::Wsl(_)) && !r.distro.is_empty());
+        let here = match &path {
+            Some(p) => crate::commands::workbench_cmds::reveal_target(wb, p).is_some(),
+            None => !wb.host.is_remote() || wsl,
+        };
+        if here {
             entries.push(MenuEntry::with_args("Reveal in File Manager", "revealFileInOS", a.clone()));
         }
         entries.extend([

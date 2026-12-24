@@ -47,6 +47,8 @@ pub enum Launch {
     Exec { program: &'static str, args: Vec<std::ffi::OsString> },
     /// `ShellExecuteW(NULL, verb, file, NULL, NULL, SW_SHOWNORMAL)`.
     ShellExecute { verb: &'static str, file: std::ffi::OsString },
+    /// Windows Explorer opens the folder of `file` with the file selected.
+    Select { file: std::ffi::OsString },
 }
 
 /// The operating systems [`launch_for`] knows.
@@ -88,6 +90,66 @@ pub fn open_folder(dir: &Path) -> io::Result<()> {
     imp::open(dir.as_os_str())
 }
 
+/// How `os` shows the file `file` in its file manager: selected in its folder on Windows, the
+/// folder alone elsewhere (`xdg-open` cannot select).
+pub fn reveal_for(os: Os, file: &Path) -> Launch {
+    match os {
+        Os::Windows => Launch::Select { file: file.as_os_str().to_os_string() },
+        _ => launch_for(os, file.parent().unwrap_or(file).as_os_str()),
+    }
+}
+
+/// Show the absolute, existing `path` in the system file manager: a folder is opened, a file
+/// is shown in its folder (selected, where the file manager can do that).
+pub fn reveal(path: &Path) -> io::Result<()> {
+    let bad = |what: &str| io::Error::new(io::ErrorKind::InvalidInput, format!("{what}: {}", path.display()));
+    if !path.is_absolute() {
+        return Err(bad("not an absolute path"));
+    }
+    if path.is_dir() {
+        return imp::open(path.as_os_str());
+    }
+    if !path.exists() {
+        return Err(bad("no such file"));
+    }
+    match reveal_for(Os::current(), path) {
+        Launch::Select { file } => imp::select(&file),
+        _ => open_folder(path.parent().ok_or_else(|| bad("no folder"))?),
+    }
+}
+
+/// The Windows path of `path` (absolute, as Linux spells it) in the WSL distribution `distro`:
+/// `\\wsl.localhost\<distro>\...`. Refused: a name Windows cannot spell (`\ : * ? " < > |`,
+/// control characters, a trailing dot or space, which Windows would drop and so name another
+/// file), and `.` / `..`.
+pub fn wsl_unc(distro: &str, path: &str) -> Result<String, String> {
+    let name_ok = distro.len() <= 64
+        && distro.chars().next().is_some_and(|c| c.is_ascii_alphanumeric())
+        && distro.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
+    if !name_ok {
+        return Err("the WSL distribution has no name Windows Explorer can open".to_string());
+    }
+    if !path.starts_with('/') || path.len() > 4096 {
+        return Err("not an absolute path of the distribution".to_string());
+    }
+    let mut out = format!("\\\\wsl.localhost\\{distro}");
+    for part in path.split('/').filter(|p| !p.is_empty()) {
+        let odd = part == "."
+            || part == ".."
+            || part.ends_with(['.', ' '])
+            || part.chars().any(|c| c.is_control() || matches!(c, '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|'));
+        if odd {
+            return Err("Windows Explorer cannot show a name with these characters".to_string());
+        }
+        out.push('\\');
+        out.push_str(part);
+    }
+    if out.len() == distro.len() + 16 {
+        out.push('\\');
+    }
+    Ok(out)
+}
+
 /// Open an http(s) URL in the default browser.
 pub fn open_url(url: &str) -> io::Result<()> {
     let url = validate_url(url).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
@@ -119,6 +181,11 @@ mod imp {
         });
         Ok(())
     }
+
+    /// (never asked for: [`reveal_for`] selects on Windows only)
+    pub fn select(file: &std::ffi::OsStr) -> io::Result<()> {
+        open(Path::new(file).parent().unwrap_or(Path::new(file)).as_os_str())
+    }
 }
 
 #[cfg(windows)]
@@ -138,6 +205,36 @@ mod imp {
         let r = unsafe { ShellExecuteW(std::ptr::null_mut(), verb.as_ptr(), file.as_ptr(), std::ptr::null(), std::ptr::null(), SW_SHOWNORMAL) };
         // ShellExecuteW returns a value > 32 on success.
         if (r as isize) > 32 { Ok(()) } else { Err(io::Error::other(format!("ShellExecute failed ({})", r as isize))) }
+    }
+
+    /// `<Windows folder>\explorer.exe /select,"<file>"`: no shell, Explorer's own program by
+    /// its full path. A quote cannot be part of a Windows file name; one is refused, so the
+    /// argument cannot end early.
+    pub fn select(file: &std::ffi::OsStr) -> io::Result<()> {
+        use std::os::windows::ffi::OsStringExt;
+        use std::os::windows::process::CommandExt;
+        let text = file.to_str().filter(|t| !t.chars().any(|c| c == '"' || c.is_control()));
+        let Some(text) = text else {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "this file name cannot be shown in Explorer"));
+        };
+        let mut buf = [0u16; 300];
+        // SAFETY: the buffer is writable for the length passed.
+        let n = unsafe { windows_sys::Win32::System::SystemInformation::GetWindowsDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;
+        if n == 0 || n >= buf.len() {
+            return Err(io::Error::other("the Windows folder is not known"));
+        }
+        let explorer = std::path::PathBuf::from(std::ffi::OsString::from_wide(&buf[..n])).join("explorer.exe");
+        let mut child = std::process::Command::new(explorer)
+            .raw_arg(format!("/select,\"{text}\""))
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()?;
+        // (Explorer's exit code says nothing: it is 1 also when the window opened)
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+        Ok(())
     }
 }
 
@@ -180,6 +277,29 @@ mod tests {
         for bad in ["mailto:a@b.c?attach=/etc/passwd", "file:///etc/passwd", "https://x\"&calc"] {
             assert!(open_url(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn a_wsl_path_becomes_the_path_windows_opens() {
+        assert_eq!(wsl_unc("Ubuntu", "/home/me/kt/Images/a b.png").unwrap(), r"\\wsl.localhost\Ubuntu\home\me\kt\Images\a b.png");
+        assert_eq!(wsl_unc("Ubuntu-24.04", "/").unwrap(), r"\\wsl.localhost\Ubuntu-24.04\");
+        assert_eq!(wsl_unc("Ubuntu", "//home//me/").unwrap(), r"\\wsl.localhost\Ubuntu\home\me");
+        for bad in ["home/me", "", "/a/../b", "/a/./b", "/a/b:c", "/a/q?", "/a/\"x\"", "/a/b\\c", "/a/x.", "/a/x ", "/a/x\ny", "/a/<b>", "/a/b|c", "/a/*"] {
+            assert!(wsl_unc("Ubuntu", bad).is_err(), "{bad:?}");
+        }
+        for bad in ["", "-x", "a b", "a\\b", "..", "a/b", "a\"b"] {
+            assert!(wsl_unc(bad, "/home").is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_file_is_selected_on_windows_and_its_folder_opened_elsewhere() {
+        let f = Path::new("/home/me/a.txt");
+        assert_eq!(reveal_for(Os::Windows, f), Launch::Select { file: f.into() });
+        assert_eq!(reveal_for(Os::Linux, f), Launch::Exec { program: "xdg-open", args: vec!["/home/me".into()] });
+        assert_eq!(reveal_for(Os::MacOs, f), Launch::Exec { program: "open", args: vec!["/home/me".into()] });
+        assert!(reveal(Path::new("relative")).is_err());
+        assert!(reveal(&tempfile::tempdir().unwrap().path().join("absent")).is_err());
     }
 
     #[test]

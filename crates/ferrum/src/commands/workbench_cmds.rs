@@ -29,6 +29,22 @@ fn explorer_path(wb: &mut Workbench, a: &Value) -> Option<HostPath> {
     arg_path(wb, a).or_else(|| with_sidebar_of::<Explorer, _>(wb, explorer::ID, |e, _| e.selected_path()).flatten())
 }
 
+/// Where this machine's file manager finds `p`: the path itself for a local file, the
+/// `\\wsl.localhost\<distribution>` path for a file of a WSL window (Windows only; `Err`: a
+/// name Windows cannot spell). `None`: nowhere (an SSH host, a container).
+pub(crate) fn reveal_target(wb: &Workbench, p: &HostPath) -> Option<Result<PathBuf, String>> {
+    let distro = wb.host.remote().filter(|r| matches!(r.authority, crate::host::Authority::Wsl(_))).map(|r| r.distro.as_str());
+    reveal_plan(cfg!(windows), distro, p)
+}
+
+fn reveal_plan(windows: bool, wsl_distro: Option<&str>, p: &HostPath) -> Option<Result<PathBuf, String>> {
+    match (p, wsl_distro) {
+        (HostPath::Local(l), _) => Some(Ok(l.clone())),
+        (HostPath::Remote(r), Some(d)) if windows && !d.is_empty() => Some(ferrum_platform::open::wsl_unc(d, &r.display()).map(PathBuf::from)),
+        _ => None,
+    }
+}
+
 fn with_explorer(wb: &mut Workbench, f: impl FnOnce(&mut Explorer, &mut Workbench)) {
     with_sidebar_of::<Explorer, _>(wb, explorer::ID, f);
 }
@@ -557,11 +573,16 @@ pub fn register(r: &mut CommandRegistry) {
     r.register(c("copyFilePath", "Copy Path of Active File", "File", |wb, cx, a| copy_path(wb, cx, a, false)));
     r.register(c("copyRelativeFilePath", "Copy Relative Path of Active File", "File", |wb, cx, a| copy_path(wb, cx, a, true)));
     r.register(c("revealFileInOS", "Reveal in File Manager", "File", |wb, _, a| {
-        // Remote files have no local file manager location.
-        let Some(p) = explorer_path(wb, a).and_then(|p| p.as_local().map(Path::to_path_buf)) else { return };
-        let dir = if p.is_dir() { p } else { p.parent().map(Path::to_path_buf).unwrap_or(p) };
-        // Unix: `xdg-open <dir>`; Windows: ShellExecuteW on the absolute folder (never a shell).
-        if let Err(e) = ferrum_platform::open::open_folder(&dir) {
+        let Some(p) = explorer_path(wb, a) else { return };
+        // Unix: `xdg-open <dir>`; Windows: ShellExecuteW on a folder, Explorer's own program
+        // with the file selected for a file (never a shell).
+        let shown = match reveal_target(wb, &p) {
+            Some(Ok(target)) => ferrum_platform::open::reveal(&target).map_err(|e| e.to_string()),
+            Some(Err(e)) => Err(e),
+            // a file of an SSH host or a container has no place in this machine's file manager
+            None => return,
+        };
+        if let Err(e) = shown {
             wb.notify(Level::Error, &format!("Could not open file manager: {e}"));
         }
     }));
@@ -623,6 +644,27 @@ fn new_window(wb: &mut Workbench) {
             });
         }
         Err(e) => wb.notify(Level::Error, &format!("Could not open a new window: {e}")),
+    }
+}
+
+#[cfg(test)]
+mod reveal_tests {
+    use super::*;
+    use ferrum_remote::RemotePath;
+
+    #[test]
+    fn a_wsl_file_is_shown_through_windows_and_other_hosts_files_nowhere() {
+        let local = HostPath::Local(PathBuf::from("/home/me/a.txt"));
+        let remote = HostPath::Remote(RemotePath::from_bytes(b"/home/me/kt/a.png".to_vec()).unwrap());
+        assert_eq!(reveal_plan(false, None, &local), Some(Ok(PathBuf::from("/home/me/a.txt"))));
+        assert_eq!(reveal_plan(true, Some("Ubuntu"), &remote), Some(Ok(PathBuf::from(r"\\wsl.localhost\Ubuntu\home\me\kt\a.png"))));
+        // an SSH host or a container (no distribution), a distribution not known yet, not Windows
+        assert_eq!(reveal_plan(true, None, &remote), None);
+        assert_eq!(reveal_plan(true, Some(""), &remote), None);
+        assert_eq!(reveal_plan(false, Some("Ubuntu"), &remote), None);
+        // a name Windows cannot spell is said, not opened as another file
+        let odd = HostPath::Remote(RemotePath::from_bytes(b"/home/me/a:b".to_vec()).unwrap());
+        assert!(matches!(reveal_plan(true, Some("Ubuntu"), &odd), Some(Err(_))));
     }
 }
 
