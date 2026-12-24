@@ -68,6 +68,15 @@ fn dot_color(th: &crate::theme::UiTheme, s: SubagentState) -> Color {
     }
 }
 
+/// The colour of the box around a subagent's row.
+fn box_color(th: &crate::theme::UiTheme, s: SubagentState) -> Color {
+    match s {
+        SubagentState::Running => th.accent_mark,
+        SubagentState::Failed => th.error_icon,
+        SubagentState::Done | SubagentState::Stopped => th.panel_border,
+    }
+}
+
 /// The state text's colour: the dot's, at text contrast.
 fn state_fg(th: &crate::theme::UiTheme, s: SubagentState) -> Color {
     match s {
@@ -175,10 +184,18 @@ impl ChatView {
         let now = ferrum_agent::util::now_ms();
         let open = self.expanded_tools.contains(id);
         let row = Rect::new(r.x, r.y, r.w, m.px(24.0));
+        // the box around the whole row (its steps too when open): the theme's accent while the
+        // subagent runs, with a faint tint; the error colour when it failed; a quiet line after
+        let edge = box_color(th, run.state);
+        if run.state == SubagentState::Running {
+            scene.fill_rounded(r, m.px(6.0), edge.fade(0.06));
+        }
         let k = self.push(row, Act::ToggleTool(id.to_string()));
         if self.is_hot(k) {
             scene.fill_rounded(row, m.px(6.0), th.list_hover_bg);
         }
+        // (over the hover fill, so the line stays whole)
+        scene.border(r, 1.0, m.px(6.0), edge);
         if self.is_focus(k) {
             scene.border(row, 1.0, m.px(6.0), th.focus_border);
         }
@@ -288,6 +305,7 @@ impl ChatView {
                 "id": id,
                 "title": title_text,
                 "state": run.state.as_str(),
+                "box": {"rect": rj(r), "color": box_color(th, run.state).to_hex()},
                 "stateText": state_text,
                 "elapsedText": run.elapsed_ms(now).map(ferrum_agent::subagent::duration_text),
                 "counting": run.is_counting(),

@@ -107,6 +107,32 @@ fn a_running_subagent_row_opens_to_its_task_and_steps_and_is_stopped_from_its_bu
 
 /// The agent answers the stop with an error: the row stays Running, says it could not stop, and
 /// the stop button is there again.
+/// The box around the row: the theme's accent while the subagent runs, a quiet line once it has
+/// stopped, and it grows around the steps when the row is opened.
+#[test]
+fn the_box_of_a_running_subagent_has_the_theme_colour_and_a_stopped_one_does_not() {
+    let e = env_claude(json!({"turns": [running_turn("Look at the parser")]}));
+    let s = format!(
+        "{OPEN_CLAUDE}{SUBMIT}wait-for 20000 {ROW}/state == \"running\"\nsettle\n{}click-at {ROW}/row\nsettle\n{}\
+         click-at {ROW}/stop/rect\nwait-for 20000 /agent/conns/0/subagents/task1/state == \"stopped\"\nsettle\n{}",
+        dump(&e, "a.json"),
+        dump(&e, "b.json"),
+        dump(&e, "c.json")
+    );
+    run_script(&e, &s);
+    let (a, b, c) = (state(&e, "a.json"), state(&e, "b.json"), state(&e, "c.json"));
+    let boxed = |st: &Value| row(st)["box"].clone();
+    let h = |v: &Value| v["rect"][3].as_f64().unwrap();
+    let running = boxed(&a)["color"].as_str().unwrap().to_string();
+    assert!(running.starts_with('#') && running.len() >= 7, "{}", boxed(&a));
+    assert_eq!(boxed(&b)["color"], running.as_str(), "opening the row keeps the colour");
+    assert!(h(&boxed(&b)) > h(&boxed(&a)), "the box holds the steps of an open row: {} then {}", boxed(&a), boxed(&b));
+    assert_ne!(boxed(&c)["color"], running.as_str(), "a stopped subagent no longer has the accent: {}", boxed(&c));
+    // the row's own rect lies inside the box
+    let (rr, bx) = (&row(&a)["row"], &boxed(&a)["rect"]);
+    assert!(rr[0].as_f64() >= bx[0].as_f64() && rr[1].as_f64() >= bx[1].as_f64(), "{rr} in {bx}");
+}
+
 #[test]
 fn a_stop_the_agent_refuses_leaves_the_row_running_with_an_error() {
     let e = env_claude(json!({"turns": [running_turn("look")], "stop_task": "error"}));
