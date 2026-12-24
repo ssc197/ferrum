@@ -422,6 +422,28 @@ fn open_folder_lists_the_remote_file_system() {
     assert!(r.state["modal"]["message"].as_str().unwrap_or("").contains("trust the authors"), "{}", r.state["modal"]);
 }
 
+/// Open Folder by mouse: a click on a listed folder goes into it (its own folders are listed),
+/// and a click on "Select Folder" opens the folder shown. A name with a space works the same.
+#[test]
+fn open_folder_a_click_on_a_listed_folder_goes_into_it() {
+    let e = env();
+    record_remote_trust(&e, false);
+    let work = e.ws.parent().unwrap();
+    std::fs::create_dir_all(work.join("My Software/Mono Repo/services")).unwrap();
+    let work = work.display().to_string();
+    // (rows: "Select Folder", "../", then the folders)
+    let row = |name: &str, i: usize| format!("wait-for 10000 /quickInput/items/{i} == \"{name}\"\nsettle\nclick-at /quickInput/rows/{i}\n");
+    let script = format!(
+        "cmd workbench.action.files.openFolder\nwait-for 5000 /quickInput/mode != null\nkey ctrl+a\ntype {work}/My Software/\n{}wait-for 10000 /quickInput/text == \"{work}/My Software/Mono Repo/\"\n{}wait-for 10000 /quickInput/text == \"{work}/My Software/Mono Repo/services/\"\nassert-state /workspace \"{}\"\n{}wait-for 20000 /workspace == \"{work}/My Software/Mono Repo/services\"\n",
+        row("Mono Repo/", 2),
+        row("services/", 2),
+        e.ws.display(),
+        row("Select Folder", 0),
+    );
+    let r = run(&e, &script);
+    assert_eq!(r.code, 0, "{}", tail(&r.err));
+}
+
 #[test]
 fn local_terminal_beside_the_remote_one() {
     let e = env();

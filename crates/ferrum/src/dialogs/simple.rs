@@ -7,8 +7,8 @@
 //!   and shown with a trailing separator;
 //! * Tab or Right (at the end of the text) completes the highlighted entry; `..` and `~`
 //!   work; hidden entries show only when the typed segment starts with a dot;
-//! * Open Folder: the first row is "Select Folder" (Enter on it picks the typed folder),
-//!   Enter on a listed folder picks that folder; Open File / Save As: Enter on a folder
+//! * Open Folder: the first row is "Select Folder" (Enter or a click on it picks the typed
+//!   folder), Enter on a listed folder picks that folder, a click on one goes into it; Open File / Save As: Enter on a folder
 //!   descends into it, on a file picks it (Save As picks the typed name unless you moved
 //!   the selection onto a listed file);
 //! * Windows: drive letters (`C:` completes to `C:\`), an empty text lists the drives,
@@ -291,7 +291,7 @@ pub fn items(wb: &mut Workbench, text: &str) -> (Vec<QuickItem>, String) {
     }
     if msg.is_empty() {
         msg = match d.purpose {
-            Purpose::OpenFolder | Purpose::InstallComponentFolder => "Tab completes; Enter selects the highlighted folder.".into(),
+            Purpose::OpenFolder | Purpose::InstallComponentFolder => "Click a folder to go into it; Enter or Select Folder opens it.".into(),
             Purpose::OpenFile | Purpose::AttachChat | Purpose::InstallComponent => "Tab completes; Enter opens a file or enters a folder.".into(),
             Purpose::ImportKeys | Purpose::OpenApiDocument => "Tab completes; Enter selects the file or enters a folder.".into(),
             Purpose::SaveAs(_) => "Type a file name; Tab completes; Enter saves.".into(),

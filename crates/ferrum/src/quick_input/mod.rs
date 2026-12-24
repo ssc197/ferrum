@@ -249,6 +249,12 @@ impl QuickInput {
                     self.selected = *i;
                     if let QuickMode::Path(d) = &mut self.mode {
                         d.moved = true; // a click chooses that row
+                        // Choosing a folder: a click on a listed folder goes into it, so a
+                        // folder further down can be reached by mouse; "Select Folder" (or
+                        // Enter on the row) is what opens one.
+                        if d.purpose.is_folder() && self.items.get(*i).is_some_and(|it| it.id.starts_with('d')) {
+                            return QuickOutcome::Complete;
+                        }
                     }
                     return QuickOutcome::Accept;
                 }
