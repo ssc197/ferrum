@@ -233,6 +233,35 @@ fn a_restart_reopens_the_last_chat_without_starting_anything_and_idles() {
     assert_eq!(a["timers"], b["timers"]);
 }
 
+/// The past chat on screen belongs to its folder: another folder opened in the same window
+/// starts with an empty chat, its next message resumes nothing, and the first folder shows its chat again.
+#[test]
+fn another_folder_opened_in_the_window_does_not_show_the_first_folders_chat() {
+    if remote() {
+        return;
+    }
+    let e = env_claude();
+    let new = e.root.join("new-folder");
+    std::fs::create_dir_all(&new).unwrap();
+    ferrum::trust::record_to(&e.cfg.join("workspace-trust.json"), &new, true).unwrap();
+    let s = format!(
+        "{OPEN_CLAUDE}{SHOW}wait-for 15000 /agent/history/picksOpened == 1\nwait-for 15000 /agent/history/gathering == false\n{}wait-for 15000 /agent/history/restored/id == \"{YESTERDAY}\"\n{}drop {}\nwait 300\n{OPEN_CLAUDE}wait 500\n{}drop {}\nwait 300\n{OPEN_CLAUDE}wait-for 15000 /agent/history/restored/id == \"{YESTERDAY}\"\n{}",
+        pick("docs"),
+        dump(&e, "first.json"),
+        p(&new),
+        dump(&e, "new.json"),
+        p(&e.ws),
+        dump(&e, "back.json"),
+    );
+    let (code, out) = run_home(&e, &s);
+    let first = state(&e, "first.json");
+    assert!(first["agent"]["history"]["restored"].to_string().contains("write the docs"), "{out}");
+    let n = state(&e, "new.json");
+    assert!(n["workspace"].to_string().contains("new-folder"), "the window is not on the new-folder: {}", n["workspace"]);
+    assert!(n["agent"]["history"]["restored"].is_null(), "the first folder's chat is shown in the new-folder: {}", n["agent"]["history"]["restored"]);
+    assert_eq!(code, 0, "{out}");
+}
+
 #[test]
 fn rename_delete_and_clear() {
     let e = env_claude();

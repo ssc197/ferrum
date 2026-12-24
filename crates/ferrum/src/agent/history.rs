@@ -47,7 +47,7 @@ pub struct Restored {
 /// Answers from background reads.
 enum Msg {
     ClaudeList { generation: u64, result: Result<Listing, String> },
-    Transcript { pick: Summary, reopen: bool, result: Result<Transcript, String> },
+    Transcript { key: Option<String>, pick: Summary, reopen: bool, result: Result<Transcript, String> },
     Trashed { id: String, result: Result<(), String> },
 }
 
@@ -757,7 +757,9 @@ fn load(wb: &mut Workbench, s: Summary, reopen: bool) {
     match s.agent.as_str() {
         h::CLAUDE => {
             let pick = s.clone();
+            let key = folder(wb).map(|f| f.0);
             claude_request(wb, json!({"op": "read", "id": s.id}), move |v| Msg::Transcript {
+                key,
                 pick,
                 reopen,
                 result: match h::ops::error_of(&v) {
@@ -805,6 +807,14 @@ fn show_restored(wb: &mut Workbench, s: Summary, t: Transcript, deferred: bool, 
         save(wb);
     }
     wb.agent.chat_dirty = true;
+}
+
+/// The window leaves its folder (another folder, another host, none): the past chat on screen
+/// belongs to that folder and goes with it, and the next folder's own open chat is looked for.
+/// Not part of `agent::stop_all`, which also runs when the folder stays (trust, availability).
+pub fn folder_left(wb: &mut Workbench) {
+    wb.agent.history.restored = None;
+    wb.agent.history.reopen_checked = None;
 }
 
 /// The window's folder was opened to show a chat the user picked: its own open chat is not
@@ -1034,7 +1044,9 @@ pub fn on_wake(wb: &mut Workbench, _cx: &mut Cx) -> bool {
                 }
                 gather_done(wb);
             }
-            Msg::Transcript { pick, reopen, result } => match result {
+            // read for a folder the window has left since: not this folder's chat
+            Msg::Transcript { key, .. } if key != folder(wb).map(|f| f.0) => {}
+            Msg::Transcript { pick, reopen, result, .. } => match result {
                 Ok(t) => show_restored(wb, pick, t, false, reopen),
                 Err(e) if !reopen => wb.notify(Level::Warning, &format!("This chat could not be opened: {e}")),
                 Err(e) => log::info!("chat history: the open chat of the last session was not reopened: {e}"),

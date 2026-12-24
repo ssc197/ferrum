@@ -260,6 +260,7 @@ impl Workbench {
         // whatever the new folder allows is started again by the next reconcile.
         crate::lsp::stop_all(self, "folder switched");
         crate::agent::stop_all(self, "folder switched");
+        crate::agent::history::folder_left(self);
         // Dialogs about the previous folder (the trust prompt...) never apply to this one.
         self.drop_folder_modals(&crate::host::HostPath::Local(root.clone()));
         crate::trust::set_open_folder(Some(&root));
@@ -356,6 +357,7 @@ impl Workbench {
         self.force_close_all(cx);
         crate::lsp::stop_all(self, "host switched");
         crate::agent::stop_all(self, "host switched");
+        crate::agent::history::folder_left(self);
         // Shells of the old host never outlive the switch.
         for t in crate::terminal::take_terminals(self) {
             drop(t);

@@ -121,6 +121,7 @@ pub fn open_remote_project(wb: &mut Workbench, cx: &mut Cx, authority: crate::ho
     if same_host {
         crate::lsp::stop_all(wb, "folder switched");
         crate::agent::stop_all(wb, "folder switched");
+        crate::agent::history::folder_left(wb);
         wb.workspace = None;
         crate::host::open_folder(wb, root);
         cx.request_redraw();
@@ -141,6 +142,7 @@ pub fn close_project(wb: &mut Workbench, cx: &mut Cx) {
     }
     crate::lsp::stop_all(wb, "folder closed");
     crate::agent::stop_all(wb, "folder closed");
+    crate::agent::history::folder_left(wb);
     wb.workspace = None;
     wb.trust = Default::default();
     crate::trust::set_open_folder(None);
