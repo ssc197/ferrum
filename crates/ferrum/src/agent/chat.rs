@@ -1374,7 +1374,7 @@ impl SidebarView for ChatView {
             self.painted.tabs = vec![("Agent", tabs.chat, !history), ("Review", tabs.review, false), ("History", tabs.history, history)];
             self.painted.tab_ring = self.painted.tabs.iter().zip(foc).filter(|(_, f)| *f).map(|(t, _)| t.0).collect();
             self.painted.review_count = tabs.count;
-            let b = m.px(22.0);
+            let b = m.px(26.0);
             let follow_on = wb.agent.follow.mode != super::follow::Mode::Off;
             let y0 = (header.y + (header.h - b) * 0.5).round();
             let more_r = Rect::new(header.right() - m.px(16.0) - b, y0, b, b);
@@ -1384,9 +1384,12 @@ impl SidebarView for ChatView {
                 self.icon_act(scene, wb, eye, Act::Follow, true, super::follow::draw_eye);
             }
             self.painted.new_chat = new_r;
-            self.icon_act(scene, wb, new_r, Act::NewChat, false, |s, r, c| view_kit::draw_glyph(s, view_kit::Glyph::Plus, r, c));
+            // New Chat and More are the header's main actions: drawn larger than a plain
+            // toolbar icon (the plus about 14 px wide, the dots 3 px, in a 26 px button)
+            self.icon_act(scene, wb, new_r, Act::NewChat, false, |s, r, c| view_kit::draw_glyph(s, view_kit::Glyph::Plus, r.inset(-r.w * 0.3), c));
             self.icon_act(scene, wb, more_r, Act::More, false, |s, r, c| {
-                let d = (r.w * 0.2).round().max(2.0);
+                let r = r.inset(-r.w * 0.12);
+                let d = (r.w * 0.17).round().max(3.0);
                 for k in 0..3 {
                     let cx2 = r.x + r.w * (0.15 + 0.35 * k as f32);
                     s.fill_rounded(Rect::new((cx2 - d * 0.5).round(), (r.y + (r.h - d) * 0.5).round(), d, d), d * 0.5, c);
