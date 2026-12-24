@@ -288,6 +288,42 @@ fn move_to(r: &[f64]) -> String {
     format!("move {x} {y}")
 }
 
+/// The compact page: a hovered row keeps its label and its keys readable, so the hover colour is painted
+/// before them (`dump-painted` lists what is painted in paint order).
+#[test]
+fn a_hovered_row_of_the_compact_page_keeps_its_text_over_the_hover_colour() {
+    let e = env(None);
+    let (code, out, st) = run_args(&e, "1440x900", &[&e.ws], "settle", None);
+    assert_eq!(code, 0, "{out}");
+    let rows: Vec<Vec<f64>> = st["welcome"]["rows"].as_array().unwrap().iter().map(rect).collect();
+    let labels = strs(&st["welcome"]["actions"]);
+    assert_eq!(rows.len(), labels.len());
+    let dump = |i: usize| e.root.join(format!("painted-{i}.json"));
+    let script: String = rows.iter().enumerate().map(|(i, r)| format!("{}\nsettle\nassert-state /welcome/hover \"{}\"\ndump-painted {}\n", move_to(r), labels[i], dump(i).display())).collect();
+    let (code, out, _) = run_args(&e, "1440x900", &[&e.ws], &format!("settle\n{script}"), None);
+    assert_eq!(code, 0, "{out}");
+    for (i, r) in rows.iter().enumerate() {
+        let p: Value = serde_json::from_str(&std::fs::read_to_string(dump(i)).unwrap()).unwrap();
+        let items = p.as_array().cloned().or_else(|| p["items"].as_array().cloned()).unwrap_or_else(|| panic!("dump-painted: {p}"));
+        let fill = items
+            .iter()
+            .position(|it| it["kind"] == "rect" && it["fill"] == LIST_HOVER && rect(&it["rect"]).iter().zip(r).all(|(a, b)| (a - b).abs() < 0.01))
+            .unwrap_or_else(|| panic!("{}: no hover colour in the row", labels[i]));
+        let texts: Vec<usize> = items
+            .iter()
+            .enumerate()
+            .filter(|(_, it)| it["kind"] == "text")
+            .filter(|(_, it)| {
+                let (x, y) = (it["x"].as_f64().unwrap(), it["y"].as_f64().unwrap());
+                x >= r[0] && x < r[0] + r[2] && y >= r[1] && y <= r[1] + r[3]
+            })
+            .map(|(n, _)| n)
+            .collect();
+        assert!(texts.iter().any(|n| items[*n]["text"] == labels[i].as_str()), "{}: its label is not painted in the row", labels[i]);
+        assert!(texts.iter().all(|n| *n > fill), "{}: the hover colour is painted over the row's text", labels[i]);
+    }
+}
+
 #[test]
 fn hovering_a_start_row_paints_the_list_hover_background_in_that_row_only() {
     let e = env(None);

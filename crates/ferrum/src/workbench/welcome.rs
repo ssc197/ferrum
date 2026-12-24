@@ -221,18 +221,18 @@ fn paint_compact(wb: &mut Workbench, scene: &mut Scene, cx: &mut Cx, gi: usize, 
     y += mark + m.px(28.0);
     let mid = r.x + r.w * 0.5;
     for (i, (label, cmd)) in COMPACT.iter().enumerate() {
+        let rr = Rect::new(mid - m.px(170.0), y, m.px(340.0), row_h);
+        // the same rectangle takes the click (clipped to the group) and the hover, painted under the text
+        if hover == Some(Hit::WelcomeAction(i)) {
+            scene.fill_rounded(rr.intersect(&r), m.px(6.0), th.list_hover_bg);
+        }
         let lab = cx.text().shape(label, FontId::UI, m.ui, th.text_subtle);
         scene.draw_text_line(&lab, Point::new(mid - m.px(10.0) - lab.width(), y), row_h);
         if let Some(kb) = wb.keymap.label_for(cmd) {
             let kl = cx.text().shape(&kb, FontId::UI, m.px(12.0), th.fg);
             scene.draw_text_line(&kl, Point::new(mid + m.px(10.0), y), row_h);
         }
-        let rr = Rect::new(mid - m.px(170.0), y, m.px(340.0), row_h);
         wb.welcome.compact_rows.push(rr);
-        // the same rectangle takes the click (clipped to the group) and the hover
-        if hover == Some(Hit::WelcomeAction(i)) {
-            scene.fill_rounded(rr.intersect(&r), m.px(6.0), th.list_hover_bg);
-        }
         // only what is visible takes clicks: in a narrow window the rows are wider than the
         // empty group and would otherwise sit over the chat beside it
         let vis = rr.intersect(&r);
