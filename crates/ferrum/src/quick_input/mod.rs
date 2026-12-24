@@ -32,6 +32,8 @@ pub struct QuickItem {
     /// Group label shown at the right of the first item of a group (e.g. "recently used").
     pub group: Option<String>,
     pub icon: Option<Icon>,
+    /// Drawn as a button (the row that acts on what is shown, not one more entry of the list).
+    pub button: bool,
 }
 
 pub type PickCallback = Box<dyn FnOnce(&mut Workbench, &mut Cx, &QuickItem)>;
@@ -250,7 +252,7 @@ impl QuickInput {
                     if let QuickMode::Path(d) = &mut self.mode {
                         d.moved = true; // a click chooses that row
                         // Choosing a folder: a click on a listed folder goes into it, so a
-                        // folder further down can be reached by mouse; "Select Folder" (or
+                        // folder further down can be reached by mouse; "Open this folder" (or
                         // Enter on the row) is what opens one.
                         if d.purpose.is_folder() && self.items.get(*i).is_some_and(|it| it.id.starts_with('d')) {
                             return QuickOutcome::Complete;
@@ -382,7 +384,21 @@ impl QuickInput {
             let fg = if sel { th.quick_focus_fg } else { th.quick_fg };
             let mut x = rr.x + m.px(10.0);
             let s = m.px(14.0);
-            if let Some(ic) = item.icon {
+            if item.button {
+                // a filled button with its icon and name; the description follows it
+                let label = cx.text().shape(&item.label, crate::workbench::UI_MEDIUM, m.ui, th.button_fg);
+                let (px, py) = (m.px(8.0), m.px(3.0));
+                let w = px + if item.icon.is_some() { s + m.px(6.0) } else { 0.0 } + label.width() + px;
+                let b = Rect::new((rr.x + m.px(6.0)).round(), (rr.y + py).round(), w.round(), (row_h - py * 2.0).round());
+                scene.fill_rounded(b, m.px(5.0), th.button_bg);
+                let mut bx = b.x + px;
+                if let Some(ic) = item.icon {
+                    icons::draw(scene, ic, Rect::new(bx, (rr.y + (row_h - s) * 0.5).round(), s, s), th.button_fg);
+                    bx += s + m.px(6.0);
+                }
+                scene.draw_text_line(&label, Point::new(bx, rr.y), row_h);
+                x = b.right() + m.px(10.0);
+            } else if let Some(ic) = item.icon {
                 icons::draw(scene, ic, Rect::new(x, (rr.y + (row_h - s) * 0.5).round(), s, s), th.icon_fg);
                 x += s + m.px(8.0);
             } else if matches!(self.mode, QuickMode::Files) {
@@ -392,9 +408,11 @@ impl QuickInput {
                 scene.fill_rounded(Rect::new((x + (s - s6) * 0.5).round(), (rr.y + (row_h - s6) * 0.5).round(), s6, s6), m.px(2.0), th.file_marks[g.index()]);
                 x += s + m.px(8.0);
             }
-            let label = shape_highlighted(cx, &item.label, &item.highlights, m.ui, fg, hl);
-            scene.draw_text_line(&label, Point::new(x, rr.y), row_h);
-            x += label.width() + m.px(8.0);
+            if !item.button {
+                let label = shape_highlighted(cx, &item.label, &item.highlights, m.ui, fg, hl);
+                scene.draw_text_line(&label, Point::new(x, rr.y), row_h);
+                x += label.width() + m.px(8.0);
+            }
             // Right side: the keybinding (keys separated by spaces, no key caps) or the
             // group's name.
             let mut right = rr.right() - m.px(10.0) - if scrollbar { m.px(4.0) } else { 0.0 };

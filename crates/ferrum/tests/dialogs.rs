@@ -276,7 +276,7 @@ fn fallback_to_the_simple_dialog() {
     let sep = std::path::MAIN_SEPARATOR;
     let script = format!(
         "settle\ncmd workbench.action.files.openFolder\ndialog unavailable no helper\nsettle\nassert-state /quickInput/mode \"path\"\n\
-         assert-state /dialog/fallbacks 1\nkey ctrl+a\ntype {}{sep}\nsettle\nassert-state /quickInput/items/0 \"Select Folder\"\nkey enter\nwait-for 5000 /workspace == {}",
+         assert-state /dialog/fallbacks 1\nkey ctrl+a\ntype {}{sep}\nsettle\nassert-state /quickInput/items/0 \"Open this folder\"\nkey enter\nwait-for 5000 /workspace == {}",
         p(&ws2).replace('\\', "/"),
         js(&ws2)
     );

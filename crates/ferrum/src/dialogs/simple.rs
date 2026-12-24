@@ -7,7 +7,7 @@
 //!   and shown with a trailing separator;
 //! * Tab or Right (at the end of the text) completes the highlighted entry; `..` and `~`
 //!   work; hidden entries show only when the typed segment starts with a dot;
-//! * Open Folder: the first row is "Select Folder" (Enter or a click on it picks the typed
+//! * Open Folder: the first row is the button "Open this folder" (Enter or a click on it picks the typed
 //!   folder), Enter on a listed folder picks that folder, a click on one goes into it; Open File / Save As: Enter on a folder
 //!   descends into it, on a file picks it (Save As picks the typed name unless you moved
 //!   the selection onto a listed file);
@@ -27,6 +27,8 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 
 const SELECT_ID: &str = "\u{0}select";
+/// The name of the row that opens the folder shown in the box.
+pub const SELECT_LABEL: &str = "Open this folder";
 const UP_ID: &str = "\u{0}up";
 
 /// Background lister: the newest requested folder wins; the thread ends with the dialog.
@@ -270,7 +272,7 @@ pub fn items(wb: &mut Workbench, text: &str) -> (Vec<QuickItem>, String) {
     let folder_mode = d.purpose.is_folder();
     if folder_mode {
         let target = d.typed_path(text).map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|| norm.clone());
-        v.push(QuickItem { label: "Select Folder".into(), description: target, id: SELECT_ID.into(), icon: Some(Icon::ChevronRight), ..Default::default() });
+        v.push(QuickItem { label: SELECT_LABEL.into(), description: target, id: SELECT_ID.into(), icon: Some(Icon::FolderOpen), button: true, ..Default::default() });
     }
     if !norm.is_empty() && sp::parent_dir(&norm, d.style).is_some() && (seg.is_empty() || "..".starts_with(seg.as_str())) {
         v.push(QuickItem { label: format!("..{}", d.style.sep()), id: UP_ID.into(), icon: Some(Icon::ChevronRight), ..Default::default() });
@@ -291,7 +293,7 @@ pub fn items(wb: &mut Workbench, text: &str) -> (Vec<QuickItem>, String) {
     }
     if msg.is_empty() {
         msg = match d.purpose {
-            Purpose::OpenFolder | Purpose::InstallComponentFolder => "Click a folder to go into it; Enter or Select Folder opens it.".into(),
+            Purpose::OpenFolder | Purpose::InstallComponentFolder => "Click a folder to go into it. Open this folder (or Enter) opens the one shown.".into(),
             Purpose::OpenFile | Purpose::AttachChat | Purpose::InstallComponent => "Tab completes; Enter opens a file or enters a folder.".into(),
             Purpose::ImportKeys | Purpose::OpenApiDocument => "Tab completes; Enter selects the file or enters a folder.".into(),
             Purpose::SaveAs(_) => "Type a file name; Tab completes; Enter saves.".into(),

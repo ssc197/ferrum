@@ -411,7 +411,7 @@ fn open_folder_lists_the_remote_file_system() {
     let work = e.ws.parent().unwrap().display().to_string();
     let script = format!(
         "cmd workbench.action.files.openFolder\nwait-for 5000 /quickInput/mode != null\nkey ctrl+a\ntype {work}/\n\
-         wait-for 10000 /quickInput/items contains \"proj/\"\nassert-state /quickInput/items/0 \"Select Folder\"\nkey enter\n\
+         wait-for 10000 /quickInput/items contains \"proj/\"\nassert-state /quickInput/items/0 \"Open this folder\"\nkey enter\n\
          wait-for 20000 /workspace == \"{work}\"\nwait-for 10000 /remote/tree contains \"proj/\""
     );
     let r = run(&e, &script);
@@ -423,7 +423,7 @@ fn open_folder_lists_the_remote_file_system() {
 }
 
 /// Open Folder by mouse: a click on a listed folder goes into it (its own folders are listed),
-/// and a click on "Select Folder" opens the folder shown. A name with a space works the same.
+/// and a click on "Open this folder" opens the folder shown. A name with a space works the same.
 #[test]
 fn open_folder_a_click_on_a_listed_folder_goes_into_it() {
     let e = env();
@@ -431,14 +431,14 @@ fn open_folder_a_click_on_a_listed_folder_goes_into_it() {
     let work = e.ws.parent().unwrap();
     std::fs::create_dir_all(work.join("My Software/Mono Repo/services")).unwrap();
     let work = work.display().to_string();
-    // (rows: "Select Folder", "../", then the folders)
+    // (rows: "Open this folder", "../", then the folders)
     let row = |name: &str, i: usize| format!("wait-for 10000 /quickInput/items/{i} == \"{name}\"\nsettle\nclick-at /quickInput/rows/{i}\n");
     let script = format!(
         "cmd workbench.action.files.openFolder\nwait-for 5000 /quickInput/mode != null\nkey ctrl+a\ntype {work}/My Software/\n{}wait-for 10000 /quickInput/text == \"{work}/My Software/Mono Repo/\"\n{}wait-for 10000 /quickInput/text == \"{work}/My Software/Mono Repo/services/\"\nassert-state /workspace \"{}\"\n{}wait-for 20000 /workspace == \"{work}/My Software/Mono Repo/services\"\n",
         row("Mono Repo/", 2),
         row("services/", 2),
         e.ws.display(),
-        row("Select Folder", 0),
+        row("Open this folder", 0),
     );
     let r = run(&e, &script);
     assert_eq!(r.code, 0, "{}", tail(&r.err));

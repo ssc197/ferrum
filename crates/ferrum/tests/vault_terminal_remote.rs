@@ -509,7 +509,7 @@ fn another_folder_on_the_host_ends_the_address() {
     std::fs::create_dir_all(&other).unwrap();
     let trust = format!("test+Ubuntu:{}", other.display());
     ferrum::trust::record_key_to(&e.cfg.join("workspace-trust.json"), &trust, ferrum::trust::identity_full(&other), true, None).unwrap();
-    let open_other = format!("cmd workbench.action.files.openFolder\nwait-for 5000 /quickInput/mode != null\nkey ctrl+a\ntype {}/\nwait-for 10000 /quickInput/items/0 == \"Select Folder\"\nsettle\nkey enter\n", other.display());
+    let open_other = format!("cmd workbench.action.files.openFolder\nwait-for 5000 /quickInput/mode != null\nkey ctrl+a\ntype {}/\nwait-for 10000 /quickInput/items/0 == \"Open this folder\"\nsettle\nkey enter\n", other.display());
     let s = format!(
         "{}{}{}wait-for 15000 /vault/terminals/open == 0\nwrite-file {} x\nwait 1500\n{}",
         opened(),
