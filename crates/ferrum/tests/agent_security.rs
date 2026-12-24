@@ -292,7 +292,7 @@ fn a4_detection_probes_need_trust_and_run_outside_the_repository() {
     let e = env(false, "claude", json!([[{"text": "x"}]]));
     let bin = probe_bin(&e);
     let script = format!("cmd workbench.action.chat.open\nwait 2500\n{}", dump(&e, "a.json"));
-    let out = run_in(&e, &script, &e.ws, &format!("{}:/usr/bin:/bin", bin.display()), &[]);
+    let out = run_in(&e, &script, &e.ws, &agent_env::test_path(&bin), &[]);
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     let a = state(&e, "a.json");
     assert!(a["agent"]["unavailable"].as_str().unwrap_or("").contains("Restricted Mode"));
@@ -304,7 +304,7 @@ fn a4_detection_probes_need_trust_and_run_outside_the_repository() {
     let home = t.root.join("home");
     std::fs::create_dir_all(&home).unwrap();
     let script = format!("cmd workbench.action.chat.open\nwait-for 15000 /agent/availKind/claude-code != \"detecting\"\n{}", dump(&t, "a.json"));
-    let out = run_in(&t, &script, &t.ws, &format!("{}:/usr/bin:/bin", bin.display()), &[("HOME", &home)]);
+    let out = run_in(&t, &script, &t.ws, &agent_env::test_path(&bin), &[("HOME", &home)]);
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     let logged = std::fs::read_to_string(t.root.join("probe.log")).unwrap_or_default();
     assert!(logged.contains("auth status"), "the trusted probe ran: {logged}");
@@ -331,7 +331,7 @@ fn a5_relative_path_entries_never_run_the_repositorys_interpreter() {
         let script = format!("cmd workbench.action.chat.open\nwait 2500\n{}", dump(&e, "a.json"));
         let home = e.root.join("home");
         std::fs::create_dir_all(&home).unwrap();
-        let out = run_in(&e, &script, &e.ws, &format!("node_modules/.bin:{}:/usr/bin:/bin", bin.display()), &[("HOME", &home)]);
+        let out = run_in(&e, &script, &e.ws, &format!("node_modules/.bin{}{}", if cfg!(windows) { ";" } else { ":" }, agent_env::test_path(&bin)), &[("HOME", &home)]);
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
         let a = state(&e, "a.json");
         let got = std::fs::read_to_string(&pwned).unwrap_or_default();
@@ -476,7 +476,7 @@ fn a10_ctrl_i_starts_nothing_and_inline_sessions_use_the_restrictive_mode() {
         .env("FERRUM_STATE_DIR", e.root.join("state"))
         .env("FERRUM_LOG", "warn")
         .env("FAKE_ACP_LOG", &log)
-        .env("PATH", "/usr/bin:/bin")
+        .env("PATH", agent_env::system_path())
         .output()
         .unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
@@ -717,7 +717,7 @@ fn run_env(e: &Env, script: &str, log: &Path) -> (i32, String) {
         .env("FERRUM_STATE_DIR", e.root.join("state"))
         .env("FERRUM_LOG", "warn")
         .env("FAKE_ACP_LOG", log)
-        .env("PATH", "/usr/bin:/bin")
+        .env("PATH", agent_env::system_path())
         .output()
         .unwrap();
     (out.status.code().unwrap_or(-1), format!("{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)))
@@ -851,7 +851,7 @@ fn a9_process_cleanup_table() {
             .env("FERRUM_CONFIG_DIR", &e.cfg)
             .env("FERRUM_STATE_DIR", e.root.join("state"))
             .env("FERRUM_LOG", "warn")
-            .env("PATH", "/usr/bin:/bin")
+            .env("PATH", agent_env::system_path())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .spawn()

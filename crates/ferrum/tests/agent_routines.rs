@@ -79,7 +79,7 @@ fn ferrum(e: &Env) -> Command {
         .env("XDG_CONFIG_HOME", e.root.join("xdg"))
         .env("FERRUM_ROUTINES_OS_LOG", e.root.join("os.log"))
         .env_remove("XDG_RUNTIME_DIR")
-        .env("PATH", format!("{}:/usr/bin:/bin", e.root.join("bin").display()));
+        .env("PATH", agent_env::test_path(&e.root.join("bin")));
     c
 }
 

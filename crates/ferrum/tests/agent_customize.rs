@@ -82,7 +82,7 @@ fn run_c(e: &Env, script: &str, remote: bool) -> (i32, String) {
         .env_remove("CLAUDE_CONFIG_DIR")
         .env_remove("CODEX_HOME")
         .env_remove("XDG_RUNTIME_DIR")
-        .env("PATH", format!("{}:/usr/bin:/bin", e.root.join("bin").display()));
+        .env("PATH", agent_env::test_path(&e.root.join("bin")));
     let out = common::output(&mut cmd);
     (out.status.code().unwrap_or(-1), format!("{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)))
 }
@@ -551,7 +551,7 @@ fn screenshots() {
         .env("HOME", e.root.join("home"))
         .env("SHELL", "/bin/sh")
         .env_remove("XDG_RUNTIME_DIR")
-        .env("PATH", format!("{}:/usr/bin:/bin", e.root.join("bin").display()));
+        .env("PATH", agent_env::test_path(&e.root.join("bin")));
     let o = c.output().unwrap();
     assert!(o.status.success(), "{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
 }
@@ -833,7 +833,7 @@ fn switches_screenshots() {
         .env("HOME", e.root.join("home"))
         .env("SHELL", "/bin/sh")
         .env_remove("XDG_RUNTIME_DIR")
-        .env("PATH", format!("{}:/usr/bin:/bin", e.root.join("bin").display()));
+        .env("PATH", agent_env::test_path(&e.root.join("bin")));
     let o = c.output().unwrap();
     assert!(o.status.success(), "{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
 }
@@ -861,7 +861,7 @@ fn run_progress(e: &Env, script: &str, env: &[(&str, &str)], shots: bool) -> (i3
         .env_remove("CLAUDE_CONFIG_DIR")
         .env_remove("CODEX_HOME")
         .env_remove("XDG_RUNTIME_DIR")
-        .env("PATH", format!("{}:/usr/bin:/bin", e.root.join("bin").display()));
+        .env("PATH", agent_env::test_path(&e.root.join("bin")));
     for (k, v) in env {
         cmd.env(k, v);
     }

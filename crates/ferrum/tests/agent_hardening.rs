@@ -39,7 +39,7 @@ fn run_log_in(root: &Path, ws: &Path, cfg: &Path, script: &str, log: &Path) -> (
         .env("FERRUM_STATE_DIR", root.join("state"))
         .env("FERRUM_LOG", "warn")
         .env("FAKE_ACP_LOG", log)
-        .env("PATH", "/usr/bin:/bin")
+        .env("PATH", agent_env::system_path())
         .output()
         .unwrap();
     (out.status.code().unwrap_or(-1), format!("{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)))
@@ -468,7 +468,7 @@ fn codex_mode_pick_is_applied_per_turn() {
         .arg("--no-render").arg("--script").arg(&script_path).arg(&e.ws)
         .env("FERRUM_CONFIG_DIR", &e.cfg).env("FERRUM_STATE_DIR", e.root.join("state")).env("FERRUM_LOG", "warn")
         .env("FAKE_CODEX_LOG", &log)
-        .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+        .env("PATH", agent_env::test_path(&bin))
         .output().unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     let l = std::fs::read_to_string(&log).unwrap_or_default();
@@ -502,7 +502,7 @@ fn claude_refused_mode_switch_changes_nothing() {
         .arg("--no-render").arg("--script").arg(&script_path).arg(&e.ws)
         .env("FERRUM_CONFIG_DIR", &e.cfg).env("FERRUM_STATE_DIR", e.root.join("state")).env("FERRUM_LOG", "warn")
         .env("FAKE_CLAUDE_SCRIPT", &script).env("FAKE_CLAUDE_LOG", &log)
-        .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+        .env("PATH", agent_env::test_path(&bin))
         .output().unwrap();
     assert!(out.status.success(), "{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
     let m = state(&e, "m.json");
@@ -533,7 +533,7 @@ fn created_files_go_to_the_trash() {
         .arg("--no-render").arg("--script").arg(&script_path).arg(&e.ws)
         .env("FERRUM_CONFIG_DIR", &e.cfg).env("FERRUM_STATE_DIR", e.root.join("state")).env("FERRUM_LOG", "warn")
         .env("HOME", &home).env("XDG_DATA_HOME", home.join(".local/share"))
-        .env("PATH", "/usr/bin:/bin")
+        .env("PATH", agent_env::system_path())
         .output().unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     let m = state(&e, "m.json");
