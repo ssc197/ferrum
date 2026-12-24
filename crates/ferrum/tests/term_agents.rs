@@ -1321,7 +1321,7 @@ fn gate_count(f: &Path, name: &str) -> u64 {
 
 /// A live ACP connection whose bridge asked the gate
 /// again while a terminal agent's question held it is driven once that question is answered
-/// (Cancel): one fresh scan, its own question; a later terminal start that is cancelled drives it
+/// (Cancel): one fresh scan and no second question (its folder was accepted); a later terminal start that is cancelled drives it
 /// no more (no scan, no question of its own beyond the terminal's).
 #[test]
 fn a_live_connection_that_asked_again_behind_a_terminal_question_is_driven_once() {
@@ -1336,7 +1336,7 @@ fn a_live_connection_that_asked_again_behind_a_terminal_question_is_driven_once(
             "{ACP_SEND}{ACP_GATE_UP}advance 500\nclick-at /modal/rects/0\nsettle\nwait-for 20000 /agent/conns/0/turns/0/running == false\nsettle\n\
              cmd workbench.action.chat.newChat {{\"agent\": \"acp\"}}\nsettle\n{}{}{}{READ_AND_START}{GATE_UP}dump-state {}\n\
              cmd agent.test.regate {{\"agent\": \"acp\"}}\nsettle\ndump-state {}\n\
-             advance 500\nclick-at /modal/rects/1\nsettle\n{ACP_GATE_UP}dump-state {}\nadvance 500\nclick-at /modal/rects/0\nsettle\n\
+             advance 500\nclick-at /modal/rects/1\nsettle\nwait 1000\ndump-state {}\n\
              cmd workbench.action.chat.newChat {{\"agent\": \"acp\"}}\nsettle\n{}{GATE_UP}dump-state {}\nadvance 500\nclick-at /modal/rects/1\nsettle\nwait-for 20000 /agent/terminal/chats/1/state == \"ended\"\nsettle\n",
             resolved(0),
             pick("term:fake"),
@@ -1351,9 +1351,9 @@ fn a_live_connection_that_asked_again_behind_a_terminal_question_is_driven_once(
     // nothing is driven while the terminal question is up
     assert_eq!(gate_count(&regated, "scans"), gate_count(&before, "scans"), "a scan while the terminal question was up");
     assert_eq!(gate_count(&regated, "dialogs"), gate_count(&before, "dialogs"));
-    // its Cancel drives the waiting connection: one scan, its own question
+    // its Cancel drives the waiting connection: one scan, no second question
     assert_eq!(gate_count(&asked, "scans"), gate_count(&before, "scans") + 1, "the waiting connection's scan");
-    assert_eq!(gate_count(&asked, "dialogs"), gate_count(&before, "dialogs") + 1, "the waiting connection's question");
+    assert_eq!(gate_count(&asked, "dialogs"), gate_count(&before, "dialogs"), "the folder was accepted for it");
     // a later terminal start, cancelled: nothing more for the connection that already passed
     let fin = d.join("final.json");
     std::fs::write(&fin, st.to_string()).unwrap();

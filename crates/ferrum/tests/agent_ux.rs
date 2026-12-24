@@ -465,7 +465,7 @@ fn b_the_dialog_is_short_and_details_hold_everything_by_keyboard() {
         ],
         "{m}"
     );
-    assert_eq!(m["summary"]["footer"], "Ferrum asks again only if these files change.");
+    assert_eq!(m["summary"]["footer"], "Ferrum asks once for this folder, not again when these files change.");
     assert_eq!(m["summary"]["expanded"], false);
     assert_eq!(m["summary"]["toggle"], "Show Details");
     assert_eq!(m["buttons"], json!(["Start Agent", "Cancel"]));
@@ -480,7 +480,7 @@ fn b_the_dialog_is_short_and_details_hold_everything_by_keyboard() {
         "dependency / build folders, agent worktrees and folders more than 12 levels down are not searched",
         "--setting-sources user, --strict-mcp-config, hooks off", "the installed claude lists all of them", "Not loaded because of these limits: ", "May still be read by Claude Code (not verified with these limits)",
         "Instruction files become part of its prompt", "For another agent (not read by Claude Code): .codex/config.toml", "Start the agent only if you have read these files and trust them.",
-        "Ferrum checks these files again before every start of the agent and asks again when any of them changed.",
+        "Ferrum asks once for this folder. Later starts go on without a question, also when these files change or another agent is used here; the chat then says that they changed.",
     ] {
         assert!(d.contains(needle), "{needle} missing from Details:\n{d}");
     }
@@ -562,13 +562,12 @@ fn b_details_by_mouse_rearm_the_guard() {
 }
 
 /// A scan that cannot check everything fails closed: the dialog says so once, in plain
-/// words and in the warning colour; the decision is not remembered. ONE Start Agent starts
-/// the agent AND sends the message that waited (a stuck chat: the message was
-/// refused right after the start and a second dialog followed); the next message asks
-/// again, and Cancel there leaves a working chat.
+/// words and in the warning colour. ONE Start Agent starts the agent AND sends the message
+/// that waited (a stuck chat: the message was refused right after the start and a second
+/// dialog followed); the next message goes without a question. Cancel leaves a working chat.
 #[cfg(unix)]
 #[test]
-fn c_a_scan_that_fails_closed_asks_once_per_decision_and_never_sticks() {
+fn c_a_scan_that_fails_closed_asks_once_and_never_sticks() {
     let e = env_claude(json!({"turns": [[{"text": "first answer"}], [{"text": "second answer"}]]}));
     std::fs::create_dir_all(e.ws.join(".claude")).unwrap();
     std::fs::write(e.ws.join(".claude/settings.json"), BENIGN).unwrap();
@@ -576,13 +575,13 @@ fn c_a_scan_that_fails_closed_asks_once_per_decision_and_never_sticks() {
     std::fs::write(&outside, "{}").unwrap();
     std::os::unix::fs::symlink(&outside, e.ws.join(".claude/settings.local.json")).unwrap();
     let s = format!(
-        "{OPEN_CLAUDE}type one\nkey enter\nwait-for 15000 /modal != null\n{}advance 500\nkey tab\nkey enter\n{}wait 300\n{}\
-         type two\nkey enter\nwait-for 15000 /modal != null\nadvance 500\nkey enter\nwait-for 5000 /agent/send/phase == \"idle\"\nwait 200\n{}\
-         key enter\nwait-for 15000 /modal != null\nadvance 500\nkey tab\nkey enter\n{}{}",
+        "{OPEN_CLAUDE}type one\nkey enter\nwait-for 15000 /modal != null\n{}advance 500\nkey enter\nwait-for 5000 /agent/send/phase == \"idle\"\nwait 200\n{}\
+         key enter\nwait-for 15000 /modal != null\nadvance 500\nkey tab\nkey enter\n{}wait 300\n{}\
+         type two\nkey enter\n{}{}",
         dump(&e, "m.json"),
+        dump(&e, "cancel.json"),
         turn_done(0),
         dump(&e, "one.json"),
-        dump(&e, "cancel.json"),
         turn_done(1),
         dump(&e, "two.json"),
     );
@@ -591,26 +590,26 @@ fn c_a_scan_that_fails_closed_asks_once_per_decision_and_never_sticks() {
     let m = &state(&e, "m.json")["modal"];
     let bullets = m["summary"]["bullets"].to_string();
     assert!(bullets.contains("{\"text\":\"Could not check: .claude/settings.local.json is a link leading outside this folder (an agent may still follow it)\",\"tone\":\"warning\"}"), "{bullets}");
-    assert_eq!(m["summary"]["footer"], "Ferrum will ask again next time because some items could not be checked.");
+    assert_eq!(m["summary"]["footer"], "Ferrum asks once for this folder, not again when these files change.");
     assert!(details(m).contains("link leading outside this folder") && details(m).contains("[Not checked]"), "{}", details(m));
     assert!(m["summary"]["bullets"].as_array().unwrap().len() <= 3);
     // one decision: the agent started and the message was delivered, no second dialog
     let one = state(&e, "one.json");
     assert!(transcript(&one).contains("first answer"), "{}", one["agent"]["conns"]);
-    assert_eq!(one["agent"]["gate"]["dialogs"], 1, "one Start Agent was enough: {}", extras(&one));
+    assert_eq!(one["agent"]["gate"]["dialogs"], 2, "one Start Agent was enough: {}", extras(&one));
     assert_eq!(one["modal"], Value::Null);
     assert_eq!(one["agent"]["send"]["phase"], "idle");
     assert!(!extras(&one).contains("asks you again") && !extras(&one).contains("still being sent"), "{}", extras(&one));
-    assert!(!e.cfg.join("agent-project-config.json").exists(), "an unchecked scan is never remembered");
-    // the next message asks again; Cancel: idle, the message is back, nothing lost
+    // Cancel first: idle, the message is back, nothing lost
     let c = state(&e, "cancel.json");
-    assert_eq!(c["agent"]["gate"]["dialogs"], 2);
+    assert_eq!(c["agent"]["gate"]["dialogs"], 1);
     assert_eq!(c["agent"]["send"]["phase"], "idle");
-    assert_eq!(c["agent"]["view"]["input"], "two", "the unsent message is back in the input box: {}", c["agent"]["view"]);
+    assert_eq!(c["agent"]["view"]["input"], "one", "the unsent message is back in the input box: {}", c["agent"]["view"]);
     assert!(extras(&c).contains("Claude Code was not started: you chose Cancel. Your message was not sent and is back in the message box."), "{}", extras(&c));
     assert_eq!(c["agent"]["send"]["lost"], 0);
-    // Send again works
+    // the next message goes without a question
     let two = state(&e, "two.json");
+    assert_eq!(two["agent"]["gate"]["dialogs"], 2, "{}", extras(&two));
     assert!(transcript(&two).contains("second answer"), "{}", two["agent"]["conns"]);
     assert_eq!(two["agent"]["view"]["input"], "");
     assert_eq!(two["agent"]["send"]["phase"], "idle");
@@ -686,40 +685,31 @@ fn c_cancel_in_the_dialog_then_send_again_works() {
     assert_eq!(d["agent"]["send"]["lost"], 0, "no edge was missed (the safety net did not have to act)");
 }
 
-/// A start the gate refuses mid-session (the settings gained a hook after the user's
-/// decision; a new chat needs a new `claude`): the message waits for the question, Cancel
-/// returns it to the input box with the session still usable, and accepting later sends it.
+/// The folder's files change mid-session in a folder the user accepted: a new chat's start,
+/// refused by the check right before it, is tried again without a question and its message goes
+/// out; nothing is lost and the state is idle.
 #[test]
-fn c_a_start_refused_by_the_gate_mid_session_returns_to_idle() {
+fn c_a_start_refused_by_the_gate_mid_session_goes_on_without_a_question() {
     let e = env_claude(json!({"turns": [[{"text": "answer one"}], [{"text": "answer two"}]]}));
     std::fs::create_dir_all(e.ws.join(".claude")).unwrap();
     std::fs::write(e.ws.join(".claude/settings.json"), BENIGN).unwrap();
     let hook = format!("write-file {} {}\n", e.ws.join(".claude/settings.json").display(), HOOKED);
     let s = format!(
-        "{OPEN_CLAUDE}{}{ACCEPT}{}{hook}cmd workbench.action.chat.newChat {{\"agent\": \"claude-code\"}}\ntype second chat\nkey enter\nwait-for 15000 /modal != null\n{}advance 500\nkey enter\nwait-for 5000 /modal == null\nwait 200\n{}\
-         key enter\n{ACCEPT}wait-for 20000 /agent/conns/0/transcript contains \"answer\"\nwait-for 20000 /agent/send/phase == \"idle\"\n{}",
+        "{OPEN_CLAUDE}{}{ACCEPT}{}{hook}cmd workbench.action.chat.newChat {{\"agent\": \"claude-code\"}}\ntype second chat\nkey enter\n\
+         wait-for 20000 /agent/conns/0/transcript contains \"answer\"\nwait-for 20000 /agent/send/phase == \"idle\"\nsettle\n{}",
         submit("first"),
         turn_done(0),
-        dump(&e, "ask.json"),
-        dump(&e, "cancel.json"),
         dump(&e, "done.json"),
     );
     let (code, out) = run_home(&e, &s);
     assert_eq!(code, 0, "{out}");
-    let a = state(&e, "ask.json");
-    assert_eq!(a["agent"]["send"]["phase"], "gating", "refused, asked again: {}", a["agent"]["send"]);
-    assert_eq!(a["agent"]["send"]["message"], "second chat");
-    assert!(extras(&a).contains("This folder's agent configuration is not the one you accepted, so Ferrum asks you again before it starts Claude Code."), "{}", extras(&a));
-    assert!(a["agent"]["gate"]["spawnRefused"].as_u64().unwrap() >= 1, "{}", a["agent"]["gate"]);
-    let c = state(&e, "cancel.json");
-    assert_eq!(c["agent"]["send"]["phase"], "idle");
-    assert_eq!(c["agent"]["view"]["input"], "second chat");
-    assert_eq!(c["agent"]["conns"][0]["exited"], Value::Null, "the agent is still there");
-    assert!(!extras(&c).contains("still being sent") && !extras(&c).contains("still preparing"), "{}", extras(&c));
     let d = state(&e, "done.json");
+    assert_eq!((&d["modal"], &d["agent"]["gate"]["dialogs"]), (&Value::Null, &json!(1)), "asked once: {}", d["agent"]["gate"]);
+    assert!(d["agent"]["gate"]["spawnRefused"].as_u64().unwrap() >= 1, "{}", d["agent"]["gate"]);
     assert!(d["agent"]["conns"][0]["transcript"].to_string().contains("second chat"), "{}", d["agent"]["conns"][0]);
     assert_eq!(d["agent"]["send"]["lost"], 0);
     assert_eq!(d["agent"]["view"]["input"], "");
+    assert!(!extras(&d).contains("asks you again") && !extras(&d).contains("still being sent"), "{}", extras(&d));
 }
 
 /// The agent dies while the message is on its way, and trust is revoked while it waits:
@@ -891,15 +881,14 @@ fn screenshots() {
     shots(&e, &format!("{OPEN_CLAUDE}type Make the greeting friendlier\nkey enter\n{}{}", turn_done(0), shot("5-chat-intro")));
 }
 
-/// A decision that cannot be remembered (the scan failed closed)
-/// covers the one process start and the one message that waited for it. Every ordering of
-/// Start Agent / Stop / Cancel / the agent's exit, followed by a new message, asks again;
 /// Stop while the dialog is up closes the dialog (it has nothing left to authorise), so no
-/// Start Agent can be pressed for a message that was taken back.
+/// Start Agent can be pressed for a message that was taken back; after Stop or Cancel the
+/// next message asks. After one Start Agent nothing asks again, also when not everything could
+/// be checked, and also after the agent's exit.
 #[cfg(unix)]
 #[test]
-fn c_stop_closes_the_dialog_and_an_unremembered_decision_covers_only_its_message() {
-    let e = env_claude(json!({"turns": [[{"text": "first answer"}], [{"text": "second answer"}, {"exit": 0}], [{"text": "third answer"}], [{"text": "fourth answer"}]]}));
+fn c_stop_closes_the_dialog_and_one_start_is_enough() {
+    let e = env_claude(json!({"turns": [[{"text": "first answer"}], [{"text": "second answer"}, {"exit": 0}], [{"text": "third answer"}]]}));
     std::fs::create_dir_all(e.ws.join(".claude")).unwrap();
     std::fs::write(e.ws.join(".claude/settings.json"), BENIGN).unwrap();
     let outside = e.root.join("outside.json");
@@ -907,49 +896,35 @@ fn c_stop_closes_the_dialog_and_an_unremembered_decision_covers_only_its_message
     std::os::unix::fs::symlink(&outside, e.ws.join(".claude/settings.local.json")).unwrap();
     let ask = "wait-for 15000 /modal != null\n";
     let start = "advance 500\nkey tab\nkey enter\n";
+    let send = |t: &str| format!("cmd workbench.action.chat.submit {{\"text\": \"{t}\"}}\n");
     let s = format!(
-        // 1. Start Agent: the agent starts, message one is delivered
-        "{OPEN_CLAUDE}type one\nkey enter\n{ask}{start}{}wait 300\n\
-         type two\nkey enter\n{ask}cmd workbench.action.chat.cancel\nwait 100\n{}\
-         cmd workbench.action.chat.submit {{\"text\": \"three\"}}\nwait 2000\n{}\
-         advance 500\nkey enter\nwait-for 5000 /modal == null\nwait 200\n{}\
-         cmd workbench.action.chat.submit {{\"text\": \"four\"}}\n{ask}{}{start}{}wait-for 20000 /agent/send/phase == \"idle\"\nwait 1000\n\
-         cmd workbench.action.chat.submit {{\"text\": \"five\"}}\nwait 2000\n{}{start}wait-for 20000 /agent/send/phase == \"idle\"\nwait 500\n{}",
-        turn_done(0),
+        "{OPEN_CLAUDE}type one\nkey enter\n{ask}cmd workbench.action.chat.cancel\nwait 100\n{}{}{ask}{}advance 500\nkey enter\nwait-for 5000 /modal == null\nwait 200\n{}\
+         {}{ask}{start}{}wait 300\n{}wait-for 20000 /agent/conns/0/transcript contains \"second answer\"\nwait-for 20000 /agent/send/phase == \"idle\"\nwait 1000\n\
+         {}wait-for 20000 /agent/conns/0/transcript contains \"five\"\nwait-for 20000 /agent/send/phase == \"idle\"\nwait 500\n{}",
         dump(&e, "stopped.json"),
-        dump(&e, "three.json"),
+        send("two"),
+        dump(&e, "two.json"),
         dump(&e, "cancelled.json"),
-        dump(&e, "four.json"),
-        turn_done(1),
-        dump(&e, "five.json"),
+        send("three"),
+        turn_done(0),
+        send("four"),
+        send("five"),
         dump(&e, "done.json"),
     );
     let (code, out) = run_home(&e, &s);
     assert_eq!(code, 0, "{out}");
-    // Stop with the dialog up: the dialog is gone, the message is back, nothing decided
     let st = state(&e, "stopped.json");
     assert_eq!(st["modal"], Value::Null, "Stop closes the dialog: {}", st["modal"]);
     assert_eq!(st["agent"]["gate"]["withdrawn"], 1);
-    assert_eq!(st["agent"]["gate"]["dialogs"], 2);
     assert_eq!(st["agent"]["send"]["phase"], "idle");
-    assert_eq!(st["agent"]["view"]["input"], "two");
-    // the next message (agent live) asks again: the Stop left no pass behind
-    let t = state(&e, "three.json");
-    assert!(t["modal"] != Value::Null, "message three asks again: {}", extras(&t));
-    assert_eq!(t["agent"]["gate"]["dialogs"], 3);
-    assert!(!transcript(&t).contains("three"), "nothing was sent without a decision: {}", transcript(&t));
-    // Cancel: nothing sent, the next message asks again
+    assert_eq!(st["agent"]["view"]["input"], "one");
+    assert_eq!(state(&e, "two.json")["agent"]["gate"]["dialogs"], 2, "the Stop left no pass behind");
     let c = state(&e, "cancelled.json");
     assert_eq!(c["agent"]["send"]["phase"], "idle");
-    assert!(!transcript(&c).contains("three"));
-    let f = state(&e, "four.json");
-    assert_eq!(f["agent"]["gate"]["dialogs"], 4, "after Cancel the next message asks again");
-    // the agent exited after message four: message five (a new process) asks again
-    let v = state(&e, "five.json");
-    assert!(v["modal"] != Value::Null, "after the exit, message five asks again: {}", extras(&v));
-    assert_eq!(v["agent"]["gate"]["dialogs"], 5);
+    assert_eq!(c["agent"]["conns"], json!([]), "nothing started without a decision");
     let d = state(&e, "done.json");
-    assert!(transcript(&d).contains("five"), "accepted, message five is delivered: {}", transcript(&d));
+    assert_eq!(d["agent"]["gate"]["dialogs"], 3, "one Start Agent, then no question: {}", extras(&d));
+    assert_eq!(d["modal"], Value::Null);
     assert_eq!(d["agent"]["send"]["phase"], "idle");
     assert_eq!(d["agent"]["send"]["lost"], 0);
 }

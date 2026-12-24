@@ -115,6 +115,9 @@ pub struct ClaudeConfig {
     /// session (user setting `ferrum.agent.claude.allowPersistentRules`, default false:
     /// such suggestions are kept for the session only).
     pub allow_persistent_rules: bool,
+    /// Ask Claude Code for a suggested next message after each turn of a chat (user setting
+    /// `ferrum.agent.claude.promptSuggestions`).
+    pub prompt_suggestions: bool,
     /// How old text is read for diffs (default: the session's workspace roots).
     pub file_view: Arc<dyn FileView>,
     /// The project-configuration gate the seam checks right before EVERY `claude` it starts
@@ -150,6 +153,7 @@ impl ClaudeConfig {
             seed,
             max_live_children: 3,
             allow_persistent_rules: false,
+            prompt_suggestions: false,
             file_view: Arc::new(paths::RootsFileView),
             gate: None,
             spawner: Arc::new(crate::hostops::LocalSpawner),
@@ -174,6 +178,8 @@ pub struct ClaudeOptions {
     pub model: Option<String>,
     /// USER setting `ferrum.agent.claude.allowPersistentRules` (default false).
     pub allow_persistent_rules: bool,
+    /// USER setting `ferrum.agent.claude.promptSuggestions`.
+    pub prompt_suggestions: bool,
     /// The MCP servers of new `claude` processes (the app keeps it current).
     pub mcp: launch::McpCell,
     /// The servers Ferrum hosts that new `claude` processes are told about (empty: none).
@@ -223,6 +229,7 @@ pub fn spawn_on(
     cfg.initial_mode = opts.mode.as_deref().and_then(Mode::parse).unwrap_or(Mode::Ask);
     cfg.model = opts.model.clone().filter(|m| !m.is_empty());
     cfg.allow_persistent_rules = opts.allow_persistent_rules;
+    cfg.prompt_suggestions = opts.prompt_suggestions;
     cfg.mcp = opts.mcp.clone();
     cfg.hub = opts.hub.clone();
     cfg.settings = opts.settings.clone();
@@ -383,6 +390,8 @@ struct Sess {
     /// The environment of every `claude` this session starts (resumes included): the Vault
     /// address of [`vault_env`], or nothing.
     vault_env: VaultEnv,
+    /// An inline-edit session (`_meta.ferrum.purpose`), not a chat.
+    inline: bool,
     mode: Mode,
     model: Option<String>,
     child: Option<ChildId>,
@@ -822,6 +831,9 @@ impl ClaudeBridge {
         // the bridge stops tasks one by one ([`crate::subagent::STOP_METHOD`]), so an
         // interrupt stops the turn and what it waits for, not the background subagents
         init["perTaskStopAffordance"] = json!(true);
+        if self.cfg.prompt_suggestions && self.sessions.get(sid).is_some_and(|s| !s.inline) {
+            init["promptSuggestions"] = json!(true);
+        }
         let Some(s) = self.sessions.get(sid) else { return };
         let plan = plan_launch(
             &self.cfg.program,
@@ -1043,6 +1055,7 @@ impl ClaudeBridge {
                 add_dirs,
                 append,
                 vault_env: VaultEnv(p.get("_meta").map(vault_env).unwrap_or_default()),
+                inline: p.pointer("/_meta/ferrum/purpose").and_then(Value::as_str) == Some("inline"),
                 mode,
                 model: self.cfg.model.clone(),
                 child: None,
@@ -1480,7 +1493,17 @@ impl ClaudeBridge {
                 }
             }
             // Known and deliberately ignored (auth_status can carry account details).
-            "keep_alive" | "auth_status" | "rate_limit_event" | "tool_progress" | "tool_use_summary" | "prompt_suggestion" => {}
+            "keep_alive" | "auth_status" | "rate_limit_event" | "tool_progress" | "tool_use_summary" => {}
+            // what the user may want to say next; one that comes late, into the next turn, is
+            // about a conversation that went on
+            "prompt_suggestion" => {
+                if self.cfg.prompt_suggestions
+                    && self.sessions.get(sid).is_some_and(|s| s.turn.is_none() && s.queued.is_none())
+                    && let Some(t) = str_of(&v, "suggestion").filter(|t| !t.trim().is_empty())
+                {
+                    out.push(update(sid, json!({ "sessionUpdate": "ferrum_prompt_suggestion", "text": t })));
+                }
+            }
             other => {
                 // A message that expects a reply is never silently dropped: it is refused
                 // (the CLI does not wait forever) and noted once to the user.

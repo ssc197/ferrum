@@ -432,7 +432,7 @@ pub fn set_project_skills(wb: &mut Workbench, on: bool, confirmed: bool) {
             format!("This also applies the project's settings (.claude/settings.json), all {} of them{}:\n{}", effects.len(), if cmds > 0 { format!(" ({cmds} would run a command: Ferrum turns those off)") } else { String::new() }, effects.iter().map(|e| format!("\u{2022} {e}")).collect::<Vec<_>>().join("\n"))
         };
         let detail = format!(
-            "Claude Code loads a project's skills, commands and subagents only with the project's setting source, so Ferrum starts it with --setting-sources user,project for this folder. Loads: {}.\n\n{also}\n\nStill off: the project's MCP servers (--strict-mcp-config), every hook (--settings disableAllHooks, which overrides the project's settings), .claude/settings.local.json. Each item can still be turned off on its own. Ferrum asks again before the next start when any of these files changes.",
+            "Claude Code loads a project's skills, commands and subagents only with the project's setting source, so Ferrum starts it with --setting-sources user,project for this folder. Loads: {}.\n\n{also}\n\nStill off: the project's MCP servers (--strict-mcp-config), every hook (--settings disableAllHooks, which overrides the project's settings), .claude/settings.local.json. Each item can still be turned off on its own. Ferrum does not ask again when these files change.",
             if names.is_empty() { "none found yet".to_string() } else { names.join(", ") }
         );
         let mut m = crate::modal::Modal::new("Load this project's skills, commands and subagents?", &detail, &["Load Them", "Cancel"], 1, move |wb, _cx, choice| {
@@ -454,7 +454,7 @@ pub fn set_project_skills(wb: &mut Workbench, on: bool, confirmed: bool) {
             }
             rows.push(DetailRow::para(""));
             rows.push(DetailRow::para(detail.clone()));
-            m = m.with_summary(crate::modal::Summary::new(bullets, "Ferrum asks again before the next start when any of these files changes.", rows));
+            m = m.with_summary(crate::modal::Summary::new(bullets, "Ferrum does not ask again when these files change.", rows));
         }
         // the project's settings apply too: a deliberate focus move, Cancel the default
         wb.show_modal(if effects.is_empty() { m } else { m.irreversible(0) });

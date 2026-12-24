@@ -38,6 +38,17 @@ fn cap(s: &str, n: usize) -> (String, bool) {
     (s[..end].to_string(), true)
 }
 
+/// Longest suggested next message taken, in characters.
+const SUGGESTION_MAX: usize = 200;
+
+/// A suggested next message as it is shown and, if the user takes it, typed: exactly one
+/// plain line. A longer one, one of several lines or one with hidden characters is not taken
+/// (never cut or altered: what is shown is what would be sent).
+fn suggestion(t: &str) -> Option<String> {
+    let t = t.trim();
+    (!t.is_empty() && t.chars().count() <= SUGGESTION_MAX && crate::policy::reveal(t) == t).then(|| t.to_string())
+}
+
 fn short(v: Option<&Value>) -> Option<String> {
     v.and_then(Value::as_str).map(|s| cap(s, caps::SHORT).0)
 }
@@ -407,6 +418,9 @@ pub enum SessionUpdate {
     ConfigOptions(Value),
     SessionInfo { title: Option<String> },
     Usage { used: u64, size: u64 },
+    /// Ferrum's own update from the Claude Code bridge: a suggested next message (untrusted
+    /// text; `None`: not one plain line of a sensible length).
+    PromptSuggestion(Option<String>),
     Notice { severity: String, title: String },
     /// An update kind this client does not model (open enum).
     Other(String),
@@ -467,6 +481,7 @@ impl SessionUpdate {
                 used: u.get("used").and_then(Value::as_u64).unwrap_or(0),
                 size: u.get("size").and_then(Value::as_u64).unwrap_or(0),
             },
+            "ferrum_prompt_suggestion" => SessionUpdate::PromptSuggestion(u.get("text").and_then(Value::as_str).and_then(suggestion)),
             "notice" => SessionUpdate::Notice {
                 severity: short(u.get("severity")).unwrap_or_default(),
                 title: short(u.get("title")).unwrap_or_default(),

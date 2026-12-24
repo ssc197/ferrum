@@ -169,8 +169,8 @@ fn card_waits(st: &Value) -> bool {
     st["agent"]["cards"].as_array().is_some_and(|c| c.len() == 1 && c[0]["answer"].is_null())
 }
 
-fn stop_under(st: &Value, popup: [f64; 4]) -> [f64; 4] {
-    st["agent"]["view"]["acts"].as_array().unwrap().iter().filter(|a| a["act"] == "Stop").map(|a| rect(&a["rect"])).find(|r| r[2] > 40.0 && hits(*r, popup)).unwrap_or_else(|| panic!("no run-control Stop under the popup {popup:?}"))
+fn pause_under(st: &Value, popup: [f64; 4]) -> [f64; 4] {
+    st["agent"]["view"]["acts"].as_array().unwrap().iter().filter(|a| a["act"] == "Pause").map(|a| rect(&a["rect"])).find(|r| hits(*r, popup)).unwrap_or_else(|| panic!("no Pause under the popup {popup:?}"))
 }
 
 /// The long conversation scrolled to its end. A permission card that is on screen HOLDS the
@@ -254,12 +254,13 @@ fn the_popup_owns_its_whole_area_borders_and_gaps_included() {
     let e = long_env();
     let (st, _) = go(&e, &format!("{}{TYPE_SLASH}", long_setup()), (900, 720), 1.0);
     let popup = rect(&st["chat"]["composer"]["slash"]["rect"]);
-    let stop = stop_under(&st, popup);
-    // the popup's left border lies over the Stop button of the run control
-    let (bx, by) = (popup[0] + 0.5, stop[1] + stop[3] / 2.0);
-    assert!(stop[0] <= bx && bx < stop[0] + stop[2], "{stop:?} {popup:?}");
+    let pause = pause_under(&st, popup);
+    // the popup's left border lies over the Pause button
+    let (bx, by) = (popup[0] + 0.5, pause[1] + pause[3] / 2.0);
+    assert!(pause[0] <= bx && bx < pause[0] + pause[2], "{pause:?} {popup:?}");
     let (st, _) = go(&e, &format!("{}{TYPE_SLASH}click {bx} {by}\nsettle\nwait 300\n", long_setup()), (900, 720), 1.0);
-    assert!(running(&st), "Stop under the popup's border was not pressed: {}", st["agent"]["conns"][0]["turns"][0]);
+    assert!(running(&st));
+    assert_eq!(st["agent"]["conns"][0]["runState"], "Running", "Pause under the popup's border was not pressed");
     assert!(card_waits(&st), "{}", st["agent"]["cards"]);
     assert_eq!(st["agent"]["view"]["input"], "/", "nothing was accepted");
     assert!(!slash_state(&st)["rect"].is_null(), "the popup stays");

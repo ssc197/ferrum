@@ -19,6 +19,8 @@ pub enum Glyph {
     Copy,
     Check,
     ClearAll,
+    /// A triangle that points right: run.
+    Run,
 }
 
 /// Draw `g` centered in `r` (stroke color `c`).
@@ -33,6 +35,11 @@ pub fn draw_glyph(scene: &mut Scene, g: Glyph, r: Rect, c: Color) {
             scene.line(p(0.0, -0.3), p(0.0, 0.3), lw, c);
         }
         Glyph::Minus => scene.line(p(-0.3, 0.0), p(0.3, 0.0), lw, c),
+        Glyph::Run => {
+            for (a, b) in [((-0.24, -0.36), (0.36, 0.0)), ((0.36, 0.0), (-0.24, 0.36)), ((-0.24, 0.36), (-0.24, -0.36))] {
+                scene.line(p(a.0, a.1), p(b.0, b.1), lw * 1.2, c);
+            }
+        }
         Glyph::Discard => crate::icons::ink::discard(scene, r, c),
         Glyph::OpenFile => {
             scene.border(Rect::new(cx - 0.26 * s, cy - 0.36 * s, 0.52 * s, 0.72 * s), lw, 1.0, c);
@@ -74,7 +81,7 @@ pub fn input_style(th: &UiTheme, m: &Metrics) -> TextInputStyle {
         background: th.input_bg,
         border: th.input_border,
         focus_border: th.focus_border,
-        selection: th.selection,
+        selection: th.text_selection,
         caret: th.input_fg,
         radius: m.px(6.0),
         padding: m.px(6.0),

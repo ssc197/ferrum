@@ -453,6 +453,8 @@ pub struct Laid {
     pub text: String,
     /// The laid-out blocks are all list items.
     pub item: bool,
+    /// The language a code block names (as written; the last one's, when there are several).
+    pub lang: Option<String>,
     /// The tables among the blocks (where each is, relative to the content origin).
     pub tables: Vec<TableInfo>,
     /// The web addresses and file paths that can be clicked, in text order.
@@ -972,6 +974,7 @@ pub fn layout(cx: &mut Cx, blocks: &[Block], st: &Style<'_>, max_w: f32) -> Laid
                 } else {
                     registry.by_alias(lang)
                 };
+                out.lang = Some(lang.clone());
                 let text = text.trim_end_matches('\n');
                 let runs = highlight(text, l, th, st.fg);
                 let y0 = y;

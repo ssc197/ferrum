@@ -186,6 +186,7 @@ pub fn default_settings() -> Value {
         "terminal.integrated.cursorStyle": "block",
         "terminal.integrated.cursorBlinking": false,
         "terminal.integrated.copyOnSelection": false,
+        "ferrum.terminal.ctrlCopyPaste": "auto",
         // User layer only (read by `agent::settings` and `collab::setting`, which never
         // look at these defaults).
         "ferrum.agent.enabled": true,
@@ -212,6 +213,8 @@ pub fn default_settings() -> Value {
         m.insert("ferrum.agent.vendorLogos".to_string(), Value::Bool(true));
         // user layer only (read by `agent::settings`): the agents' tool that opens a file in Ferrum
         m.insert("ferrum.agent.openFileTool".to_string(), Value::Bool(true));
+        // user layer only (read by `agent::settings`): Claude Code's suggested next message
+        m.insert("ferrum.agent.claude.promptSuggestions".to_string(), Value::Bool(true));
         for key in ["agents", "terminalAgents", "collaboration", "vault", "remote", "languageServers"] {
             m.insert(format!("ferrum.features.{key}"), Value::Bool(true));
         }

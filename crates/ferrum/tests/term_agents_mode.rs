@@ -293,33 +293,25 @@ fn a_chat_without_a_project_gets_a_scratch_folder_and_runs_there() {
     no_canary(&st);
 }
 
-/// A scratch folder gets the same first-run dialog and folder's question, never skipped: a file
-/// the program wrote there (AGENTS.md) makes the next start ask again, with the scratch sentence
-/// and the file listed; nothing runs before the click.
+/// A scratch folder gets the same first-run dialog and folder's question, never skipped, with the
+/// scratch sentence. It is asked once: a file the program wrote there (AGENTS.md) does not make
+/// the next start ask again.
 #[test]
 fn the_first_run_dialog_and_the_gate_run_in_a_scratch_folder_too() {
     let e = scratch_env();
     let (m1, m2) = (e.dir.path().join("m1"), e.dir.path().join("m2"));
     std::fs::write(&e.fake_script, format!("mark {}\nwrite AGENTS.md be careful\nexit 0\n", m1.display())).unwrap();
-    let asked = e.dir.path().join("asked.json");
     let st = run_agent_mode(
         &e,
         &format!(
-            "settle\n{NO_PROJECT}{}wait-for 20000 /agent/terminal/chats/0/state == \"exited\"\nsettle\n{}cmd workbench.action.chat.terminal.startAgain\nwait-for 20000 /modal/message contains \"Ferrum does not know which files\"\nsettle\ndump-state {}\nadvance 500\nclick-at /modal/rects/0\nsettle\nwait-for 60000 /agent/terminal/chats/0/state == \"running\"\nsettle\n",
+            "settle\n{NO_PROJECT}{}wait-for 20000 /agent/terminal/chats/0/state == \"exited\"\nsettle\n{}cmd workbench.action.chat.terminal.startAgain\nwait-for 60000 /agent/terminal/counts/spawns == 2\nwait-for 60000 /agent/terminal/chats/0/state == \"running\"\nsettle\n",
             first_start(1),
             next_script(&e, &format!("mark {}\nread-key\n", m2.display())),
-            asked.display()
         ),
     );
-    assert!(m1.exists());
-    let a = read_json(&asked);
-    let msg = a["modal"]["message"].as_str().unwrap();
-    assert!(msg.starts_with(GATE) && msg.ends_with(SCRATCH_SENTENCE), "{msg}");
-    assert!(a["modal"].to_string().contains("AGENTS.md"), "the file is listed: {}", a["modal"]);
-    assert_eq!(a["agent"]["terminal"]["counts"]["spawns"], 1, "nothing runs before the click");
-    assert_eq!(a["agentMode"]["project"]["scratch"], true);
-    assert!(m2.exists(), "it runs after the click");
-    assert_eq!(st["agent"]["terminal"]["counts"]["spawns"], 2);
+    assert!(m1.exists() && m2.exists());
+    assert_eq!((&st["modal"], &st["agent"]["gate"]["dialogs"]), (&Value::Null, &json!(1)), "asked once");
+    assert_eq!(st["agentMode"]["project"]["scratch"], true);
     assert_eq!(scratch_folders(&e).len(), 1, "Start Again uses the chat's scratch folder");
 }
 

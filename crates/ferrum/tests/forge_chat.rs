@@ -187,6 +187,8 @@ fn the_composer_is_plus_gauge_mode_model_and_send_then_stop() {
     let busy = state(&e, "busy.json");
     let c = &busy["chat"]["composer"];
     assert!(c["stop"]["rect"].is_array(), "Stop while a turn runs: {c}");
+    let stops = busy["agent"]["view"]["acts"].as_array().unwrap().iter().filter(|a| a["act"] == "Stop").count();
+    assert_eq!(stops, 1, "one Stop, in the message box");
     assert!(c["send"]["rect"].is_array(), "Send stays (it queues): {c}");
     let acts: Vec<Value> = c["chips"].as_array().map(|a| a.iter().map(|x| x["act"].clone()).collect()).unwrap_or_default();
     // no agent picker: the agent is fixed per chat; `+` (attach) first, the mode, then

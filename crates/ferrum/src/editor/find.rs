@@ -413,7 +413,7 @@ impl FindWidget {
             background: theme.input_bg,
             border: theme.input_border,
             focus_border: theme.focus_border,
-            selection: theme.selection,
+            selection: theme.text_selection,
             caret: theme.input_fg,
             radius: 2.0,
             padding: m.px(6.0),

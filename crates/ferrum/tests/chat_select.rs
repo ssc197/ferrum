@@ -500,12 +500,12 @@ fn a_selection_in_the_conversation_costs_no_wake_no_redraw_and_no_timer_while_id
 }
 
 /// With `FERRUM_SHOTS=dir` set: PNGs of the selection (box, conversation, menu, code block's
-/// button) in both themes at 1x and 2x. Without it this test does nothing.
+/// button) in each theme at 1x and 2x. Without it this test does nothing.
 #[test]
 fn screenshots_when_asked_for() {
     let Some(dir) = std::env::var_os("FERRUM_SHOTS").map(std::path::PathBuf::from) else { return };
     std::fs::create_dir_all(&dir).unwrap();
-    for (theme, tag) in [("Default Dark Modern", "dark"), ("Default Light Modern", "light")] {
+    for (theme, tag) in [("Ferrum Dark", "dark"), ("Ferrum Light", "light"), ("Ferrum Forge", "forge"), ("Ferrum Oxide", "oxide")] {
         let e = env_with(true, "generic", json!([]), json!({"ferrum.agent.defaultAgent": "claude-code", "workbench.colorTheme": theme}));
         let bin = e.root.join("bin");
         std::fs::create_dir_all(&bin).unwrap();

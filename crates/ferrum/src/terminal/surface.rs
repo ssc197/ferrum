@@ -67,6 +67,11 @@ pub struct Surface {
     pub strict_paste: bool,
     /// A Ctrl+hover link target is in the status bar (`terminal.link`).
     pub(crate) link_shown: bool,
+    /// The web address under the pointer: (row, first and last column, its cells on screen, and
+    /// whether the program reads the mouse, so opening needs Shift too).
+    link_hover: Option<(usize, usize, usize, Rect, bool)>,
+    /// The Ctrl+C held down copied: its repeats do not stop the program.
+    copied_key: bool,
     pub(crate) scrollbar: Scrollbar,
     /// Powerline separator images.
     seps: powerline::Cache,
@@ -120,6 +125,7 @@ impl StyleCache {
                     cursor_style: CursorStyleSetting::Block,
                     blink: false,
                     copy_on_select: false,
+                    ctrl_copy_paste: false,
                 },
             },
             settings_at: None,
@@ -272,6 +278,37 @@ fn term_button(b: MouseButton) -> Option<ferrum_term::MouseButton> {
     }
 }
 
+/// The first and last column of the web address at a cell of `buf`, by the rules a Ctrl+click
+/// finds one with (`Terminal::link_info_at`): only what that click would open.
+fn url_at(buf: &RenderBuf, row: usize, col: usize) -> Option<(usize, usize)> {
+    use ferrum_term::CellFlags;
+    if row >= buf.rows || col >= buf.cols {
+        return None;
+    }
+    let ok = |c: usize| {
+        let cell = buf.cell(row, c);
+        !cell.flags.contains(CellFlags::WIDE_SPACER) && !cell.ch.is_whitespace() && cell.ch != '\0'
+    };
+    if !ok(col) {
+        return None;
+    }
+    let (mut a, mut b) = (col, col);
+    while a > 0 && ok(a - 1) {
+        a -= 1;
+    }
+    while b + 1 < buf.cols && ok(b + 1) {
+        b += 1;
+    }
+    while a < b && "([<'\"".contains(buf.cell(row, a).ch) {
+        a += 1;
+    }
+    while b > a && ".,;:!?)]}>'\"".contains(buf.cell(row, b).ch) {
+        b -= 1;
+    }
+    let url: String = (a..=b).map(|c| buf.cell(row, c).ch).collect();
+    ((a..=b).contains(&col) && ferrum_platform::open::validate_url(&url).is_ok()).then_some((a, b))
+}
+
 fn tmods(m: Modifiers) -> TermMods {
     TermMods { shift: m.shift, ctrl: m.ctrl, alt: m.alt }
 }
@@ -297,6 +334,8 @@ impl Surface {
             exited: false,
             strict_paste: false,
             link_shown: false,
+            link_hover: None,
+            copied_key: false,
             scrollbar: Scrollbar::vertical(),
             seps: powerline::Cache::default(),
         }
@@ -367,6 +406,16 @@ impl Surface {
                 Some((a, b.min(tab.buf.cols.saturating_sub(1)), match_color))
             });
             grid::paint_row(scene, rc, origin.x, y, style, sel, if find_open { fm } else { None }, &mut tab.seps);
+        }
+
+        // The web address under the pointer, while it is still there.
+        if let Some((r, a, b, at, _)) = tab.link_hover {
+            if url_at(&tab.buf, r, a) == Some((a, b)) {
+                let t = m.px(1.0).max(1.0);
+                scene.fill_rect(Rect::new(at.x, at.bottom() - t, at.w, t), theme.link_fg);
+            } else {
+                tab.link_hover = None;
+            }
         }
 
         // Cursor.
@@ -472,7 +521,29 @@ impl Surface {
     // ------------------------------------------------------------------ keys
 
     /// A key press or typed text for the program. Returns whether it was sent.
-    pub fn key(&mut self, _wb: &mut Workbench, ev: &Event, _cx: &mut Cx, _style: &SurfaceStyle) -> bool {
+    pub fn key(&mut self, wb: &mut Workbench, ev: &Event, cx: &mut Cx, style: &SurfaceStyle) -> bool {
+        if style.settings.ctrl_copy_paste
+            && let Event::KeyDown { key: Key::Char(c), mods, repeat, .. } = ev
+            && *mods == (Modifiers { ctrl: true, ..Modifiers::NONE })
+        {
+            match c {
+                'c' if *repeat && self.copied_key => return true,
+                'c' => {
+                    self.copied_key = self.term.has_selection() && self.copy(wb, cx);
+                    if self.copied_key {
+                        // the next Ctrl+C is the program's again
+                        self.term.selection_clear();
+                        return true;
+                    }
+                }
+                // (no text, an image for example: the key goes to the program)
+                'v' if self.paste(wb, cx) => {
+                    self.term.selection_clear();
+                    return true;
+                }
+                _ => {}
+            }
+        }
         self.key_event(ev)
     }
 
@@ -616,7 +687,10 @@ impl Surface {
     pub fn pointer(&mut self, wb: &mut Workbench, ev: &Event, cx: &mut Cx, geo: &SurfaceGeo, style: &SurfaceStyle) -> bool {
         match ev {
             Event::MouseDown { button, pos, click_count, mods } => self.mouse_down(wb, cx, geo, *button, *pos, *click_count, *mods),
-            Event::MouseMove { pos, mods } => self.mouse_move(wb, geo, *pos, *mods),
+            Event::MouseMove { pos, mods } => {
+                self.hover_link(cx, geo, *pos);
+                self.mouse_move(wb, geo, *pos, *mods)
+            }
             Event::MouseUp { button, pos, mods } => self.mouse_up(wb, cx, geo, style, *button, *pos, *mods),
             Event::Scroll { delta, pos, mods, .. } => self.wheel(geo, delta.y, *pos, *mods),
             _ => false,
@@ -730,6 +804,34 @@ impl Surface {
             _ => return false,
         }
         true
+    }
+
+    /// The pointer is at `pos`: which web address of the screen is under it.
+    fn hover_link(&mut self, cx: &mut Cx, geo: &SurfaceGeo, pos: Point) {
+        let on = geo.grid.contains(pos) && !self.selecting && !self.exited;
+        let (row, col, _) = self.cell_at(geo, pos);
+        let to = on.then(|| url_at(&self.buf, row, col)).flatten().map(|(a, b)| {
+            let (x0, x1) = (geo.grid.x + edge(a, geo.cw), geo.grid.x + edge(b + 1, geo.cw));
+            (row, a, b, Rect::new(x0, geo.grid.y + row as f32 * geo.ch, x1 - x0, geo.ch), self.buf.flags.mouse_mode)
+        });
+        if to != self.link_hover {
+            self.link_hover = to;
+            cx.request_redraw();
+        }
+    }
+
+    /// The pointer left the terminal.
+    pub(crate) fn link_left(&mut self, cx: &mut Cx) {
+        if self.link_hover.take().is_some() {
+            cx.request_redraw();
+        }
+    }
+
+    /// The tooltip of the web address at `pos`.
+    pub(crate) fn link_tip(&self, pos: Point) -> Option<crate::tooltip::Target> {
+        let (.., at, reads_mouse) = self.link_hover?;
+        let text = if reads_mouse { "Ctrl+Shift+click to open" } else { "Ctrl+click to open" };
+        at.contains(pos).then(|| crate::tooltip::Target::new(at, text, crate::tooltip::Place::Below))
     }
 
     fn mouse_move(&mut self, wb: &mut Workbench, geo: &SurfaceGeo, pos: Point, mods: Modifiers) -> bool {
@@ -931,5 +1033,29 @@ mod tests {
         assert_eq!(strip_paste("x\ty\nz\r\n"), "x\ty\nz\r\n");
         assert_eq!(strip_paste("\u{3}\u{4}\u{7f}\u{80}\u{9f}\u{2066}\u{feff}\u{2028}ok \u{e9}\u{1f600}"), "ok \u{e9}\u{1f600}");
         assert_eq!(strip_paste(""), "");
+    }
+}
+
+#[cfg(test)]
+mod link_tests {
+    use super::*;
+
+    #[test]
+    fn the_hint_shows_on_a_web_address_only() {
+        let line = "at (https://h.example/login). file:///etc/hosts x";
+        let mut buf = RenderBuf::new();
+        resize(&mut buf, line);
+        let end = line.find(").").unwrap() - 1;
+        assert_eq!(url_at(&buf, 0, 10), Some((4, end)));
+        for c in [0, 2, 3, end + 1, line.find("etc").unwrap(), line.len() - 1, line.len() + 5] {
+            assert_eq!(url_at(&buf, 0, c), None, "column {c}");
+        }
+        assert_eq!(url_at(&buf, 1, 0), None);
+    }
+
+    fn resize(buf: &mut RenderBuf, line: &str) {
+        buf.rows = 1;
+        buf.cols = line.len();
+        buf.cells = line.chars().map(|ch| ferrum_term::Cell { ch, ..Default::default() }).collect();
     }
 }

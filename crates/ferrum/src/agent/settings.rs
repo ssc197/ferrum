@@ -26,6 +26,7 @@ pub const KEYS: &[&str] = &[
     "ferrum.agent.inlineChat.agent",
     "ferrum.agent.claude",
     "ferrum.agent.claude.allowPersistentRules",
+    "ferrum.agent.claude.promptSuggestions",
     "ferrum.agent.claude.defaultMode",
     "ferrum.agent.codex.defaultMode",
     "ferrum.agent.autoModeAccepted",
@@ -73,6 +74,9 @@ pub struct AgentSettings {
     /// `ferrum.agent.claude.allowPersistentRules` (user layer only, default false): keep an
     /// "Always allow" rule the CLI would save beyond the session.
     pub claude_allow_persistent_rules: bool,
+    /// `ferrum.agent.claude.promptSuggestions` (user layer only, default true): Claude Code
+    /// suggests a next message, shown in the empty message box.
+    pub claude_prompt_suggestions: bool,
     /// `ferrum.agent.claude.defaultMode` / `ferrum.agent.codex.defaultMode` (user layer
     /// only): the mode new chats start in (`ask`, `auto-edit`, `auto`, `plan` /
     /// `read-only`, `ask`, `auto-edit`, `auto-sandboxed`; default `ask`). A per-folder
@@ -103,6 +107,7 @@ impl Default for AgentSettings {
             claude_transport: None,
             claude_project_settings: false,
             claude_allow_persistent_rules: false,
+            claude_prompt_suggestions: true,
             claude_default_mode: None,
             codex_default_mode: None,
             auto_mode_accepted: false,
@@ -136,6 +141,7 @@ impl AgentSettings {
         out.codex_transport = get("ferrum.agent.codex.transport").and_then(|v| v.as_str().map(str::to_string));
         out.claude_transport = get("ferrum.agent.claude.transport").and_then(|v| v.as_str().map(str::to_string));
         out.claude_project_settings = get("ferrum.agent.claude.projectSettings").and_then(|v| v.as_bool()).unwrap_or(false);
+        out.claude_prompt_suggestions = get("ferrum.agent.claude.promptSuggestions").and_then(|v| v.as_bool()).unwrap_or(true);
         out.claude_allow_persistent_rules = get("ferrum.agent.claude.allowPersistentRules").and_then(|v| v.as_bool()).unwrap_or(false);
         let short = |k: &str| get(k).and_then(|v| v.as_str().map(str::to_string)).filter(|v| !v.is_empty() && v.len() <= 32);
         out.claude_default_mode = short("ferrum.agent.claude.defaultMode");
@@ -196,7 +202,7 @@ impl AgentSettings {
             limits.user_settings_only = false;
             limits.no_hooks = false;
         }
-        ferrum_agent::bridge::claude::ClaudeOptions { limits, mode: self.mode_for(id).filter(|m| m != "auto"), model: None, allow_persistent_rules: self.claude_allow_persistent_rules, mcp: Default::default(), hub: Default::default(), settings: Default::default(), instructions: Default::default() }
+        ferrum_agent::bridge::claude::ClaudeOptions { limits, mode: self.mode_for(id).filter(|m| m != "auto"), model: None, allow_persistent_rules: self.claude_allow_persistent_rules, prompt_suggestions: self.claude_prompt_suggestions, mcp: Default::default(), hub: Default::default(), settings: Default::default(), instructions: Default::default() }
     }
 
     pub fn sensitive(&self) -> Vec<String> {

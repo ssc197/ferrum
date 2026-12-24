@@ -1676,7 +1676,7 @@ impl EditorOverlay for RenameOverlay {
         r.input.style.background = th.input_bg;
         r.input.style.border = th.focus_border;
         r.input.style.focus_border = th.focus_border;
-        r.input.style.selection = th.selection;
+        r.input.style.selection = th.text_selection;
         r.input.style.caret = th.cursor;
         r.input.paint(scene, cx, input);
         let hint = cx.text().shape("Enter to Rename, Escape to Cancel", FontId::UI, m.ui_small, th.desc_fg);

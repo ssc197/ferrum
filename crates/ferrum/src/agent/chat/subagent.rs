@@ -1,12 +1,14 @@
 //! The chat's subagent rows: the row of a tool call that started a subagent (title, a still
 //! dot coloured by state, the state with its elapsed time, a stop button while it runs), its
-//! expanded sections (Task, Steps, Answer), and the "N subagents running" line above the
+//! expanded sections (Task, Steps, Answer), and the list of running subagents above the
 //! message box.
 //!
 //! The row's data is the runtime's [`SubagentRun`]; nothing is kept here but what the view
 //! shows (which rows are open, which task texts are shown whole). The elapsed time changes with
 //! the clock: the rows on screen report themselves so [`super::super::subagents::arm`] keeps one
 //! timer for exactly as long as one is painted.
+
+use std::time::Duration;
 
 use ferrum_agent::runtime::SessionState;
 use ferrum_agent::subagent::{SubagentRun, SubagentState};
@@ -66,17 +68,34 @@ fn dot_color(th: &crate::theme::UiTheme, s: SubagentState) -> Color {
     }
 }
 
-/// How many subagents of the session run (their end is expected), and the first of them that
-/// has a row in the transcript. A subagent started in the background whose end will not be
-/// reported is not counted: nothing says it still runs.
-pub(super) fn running_of(sess: &SessionState) -> (usize, Option<String>) {
+/// The state text's colour: the dot's, at text contrast.
+fn state_fg(th: &crate::theme::UiTheme, s: SubagentState) -> Color {
+    match s {
+        SubagentState::Running => th.state_warning,
+        SubagentState::Done => th.state_success,
+        SubagentState::Failed => th.state_danger,
+        SubagentState::Stopped => th.desc_fg,
+    }
+}
+
+/// How many subagents of the session run (their end is expected), and those of them that have
+/// a row in the transcript, in its order. A subagent started in the background whose end will
+/// not be reported is not counted: nothing says it still runs.
+pub(super) fn running_of(sess: &SessionState) -> (usize, Vec<String>) {
     let live = |r: &SubagentRun| r.state == SubagentState::Running && !(r.background && r.end_unknown);
     let n = sess.subagents.values().filter(|r| live(r)).count();
-    let first = sess.transcript.iter().find_map(|t| match t {
-        TranscriptItem::Tool(id) if sess.subagents.get(id).is_some_and(live) => Some(id.clone()),
-        _ => None,
-    });
-    (n, first)
+    let mut ids: Vec<String> = Vec::new();
+    if n > 0 {
+        for t in &sess.transcript {
+            if let TranscriptItem::Tool(id) = t
+                && sess.subagents.get(id).is_some_and(live)
+                && !ids.contains(id)
+            {
+                ids.push(id.clone());
+            }
+        }
+    }
+    (n, ids)
 }
 
 /// The running line's text.
@@ -174,7 +193,7 @@ impl ChatView {
         let stopping = run.can_stop().then(|| wb.agent.subagent_stops.get(whr.conn, whr.session, id));
         let right_edge = if stopping.is_some() { stop_r.x - m.px(6.0) } else { row.right() - m.px(6.0) };
         let state_text = run.state_text(now);
-        let sl = shape(cx, &state_text, fs, th.desc_fg);
+        let sl = shape(cx, &state_text, fs, state_fg(th, run.state));
         let title_text = title(run);
         let room = (right_edge - tx - m.px(8.0)).max(m.px(40.0));
         let tl = fit(cx, &title_text, fs, th.fg, (room - sl.width()).max(m.px(40.0)));
@@ -289,30 +308,187 @@ impl ChatView {
         }
     }
 
-    /// The "N subagents running" line above the message box, when any subagent of the chat runs.
-    /// Returns the bottom of what is left above it.
-    pub(super) fn paint_running_line(&mut self, wb: &Workbench, scene: &mut Scene, cx: &mut Cx, rect: Rect, bottom: f32) -> f32 {
-        let Some((n, first)) = wb.agent.current().and_then(|(_, rt, sid)| rt.session(sid)).map(running_of).filter(|(n, _)| *n > 0) else { return bottom };
+    /// The list of running subagents above the message box, when any subagent of the chat runs:
+    /// one row each (name, latest step, minutes, stop), at most [`LIST_ROWS`], then how many
+    /// more. A click on a row shows that subagent in the chat. Returns the bottom of what is
+    /// left above it.
+    pub(super) fn paint_running_list(&mut self, wb: &Workbench, scene: &mut Scene, cx: &mut Cx, rect: Rect, bottom: f32) -> f32 {
+        let Some((conn, rt, sid)) = wb.agent.current() else { return bottom };
+        let Some(sess) = rt.session(sid) else { return bottom };
+        let (n, ids) = running_of(sess);
+        if n == 0 {
+            return bottom;
+        }
         let th = &wb.theme;
         let m = wb.m;
-        let row = Rect::new(rect.x + m.px(16.0), bottom - m.px(22.0), rect.w - m.px(32.0), m.px(22.0));
-        if let Some(id) = first {
-            let k = self.push(row, Act::GoToSubagent(id));
+        let now = ferrum_agent::util::now_ms();
+        let rh = m.px(24.0);
+        let pad = m.px(4.0);
+        // a low chat keeps its text: one row there
+        let most = if bottom - rect.y < m.px(360.0) { 1 } else { LIST_ROWS };
+        let shown: Vec<&String> = ids.iter().take(most).collect();
+        let more = n - shown.len();
+        let lines = shown.len() + usize::from(more > 0);
+        let h = lines as f32 * rh + pad * 2.0;
+        let panel = Rect::new(rect.x + m.px(16.0), bottom - h, rect.w - m.px(32.0), h);
+        scene.fill_rounded(panel, m.px(8.0), th.surface_raised);
+        scene.border(panel, 1.0, m.px(8.0), th.popup_border);
+        let fs = m.px(12.0);
+        let tx = panel.x + m.px(26.0);
+        let stop_x = panel.right() - m.px(28.0);
+        let mut rows: Vec<Value> = Vec::new();
+        // the steps start in one column: after the longest name, at most 45 % of the width
+        let name_most = ((stop_x - tx) * 0.45).max(m.px(40.0));
+        let names: Vec<_> = shown.iter().filter_map(|id| sess.subagents.get(*id)).map(|r| fit_bold(cx, &name(r), fs, th.fg, name_most)).collect();
+        let step_x = tx + names.iter().map(|l| l.width()).fold(0.0, f32::max) + m.px(14.0);
+        for (i, id) in shown.iter().enumerate() {
+            let Some(run) = sess.subagents.get(*id) else { continue };
+            let row = Rect::new(panel.x + pad, panel.y + pad + i as f32 * rh, panel.w - pad * 2.0, rh);
+            let k = self.push(row, Act::GoToSubagent((*id).clone()));
             if self.is_hot(k) {
                 scene.fill_rounded(row, m.px(6.0), th.list_hover_bg);
             }
             if self.is_focus(k) {
                 scene.border(row, 1.0, m.px(6.0), th.focus_border);
             }
+            let d = m.px(7.0).round().max(4.0);
+            scene.fill_rounded(Rect::new((panel.x + m.px(14.0) - d * 0.5).round(), (row.y + (row.h - d) * 0.5).round(), d, d), d * 0.5, dot_color(th, run.state));
+            scene.draw_text_line(&names[i], Point::new(tx, row.y), row.h);
+            // the stop button shows on the row the pointer or the keyboard is on; the first click
+            // turns it into "Stop?", the second one stops
+            let asked = run.can_stop() && self.stop_is_asked(wb, id);
+            let label = asked.then(|| shape(cx, "Stop?", fs, th.state_danger));
+            let stop_w = label.as_ref().map_or(m.px(22.0), |l| l.width() + m.px(16.0));
+            let stop_x = stop_x + m.px(22.0) - stop_w;
+            let time = minutes_text(now.saturating_sub(run.started_ms));
+            let tl = shape(cx, &time, fs, th.state_warning);
+            let time_x = stop_x - m.px(8.0) - tl.width();
+            scene.draw_text_line(&tl, Point::new(time_x, row.y), row.h);
+            let step = latest_step(sess, run);
+            let room = time_x - m.px(12.0) - step_x;
+            if room > m.px(30.0) {
+                let l = fit(cx, &step, fs, th.state_info, room);
+                scene.draw_text_line(&l, Point::new(step_x, row.y), row.h);
+            }
+            self.counting_minutes.push(run.started_ms);
+            let mut stop_dump = Value::Null;
+            if run.can_stop() {
+                let mut seen = true;
+                let r = Rect::new(stop_x, row.y + m.px(1.0), stop_w, m.px(22.0));
+                let square = |s: &mut Scene, rr: Rect, c: Color| {
+                    let q = m.px(9.0);
+                    s.fill_rounded(Rect::new((rr.x + (rr.w - q) * 0.5).round(), (rr.y + (rr.h - q) * 0.5).round(), q, q), m.px(1.5), c);
+                };
+                let pending = matches!(wb.agent.subagent_stops.get(&conn.id, sid, id), Some(Stop::Pending(_)));
+                if pending {
+                    square(scene, r, th.state_danger.fade(0.4));
+                    // a click on it is not a click on the row under it
+                    self.covers.push((self.acts.len(), r));
+                } else if let Some(l) = &label {
+                    let i = self.push(r, Act::StopRunning((*id).clone()));
+                    scene.border(r, if self.is_focus(i) { 2.0 } else { 1.0 }, m.px(6.0), th.state_danger);
+                    scene.draw_text_line(l, Point::new(r.x + m.px(8.0), r.y), r.h);
+                } else {
+                    // (its act is there also when it is not shown: Tab reaches it)
+                    seen = self.is_hot(k) || self.is_hot(self.acts.len());
+                    self.icon_act(scene, wb, r, Act::StopRunning((*id).clone()), false, |s, rr, _| {
+                        if seen {
+                            square(s, rr, th.state_danger)
+                        }
+                    });
+                }
+                stop_dump = json!({"rect": [r.x, r.y, r.w, r.h], "enabled": !pending, "shown": seen, "asked": asked});
+            }
+            if wb.commands.test_mode {
+                rows.push(json!({"id": id, "name": name(run), "step": step, "time": time, "rect": [row.x, row.y, row.w, row.h], "stop": stop_dump}));
+            }
         }
-        let d = m.px(6.0).round().max(4.0);
-        scene.fill_rounded(Rect::new((row.x + m.px(7.0) - d * 0.5).round(), (row.y + (row.h - d) * 0.5).round(), d, d), d * 0.5, dot_color(th, SubagentState::Running));
-        let text = running_text(n);
-        let l = fit(cx, &text, m.ui_small + 1.0, th.desc_fg, row.w - m.px(22.0));
-        scene.draw_text_line(&l, Point::new(row.x + m.px(18.0), row.y), row.h);
+        if more > 0 {
+            let l = fit(cx, &more_text(more, shown.is_empty()), fs, th.fg, panel.w - m.px(34.0));
+            scene.draw_text_line(&l, Point::new(tx, panel.y + pad + shown.len() as f32 * rh), rh);
+        }
         if wb.commands.test_mode {
-            self.painted.subagent_line = Some(json!({"text": text, "count": n, "rect": [row.x, row.y, row.w, row.h], "clickable": self.acts.last().is_some_and(|a| matches!(a.1, Act::GoToSubagent(_)))}));
+            let first = rows.first().map_or(json!([panel.x, panel.y, panel.w, panel.h]), |r| r["rect"].clone());
+            self.painted.subagent_line = Some(json!({"text": running_text(n), "count": n, "rect": first, "rows": rows, "more": more}));
         }
-        row.y - m.px(4.0)
+        panel.y - m.px(6.0)
+    }
+
+    /// Whether the list's stop button of subagent `id` waits for its second click.
+    pub(super) fn stop_is_asked(&self, wb: &Workbench, id: &str) -> bool {
+        self.stop_asked.as_ref().is_some_and(|(a, at)| a == id && wb.clock.now().saturating_sub(*at) < STOP_ASKED)
+    }
+
+    /// A click on the list's stop button of `id`: true when it is the second one, which stops it.
+    /// One that follows at once (a double click, a key held down) only asks again.
+    pub(super) fn stop_click(&mut self, wb: &mut Workbench, id: &str) -> bool {
+        let now = wb.clock.now();
+        let asked = self.stop_is_asked(wb, id);
+        if asked && self.stop_asked.as_ref().is_some_and(|(_, at)| now.saturating_sub(*at) >= STOP_AT_ONCE) {
+            self.stop_asked = None;
+            return true;
+        }
+        self.stop_asked = Some((id.to_string(), now));
+        wb.agent.chat_dirty = true;
+        false
+    }
+}
+
+/// How long the list's stop button waits for its second click.
+pub(super) const STOP_ASKED: Duration = Duration::from_secs(3);
+/// A second click sooner than this belongs to the first.
+const STOP_AT_ONCE: Duration = Duration::from_millis(400);
+
+/// Most subagents the list above the message box names.
+const LIST_ROWS: usize = 3;
+
+/// The list's last line: how many run beside the ones it names (`alone`: it names none, they
+/// have no row in the chat).
+fn more_text(more: usize, alone: bool) -> String {
+    if alone { running_text(more) } else { format!("and {more} more running") }
+}
+
+/// A subagent's name in the list.
+fn name(run: &SubagentRun) -> String {
+    let t = title(run);
+    t.strip_prefix("Subagent: ").map_or(t.clone(), str::to_string)
+}
+
+/// What a running subagent does now: its own summary, else its latest tool call.
+fn latest_step(sess: &SessionState, run: &SubagentRun) -> String {
+    let said = run.progress.as_ref().map(|p| p.summary.trim()).filter(|s| !s.is_empty());
+    let call = run.steps.back().and_then(|id| sess.tool_calls.get(id)).and_then(|t| t.title.as_deref()).map(str::trim).filter(|s| !s.is_empty());
+    let tool = run.progress.as_ref().map(|p| p.last_tool.trim()).filter(|s| !s.is_empty());
+    // a command of several lines as one
+    let t = said.or(call).or(tool).unwrap_or("Starting\u{2026}").split(['\n', '\r', '\t']).map(str::trim).filter(|l| !l.is_empty()).collect::<Vec<_>>().join(" ");
+    crate::vault::cards::one_line(&t)
+}
+
+/// The list's time, in minutes: it changes once a minute, so a quiet chat stays quiet.
+fn minutes_text(ms: u64) -> String {
+    match ms / 60_000 {
+        0 => "< 1 min".to_string(),
+        n @ 1..=59 => format!("{n} min"),
+        n => format!("{} h {} min", n / 60, n % 60),
+    }
+}
+
+/// [`fit`] in bold.
+fn fit_bold(cx: &mut Cx, t: &str, size: f32, c: Color, w: f32) -> std::sync::Arc<ShapedLine> {
+    let mut l = shape_bold(cx, t, size, c);
+    let mut n = t.chars().count();
+    while l.width() > w && n > 1 {
+        n = ((n as f32 * w / l.width()) as usize).clamp(1, n - 1);
+        l = shape_bold(cx, &format!("{}\u{2026}", t.chars().take(n).collect::<String>().trim_end()), size, c);
+    }
+    l
+}
+
+#[cfg(test)]
+mod list_tests {
+    #[test]
+    fn the_lists_time_is_in_minutes() {
+        let t = super::minutes_text;
+        assert_eq!((t(59_999), t(60_000), t(3_599_999), t(3_720_000)), ("< 1 min".into(), "1 min".into(), "59 min".into(), "1 h 2 min".into()));
     }
 }

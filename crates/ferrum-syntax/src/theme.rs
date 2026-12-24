@@ -87,6 +87,9 @@ pub const FERRUM_KEYS: &[&str] = &[
     "ferrum.popup.border",
     "ferrum.attention.border",
     "ferrum.text.strong",
+    // selected plain text (the chat, text boxes); selected code has the editor's own colour
+    "ferrum.text.selectionBackground",
+    "ferrum.text.inactiveSelectionBackground",
     "ferrum.text.subtle",
     "ferrum.icon.subtle",
     "ferrum.accent.mark",

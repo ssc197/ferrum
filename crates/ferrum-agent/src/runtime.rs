@@ -418,6 +418,8 @@ pub struct SessionState {
     pub plan: Vec<PlanEntry>,
     pub current_turn: Option<TurnId>,
     pub usage: Option<(u64, u64)>,
+    /// The agent's suggestion for the next message, until the next turn starts.
+    pub suggestion: Option<String>,
     /// (id, the agent's name for it) of every mode offered.
     pub mode_names: Vec<(String, String)>,
     /// Select-type config options the agent offered (model, effort, ...).
@@ -824,6 +826,7 @@ impl AgentRuntime {
         if let Some(s) = self.sessions.get_mut(session) {
             s.current_turn = Some(turn);
             s.message_entry = None;
+            s.suggestion = None;
             push_transcript(s, TranscriptItem::User(text.into()), max);
         }
         self.out.push(RuntimeEvent::TurnStarted { session: session.into(), turn, group });
@@ -1454,6 +1457,7 @@ impl AgentRuntime {
                 self.out.push(RuntimeEvent::ModeChanged { session: session.into(), mode: m });
             }
             SessionUpdate::Usage { used, size } => s.usage = Some((used, size)),
+            SessionUpdate::PromptSuggestion(t) => s.suggestion = t.filter(|_| turn.is_none()),
             SessionUpdate::ConfigOptions(v) => {
                 let parsed = crate::protocol::parse_config_options(&v);
                 if !parsed.is_empty() {

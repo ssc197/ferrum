@@ -346,7 +346,15 @@ pub fn keep_turn_cmd(wb: &mut Workbench, _cx: &mut Cx, a: &Value) {
         }
         wb.agent.review.decided_of(&c, &f.path, "kept");
     }
-    wb.agent.review.last_action = Some(format!("Kept the changes of turn {} ({} files).", c.turn.0, c.review.files.len()));
+    // a file whose earlier text is gone holds the agent's change, unless it was undone before
+    let mut n = c.review.files.len();
+    for (p, _) in &c.missing {
+        if !wb.agent.review.decided_in_turn(c.group, p).is_some_and(|w| w.starts_with("reverted")) {
+            wb.agent.review.decided_of(&c, p, "kept");
+            n += 1;
+        }
+    }
+    wb.agent.review.last_action = Some(format!("Kept the changes of turn {} ({n} file{}).", c.turn.0, if n == 1 { "" } else { "s" }));
     wb.agent.review.invalidate();
     wb.agent.decor_dirty = true;
 }

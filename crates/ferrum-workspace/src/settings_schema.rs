@@ -374,6 +374,7 @@ pub static SCHEMA: &[SettingDef] = &[
     .user_only()
     .labeled(&[("read-only", "Read-only"), ("ask", "Manual"), ("auto-edit", "Auto-edit"), ("auto-sandboxed", "Auto (sandboxed)")]),
     d("ferrum.agent.openFileTool", Agents, "Let Claude Code open a file in Ferrum for you to see (an editor tab, or the side pane in Agent Mode). It never changes the file; files outside the project folder open read-only.", Bool).user_only(),
+    d("ferrum.agent.claude.promptSuggestions", Agents, "Show a suggested next message in the empty message box after Claude Code answers; Tab puts it in the box. Claude Code writes it, which uses a little of your plan. Applies to chats started afterwards; turning it off hides it at once.", Bool).titled("Suggest the next message").user_only(),
     d("ferrum.agent.vendorLogos", Agents, "Show Claude Code and Codex with their own logos. When off, Ferrum's drawn marks are used.", Bool).user_only(),
     d("ferrum.agent.claude.allowPersistentRules", Agents, "Keep an \"Always allow\" rule Claude Code would save beyond the session.", Bool).user_only(),
     d("ferrum.agent.handoff.confirm", Agents, "Ask before an automatic handoff.", Bool).user_only(),
@@ -409,6 +410,12 @@ pub static SCHEMA: &[SettingDef] = &[
     d("terminal.integrated.cursorStyle", Terminal, "The shape of the terminal's cursor.", Enum(&[("block", "A block."), ("line", "A line."), ("underline", "An underline.")])),
     d("terminal.integrated.cursorBlinking", Terminal, "Blink the terminal's cursor.", Bool),
     d("terminal.integrated.copyOnSelection", Terminal, "Copy text selected in the terminal to the clipboard.", Bool),
+    d(
+        "ferrum.terminal.ctrlCopyPaste",
+        Terminal,
+        "Ctrl+C copies when text is selected in the terminal, and Ctrl+V pastes text. Otherwise both keys go to the program.",
+        Enum(&[("auto", "On in Windows, off elsewhere."), ("on", "On."), ("off", "Off: the program always gets both keys.")]),
+    ),
     // ---- Source control
     d("git.confirmSync", SourceControl, "Ask before synchronising with the remote.", Bool),
     d("git.rebaseWhenSync", SourceControl, "Rebase instead of merging when synchronising.", Bool),

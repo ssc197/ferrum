@@ -567,6 +567,7 @@ impl Ui {
                     self.pointer(wb, cx, &id, ev);
                     return Out::Handled;
                 }
+                Self::with_surface(wb, &id, |_, s| s.link_left(cx));
                 Out::Pass
             }
             Event::MouseDown { button, pos, .. } => {
@@ -755,8 +756,13 @@ impl Ui {
         Self::with_surface(wb, id, |wb, s| s.pointer(wb, ev, cx, &geo, &style));
     }
 
-    /// The tooltip of the body: the strip's whole text when it was cut.
-    pub fn tooltip_at(&self, pos: Point) -> Option<crate::tooltip::Target> {
+    /// The tooltip of the body: how to open the web address under the pointer, or the strip's
+    /// whole text when it was cut.
+    pub fn tooltip_at(&self, wb: &Workbench, pos: Point) -> Option<crate::tooltip::Target> {
+        let link = shown_id(wb).and_then(|id| wb.agent.term.chats.iter().find(|c| c.id == id)).and_then(|c| c.surface.as_ref()).and_then(|s| s.link_tip(pos));
+        if link.is_some() {
+            return link;
+        }
         let strip = self.layout?.strip;
         if self.strip_cut && strip.contains(pos) && !self.learn_more.contains(pos) {
             return Some(crate::tooltip::Target::new(strip, self.strip_text, crate::tooltip::Place::Above));
@@ -803,6 +809,11 @@ pub fn act(wb: &mut Workbench, f: impl FnOnce(&mut Workbench, &mut Surface)) -> 
         Ui::with_surface(wb, &id, f);
     }
     true
+}
+
+/// Give chat `id`'s terminal the reply to something the user asked it for.
+pub(super) fn reply(wb: &mut Workbench, cx: &mut Cx, id: &str, f: impl FnOnce(&mut Workbench, &mut Cx, &mut Surface)) {
+    Ui::with_surface(wb, id, |wb, s| f(wb, cx, s));
 }
 
 /// The pending (debounced) resize of the shown chat's terminal is due: apply it. True when it was.

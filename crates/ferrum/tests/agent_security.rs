@@ -655,7 +655,8 @@ fn hostile_repo(ws: &Path) {
 
 /// Before the first agent start in a folder with project-level agent configuration a
 /// blocking summary is shown (Cancel is the default, Start needs a deliberate move); the
-/// decision is remembered per folder for exactly that content; a change asks again.
+/// decision is remembered for the folder: a change of its files is told, not asked. A decision
+/// made for exactly one content (without the folder's acceptance) still asks.
 #[test]
 fn a12_project_agent_configuration_is_surfaced_before_the_first_start() {
     let e = env(true, "claude", json!([[{"text": "one"}], [{"text": "two"}]]));
@@ -684,8 +685,20 @@ fn a12_project_agent_configuration_is_surfaced_before_the_first_start() {
     let (code, out) = run_env(&e, &s, &log);
     assert_eq!(code, 0, "{out}");
     assert!(transcript(&state(&e, "s3.json")).contains("one"), "started without asking again");
-    // 4: a change of one file asks again.
+    // 4: a change of one file: started without a question, and the chat says so.
     std::fs::write(e.ws.join("CLAUDE.md"), "changed\n").unwrap();
+    let s = format!("{OPEN}{SUBMIT}{}{}", turn_done(0), dump(&e, "c4.json"));
+    let (code, out) = run_env(&e, &s, &log);
+    assert_eq!(code, 0, "{out}");
+    let c4 = state(&e, "c4.json");
+    assert_eq!(c4["agent"]["gate"]["dialogs"], 0);
+    assert!(c4["agent"].to_string().contains("This folder's agent files changed."), "{}", c4["agent"]);
+    // 5: a decision from before the folder could be accepted holds for exactly its content.
+    let f = e.cfg.join("agent-project-config.json");
+    let mut v: Value = serde_json::from_str(&std::fs::read_to_string(&f).unwrap()).unwrap();
+    v.as_object_mut().unwrap().remove("always").expect("accepted for the folder");
+    std::fs::write(&f, v.to_string()).unwrap();
+    std::fs::write(e.ws.join("CLAUDE.md"), "changed again\n").unwrap();
     let s = format!("{OPEN}{SUBMIT}wait-for 15000 /modal != null\n{}key escape\n", dump(&e, "m4.json"));
     let (code, out) = run_env(&e, &s, &log);
     assert_eq!(code, 0, "{out}");

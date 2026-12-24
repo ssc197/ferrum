@@ -285,7 +285,8 @@ fn no_subagent_running_means_no_timer_and_no_wake() {
     assert_eq!(a["timers"], b["timers"]);
 }
 
-/// A subagent still runs but its row is scrolled out of the chat: no timer, no wake or redraw.
+/// A subagent still runs but its row is scrolled out of the chat: no wake or redraw (the list
+/// above the message box counts minutes, with one timer for the next one).
 /// The running line takes the user back to it (open), and then the timer is armed.
 #[test]
 fn a_running_row_out_of_view_costs_nothing_until_the_running_line_brings_it_back() {
@@ -304,10 +305,40 @@ fn a_running_row_out_of_view_costs_nothing_until_the_running_line_brings_it_back
     let (a, b, c) = (state(&e, "a.json"), state(&e, "b.json"), state(&e, "c.json"));
     assert_eq!(view(&a)["subagents"], json!([]), "the row is not on screen: {}", view(&a)["subagents"]);
     assert_eq!(view(&a)["subagentLine"]["text"], "1 subagent running");
-    assert!(!timers(&a).contains(&TIMER) && !timers(&b).contains(&TIMER), "{} {}", a["timers"], b["timers"]);
+    assert!(timers(&a).iter().filter(|t| **t == TIMER).count() <= 1, "{}", a["timers"]);
+    assert_eq!(view(&a)["subagentLine"]["rows"][0]["time"], "< 1 min");
     assert_eq!((&a["wakes"], &a["redraws"], &a["timers"]), (&b["wakes"], &b["redraws"], &b["timers"]), "idle with the row out of view");
     assert_eq!(row(&c)["expanded"], true, "{}", row(&c));
     assert!(timers(&c).contains(&TIMER), "{}", c["timers"]);
+}
+
+/// The list above the message box names each running subagent with its latest step; a click
+/// shows that one; the second click on its stop button stops it (not a double click, nor one that
+/// comes too late), and an ended one leaves the list.
+#[test]
+fn the_list_names_the_running_subagents_and_stops_the_one_asked_for() {
+    const STOP: &str = "click-at /agent/view/forge/subagentLine/rows/0/stop/rect\nsettle\n";
+    let e = env_claude(json!({"turns": [running_turn("look")]}));
+    let s = format!(
+        "{OPEN_CLAUDE}{SUBMIT}wait-for 20000 /agent/view/forge/subagentLine/rows/0/step == \"Search for p1\"\nsettle\n{}click-at /agent/view/forge/subagentLine/rows/0/rect\nsettle\n{}{STOP}{STOP}{}advance 3100\nmove-to /agent/view/forge/subagentLine/rows/0/rect\nsettle\n{STOP}{}advance 500\n{STOP}wait-for 20000 {ROW}/state == \"stopped\"\nsettle\n{}",
+        dump(&e, "a.json"),
+        dump(&e, "b.json"),
+        dump(&e, "twice.json"),
+        dump(&e, "late.json"),
+        dump(&e, "c.json")
+    );
+    run_script(&e, &s);
+    let a = state(&e, "a.json");
+    let l = &view(&a)["subagentLine"];
+    assert_eq!((&l["rows"][0]["name"], &l["rows"][0]["time"], &l["more"]), (&json!("Explore the parser"), &json!("< 1 min"), &json!(0)), "{l}");
+    assert_eq!((&l["rows"][0]["stop"]["shown"], &l["rows"][0]["stop"]["asked"]), (&json!(false), &json!(false)), "{l}");
+    assert_eq!(row(&state(&e, "b.json"))["expanded"], true);
+    for f in ["twice.json", "late.json"] {
+        let s = state(&e, f);
+        assert_eq!((&row(&s)["state"], &s["agent"]["subagentStops"]), (&json!("running"), &json!(0)), "{f}");
+        assert_eq!(view(&s)["subagentLine"]["rows"][0]["stop"]["asked"], true, "{f}");
+    }
+    assert_eq!(view(&state(&e, "c.json"))["subagentLine"], Value::Null, "it left the list");
 }
 
 /// Agent Mode's chat shows the same row and the same "N subagents running" line.
@@ -323,4 +354,34 @@ fn agent_mode_shows_the_subagent_row_and_the_running_line() {
     let a = state(&e, "a.json");
     assert_eq!(row(&a)["title"], "Subagent: Explore the parser", "{}", row(&a));
     assert_eq!(view(&a)["subagentLine"]["text"], "1 subagent running", "{}", view(&a)["subagentLine"]);
+}
+
+/// With `FERRUM_SHOTS=dir` set: pictures of the list (at rest, the pointer on a row, after the
+/// first click on its stop button) in each theme. Without it: nothing.
+#[test]
+fn screenshots_when_asked_for() {
+    let Some(dir) = std::env::var_os("FERRUM_SHOTS").map(std::path::PathBuf::from) else { return };
+    std::fs::create_dir_all(&dir).unwrap();
+    for theme in ["Ferrum Dark", "Ferrum Light", "Ferrum Forge", "Ferrum Oxide"] {
+        let e = env_claude(json!({"turns": [running_turn("look")]}));
+        let f = e.cfg.join("settings.json");
+        let mut v: Value = serde_json::from_str(&std::fs::read_to_string(&f).unwrap()).unwrap();
+        v["workbench.colorTheme"] = json!(theme);
+        std::fs::write(&f, v.to_string()).unwrap();
+        let shot = |n: &str| format!("shot {}\n", dir.join(format!("subagents-{}-{n}.png", theme.replace(' ', "-"))).display());
+        let script = e.root.join("shots.txt");
+        let line = "/agent/view/forge/subagentLine/rows/0";
+        std::fs::write(&script, format!("{OPEN_CLAUDE}{SUBMIT}wait-for 20000 {line}/step == \"Search for p1\"\nsettle\n{}move-to {line}/rect\nsettle\n{}click-at {line}/stop/rect\nsettle\n{}", shot("rest"), shot("hover"), shot("asked"))).unwrap();
+        let o = std::process::Command::new(env!("CARGO_BIN_EXE_ferrum"))
+            .args(["--size", "1200x760", "--script"])
+            .arg(&script)
+            .arg(&e.ws)
+            .env("FERRUM_CONFIG_DIR", &e.cfg)
+            .env("FERRUM_STATE_DIR", e.root.join("state"))
+            .env("HOME", &e.root)
+            .env("PATH", format!("{}:/usr/bin:/bin", e.root.join("bin").display()))
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{theme}: {}", String::from_utf8_lossy(&o.stderr));
+    }
 }

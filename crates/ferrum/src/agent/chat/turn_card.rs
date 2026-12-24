@@ -131,7 +131,7 @@ impl ChatView {
         let mut not_undone = Vec::new();
         if !ran.is_empty() {
             not_undone.push("Undo will not undo:".to_string());
-            not_undone.extend(ran.iter().take(NOT_UNDONE_SHOWN).map(|s| format!("\u{2022} {s}")));
+            not_undone.extend(ran.iter().take(NOT_UNDONE_SHOWN).map(|s| format!("\u{2022} {}", one_line(s))));
             if ran.len() > NOT_UNDONE_SHOWN {
                 not_undone.push(format!("\u{2022} and {} more (listed in Review)", ran.len() - NOT_UNDONE_SHOWN));
             }
@@ -256,14 +256,32 @@ impl ChatView {
         let bh = m.px(30.0);
         let mut bx = x;
         let mut buttons = serde_json::Map::new();
+        // what was decided about the whole turn takes the place of the buttons it answers
+        let of = |row: &ChangeRow| wb.agent.review.decided_in_turn(data.group, &row.path).unwrap_or("").to_string();
+        let undone = |row: &ChangeRow| of(row).starts_with("reverted") && row.added + row.removed == 0;
+        let all_undone = !data.rows.is_empty() && data.rows.iter().all(undone);
+        let all_kept = !all_undone && !data.rows.is_empty() && data.rows.iter().all(|r| undone(r) || of(r) == "kept");
+        let state = if all_undone { Some("Undone") } else { all_kept.then_some("Kept") };
         for (label, act, kind, key) in [("Review", Act::ReviewTurn(turn), Btn::Secondary, "review"), ("Keep", Act::KeepAll(turn), Btn::Primary, "keep"), ("Undo", Act::Undo(turn), Btn::Ghost, "undo")] {
+            if all_undone && key != "review" {
+                continue;
+            }
+            if all_kept && key == "keep" {
+                continue;
+            }
             let w = (shape(cx, label, m.ui, th.fg).width() + m.px(28.0)).ceil();
             let br = Rect::new(bx, by, w, bh);
             self.button(scene, cx, wb, br, label, act, kind, true);
             buttons.insert(key.into(), rj(br));
             bx += w + m.px(8.0);
         }
+        if let Some(s) = state {
+            let c = if all_undone { th.desc_fg } else { th.state_success };
+            let l = shape(cx, s, m.ui, c);
+            scene.draw_text_line(&l, Point::new(bx + m.px(6.0), by), bh);
+        }
         self.painted.changes.push(json!({
+            "decided": state,
             "turn": turn.0,
             "title": title,
             "reason": (!ok).then_some(reason),
@@ -294,4 +312,18 @@ pub fn undo_tooltip(wb: &Workbench) -> &'static str {
 
 fn rj(r: Rect) -> Value {
     json!([r.x, r.y, r.w, r.h])
+}
+
+/// A command of several lines as one line: a line break or tab is a space (the painted line has
+/// no room for one and would show a box).
+fn one_line(s: &str) -> String {
+    s.split(['\n', '\r', '\t']).map(str::trim).filter(|l| !l.is_empty()).collect::<Vec<_>>().join(" ")
+}
+
+#[cfg(test)]
+mod line_tests {
+    #[test]
+    fn a_command_of_several_lines_is_shown_as_one() {
+        assert_eq!(super::one_line("python3 - <<'PY'\r\n\timport sys\n\nprint(1)\nPY"), "python3 - <<'PY' import sys print(1) PY");
+    }
 }

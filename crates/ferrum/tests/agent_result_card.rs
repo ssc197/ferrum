@@ -100,13 +100,39 @@ fn a_turn_with_changes_ends_in_one_card_that_says_not_tested_and_what_undo_leave
     assert!(card["notUndone"].to_string().contains("touch elsewhere"), "{card}");
     assert!(card["undoTooltip"].as_str().unwrap().contains("until you save"), "{card}");
     assert!(state(&e, "tip.json")["tooltip"].to_string().contains("ran no test, build or check afterwards"), "{}", state(&e, "tip.json")["tooltip"]);
-    assert_eq!(state(&e, "kept.json")["chat"]["changes"][0]["rows"][0]["status"], "kept");
+    let k = state(&e, "kept.json")["chat"]["changes"][0].clone();
+    assert_eq!((&k["rows"][0]["status"], &k["decided"]), (&json!("kept"), &json!("Kept")));
+    assert!(k["buttons"]["keep"].is_null() && k["buttons"]["undo"].is_array(), "{k}");
     let u = state(&e, "undone.json");
     assert_eq!(u["chat"]["changes"][0]["rows"][0]["status"], "reverted", "{}", u["chat"]["changes"]);
+    let c = &u["chat"]["changes"][0];
+    assert_eq!(c["decided"], "Undone");
+    assert!(c["buttons"]["keep"].is_null() && c["buttons"]["undo"].is_null() && c["buttons"]["review"].is_array(), "{c}");
     let doc = u["docs"].as_array().unwrap().iter().find(|d| d["path"].as_str().is_some_and(|x| x.ends_with("a.txt"))).unwrap();
     assert_eq!(doc["text"], "hello\n", "{doc}");
     assert_eq!(std::fs::read_to_string(e.ws.join("a.txt")).unwrap(), "changed\n", "the disk keeps it until a save, as from the Review tab");
     assert_eq!(state(&e, "review.json")["agent"]["review"]["turn"], a["chat"]["changes"][0]["turn"]);
+}
+
+/// Keep answers also for a file whose document was closed since (its earlier text is gone).
+#[test]
+fn keep_covers_a_file_that_was_closed() {
+    let e = setup(json!([read(), announce(), write(), {"sleep_ms": 600}, {"text": "done"}]));
+    let (code, out) = run(
+        &e,
+        &format!(
+            "{OPEN}{SUBMIT}{}{SCANNED}cmd workbench.action.focusActiveEditorGroup\ncmd workbench.action.closeActiveEditor\nsettle\nwait 1000\nsettle\n{}click-at /chat/changes/0/buttons/keep\nsettle\n{}",
+            turn_done(0),
+            dump(&e, "closed.json"),
+            dump(&e, "kept.json")
+        ),
+        &[&p(&e.ws), &p(&e.ws.join("a.txt"))],
+    );
+    assert_eq!(code, 0, "{out}");
+    let c = state(&e, "closed.json")["chat"]["changes"][0].clone();
+    assert!(c["notUndone"].to_string().contains("the document was closed"), "{c}");
+    let k = state(&e, "kept.json")["chat"]["changes"][0].clone();
+    assert_eq!((&k["rows"][0]["status"], &k["decided"]), (&json!("kept"), &json!("Kept")), "{k}");
 }
 
 #[test]
@@ -147,4 +173,46 @@ fn activity_is_closed_until_opened_and_its_header_still_counts_the_flags() {
     let o = state(&e, "open.json");
     assert_eq!(o["agent"]["view"]["activityOpen"], true);
     assert!(!o["agent"]["view"]["forge"]["activity"].as_array().unwrap().is_empty(), "{}", o["agent"]["view"]["forge"]);
+}
+
+/// With `FERRUM_SHOTS=dir` set: pictures of the request's card and of the finished turn's card
+/// before and after Keep and Undo, in each theme. Without it: nothing.
+#[test]
+fn screenshots_when_asked_for() {
+    let Some(dir) = std::env::var_os("FERRUM_SHOTS").map(std::path::PathBuf::from) else { return };
+    std::fs::create_dir_all(&dir).unwrap();
+    for theme in ["Ferrum Dark", "Ferrum Light", "Ferrum Forge", "Ferrum Oxide"] {
+        let shot = |n: &str| format!("shot {}\n", dir.join(format!("card-{}-{n}.png", theme.replace(' ', "-"))).display());
+        let ask = format!("{OPEN}{SUBMIT}wait-for 30000 /agent/cards >= 1\nsettle\n{}", shot("ask"));
+        let done = format!(
+            "{OPEN}{SUBMIT}{}{SCANNED}{}click-at /chat/changes/0/buttons/keep\nsettle\n{}click-at /chat/changes/0/buttons/undo\nwait-for 10000 /agent/review/lastAction contains \"Reverted\"\nsettle\n{}",
+            turn_done(0),
+            shot("done"),
+            shot("kept"),
+            shot("undone")
+        );
+        for (steps, script) in [
+            (json!([announce(), {"permission": {"tool_id": "w1", "tool_call": {"kind": "edit", "title": "Edit a.txt"}}}]), ask),
+            (json!([read(), announce(), write(), command("x1", "python3 - <<'PY'\nprint(1)\nPY"), {"sleep_ms": 600}, {"text": "done"}]), done),
+        ] {
+            let e = setup(steps);
+            let f = e.cfg.join("settings.json");
+            let mut v: Value = serde_json::from_str(&std::fs::read_to_string(&f).unwrap()).unwrap();
+            v["workbench.colorTheme"] = json!(theme);
+            std::fs::write(&f, v.to_string()).unwrap();
+            let path = e.root.join("shots.txt");
+            std::fs::write(&path, script).unwrap();
+            let o = std::process::Command::new(env!("CARGO_BIN_EXE_ferrum"))
+                .args(["--size", "1200x760", "--script"])
+                .arg(&path)
+                .arg(&e.ws)
+                .env("FERRUM_CONFIG_DIR", &e.cfg)
+                .env("FERRUM_STATE_DIR", e.root.join("state"))
+                .env("HOME", &e.root)
+                .env("PATH", "/usr/bin:/bin")
+                .output()
+                .unwrap();
+            assert!(o.status.success(), "{theme}: {}", String::from_utf8_lossy(&o.stderr));
+        }
+    }
 }

@@ -525,7 +525,7 @@ impl ChatView {
             }
             None => None,
         };
-        let c = if self.focused { wb.theme.selection } else { wb.theme.inactive_selection };
+        let c = if self.focused { wb.theme.text_selection } else { wb.theme.inactive_text_selection };
         let hl = range.as_ref().map(|r| (&self.sel_lines[start..], r, c));
         ChatView::paint_md(scene, wb, parts, x, y, w, gap, pad, clip, hl);
         if let Some((_, key)) = self.sel_keys.get(ri).copied().flatten() {
@@ -546,15 +546,44 @@ impl ChatView {
                 let r = Rect::new(x, by, w, bh);
                 if r.bottom() >= clip.y && r.y <= clip.bottom() {
                     self.code_blocks.push(r);
+                    let run = self.run_button(scene, wb, l, r, pad, clip);
                     if self.pointer.is_some_and(|p| r.contains(p) && clip.contains(p)) {
                         let s = wb.m.px(22.0);
-                        let b = Rect::new(r.right() - s - wb.m.px(6.0), r.y + wb.m.px(6.0), s, s);
+                        // (left of Run, on a block that has it)
+                        let b = match run {
+                            Some(run) => Rect::new(run.x - s - wb.m.px(2.0), run.y, s, s),
+                            None => Rect::new(r.right() - s - wb.m.px(6.0), r.y + wb.m.px(6.0), s, s),
+                        };
                         self.icon_act(scene, wb, b, Act::Copy(l.text.clone()), false, |sc, rr, col| crate::view_kit::draw_glyph(sc, crate::view_kit::Glyph::Copy, rr.inset(-(wb.m.px(16.0) - rr.w.min(rr.h)) * 0.5), col)); // (icon redraw: the 16 px box in the same slot) changed (icon tooltips): was OpenFile
                     }
                 }
             }
             by += bh + gap;
         }
+    }
+
+    /// The Run button of the code block `l` painted in `r`, when it is a command that may be run
+    /// (`run_code`). It is always shown, and a line it covers or the box cuts off counts as
+    /// partly shown.
+    fn run_button(&mut self, scene: &mut Scene, wb: &Workbench, l: &crate::lsp::markdown::Laid, r: Rect, pad: f32, clip: Rect) -> Option<Rect> {
+        if !self.offer_run {
+            return None;
+        }
+        let mut o = super::run_code::offer(l.lang.as_deref()?, &l.text, crate::terminal::shell_is_windows(wb))?;
+        let (s, side) = (wb.m.px(22.0), wb.m.px(6.0));
+        let y = if l.lines.len() > 1 { r.y + side } else { (r.y + (r.h - s) * 0.5).round() };
+        let b = Rect::new(r.right() - s - side, y, s, s);
+        // only a button that is wholly in view
+        if b.y < clip.y || b.bottom() > clip.bottom() {
+            return None;
+        }
+        o.partly_shown |= l.lines.iter().any(|ln| r.x + pad + ln.x + ln.shaped.width() > b.x);
+        let now = wb.clock.now();
+        self.run_armed.entry(o.command.clone()).or_insert((now, wb.frame_count)).1 = wb.frame_count;
+        let th = &wb.theme;
+        scene.fill_rounded(b, wb.m.px(6.0), th.get("textCodeBlock.background", th.editor_bg.lerp(th.fg, 0.04)));
+        self.icon_act(scene, wb, b, Act::RunCode(o), false, |sc, rr, col| crate::view_kit::draw_glyph(sc, crate::view_kit::Glyph::Run, rr, col));
+        Some(b)
     }
 
     /// Hover over a code block: its copy button shows. True when the hover changed.

@@ -81,6 +81,8 @@ pub(crate) struct TermSettings {
     pub(crate) cursor_style: CursorStyleSetting,
     pub(crate) blink: bool,
     pub(crate) copy_on_select: bool,
+    /// Ctrl+C copies a selection and Ctrl+V pastes text.
+    pub(crate) ctrl_copy_paste: bool,
 }
 
 /// Most scrollback lines a setting can ask for (VS Code's own maximum): a workspace file must
@@ -121,6 +123,11 @@ pub(crate) fn read_settings(wb: &Workbench) -> TermSettings {
         },
         blink: s.get_bool("terminal.integrated.cursorBlinking"),
         copy_on_select: s.get_bool("terminal.integrated.copyOnSelection"),
+        ctrl_copy_paste: match s.get_string("ferrum.terminal.ctrlCopyPaste").as_str() {
+            "on" => true,
+            "off" => false,
+            _ => cfg!(windows),
+        },
     }
 }
 
@@ -197,6 +204,26 @@ pub fn type_in_new_terminal(wb: &mut Workbench, cx: &mut Cx, text: &str) -> bool
     wb.focus_panel(cx);
     let text = text.to_string();
     cmds::with_view(wb, |v, _| v.type_in_new(text)).is_some()
+}
+
+/// Show the terminal panel, focus it, open a new terminal and run `text` in its shell. Never in an
+/// open terminal and never in a Vault one; when no terminal starts, `text` is dropped.
+pub fn run_in_new_terminal(wb: &mut Workbench, cx: &mut Cx, text: &str) -> bool {
+    let Some(i) = wb.panel.index_of(ID) else { return false };
+    wb.panel.active = i;
+    wb.panel.visible = true;
+    wb.focus_panel(cx);
+    let text = text.to_string();
+    cmds::with_view(wb, |v, _| {
+        v.user_started = true;
+        v.run_new.push(text);
+    })
+    .is_some()
+}
+
+/// Is the shell of a new terminal of this window a Windows one?
+pub fn shell_is_windows(wb: &Workbench) -> bool {
+    cfg!(windows) && !wb.host.is_remote() && wsl_folder_default(wb).is_none()
 }
 
 /// Show the terminal panel, focus it and run `task` in a new tab.
@@ -276,6 +303,8 @@ pub struct TerminalView {
     /// Lines `runSelectedText` asked for before any shell existed: sent once it is spawned.
     /// Text for the shell once it exists: (text, press Enter after it).
     pending_text: Vec<(String, bool)>,
+    /// Text to run, each in a new shell of its own (spawned by the next paint).
+    run_new: Vec<String>,
     /// Commands waiting for a tab of their own (spawned by the next paint).
     tasks: Vec<Task>,
     spawn_failed: bool,
@@ -317,6 +346,7 @@ impl TerminalView {
             active: 0,
             want_new: 0,
             pending_text: Vec::new(),
+            run_new: Vec::new(),
             tasks: Vec::new(),
             spawn_failed: false,
             want_local: false,
@@ -470,6 +500,23 @@ impl TerminalView {
                 self.spawn_failed = true;
                 wb.notify(Level::Error, &format!("Could not start the terminal shell: {e:#}"));
             }
+        }
+    }
+
+    /// A new ordinary shell that runs `text`: only the tab started here gets it.
+    fn spawn_and_run(&mut self, wb: &mut Workbench, cols: u16, rows: u16, text: &str) {
+        // what other requests asked for stays theirs
+        let (local, vault) = (std::mem::take(&mut self.want_local), std::mem::take(&mut self.want_vault));
+        let before = self.tabs.len();
+        self.spawn_failed = false;
+        self.spawn_tab(wb, cols, rows);
+        (self.want_local, self.want_vault) = (local, vault);
+        match self.tabs.last() {
+            Some(t) if self.tabs.len() == before + 1 && t.vault.is_none() => {
+                t.surface.term.paste(text.trim_end_matches(['\n', '\r']));
+                t.surface.term.write(b"\r");
+            }
+            _ => wb.notify(Level::Warning, "The command was not run: no terminal could be started for it."),
         }
     }
 
@@ -783,7 +830,7 @@ impl TerminalView {
             background: th.input_bg,
             border: th.input_border,
             focus_border: th.focus_border,
-            selection: th.selection,
+            selection: th.text_selection,
             caret: th.input_fg,
             radius: wb.m.px(6.0),
             padding: wb.m.px(8.0),
@@ -924,6 +971,9 @@ impl PanelView for TerminalView {
     }
 
     fn tooltip_at(&mut self, wb: &Workbench, pos: Point) -> Option<crate::tooltip::Target> {
+        if let Some(t) = self.tabs.get(self.active).and_then(|t| t.surface.link_tip(pos)) {
+            return Some(t);
+        }
         let (r, h) = self.geo.hits.iter().find(|(r, h)| r.contains(pos) && !matches!(h, UiHit::Tab(_)))?;
         let (title, cmd) = h.tip()?;
         Some(crate::tooltip::Target::new(*r, wb.tip_with_key(title, cmd), crate::tooltip::Place::Below))
@@ -1041,6 +1091,9 @@ impl PanelView for TerminalView {
         // panel is painted (a restored layout alone shows the placeholder).
         for task in std::mem::take(&mut self.tasks) {
             self.spawn_task(wb, cols, rows, task);
+        }
+        for text in std::mem::take(&mut self.run_new) {
+            self.spawn_and_run(wb, cols, rows, &text);
         }
         // a tab that runs a command is not a shell: no extra shell next to it
         if self.tabs.is_empty() && !self.spawn_failed && wb.panel.visible && self.user_started {

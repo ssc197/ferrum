@@ -87,10 +87,16 @@ pub fn ext_done(wb: &mut Workbench, conn: &str, req: i64, result: &Result<serde_
 
 /// Arm the one timer for the next change of an elapsed time, or disarm it. `counting`: for each
 /// running subagent row painted on screen, when it started (milliseconds, the runtime's clock).
+/// `minutes`: the same for times shown in whole minutes (the list above the message box).
+/// `asked`: how long the list's "Stop?" is still shown.
 /// Nothing is armed when none is painted or the window is hidden: a quiet chat has no timer.
-pub fn arm(wb: &mut Workbench, cx: &mut Cx, counting: &[u64]) {
+pub fn arm(wb: &mut Workbench, cx: &mut Cx, counting: &[u64], minutes: &[u64], asked: Option<Duration>) {
     let now = ferrum_agent::util::now_ms();
-    let next = if cx.is_occluded() { None } else { counting.iter().map(|s| ferrum_agent::subagent::next_text_change_ms(now.saturating_sub(*s))).min() };
+    let next = if cx.is_occluded() { None } else {
+        let secs = counting.iter().map(|s| ferrum_agent::subagent::next_text_change_ms(now.saturating_sub(*s)));
+        let mins = minutes.iter().map(|s| 60_000 - now.saturating_sub(*s) % 60_000);
+        secs.chain(mins).chain(asked.map(|d| d.as_millis() as u64)).min()
+    };
     let Some(ms) = next else {
         if wb.timers.list.iter().any(|t| t.1 == TIMER_SUBAGENT) {
             wb.timers.cancel(cx, TIMER_SUBAGENT);

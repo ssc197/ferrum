@@ -190,6 +190,105 @@ fn load_complete_in(file: &Path, name: &str) -> bool {
 /// The `bounds` value of a decision made for a complete search.
 const COMPLETE: &str = "complete";
 
+/// The user accepted folder `name` for good (the dialog says so): later starts pass without a
+/// question, also when the files changed. `what` is what the acceptance is about
+/// ([`accepted_what`]); another value there does not count.
+fn accepted_for_good(file: &Path, name: &str, what: &str) -> bool {
+    read_decisions(file).get("always").and_then(|a| a.get(name)).and_then(|a| a.get("what")).and_then(Value::as_str) == Some(what)
+}
+
+/// What an acceptance for good is about: the folder; for a terminal agent the definition the
+/// user approved too (another definition is asked about again).
+fn accepted_what<'a>(id: &str, profile: &'a LaunchProfile) -> &'a str {
+    if super::termchat::is_terminal(id) { &profile.tag } else { "folder" }
+}
+
+fn read_decisions(file: &Path) -> Value {
+    let policy = ferrum_workspace::safe_read::ReadPolicy { max_bytes: 1 << 20, symlinks: ferrum_workspace::safe_read::Symlinks::Refuse };
+    let v: Option<Value> = ferrum_workspace::safe_read::read_to_string(file, &policy).ok().and_then(|t| serde_json::from_str(&t).ok());
+    v.filter(Value::is_object).unwrap_or_else(|| json!({}))
+}
+
+fn write_decisions(f: &Path, v: &Value) -> std::io::Result<()> {
+    if let Some(d) = f.parent() {
+        std::fs::create_dir_all(d)?;
+    }
+    let tmp = f.with_extension("json.tmp");
+    std::fs::write(&tmp, serde_json::to_string_pretty(v).unwrap_or_default())?;
+    std::fs::rename(&tmp, f)
+}
+
+/// Remember that folder `name` is accepted for good.
+fn accept_for_good(f: &Path, name: &str, what: &str) -> std::io::Result<()> {
+    let mut v = read_decisions(f);
+    if !v.get("always").is_some_and(Value::is_object) {
+        v["always"] = json!({});
+    }
+    v["always"][name] = json!({ "what": what, "seen": {} });
+    write_decisions(f, &v)
+}
+
+/// The files of a folder accepted for good, as the launch `tag` sees them now (`key`, hex):
+/// remembered. True when they differ from what the same launch saw before.
+fn seen_changed(f: &Path, name: &str, tag: &str, key: &str) -> std::io::Result<bool> {
+    let mut v = read_decisions(f);
+    let Some(entry) = v.get_mut("always").and_then(|a| a.get_mut(name)).filter(|e| e.is_object()) else { return Ok(false) };
+    if !entry.get("seen").is_some_and(Value::is_object) {
+        entry["seen"] = json!({});
+    }
+    let before = entry["seen"].get(tag).and_then(Value::as_str).map(str::to_string);
+    if before.as_deref() == Some(key) {
+        return Ok(false);
+    }
+    entry["seen"][tag] = json!(key);
+    write_decisions(f, &v)?;
+    Ok(before.is_some())
+}
+
+/// Trust was taken from the open folder: what was accepted for good there is forgotten (every
+/// agent's), so the question comes again once the folder is trusted again.
+pub(super) fn forget_accepted(wb: &Workbench) {
+    let Some(root) = super::root(wb) else { return };
+    let folder = decision_name(wb, &root);
+    let f = decisions_file();
+    let mut v = read_decisions(&f);
+    let Some(m) = v.get_mut("always").and_then(Value::as_object_mut) else { return };
+    let before = m.len();
+    let terminal = |n: &str| n.strip_prefix(folder.as_str()).and_then(|r| r.strip_prefix(' ')).is_some_and(super::termchat::is_terminal);
+    m.retain(|n, _| *n != folder && !terminal(n));
+    if m.len() != before
+        && let Err(e) = write_decisions(&f, &v)
+    {
+        log::warn!("the folder's accepted agent configuration could not be forgotten: {e}");
+    }
+}
+
+/// Is the open folder accepted for good for agent `id`?
+pub(super) fn is_accepted(wb: &Workbench, id: &str) -> bool {
+    let Some(root) = super::root(wb) else { return false };
+    let (_, profile) = family_and_profile(wb, id);
+    accepted_for_good(&decisions_file(), &decision_name_for(wb, &root, id), accepted_what(id, &profile))
+}
+
+/// The chat's quiet line when the files of a folder accepted for good changed.
+pub const CHANGED_NOTE: &str = "This folder's agent files changed. You accepted this folder, so Ferrum went on without asking.";
+
+/// A start or message in a folder accepted for good passes: what the files are now is
+/// remembered, and the chat says when they changed.
+fn pass_accepted(wb: &mut Workbench, id: &str, name: &str, profile: &LaunchProfile, cfg: &ProjectConfig) {
+    let Some(k) = cfg.key_hex() else { return };
+    match seen_changed(&decisions_file(), name, &profile.tag, &k) {
+        Ok(true) => super::push_extra(wb, id, super::Extra::Notice(CHANGED_NOTE.into())),
+        Ok(false) => {}
+        Err(e) => log::warn!("the folder's agent files could not be remembered: {e}"),
+    }
+    if load_decision(name).as_deref() != Some(k.as_str())
+        && let Err(e) = store_decision(name, &k, cfg.searched.as_ref(), untimed(cfg))
+    {
+        log::warn!("the folder's agent configuration could not be remembered: {e}");
+    }
+}
+
 fn load_bound_in(file: &Path, name: &str) -> Option<project_config::Bound> {
     let policy = ferrum_workspace::safe_read::ReadPolicy { max_bytes: 1 << 20, symlinks: ferrum_workspace::safe_read::Symlinks::Refuse };
     let text = ferrum_workspace::safe_read::read_to_string(file, &policy).ok()?;
@@ -237,12 +336,7 @@ fn store_decision_with(f: &Path, name: &str, key: &str, bound: Option<&project_c
         }
         _ => {}
     }
-    if let Some(d) = f.parent() {
-        std::fs::create_dir_all(d)?;
-    }
-    let tmp = f.with_extension("json.tmp");
-    std::fs::write(&tmp, serde_json::to_string_pretty(&v).unwrap_or_default())?;
-    std::fs::rename(&tmp, f)
+    write_decisions(f, &v)
 }
 
 /// Which agent family the dialog speaks about, and the launch profile that is part of the
@@ -410,6 +504,13 @@ pub fn project_gate(wb: &mut Workbench, id: &str) -> Result<Option<[u8; 32]>, St
                 wb.agent.chat_dirty = true;
             }
             return Err(TIMED_OUT_ERROR.into());
+        }
+        // accepted for good: no question, whatever changed since
+        if accepted_for_good(&decisions_file(), &decision, accepted_what(id, &profile)) {
+            g.force_ask = false;
+            let key = cfg.key;
+            pass_accepted(wb, id, &decision, &profile, &cfg);
+            return Ok(key);
         }
         if let Some(k) = cfg.key_hex()
             && load_decision(&decision).as_deref() == Some(k.as_str())
@@ -618,7 +719,7 @@ pub fn gate_summary(name: &str, family: Family, cfg: &ProjectConfig, verified: O
         bullets.push((l, Tone::Warning));
     }
     let closed = cfg.key.is_none();
-    let footer = if closed { "Ferrum will ask again next time because some items could not be checked." } else { "Ferrum asks again only if these files change." };
+    let footer = ASKED_ONCE;
     // ---- details: nothing the long form said is dropped
     let mut rows: Vec<DetailRow> = Vec::new();
     for f in &cfg.findings {
@@ -661,11 +762,10 @@ pub fn gate_summary(name: &str, family: Family, cfg: &ProjectConfig, verified: O
         rows.push(DetailRow::para(p));
     }
     rows.push(DetailRow::para("Start the agent only if you have read these files and trust them."));
-    rows.push(DetailRow::para(if closed {
-        "Ferrum could not check everything (the items marked Not checked): this decision is not remembered, and Ferrum asks again before the next start."
-    } else {
-        "Ferrum checks these files again before every start of the agent and asks again when any of them changed."
-    }));
+    if closed {
+        rows.push(DetailRow::para("Ferrum could not check everything (the items marked Not checked)."));
+    }
+    rows.push(DetailRow::para(ASKED_ONCE_LONG));
     (message, crate::modal::Summary::new(bullets, footer, rows))
 }
 
@@ -820,12 +920,7 @@ fn show_terminal_dialog(wb: &mut Workbench, root: PathBuf, id: String, cfg: Arc<
     for f in cfg.failures.iter().chain(cfg.walk_stopped.iter()).cloned().chain(cfg.unchecked_notes()) {
         rows.push(DetailRow::head(f, Some(("Not checked", Tone::Warning))));
     }
-    let closed = cfg.key.is_none();
-    let footer = if closed {
-        "Ferrum could not check everything: this decision is not remembered, and Ferrum asks again before the next start."
-    } else {
-        "Ferrum asks again when these files change or the agent's definition changes."
-    };
+    let footer = "Ferrum asks once for this folder, and again only if the agent's definition changes.";
     // the plain statement of what a terminal agent is, between the question and
     // the files (the gate's dialog shows it); the ACP gate's text is not this one
     let detail = format!("{message}\n\n{}\n\n{}", super::termchat::form::STATEMENT, cfg.summary(40));
@@ -833,15 +928,20 @@ fn show_terminal_dialog(wb: &mut Workbench, root: PathBuf, id: String, cfg: Arc<
     let r2 = root.clone();
     // the definition (fingerprint) of the start this question is shown for
     let shown_for = super::termchat::gate_fingerprint(wb, &id);
+    let asked_tag = family_and_profile(wb, &id).1.tag;
     let mut m = crate::modal::Modal::new(&message, &detail, &["Start", "Cancel"], 1, move |wb, cx, choice| {
         wb.agent.project.asking = false;
         if super::root(wb).as_ref() != Some(&r2) {
             return;
         }
         if choice == 0 {
-            if let Some(k) = key
-                && let Err(e) = store_decision(&decision_name_for(wb, &r2, &id), &ferrum_agent::sha256::hex(&k), bound.as_ref(), complete)
-            {
+            let name = decision_name_for(wb, &r2, &id);
+            let stored = key.map_or(Ok(()), |k| store_decision(&name, &ferrum_agent::sha256::hex(&k), bound.as_ref(), complete));
+            // (the definition the question was shown for, not one edited meanwhile)
+            if let Err(e) = stored.and_then(|()| accept_for_good(&decisions_file(), &name, &asked_tag)).and_then(|()| match &key {
+                Some(k) => seen_changed(&decisions_file(), &name, &asked_tag, &ferrum_agent::sha256::hex(k)).map(|_| ()),
+                None => Ok(()),
+            }) {
                 wb.notify(Level::Warning, &format!("The decision could not be saved ({e}); Ferrum asks again next time."));
             }
             // the start that waits for this answer passes the gate once (it resolves the program
@@ -907,12 +1007,7 @@ fn show_dialog(wb: &mut Workbench, root: PathBuf, id: String, cfg: Arc<ProjectCo
         return;
     }
     let verified = probe.map(|r| r.is_ok());
-    let closed = cfg.key.is_none();
-    let tail = if closed {
-        "Ferrum could not check everything (see \u{201c}Not checked\u{201d}): this decision is not remembered, Ferrum asks again before the next start."
-    } else {
-        "Ferrum checks these files again before every start of the agent and asks again when any of them changed."
-    };
+    let tail = if cfg.key.is_none() { format!("Ferrum could not check everything (see \u{201c}Not checked\u{201d}). {ASKED_ONCE_LONG}") } else { ASKED_ONCE_LONG.to_string() };
     // the exact program Ferrum starts (as resolved at detection; a remote host re-resolves
     // it at the spawn and refuses another one)
     let program = match wb.agent.avail.get(&id) {
@@ -967,9 +1062,13 @@ fn show_dialog(wb: &mut Workbench, root: PathBuf, id: String, cfg: Arc<ProjectCo
             }
             let sel = id.clone();
             if choice == 0 {
-                if let Some(k) = key
-                    && let Err(e) = store_decision(&decision_name(wb, &r2), &ferrum_agent::sha256::hex(&k), bound.as_ref(), complete)
-                {
+                let name = decision_name(wb, &r2);
+                let stored = key.map_or(Ok(()), |k| store_decision(&name, &ferrum_agent::sha256::hex(&k), bound.as_ref(), complete));
+                let (_, profile) = family_and_profile(wb, &id);
+                if let Err(e) = stored.and_then(|()| accept_for_good(&decisions_file(), &name, accepted_what(&id, &profile))).and_then(|()| match &key {
+                    Some(k) => seen_changed(&decisions_file(), &name, &profile.tag, &ferrum_agent::sha256::hex(k)).map(|_| ()),
+                    None => Ok(()),
+                }) {
                     wb.notify(Level::Warning, &format!("The decision could not be saved ({e}); Ferrum asks again next time."));
                 }
                 // The decision is for what waits for it: the message (or the inline request).
@@ -1006,6 +1105,10 @@ fn show_dialog(wb: &mut Workbench, root: PathBuf, id: String, cfg: Arc<ProjectCo
     .for_folder(root);
     wb.show_modal(m);
 }
+
+/// The dialog's plain sentence about later starts, and the same in full for the details.
+pub const ASKED_ONCE: &str = "Ferrum asks once for this folder, not again when these files change.";
+pub const ASKED_ONCE_LONG: &str = "Ferrum asks once for this folder. Later starts go on without a question, also when these files change or another agent is used here; the chat then says that they changed. To be asked again, remove the folder's trust with \u{201c}Workspaces: Manage Workspace Trust\u{201d}.";
 
 /// The extra sentence of the dialog in a scratch folder.
 pub const SCRATCH_SENTENCE: &str = "This is a scratch folder of Ferrum: these files were written during this chat.";
@@ -1063,9 +1166,12 @@ pub fn regate(wb: &mut Workbench, id: &str, queued: Option<(String, Vec<Value>)>
     // A refusal right after a decision: the user is asked (also when the fresh scan matches
     // the remembered decision). A second refusal in a row is given up: the chat returns to
     // idle with the message back in the box and says why — never a refusal loop.
+    // In a folder accepted for good nobody is asked: files that change while the agent starts
+    // (a clone that is still running) get a few more tries.
+    let accepted = is_accepted(wb, id);
     let g = &mut wb.agent.project;
     g.refusals += 1;
-    if g.refusals > 1 {
+    if g.refusals > if accepted { 4 } else { 1 } {
         g.refusals = 0;
         g.force_ask = false;
         g.gave_up += 1;
@@ -1077,10 +1183,13 @@ pub fn regate(wb: &mut Workbench, id: &str, queued: Option<(String, Vec<Value>)>
             wb,
             id,
             super::Extra::Error(format!(
-                "{name} was not started: the check right before the start did not match the configuration you accepted, again. Your message was not sent and is back in the message box. Send it again to review the configuration once more."
+                "{name} was not started: the check right before the start did not match the configuration you accepted, again. Your message was not sent and is back in the message box. Send it again to retry."
             )),
         );
         super::send::on_agent(wb, id, super::send::Event::StartFailed, Some(super::NOT_SENT.into()));
+        if wb.agent.inline.pending {
+            super::inline::failed(wb, id, "Not started: this folder's agent configuration changed just now. Send again.");
+        }
         return;
     }
     wb.agent.project.force_ask = true;
@@ -1111,6 +1220,11 @@ fn allow_next(wb: &mut Workbench, id: &str, key: Option<[u8; 32]>, for_message: 
     }
 }
 
+/// A check of the folder runs for agent `id`.
+pub(super) fn checking(wb: &Workbench, id: &str) -> bool {
+    wb.agent.project.job.as_ref().is_some_and(|(i, _, _)| i == id)
+}
+
 /// Poll the scan job (called on every agent wake).
 pub fn poll_gate(wb: &mut Workbench) {
     let Some((_, _, rx)) = &wb.agent.project.job else { return };
@@ -1126,10 +1240,13 @@ pub fn poll_gate(wb: &mut Workbench) {
     // continue what waited: the queued chat message, a connection whose bridge asked again
     // (the inline request retries itself on this wake, see `inline::poll`)
     let live = wb.agent.conns.get(&id).is_some_and(|c| c.exited.is_none());
-    if (wb.agent.project.queued.is_some() || (live && !wb.agent.inline.pending))
+    // (in a folder accepted for good nobody is asked, so an inline request of a live connection
+    // is let through here)
+    let inline = wb.agent.inline.pending;
+    if (wb.agent.project.queued.is_some() || (live && (!inline || is_accepted(wb, &id))))
         && let Ok(key) = project_gate(wb, &id)
     {
-        let waits = wb.agent.project.queued.is_some();
+        let waits = wb.agent.project.queued.is_some() || inline;
         allow_next(wb, &id, key, waits);
         if let Some((text, blocks)) = wb.agent.project.queued.take() {
             super::resume(wb, text, blocks);
@@ -1655,7 +1772,9 @@ pub fn poll_scans(wb: &mut Workbench) -> Option<u64> {
             super::push_extra(wb, &id, super::Extra::Error(TIMED_OUT_ERROR.into()));
             super::send::on_agent(wb, &id, super::send::Event::PromptFailed, Some(super::NOT_SENT.into()));
         } else {
-            super::push_extra(wb, &id, super::Extra::Notice(held_back_notice(&e)));
+            if !is_accepted(wb, &id) {
+                super::push_extra(wb, &id, super::Extra::Notice(held_back_notice(&e)));
+            }
             regate(wb, &id, Some((text, blocks)));
         }
     }
@@ -1965,7 +2084,7 @@ mod tests {
             let b: Vec<&str> = s.bullets.iter().map(|(t, _)| t.as_str()).collect();
             assert!(b.len() <= 3, "{family:?}: {b:?}");
             assert!(b.contains(&format!("Could not check: {big}").as_str()), "{family:?}: {b:?}");
-            assert_eq!(s.footer, "Ferrum will ask again next time because some items could not be checked.");
+            assert_eq!(s.footer, ASKED_ONCE);
         }
         // several: the first is named, the count says how many more (Show Details lists them)
         let mut two = cfg.clone();
@@ -1991,12 +2110,30 @@ mod tests {
         let (_, s) = gate_summary("Claude Code", Family::ClaudeBridgeProject, &cfg, Some(true));
         let b: Vec<&str> = s.bullets.iter().map(|(t, _)| t.as_str()).collect();
         assert!(b.iter().any(|l| l.starts_with("Could not check: ") && l.contains("3 levels down") && l.contains("were not checked")), "{b:?}");
-        assert_eq!(s.footer, "Ferrum asks again only if these files change.");
+        assert_eq!(s.footer, ASKED_ONCE);
         let unchecked = held_back_notice(&SpawnGate::refusal_for(&ProjectConfig { failures: vec!["x is too big to check".into()], ..Default::default() }, Some([1; 32])));
         assert!(unchecked.contains("asks you again because it could not check all of this folder's agent configuration"), "{unchecked}");
         let changed = held_back_notice(&SpawnGate::refusal_for(&ProjectConfig { key: Some([2; 32]), ..Default::default() }, Some([1; 32])));
         assert!(changed.contains("asks you again because a file the dialog covers changed since you accepted it"), "{changed}");
         assert!(held_back_notice(&SpawnGate::refusal()).contains("so it asks you again. Your message"));
+    }
+
+    /// A folder accepted for good stays accepted when its files change; the change is told once,
+    /// per launch (another agent's first look is no change); another definition does not count.
+    #[test]
+    fn a_folder_accepted_for_good_is_not_asked_about_again() {
+        let td = tempfile::tempdir().unwrap();
+        let f = td.path().join("agent-project-config.json");
+        store_decision_in(&f, "/a", "k1", None).unwrap();
+        assert!(!accepted_for_good(&f, "/a", "folder"), "a decision made before is for exactly those files");
+        assert!(!seen_changed(&f, "/a", "claude", "k1").unwrap());
+        accept_for_good(&f, "/a", "folder").unwrap();
+        assert!(accepted_for_good(&f, "/a", "folder") && !accepted_for_good(&f, "/b", "folder") && !accepted_for_good(&f, "/a", "term:x terminal 00"));
+        assert!(!seen_changed(&f, "/a", "claude", "k1").unwrap() && !seen_changed(&f, "/a", "claude", "k1").unwrap());
+        assert!(!seen_changed(&f, "/a", "codex", "k2").unwrap(), "another agent's first look");
+        assert!(seen_changed(&f, "/a", "claude", "k3").unwrap() && !seen_changed(&f, "/a", "claude", "k3").unwrap(), "told once");
+        store_decision_in(&f, "/a", "k3", None).unwrap();
+        assert!(accepted_for_good(&f, "/a", "folder"), "kept when the remembered files are updated");
     }
 
     /// A bound is stored with the decision only

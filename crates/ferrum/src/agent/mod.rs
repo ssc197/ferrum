@@ -1164,6 +1164,9 @@ pub fn trust_changed(wb: &mut Workbench, trusted: bool) {
     // Either way the per-folder agent state starts over (nothing decided or queued under
     // the other trust state carries over).
     stop_keeping_message(wb, if trusted { "workspace trust granted" } else { "workspace trust revoked" });
+    if !trusted {
+        guard::forget_accepted(wb);
+    }
     sync_trust(wb);
     // what the next Claude Code process is told follows the trust state
     crate::vault::hub::refresh_attachments(wb);
@@ -2508,9 +2511,13 @@ fn handle_events(wb: &mut Workbench, id: &str, events: Vec<RuntimeEvent>) {
                     // The bridge refused to start a process: ask again; the message is
                     // sent after the decision.
                     let name = wb.agent.display_name(id);
-                    push_extra(wb, id, Extra::Notice(format!("This folder's agent configuration is not the one you accepted, so Ferrum asks you again before it starts {name}.")));
-                    if wb.agent.inline.pending && queued.is_none() {
-                        inline::failed(wb, id, "Not started: this folder's agent configuration changed. Send again to review it.");
+                    if !guard::is_accepted(wb, id) {
+                        push_extra(wb, id, Extra::Notice(format!("This folder's agent configuration is not the one you accepted, so Ferrum asks you again before it starts {name}.")));
+                    }
+                    // (in a folder accepted for good the inline request waits for the fresh check and
+                    // goes on by itself)
+                    if wb.agent.inline.pending && queued.is_none() && !guard::is_accepted(wb, id) {
+                        inline::failed(wb, id, "Not started: this folder's agent configuration changed just now. Send again.");
                     }
                     guard::regate(wb, id, queued);
                     continue;

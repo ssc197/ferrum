@@ -534,6 +534,74 @@ fn a_stopped_remote_chat_keeps_its_screen_and_its_selection_is_copied() {
     assert!(t["selection"].as_str().is_some_and(|s| s.contains("kept-after-the-stop")), "the kept screen is selected and copied: {}", t["selection"]);
 }
 
+/// The selected text of a terminal on another host comes with a later reply: it must reach the
+/// clipboard (pasted back into the program here).
+#[test]
+fn a_running_remote_chats_selection_is_copied() {
+    let e = env();
+    let got = e.dir.path().join("pasted");
+    set_script(&e, &format!("raw\nprint pick-this-text\nread-bytes 14 {}\nread-key\n", got.display()));
+    run_remote(
+        &e,
+        &format!(
+            "{}wait-for 20000 /chat/terminal/screen contains \"pick-this-text\"\nclipboard-text the-old-clipboard\ncmd workbench.action.terminal.selectAll\nsettle\nkey ctrl+shift+c\nwait 1000\nsettle\nkey ctrl+shift+v\nwait 500\nsettle\n",
+            start_until("running")
+        ),
+        &[],
+    );
+    let hex: String = "pick-this-text".bytes().map(|b| format!("{b:02x}")).collect();
+    assert_eq!(wait_file(&got).expect("the program got the paste"), hex);
+}
+
+/// Ctrl+C with text selected copies it and stops nothing; Ctrl+V pastes text; the next Ctrl+C,
+/// with nothing selected, is the program's.
+#[test]
+fn ctrl_c_copies_a_selection_and_ctrl_v_pastes() {
+    let e = env();
+    let user = e.cfg.join("settings.json");
+    let mut s: Value = std::fs::read_to_string(&user).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_else(|| serde_json::json!({}));
+    s["ferrum.terminal.ctrlCopyPaste"] = "on".into();
+    std::fs::write(&user, s.to_string()).unwrap();
+    let got = e.dir.path().join("pasted");
+    set_script(&e, &format!("raw\nprint pickthistext\nread-bytes 13 {}\nread-key\n", got.display()));
+    let open = format!("{}wait-for 20000 /chat/terminal/screen contains \"pickthistext\"\nsettle\n", start_until("running"));
+    // the word under the pointer is selected: (a second world, as the first start is asked once)
+    let probe = env();
+    set_script(&probe, "raw\nprint pickthistext\nread-key\n");
+    let (st, _) = run_remote(&probe, &open, &[]);
+    let r = &st["chat"]["terminal"]["rect"];
+    let (x, y) = (r[0].as_f64().unwrap() + 40.0, r[1].as_f64().unwrap() + 12.0);
+    run_remote(
+        &e,
+        &format!(
+            "{open}clipboard-text the-old-clipboard\ndblclick {x} {y}\nwait 500\nsettle\nkey ctrl+c\nwait 1000\nsettle\nkey ctrl+v\nwait 500\nkey ctrl+c\nwait 500\nsettle\n"
+        ),
+        &[],
+    );
+    let hex: String = "pickthistext\u{3}".bytes().map(|b| format!("{b:02x}")).collect();
+    assert_eq!(wait_file(&got).expect("the program got the paste, then Ctrl+C"), hex);
+}
+
+/// A Ctrl+click asks the host which link is there; its reply reaches the chat's terminal, which
+/// refuses what is not a web address and says so.
+#[test]
+fn a_ctrl_click_on_a_remote_chats_link_is_answered() {
+    let e = env();
+    set_script(&e, "raw\nprint file:///etc/hosts\nread-key\n");
+    let at = |st: &Value| {
+        let r = &st["chat"]["terminal"]["rect"];
+        (r[0].as_f64().unwrap() + 40.0, r[1].as_f64().unwrap() + 12.0)
+    };
+    let open = format!("{}wait-for 20000 /chat/terminal/screen contains \"file:///etc/hosts\"\nsettle\n", start_until("running"));
+    let (st, _) = run_remote(&e, &open, &[]);
+    let (x, y) = at(&st);
+    // (a second first start is not asked again: a new world)
+    let e = env();
+    set_script(&e, "raw\nprint file:///etc/hosts\nread-key\n");
+    let (st, _) = run_remote(&e, &format!("{open}ctrlclick {x} {y}\nwait 1000\nsettle\n"), &[]);
+    assert!(st["toasts"].to_string().contains("Only http and https links"), "{}", st["toasts"]);
+}
+
 #[test]
 fn a_stopped_remote_chat_tells_its_program_nothing() {
     let e = env();

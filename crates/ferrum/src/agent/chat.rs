@@ -34,6 +34,7 @@ mod ask;
 pub(crate) mod at_files;
 mod centre;
 mod links;
+mod run_code;
 mod select;
 mod subagent;
 mod turn_card;
@@ -94,8 +95,10 @@ enum Act {
     ToggleTask(String),
     /// A subagent row's stop button, by its launching call's id.
     StopSubagent(String),
-    /// The "N subagents running" line: show (and open) the first running row.
+    /// A row of the list of running subagents: show (and open) that subagent in the chat.
     GoToSubagent(String),
+    /// The stop button of a row of that list, by its launching call's id.
+    StopRunning(String),
     ToggleThought(usize),
     Open(PathBuf, u32),
     /// A card button: the prompt and the option's identity (never a position).
@@ -118,6 +121,8 @@ enum Act {
     QOther(CardId, usize),
     QSubmit(CardId),
     Copy(String),
+    /// Run a code block's command in a new terminal (`run_code`): a press of the user's only.
+    RunCode(run_code::Offer),
     /// A notice row's link: one of Ferrum's own commands (`Extra::Link`), run at the row.
     Command(&'static str),
     /// A key proposal's row, by its id: "Review in Add key…", "Dismiss"
@@ -357,6 +362,11 @@ pub struct ChatView {
     /// When each running subagent row on screen started (this paint): what the elapsed-time
     /// timer is armed for.
     counting_seen: Vec<u64>,
+    /// The same for the list above the message box, whose times are in minutes.
+    counting_minutes: Vec<u64>,
+    /// The subagent whose stop button in that list was clicked once, and when (the window's
+    /// clock): a second click stops it ([`subagent::stop_click`]).
+    stop_asked: Option<(String, std::time::Duration)>,
     expanded_thoughts: HashSet<usize>,
     activity_open: bool,
     activity_scroll: f32,
@@ -383,6 +393,14 @@ pub struct ChatView {
     copy_pending: bool,
     /// The code blocks on screen (their copy button shows under the pointer) and the pointer.
     code_blocks: Vec<Rect>,
+    /// The row being painted is an agent's finished message in a window that may run commands.
+    offer_run: bool,
+    /// The Run buttons on screen, by command: since when, and the last frame that painted it.
+    run_armed: HashMap<String, (Duration, u64)>,
+    /// The Run button pressed, until the release: the same one must be under both.
+    run_press: Option<Act>,
+    /// When a command was last run from the chat.
+    ran_at: Option<Duration>,
     pointer: Option<Point>,
     code_hover: Option<usize>,
     /// This paint may lay out new chat text (a chat frame; never a key's frame), and the
@@ -474,6 +492,8 @@ struct Painted {
     gauge_pop: Option<Rect>,
     composer: Rect,
     placeholder: String,
+    /// The suggested next message shown in the empty box: Tab takes exactly this one.
+    suggestion: Option<String>,
     send: Option<(Rect, bool)>,
     stop: Option<Rect>,
     /// (act label, rect)
@@ -564,6 +584,8 @@ impl ChatView {
             expanded_tasks: HashSet::new(),
             reveal: None,
             counting_seen: Vec::new(),
+            counting_minutes: Vec::new(),
+            stop_asked: None,
             expanded_thoughts: HashSet::new(),
             activity_open: false,
             activity_scroll: 0.0,
@@ -581,6 +603,10 @@ impl ChatView {
             rows_valid: false,
             copy_pending: false,
             code_blocks: Vec::new(),
+            offer_run: false,
+            run_armed: HashMap::new(),
+            run_press: None,
+            ran_at: None,
             pointer: None,
             code_hover: None,
             layout_now: true,
@@ -1098,14 +1124,23 @@ impl ChatView {
             }
             Act::Send if self.painted.stop.is_some() => "Send (queues while busy)".to_string(),
             Act::Send => "Send (Enter)".to_string(),
-            Act::Stop => "Stop".to_string(),
+            Act::Stop => {
+                let sel = &wb.agent.selected;
+                if super::caps(wb, sel).gated {
+                    "Stop (Escape)".to_string()
+                } else {
+                    format!("Stop (Escape). Ferrum cannot pause {} in this mode.", wb.agent.display_name(sel))
+                }
+            }
             Act::Attach => "Attach File".to_string(),
             Act::Undo(_) => turn_card::undo_tooltip(wb).to_string(),
             Act::Changes => wb.tip_with_key("Show or Hide Changes", crate::agent_mode::pane::TOGGLE_CHANGES),
             Act::ProjectChip => "Project".to_string(),
             Act::TitleRename => "Rename (F2)".to_string(),
             Act::Copy(_) => "Copy".to_string(),
-            Act::StopSubagent(_) => super::subagents::STOP_TIP.to_string(),
+            Act::RunCode(_) => "Run in New Terminal".to_string(),
+            Act::StopRunning(id) if self.stop_is_asked(wb, id) => "Click again to stop this subagent".to_string(),
+            Act::StopSubagent(_) | Act::StopRunning(_) => super::subagents::STOP_TIP.to_string(),
             Act::Queue(_, q) => match q {
                 super::send::QueueAction::Edit => "Edit".to_string(),
                 super::send::QueueAction::Remove => "Remove".to_string(),
@@ -1309,6 +1344,7 @@ impl SidebarView for ChatView {
         let rect = crate::agent_mode::layout::column(wb, super::review::below_header(&m, rect));
         self.painted = Painted { header, ..Default::default() };
         self.counting_seen.clear();
+        self.counting_minutes.clear();
         self.queued_tips.clear();
         self.result_tips.clear();
         let agent_mode = centre::is_agent(wb);
@@ -1538,8 +1574,12 @@ impl SidebarView for ChatView {
         self.push(ta, Act::Input);
         // the chat's own agent names it (a resumed chat included)
         let name = wb.agent.display_name(&chat_agent(wb));
+        let suggested = suggested_next(wb).filter(|_| !running && !pending && self.input.text().is_empty() && self.attachments.is_empty());
+        self.painted.suggestion = suggested.clone();
         self.input.placeholder = if running || pending {
             format!("Queue a message for {name} (Enter) \u{00b7} Send now: Ctrl+Enter")
+        } else if let Some(t) = &suggested {
+            format!("{t}  (Tab)")
         } else if agent_mode {
             centre::PLACEHOLDER.to_string()
         } else {
@@ -1763,37 +1803,29 @@ impl SidebarView for ChatView {
             bottom = row.y - m.px(4.0);
         }
 
-        // ---- run control (while a turn runs)
-        if running {
-            let caps = super::caps(wb, &sel);
+        // ---- run control (while a turn runs, for an agent Ferrum can hold; Stop is in the
+        // message box)
+        if running && super::caps(wb, &sel).gated {
             let h = m.px(28.0);
             let row = Rect::new(rect.x + m.px(16.0), bottom - h, rect.w - m.px(32.0), h);
             let mut bx = row.x;
             let paused = wb.agent.rt(&sel).is_some_and(|rt| rt.run_state() != ferrum_agent::runtime::RunState::Running);
             let bw = |cx: &mut Cx, t: &str| shape(cx, t, m.ui, th.fg).width() + m.px(28.0);
-            let w1 = bw(cx, "Stop");
-            self.button(scene, cx, wb, Rect::new(bx, row.y, w1, h), "Stop", Act::Stop, Btn::Secondary, true);
-            bx += w1 + m.px(8.0);
-            if caps.gated {
-                if paused {
-                    let w2 = bw(cx, "Resume");
-                    self.button(scene, cx, wb, Rect::new(bx, row.y, w2, h), "Resume", Act::Resume, Btn::Secondary, true);
-                    bx += w2 + m.px(8.0);
-                    let w3 = bw(cx, "Step");
-                    self.button(scene, cx, wb, Rect::new(bx, row.y, w3, h), "Step", Act::Step, Btn::Secondary, true);
-                } else {
-                    let w2 = bw(cx, "Pause");
-                    self.button(scene, cx, wb, Rect::new(bx, row.y, w2, h), "Pause", Act::Pause, Btn::Secondary, true);
-                }
+            if paused {
+                let w = bw(cx, "Resume");
+                self.button(scene, cx, wb, Rect::new(bx, row.y, w, h), "Resume", Act::Resume, Btn::Secondary, true);
+                bx += w + m.px(8.0);
+                let w = bw(cx, "Step");
+                self.button(scene, cx, wb, Rect::new(bx, row.y, w, h), "Step", Act::Step, Btn::Secondary, true);
             } else {
-                let l = fit(cx, &format!("{name} does not ask before each action in this mode: only Stop can interrupt it"), m.px(12.0), th.desc_fg, row.right() - bx - m.px(4.0));
-                scene.draw_text_line(&l, Point::new(bx + m.px(4.0), row.y), h);
+                let w = bw(cx, "Pause");
+                self.button(scene, cx, wb, Rect::new(bx, row.y, w, h), "Pause", Act::Pause, Btn::Secondary, true);
             }
             bottom = row.y - m.px(8.0);
         }
 
         // ---- the subagents that run (also after the agent's own turn ended)
-        bottom = self.paint_running_line(wb, scene, cx, rect, bottom);
+        bottom = self.paint_running_list(wb, scene, cx, rect, bottom);
 
         // ---- Peek
         if wb.agent.follow.mode == super::follow::Mode::Peek
@@ -1841,7 +1873,8 @@ impl SidebarView for ChatView {
         scene.push_clip(tr);
         self.paint_transcript(wb, scene, cx, tr, now);
         // the one timer of the elapsed times on screen (none when no running row is shown)
-        super::subagents::arm(wb, cx, &self.counting_seen);
+        let asked = self.stop_asked.as_ref().and_then(|(_, at)| subagent::STOP_ASKED.checked_sub(wb.clock.now().saturating_sub(*at)));
+        super::subagents::arm(wb, cx, &self.counting_seen, &self.counting_minutes, asked);
         wb.agent.last_key_ms = wb.agent.last_key_ms.max(self.key_seen_ms);
         if self.skipped_for_key {
             // the key won this frame: the chat frame follows once typing pauses
@@ -2058,6 +2091,7 @@ impl SidebarView for ChatView {
                     }
                     Some(i) => {
                         self.pressed = Some((i, now));
+                        self.run_press = Some(self.acts[i].1.clone()).filter(|a| matches!(a, Act::RunCode(_)) && self.run_ready(a, now));
                         if !text_down {
                             self.focus_at(Some(i));
                             self.mouse_focus = true;
@@ -2106,6 +2140,10 @@ impl SidebarView for ChatView {
                     if let Act::QOption(pid, ..) | Act::QOther(pid, _) | Act::QSubmit(pid) = &act
                         && !ask::guard_ok(wb, *pid, at)
                     {
+                        return true;
+                    }
+                    // Run: the button pressed is the one released on, and was there long enough
+                    if matches!(act, Act::RunCode(_)) && self.run_press.take().as_ref() != Some(&act) {
                         return true;
                     }
                     // a proposal's buttons: only a press made after the row's guard
@@ -2282,6 +2320,21 @@ impl SidebarView for ChatView {
                         };
                         self.focus_at(to);
                         self.input.set_focused(self.focus.is_none());
+                        cx.request_redraw();
+                        return true;
+                    }
+                    // the suggested next message goes into the box, to edit or send; nothing is sent
+                    Key::Tab
+                        if self.focus.is_none()
+                            && !mods.shift
+                            && !mods.has_command_mods()
+                            && self.input.text().is_empty()
+                            && self.painted.suggestion.is_some()
+                            && self.painted.suggestion == suggested_next(wb) =>
+                    {
+                        if let Some(t) = self.painted.suggestion.take() {
+                            self.input.set_text(&t);
+                        }
                         cx.request_redraw();
                         return true;
                     }
@@ -2502,7 +2555,7 @@ impl SidebarView for ChatView {
         // a terminal chat's strip
         if self.term_body
             && super::termchat::shown(wb).is_some()
-            && let Some(t) = self.term_ui.tooltip_at(pos)
+            && let Some(t) = self.term_ui.tooltip_at(wb, pos)
         {
             return Some(t);
         }
@@ -2922,6 +2975,11 @@ impl ChatView {
         wb.agent.chat_dirty = true;
     }
 
+    /// Has the Run button `a` been on screen for the input guard at `at`?
+    fn run_ready(&self, a: &Act, at: Duration) -> bool {
+        matches!(a, Act::RunCode(o) if self.run_armed.get(&o.command).is_some_and(|(s, _)| at >= *s + crate::modal::INPUT_GUARD))
+    }
+
     fn activate(&mut self, wb: &mut Workbench, cx: &mut Cx, act: Act, clicked: bool) {
         match act {
             // the menu opens at this button and starts nothing: the user picks (a click: no row is
@@ -3051,7 +3109,8 @@ impl ChatView {
                     self.expanded_tasks.insert(id);
                 }
             }
-            Act::StopSubagent(id) => {
+            Act::StopRunning(id) if !self.stop_click(wb, &id) => {}
+            Act::StopSubagent(id) | Act::StopRunning(id) => {
                 let sel = wb.agent.selected.clone();
                 if let Some(sid) = wb.agent.current().map(|(_, _, s)| s.to_string()) {
                     super::subagents::stop(wb, &sel, &sid, &id);
@@ -3101,6 +3160,13 @@ impl ChatView {
             Act::CardField(_) => {}
             Act::OpenRequest(pid) => crate::vault::cards::open_request(wb, cx, pid),
             Act::Copy(t) => cx.clipboard_set(t),
+            Act::RunCode(o) => {
+                let now = wb.clock.now();
+                if self.run_ready(&Act::RunCode(o.clone()), now) && self.ran_at.is_none_or(|t| now >= t + run_code::AGAIN) {
+                    self.ran_at = Some(now);
+                    run_code::pressed(wb, cx, o);
+                }
+            }
             Act::Agent(id) => super::welcome::pick(wb, cx, &id),
             Act::SignIn(id) => super::welcome::sign_in(wb, cx, &id),
             Act::SignedIn(id) | Act::CheckAgain(id) => super::welcome::check_again(wb, &id),
@@ -3192,6 +3258,7 @@ impl ChatView {
             "composer": composer.then(|| json!({
                 "rect": rj(p.composer),
                 "placeholder": p.placeholder,
+                "suggestion": p.suggestion,
                 "inputFocused": self.input.is_focused(),
                 "textRect": rj(self.input.rect()),
                 "lineHeight": self.input.line_h(),
@@ -4046,6 +4113,10 @@ impl ChatView {
         self.row_keys.clear();
         self.sel_rows.clear();
         self.code_blocks.clear();
+        // a button that was not on screen in the last frame starts its guard again
+        let last = wb.frame_count.saturating_sub(1);
+        self.run_armed.retain(|_, (_, f)| *f >= last);
+        let may_run = run_code::allowed(wb) && !super::send::busy(wb, &sel);
         let want_rows = self.sel.is_some();
         for (ri, r) in rows.iter().enumerate() {
             let h = match r {
@@ -4301,7 +4372,9 @@ impl ChatView {
                                 yy += m.px(28.0);
                             }
                             if let Some(l) = laid.get(&ri) {
+                                self.offer_run = may_run;
                                 self.md_row(scene, wb, ri, l, x, yy, cw, gap, code_pad, tr, x + cw);
+                                self.offer_run = false;
                             }
                         }
                         TranscriptItem::Thought { text, .. } => {
@@ -4981,7 +5054,7 @@ impl ChatView {
         }
         let mut ny = by + bh + m.px(12.0);
         if shown.iter().any(|o| o["label"].as_str().is_some_and(|l| l.starts_with("Always"))) {
-            let l = fit(cx, &format!("\u{201c}Always\u{201d} is remembered and scoped by {name} itself, not by Ferrum."), m.px(12.0), th.desc_fg, inner);
+            let l = fit(cx, &format!("\u{201c}Always\u{201d} is kept by {name}, not by Ferrum."), m.px(12.0), th.desc_fg, inner);
             scene.draw_text_line(&l, Point::new(x, ny), m.px(16.0));
             ny += m.px(20.0);
         }
@@ -5798,6 +5871,15 @@ pub(crate) const ADD_TERMINAL_AGENT_ITEM: &str = "\u{0}add-terminal-agent: the f
 
 /// Its label.
 pub(crate) const ADD_TERMINAL_AGENT_LABEL: &str = "Add a terminal agent...";
+
+/// The agent's suggestion for the next message of the chat on screen (the setting on).
+fn suggested_next(wb: &Workbench) -> Option<String> {
+    if !wb.agent.settings.claude_prompt_suggestions {
+        return None;
+    }
+    let (_, rt, s) = wb.agent.current()?;
+    rt.session(&s)?.suggestion.clone()
+}
 
 /// The agent of the chat on screen: the live chat's connection, a chat restored from the
 /// history (it carries its agent), else the agent the next message starts. Every status

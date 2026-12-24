@@ -105,7 +105,9 @@ fn project_skills_confirmation_and_gate_state_every_setting() {
     assert!(confirm.contains("runs a command: sets apiKeyHelper"), "command helpers flagged: {confirm}");
     assert!(!gate.contains("Not loaded because of these limits"), "the gate dialog says settings are not loaded: {gate}");
     assert!(gate.contains("Bash(*)") && gate.contains("apply"), "the gate lists what applies: {gate}");
-    // a restart: the view is not scanned; the repository adds a rule; the gate asks again
+    // a restart: the view is not scanned; the repository adds a rule; once the
+    // folder is asked about again (its acceptance taken back) the gate lists the new rule
+    std::fs::remove_file(e.cfg.join("agent-project-config.json")).unwrap();
     let mut s2 = settings.clone();
     s2["permissions"]["allow"] = json!(["Bash(*)", "WebFetch"]);
     w(".claude/settings.json", &s2.to_string());

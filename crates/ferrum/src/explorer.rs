@@ -986,7 +986,7 @@ fn input_style(wb: &Workbench, m: &crate::workbench::Metrics) -> TextInputStyle 
         background: th.input_bg,
         border: th.focus_border,
         focus_border: th.focus_border,
-        selection: th.selection,
+        selection: th.text_selection,
         caret: th.input_fg,
         radius: m.px(6.0),
         padding: m.px(4.0),

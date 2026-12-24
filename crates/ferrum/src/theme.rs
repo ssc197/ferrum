@@ -35,6 +35,10 @@ pub struct UiTheme {
     pub line_highlight_border: Color,
     pub selection: Color,
     pub inactive_selection: Color,
+    /// Selected plain text (the chat, text boxes): stronger than selected code, whose colours must
+    /// stay readable.
+    pub text_selection: Color,
+    pub inactive_text_selection: Color,
     pub selection_highlight: Color,
     pub find_match: Color,
     pub find_match_border: Color,
@@ -347,6 +351,8 @@ impl UiTheme {
             line_highlight_border: c("editor.lineHighlightBorder", 0x282828ff, 0xeeeeeeff),
             selection: c("editor.selectionBackground", 0x264f78ff, 0xadd6ffff),
             inactive_selection: c("editor.inactiveSelectionBackground", 0x3a3d41ff, 0xe5ebf1ff),
+            text_selection: fk("ferrum.text.selectionBackground", c("editor.selectionBackground", 0x264f78ff, 0xadd6ffff)),
+            inactive_text_selection: fk("ferrum.text.inactiveSelectionBackground", c("editor.inactiveSelectionBackground", 0x3a3d41ff, 0xe5ebf1ff)),
             selection_highlight: c("editor.selectionHighlightBackground", 0xadd6ff26, 0xadd6ff80),
             find_match: c("editor.findMatchBackground", 0x9e6a03ff, 0xa8ac94ff),
             find_match_border: c("editor.findMatchBorder", 0x00000000, 0x00000000),
@@ -651,6 +657,11 @@ pub const CONTRAST_PAIRS: &[(&str, &str, f32)] = &[
     ("ferrum.state.warning", "editor.background", 4.5),
     ("ferrum.state.danger", "editor.background", 4.5),
     ("ferrum.state.info", "editor.background", 4.5),
+    // the list of running subagents
+    ("foreground", "ferrum.surface.raised", 4.5),
+    ("ferrum.state.warning", "ferrum.surface.raised", 4.5),
+    ("ferrum.state.info", "ferrum.surface.raised", 4.5),
+    ("ferrum.state.danger", "ferrum.surface.raised", 3.0),
     ("ferrum.state.success", "ferrum.tag.successBackground", 4.5),
     ("ferrum.state.info", "ferrum.tag.infoBackground", 4.5),
     ("ferrum.state.warning", "ferrum.tag.warningBackground", 4.5),
@@ -753,6 +764,14 @@ mod tests {
                     if r < 4.5 {
                         failures.push(format!("{name}: token {:?} on {what} = {r:.2} < 4.5", rule.scopes));
                     }
+                }
+            }
+            // selected plain text: seen on the background, and readable
+            for k in ["ferrum.text.selectionBackground", "terminal.selectionBackground"] {
+                let b = key(&t, k, ed);
+                let (seen, read) = (contrast(b, ed), contrast(key(&t, "editor.foreground", b), b));
+                if seen < 1.5 || read < 4.5 {
+                    failures.push(format!("{name}: {k}: {seen:.2} on the editor (at least 1.5), its text {read:.2} (at least 4.5)"));
                 }
             }
             for i in 1..=8 {

@@ -331,7 +331,7 @@ impl QuickInput {
             background: th.editor_bg,
             border,
             focus_border: th.focus_border,
-            selection: th.selection,
+            selection: th.text_selection,
             caret: th.input_fg,
             radius: m.px(8.0),
             padding: m.px(12.0),

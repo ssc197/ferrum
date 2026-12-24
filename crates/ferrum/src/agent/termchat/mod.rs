@@ -663,7 +663,7 @@ pub fn on_wake(wb: &mut Workbench, cx: &mut Cx) -> bool {
     sync_visibility(wb, super::chat_visible(wb) && !cx.is_occluded());
     // whether a list showing the chats' rows is on screen (their titles wake the window then)
     sync_lists(wb, !cx.is_occluded());
-    let mut changed = surfaces_on_wake(wb);
+    let mut changed = surfaces_on_wake(wb, cx);
     // a folder snapshot finished: the spawn it waited for goes on, or a comparison is shown
     changed |= review::on_wake(wb, cx);
     changed |= view::apply_pending_resize(wb);
@@ -2087,7 +2087,8 @@ pub fn take_terminals(wb: &mut Workbench) -> Vec<HostTerminal> {
 /// does): an exit is the chat's state with its code; a lost session says why. `OSC 7` folder
 /// changes are dropped. The program's signals (its title, bells, notifications, progress and its
 /// own exit) go to [`signals::apply`]. True when something changed.
-fn surfaces_on_wake(wb: &mut Workbench) -> bool {
+fn surfaces_on_wake(wb: &mut Workbench, cx: &mut Cx) -> bool {
+    let mut replies: Vec<(String, HostTermEvent)> = Vec::new();
     let mut ended: Vec<String> = Vec::new();
     let mut blocked: Vec<String> = Vec::new();
     let mut signalled: Vec<(String, HostTermEvent)> = Vec::new();
@@ -2124,12 +2125,21 @@ fn surfaces_on_wake(wb: &mut Workbench) -> bool {
                     ended.push(c.id.clone());
                     signalled.push((c.id.clone(), HostTermEvent::Failed(why)));
                 }
+                // what the user asked a terminal on another host for (the selected text, a link)
+                ev @ HostTermEvent::Reply { .. } => replies.push((c.id.clone(), ev)),
                 // the program tried to set the clipboard (refused): said once per chat
                 HostTermEvent::ClipboardStoreBlocked => blocked.push(c.id.clone()),
                 // the program's folder is not the chat's: dropped
                 HostTermEvent::CwdChanged(_) => {}
                 _ => {}
             }
+        }
+    }
+    for (id, ev) in replies {
+        if let HostTermEvent::Reply { id: ask, text, text2, flag, span } = ev {
+            view::reply(wb, cx, &id, |wb, cx, s| {
+                s.answer(wb, cx, ask, text, text2, flag, span);
+            });
         }
     }
     wb.agent.term.counts.exits += ended.len() as u64;

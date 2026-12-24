@@ -151,6 +151,8 @@ struct Fake {
     mode: String,
     /// The SDK-type servers the `initialize` control request named.
     sdk_servers: Vec<String>,
+    /// The `initialize` asked for suggestions of the next message (script `suggestion`).
+    suggests: bool,
     /// `mcp_message` request ids sent so far: the last one's number.
     mcp_n: u64,
     /// The JSON-RPC id counter of MCP steps without their own `"id"`.
@@ -478,6 +480,10 @@ impl Fake {
             let window = self.used().map(|u| u.1).unwrap_or(200_000);
             self.emit(json!({"type":"result","subtype":"success","is_error":false,"stop_reason":"end_turn","result":"","session_id":"$SID",
                 "total_cost_usd":0.001,"usage":{"input_tokens":10,"output_tokens":5},"modelUsage":{"fake-model":{"contextWindow":window}}}));
+            // `"suggestion": text`: the suggested next message after each turn, when asked for
+            if self.suggests && let Some(t) = self.script.get("suggestion").cloned() {
+                self.emit(json!({"type":"prompt_suggestion","suggestion":t,"uuid":"s1","session_id":"$SID"}));
+            }
         }
     }
 
@@ -622,6 +628,7 @@ impl Fake {
                         _ => {
                             let servers: Vec<String> = v.pointer("/request/sdkMcpServers").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default();
                             self.sdk_servers = servers.clone();
+                            self.suggests = v.pointer("/request/promptSuggestions") == Some(&json!(true));
                             if servers.is_empty() || self.script.get("mcp_handshake").and_then(Value::as_str) == Some("none") {
                                 self.answer_init(rid);
                             } else {
@@ -928,6 +935,7 @@ pub fn main() {
         mcp_servers: Vec::new(),
         mode: after("--permission-mode").map(|m| if m == "manual" { "default".to_string() } else { m }).unwrap_or_else(|| "default".into()),
         sdk_servers: Vec::new(),
+        suggests: false,
         mcp_n: 0,
         mcp_next: 0,
         mcp_sent: HashSet::new(),

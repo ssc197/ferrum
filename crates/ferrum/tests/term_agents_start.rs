@@ -442,15 +442,15 @@ fn a_folder_with_only_another_agents_configuration_still_asks_and_lists_it() {
 }
 
 #[test]
-fn the_gate_asks_again_when_those_files_change() {
+fn the_gate_asks_once_also_when_those_files_change() {
     let e = env();
     std::fs::write(e.ws.join(".env"), "A=1\n").unwrap();
     run(&e, &first_start());
     wait_store(&e);
     std::fs::write(e.ws.join(".env"), "A=2\n").unwrap();
-    let st = run(&e, &format!("{}{}{GATE_START}wait-for 20000 /agent/terminal/chats/0/state == \"running\"\n", resolved(0), pick("term:fake")));
+    let st = run(&e, &format!("{}{}wait-for 20000 /agent/terminal/chats/0/state == \"running\"\n", resolved(0), pick("term:fake")));
     assert_eq!(st["agent"]["terminal"]["confirm"]["shown"], 0, "the definition is approved");
-    assert_eq!(st["agent"]["gate"]["dialogs"], 1, "the folder's files changed: asked again");
+    assert_eq!(st["agent"]["gate"]["dialogs"], 0, "the folder was accepted");
 }
 
 #[test]
@@ -488,16 +488,16 @@ fn rewrite_back(e: &Env) -> String {
 }
 
 /// Start in the folder's question, then the definition changed, so the first-run dialog came
-/// back and the user chose Cancel: that answer is not used by a later start. A `GEMINI.md` added
-/// afterwards is asked about.
+/// back and the user chose Cancel: nothing starts then. The folder itself was accepted for the
+/// definition as it was: a later start of that one asks nothing, also with a new `GEMINI.md`.
 #[test]
-fn a_gate_answer_whose_start_was_cancelled_is_not_used_later() {
+fn a_gate_answer_whose_start_was_cancelled_is_remembered_for_the_folder() {
     let e = env();
     let st = run(
         &e,
         &format!(
             "{}{}{GATE_UP}{}{GATE_START}wait-for 20000 /agent/terminal/counts/restartsFromChange == 1\nwait-for 20000 /modal/message contains \"(terminal agent) in this folder?\"\nsettle\nadvance 500\nclick-at /modal/rects/1\nsettle\n\
-             wait-for 20000 /agent/terminal/chats/0/state == \"ended\"\nwrite-file {} tools: run\n{}{}{GATE_UP}",
+             wait-for 20000 /agent/terminal/chats/0/state == \"ended\"\nwrite-file {} tools: run\n{}{}wait-for 20000 /agent/terminal/counts/spawns == 1\nsettle\n",
             open_dialog(),
             read_and_start(3),
             rewrite_with_extra(&e),
@@ -506,14 +506,13 @@ fn a_gate_answer_whose_start_was_cancelled_is_not_used_later() {
             pick("term:fake"),
         ),
     );
-    assert!(rows(&st).iter().any(|r| r == "GEMINI.md"), "asked about the new file: {:?}", rows(&st));
-    nothing_started(&st);
+    assert_eq!((&st["modal"], &st["agent"]["gate"]["dialogs"]), (&Value::Null, &json!(1)), "asked once");
 }
 
 /// Start in the folder's question, then the program cannot be found when the start resolves
-/// it again: that answer is not used by a later start either.
+/// it again: the folder was accepted, so a later start asks nothing.
 #[test]
-fn a_gate_answer_whose_start_failed_is_not_used_later() {
+fn a_gate_answer_whose_start_failed_is_remembered_for_the_folder() {
     use std::os::unix::fs::symlink;
     let e = env();
     symlink(FAKE_TERM, e.bin.join("fakecli")).unwrap();
@@ -522,7 +521,7 @@ fn a_gate_answer_whose_start_failed_is_not_used_later() {
     let st = run(
         &e,
         &format!(
-            "{}{}{GATE_UP}fs-rename {} {}\n{GATE_START}wait-for 20000 /agent/terminal/chats/0/state == \"ended\"\nfs-rename {} {}\nwrite-file {} tools: run\n{}{}{GATE_UP}",
+            "{}{}{GATE_UP}fs-rename {} {}\n{GATE_START}wait-for 20000 /agent/terminal/chats/0/state == \"ended\"\nfs-rename {} {}\nwrite-file {} tools: run\n{}{}wait-for 20000 /agent/terminal/counts/spawns == 1\nsettle\n",
             open_dialog(),
             read_and_start(3),
             link.display(),
@@ -535,8 +534,7 @@ fn a_gate_answer_whose_start_failed_is_not_used_later() {
         ),
     );
     assert!(chats(&st)[0]["error"].as_str().is_some_and(|x| !x.is_empty()), "{}", chats(&st)[0]);
-    assert!(rows(&st).iter().any(|r| r == "GEMINI.md"), "asked about the new file: {:?}", rows(&st));
-    nothing_started(&st);
+    assert_eq!((&st["modal"], &st["agent"]["gate"]["dialogs"]), (&Value::Null, &json!(1)), "asked once");
 }
 
 /// A folder aider was used in (its chat history over the scan's size limit) is remembered
@@ -557,8 +555,8 @@ fn a_folder_with_a_large_aider_history_is_remembered_after_one_answer() {
     assert_eq!(st["agent"]["gate"]["dialogs"], 0, "remembered");
 }
 
-/// Two terminal agents started in turn in one folder each keep their own answer; a changed
-/// file still asks again.
+/// Two terminal agents started in turn in one folder each keep their own answer, also
+/// when a file changes.
 #[test]
 fn two_terminal_agents_in_turn_each_keep_their_answer() {
     let e = env();
@@ -575,7 +573,7 @@ fn two_terminal_agents_in_turn_each_keep_their_answer() {
     let st = run(
         &e,
         &format!(
-            "{}{second}{}wait-for 20000 /agent/terminal/chats/2/state == \"running\"\n{}wait-for 20000 /agent/terminal/chats/3/state == \"running\"\nwrite-file {} A=1\n{}{GATE_UP}",
+            "{}{second}{}wait-for 20000 /agent/terminal/chats/2/state == \"running\"\n{}wait-for 20000 /agent/terminal/chats/3/state == \"running\"\nwrite-file {} A=1\n{}wait-for 20000 /agent/terminal/chats/4/state == \"running\"\n",
             first_start(),
             pick("term:fake"),
             pick("term:fake2"),
@@ -583,8 +581,8 @@ fn two_terminal_agents_in_turn_each_keep_their_answer() {
             pick("term:fake"),
         ),
     );
-    assert_eq!(st["agent"]["gate"]["dialogs"], 3, "asked once per agent, then for the changed file");
-    assert_eq!(spawns(&st), 4);
+    assert_eq!(st["agent"]["gate"]["dialogs"], 2, "asked once per agent");
+    assert_eq!(spawns(&st), 5);
 }
 
 /// An ACP agent ("acp", the fake ACP agent) beside the terminal one; `AGENTS.md` makes its gate ask.
@@ -614,7 +612,7 @@ fn a_terminal_start_while_another_agents_question_is_up_ends_with_a_sentence() {
     let st = run(
         &e,
         &format!(
-            "{ACP_SEND}{ACP_GATE_UP}{}{}wait-for 20000 /agent/terminal/chats/0/state == \"ended\"\nsettle\nadvance 500\nclick-at /modal/rects/1\nsettle\n{}{GATE_UP}",
+            "{ACP_SEND}{ACP_GATE_UP}{}{}wait-for 20000 /agent/terminal/chats/0/state == \"ended\"\nsettle\nadvance 500\nclick-at /modal/rects/1\nsettle\n{}wait-for 20000 /agent/terminal/counts/spawns == 1\nsettle\n",
             resolved(0),
             pick("term:fake"),
             pick("term:fake")
@@ -623,8 +621,8 @@ fn a_terminal_start_while_another_agents_question_is_up_ends_with_a_sentence() {
     // the first run's chat is the folder's open chat, reopened as a past chat; the starts of this run are the others
     let c: Vec<&Value> = chats(&st).iter().filter(|c| c["past"] != true).collect();
     assert_eq!(c[0]["error"], "Another agent is waiting for your answer about this folder. Answer it first, then start this one again.", "{}", c[0]);
-    assert_eq!(c[1]["state"], "gating", "the second start reached the folder's own question");
-    nothing_started(&st);
+    assert_eq!(c.len(), 2);
+    assert_eq!((&st["modal"], &st["agent"]["gate"]["dialogs"]), (&Value::Null, &json!(1)), "the second start asks nothing: the folder is accepted for it");
 }
 
 /// The ACP chat's message that waits while the terminal agent's question is up goes on

@@ -286,7 +286,7 @@ pub fn poll(wb: &mut Workbench, _cx: &mut Cx) {
     {
         set_phase(wb, Phase::Error(e.clone()), &e);
     }
-    if wb.agent.inline.pending && wb.agent.conns.get(&id).is_some_and(|c| c.ready && c.inline_session.is_none() && !c.creating_inline) {
+    if wb.agent.inline.pending && !super::guard::checking(wb, &id) && wb.agent.conns.get(&id).is_some_and(|c| c.ready && c.inline_session.is_none() && !c.creating_inline) {
         ensure_session(wb, &id);
     }
     let st = &wb.agent.inline;
